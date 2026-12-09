@@ -4916,6 +4916,10 @@ pub fn run(
         // one—: it keeps the scene going only if something sees it, which is known once
         // the drawing has been put together (below, see `Onlookers`).
         let mut moved_by: Vec<(PropId, &'static str)> = Vec::new();
+        // When each blink wants the next round (it starts, it ends): an appointment only if
+        // something sees what it moves, known once the drawing is put together (below). A blink
+        // nobody sees opens and closes the eye whenever a round comes for something else.
+        let mut blink_wakes: Vec<(PropId, Instant)> = Vec::new();
         // How fast the scene's `time` turns (1 a second, 0 with reduced motion), and whether the
         // drawing read it this round only in steps (see `clock_owed`).
         let mut clock_speed = 0.0f32;
@@ -4982,10 +4986,10 @@ pub fn run(
                     }
                     // Halfway through, when it ends (seen, the rounds go on anyway; unseen,
                     // that is when it opens the eye again); otherwise, when the next one starts.
-                    appointments.push(match *since {
+                    blink_wakes.push((*prop, match *since {
                         Some(d) => d + Duration::try_from_secs_f32(*duration).unwrap_or_default(),
                         None => *next,
-                    });
+                    }));
                 }
                 Behavior::Wave { prop, frequency, amplitude } => {
                     if from_a_gesture.contains(prop) {
@@ -6017,6 +6021,11 @@ pub fn run(
         }
         if timing && unseen_moving > 0 {
             prof_unseen = prof_unseen.max(unseen_moving);
+        }
+        for (p, at) in blink_wakes.drain(..) {
+            if onlookers.seen(p.0, &compose_seen) {
+                appointments.push(at);
+            }
         }
         // A shader that reads the clock has just been drawn: the clock goes
         // on from the next round (see `shader_clock`).
