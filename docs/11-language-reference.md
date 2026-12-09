@@ -51,7 +51,8 @@ inner        = property | gesture | layer ;                                     
 statement    = declaration | drawing | structure | layer | rule | behaviour | gesture ;
 
 declaration  = surface | permissions | model | spring | property | fact | event
-             | live_text | image_decl | figure_decl | shader_decl | measure | let | zone | translations ;
+             | live_text | image_decl | figure_decl | shader_decl | measure | let | zone | translations | live_values ;
+live_values  = "live" "values" ;                                               (* the colours written change without compiling again *)
 translations = "translations" name "{" { text "=" text end } "}" ;            (* name: a language code, `es`, `pt_br` *)
 surface      = "surface" [ name ] "{" { element_prop | statement } "}" ;   (* named: one of several, with its own things inside *)
 permissions  = "permissions" "{" { ( "run" | "services" | "env" ) ":" text { "," text } end } "}" ;
@@ -291,6 +292,7 @@ scene Watching {
 | `prop orb.x = 360 ~lively` | An animated property: a spring. Without `~`, `lively` |
 | `pose eyes = 14` | A property of the pose: the kind a gesture leads by the hand |
 | `fact open = false` · `fact tries: number = 3` · `fact mode: low \| normal \| critical = normal` | Something that is true for a while. The logic and the rules set it. See **Types**, below |
+| `live values` | The scene's **colours change without compiling it again**: each colour written (`#e7e8e3`, `#1d1f1cb8`) reads a fact of its own, and when its files are saved (a theme swapped, an agent's change) and they differ from what is running **only in their colours**, token by token, those facts are set and the new colours are on screen in the next frame, with what moves, what is typed and what the logic holds untouched, and the logic hears `shown` as after a reload. Anything else that differs —a word, a number, a string, a file added, a font, a picture— is a reload, as always. A colour that only says how much of it shows when written (`#ffffff1f`) changes that live too; one written without it stays opaque, and giving it one is a reload. `PLEAMAR_LIVE_VALUES=1` in the environment does the same for a scene that does not say it (a program that starts a scene it does not write). Alone on its line, in the scene (0.15) |
 | `event confirmed` · `event view_event ->` · `event moved(x, y) ->` | Something that happens. With `->`, it also reaches the logic. With what it carries in parentheses, an `emit` of it has to give all of it, by place or by name, and the logic gets it by those names |
 | `text notice.title = "Meeting"` | A live text: the logic changes it, or an `input` |
 | `image fox = icon "firefox", 48, 48` | An image, and the largest logical size it is painted at. `icon "name"`, `file "path"`, or `from some_text`: whichever that text says (an icon name, or a path if it starts with `/`). A `file` that moves —a **GIF, an animated PNG or an animated WebP**— plays by itself, looping; the render wakes up only when it changes frame, it stops while the image is not seen, and with reduced motion it stays on its first frame. A `file` that is a **video** (`.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`…), or a `from` text that names one, shows its **first picture**, still: ffmpeg makes it once (only that file is read, one picture, at most 10 s) and it is kept as a PNG in `~/.cache/pleamar/stills`, made again when the video changes; without ffmpeg, the console says so and nothing is drawn. To play it, `video` below. Its frames go to the atlas at the size it is painted, up to a quarter of it: one that asks for more keeps one frame in two —or three…—, at the same pace. **The declared size fixes the shape of the image's cell**: the picture is fitted inside a box of that shape, keeping its proportions, and that box is then stretched to the `size:` it is drawn at. Declare it with the proportions it is drawn at, or a picture of another shape is squashed, or leaves empty bands. Declared `0, 0`, it is the file's own size and shape (see `fit:` below) |
@@ -2399,7 +2401,7 @@ This is the output of `pleamar --grammar`, copied. It is not a second list: thes
 
 ```vocabulary
 language: 0.15
-statements: surface permissions model service spring prop pose fact event text image figure font shader blur lens particles measure let zone body ellipse box arc line path input clip group popup component children repeat for row column grid pages space between layer on every blink wave spin follow look gesture posture translations windows window terminal hints
+statements: surface permissions model service spring prop pose fact event text image figure font shader blur lens particles measure let zone body ellipse box arc line path input clip group popup component children repeat for row column grid pages space between layer on every blink wave spin follow look gesture posture translations windows window terminal hints live
 library: let spring component permissions fact text model service event image figure font shader prop pose gesture posture layer translations
 properties.surface: size anchor margin level reserve screens keyboard open kind title app_id decorations min_size zoom rate captures agent
 properties.permissions: run services env hosts
@@ -2436,7 +2438,7 @@ field_types: text number bool image
 fact_types: number bool
 model: list
 path: move line curve close for repeat
-documented: translations surface permissions model service spring prop pose fact event text image figure font particles shader blur lens measure let zone body ellipse box arc line path input clip group popup component children repeat for row grid windows window terminal pages column space between hints layer on every blink wave spin follow look ripple gesture posture import scene library include part language
+documented: translations surface permissions model service spring prop pose fact event text image figure font particles shader blur lens measure let zone body ellipse box arc line path input clip group popup component children repeat for row grid windows window terminal pages column space between live hints layer on every blink wave spin follow look ripple gesture posture import scene library include part language
 services: clock clock.seconds audio audio.level microphone battery brightness network bluetooth media window thumbnails video workspaces apps tray notifications notification_history polkit
 services.clock: hour minute second day month year weekday time date
 services.clock.seconds: hour minute second day month year weekday time date

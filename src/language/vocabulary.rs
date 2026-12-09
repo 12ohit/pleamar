@@ -10,7 +10,7 @@ pub const STATEMENTS: &[&str] = &[
     "body", "ellipse", "box", "arc", "line", "path", "input", "clip", "group", "popup",
     "component", "children", "repeat", "for", "row", "column", "grid", "pages", "space", "between",
     "layer", "on", "every", "blink", "wave", "spin", "follow", "look", "gesture", "posture",
-    "translations", "windows", "window", "terminal", "hints",
+    "translations", "windows", "window", "terminal", "hints", "live",
 ];
 
 /// What a library can declare.
@@ -106,6 +106,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("column", "`column { gap: 8 }` — children one under the other. Same properties as `row`."),
     ("space", "`space 12` — a gap of that size inside a layout."),
     ("between", "`between i { … }` — what goes between every two children of a layout, with its position."),
+    ("live", "`live values` — the colours written in the scene can change without compiling it again: a saved file (a theme swapped) that differs from what is running only in its colours is put on screen in the next frame. `PLEAMAR_LIVE_VALUES=1` does the same from outside."),
     ("hints", "`hints search { keys: \"asdfghjkl\"; roles: button, toggle, field; wait: 900ms }` — walk the group it is written in: emitting its name (`emit search`) offers each zone a chord, the keys are taken while it is on, and the one picked is pressed as a hand would. `except:` leaves zones out. Escape cancels, Backspace takes a letter back."),
     ("layer", "`layer mouth { smile while happy }` — who wins when several want the same thing, and how it hands over."),
     ("on", "`on press hit { open = true }` — a rule: when something happens, this. Also `on some_event`."),

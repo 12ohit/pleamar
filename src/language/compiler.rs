@@ -638,6 +638,12 @@ struct Compiler<'a> {
     /// language, the texts found without a translation, to say so once at the end.
     translations: Vec<(String, std::collections::HashMap<String, String>)>,
     untranslated: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>>,
+    /// `live values`: each colour written (by where: its line with the file in it, and its column) has
+    /// facts of its own for red, green, blue and how much of it shows, so a file that changes only
+    /// in its colours is put on screen by setting them (`Scene::live`), not by compiling it again.
+    live: std::collections::HashMap<(usize, usize), [FactId; 4]>,
+    /// The ones read into something drawn, and whether their alpha slot is read too.
+    live_used: std::cell::RefCell<std::collections::HashMap<(usize, usize), bool>>,
     props: JMap<String, PropId, 1>,
     facts: JMap<String, FactId, 2>,
     signals: JMap<String, SignalId, 3>,
@@ -838,7 +844,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
         hint_names: Default::default(),
         hint_at: Vec::new(),
         generated: &generated,
-        translations: Vec::new(), untranslated: Default::default(),
+        translations: Vec::new(), untranslated: Default::default(), live: Default::default(), live_used: Default::default(),
         props: Default::default(), facts: Default::default(), signals: Default::default(), texts: Default::default(), images: Default::default(), figures: Default::default(), shaders: Default::default(), models: Default::default(),
         measurements: Default::default(), gestures: Default::default(), zones: Default::default(), zones_twice: Default::default(), lets: Default::default(), let_lines: Default::default(), scene_let_lines: Default::default(), twice_noted: Default::default(), auto_window: None, last_alpha: std::cell::RefCell::new(Expr::K(1.0)), color_alpha: Default::default(), loose_lets: Default::default(), groups: Vec::new(), colors: Default::default(),
         springs: vocab::SPRINGS.iter().map(|n| ((*n).to_owned(), match *n {
@@ -869,6 +875,36 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     // A signal that always exists: `--demo` fires it, for scenes without a mouse.
     let demo = o.e.signal("demo");
     o.signals.insert("demo".into(), demo);
+    // `live values` (or PLEAMAR_LIVE_VALUES=1): every colour written gets facts of its own.
+    if scene.body.as_deref().is_some_and(|b| b.iter().any(is_live_values)) || std::env::var_os("PLEAMAR_LIVE_VALUES").is_some_and(|v| v != "0" && !v.is_empty()) {
+        fn walk(entries: &[Entry], found: &mut Vec<(usize, usize, [f32; 4])>) {
+            fn take(t: &Token, found: &mut Vec<(usize, usize, [f32; 4])>) {
+                if let TokenKind::Color(k) = &t.kind {
+                    found.push((t.line, t.col, *k));
+                }
+            }
+            for e in entries {
+                match e {
+                    Entry::Prop { value, .. } => value.iter().for_each(|t| take(t, found)),
+                    Entry::Node(n) => {
+                        n.head.iter().for_each(|t| take(t, found));
+                        if let Some(b) = &n.body {
+                            walk(b, found);
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(tree, &mut found);
+        for (line, col, k) in found {
+            if o.live.contains_key(&(line, col)) {
+                continue;
+            }
+            let ids = [0, 1, 2, 3].map(|c| o.e.fact(interned(&format!("{LIVE_PREFIX}{line}:{col}.{c}")), k[c]));
+            o.live.insert((line, col), ids);
+        }
+    }
     let Some(body) = scene.body.as_ref() else {
         return (Err(vec![CompileError::at(scene.line, scene.col, "this scene is missing its `{ … }` block")]), Vec::new());
     };
@@ -1361,6 +1397,11 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     if timing {
         eprintln!("timing · compiling: {}", laps.iter().skip(1).map(|(w, ms)| format!("{w} {ms:.0} ms")).collect::<Vec<_>>().join(" · "));
     }
+    if !o.live.is_empty() {
+        let used = o.live_used.take();
+        let colors = used.into_iter().filter_map(|(at, alpha)| Some((at, (*o.live.get(&at)?, alpha)))).collect();
+        o.e.live = Some(std::sync::Arc::new(LiveValues { colors, files: Vec::new() }));
+    }
     (if o.errors.is_empty() { Ok(o.e) } else { Err(o.errors) }, symbols)
 }
 
@@ -1496,6 +1537,15 @@ fn is_declaration(n: &Node) -> bool {
 /// `a[i] = ...`: an element of an array being defined.
 fn is_definition(n: &Node) -> bool {
     matches!((n.head.first().map(|t| &t.kind), n.head.get(1).map(|t| &t.kind)), (Some(TokenKind::Id(_)), Some(TokenKind::Sym("["))))
+}
+
+/// The facts of a live colour are named from this (`live values`): never a name written.
+pub const LIVE_PREFIX: &str = "\u{2}live:";
+
+/// `live values`.
+fn is_live_values(e: &Entry) -> bool {
+    matches!(e, Entry::Node(n) if n.body.is_none() && n.head.len() == 2
+        && matches!(&n.head[0].kind, TokenKind::Id(w) if w == "live") && matches!(&n.head[1].kind, TokenKind::Id(w) if w == "values"))
 }
 
 /// `x = ...`, `x += ...`: a link of a fold. Not a statement that starts the
@@ -3037,7 +3087,15 @@ impl<'a> Compiler<'a> {
     /// A colour; how much of it shows, if it says (`#ffffff1f`), is left in `last_alpha`.
     fn color(&self, c: &mut Cur) -> R<Color> {
         let alpha = match c.peek() {
-            Some(TokenKind::Color(k)) => Some(Expr::K(k[3])),
+            Some(TokenKind::Color(k)) => Some(match self.live_at(c) {
+                // Live, how much of it shows is a fact only when it says (`#ffffff1f`): one that says
+                // nothing stays opaque, so what is drawn is drawn as it was.
+                Some(ids) if k[3] != 1.0 => {
+                    self.live_used.borrow_mut().insert(Self::live_key(c), true);
+                    Expr::H(ids[3])
+                }
+                _ => Expr::K(k[3]),
+            }),
             Some(TokenKind::Id(n)) if !matches!(c.tokens.get(c.i + 1).map(|x| &x.kind), Some(TokenKind::Sym("("))) => {
                 Some(self.scopes.iter().rev().find_map(|e| e.color_alpha.get(n)).or_else(|| self.color_alpha.get(&self.colored(n))).cloned().unwrap_or(Expr::K(1.0)))
             }
@@ -3049,6 +3107,18 @@ impl<'a> Compiler<'a> {
             *self.last_alpha.borrow_mut() = a;
         }
         found
+    }
+
+    fn live_key(c: &Cur) -> (usize, usize) {
+        c.tokens.get(c.i).map_or((0, 0), |t| (t.line, t.col))
+    }
+
+    /// The facts of the colour under the cursor, when the scene's colours are live.
+    fn live_at(&self, c: &Cur) -> Option<[FactId; 4]> {
+        if self.live.is_empty() {
+            return None;
+        }
+        self.live.get(&Self::live_key(c)).copied()
     }
 
     /// How much of the last colour read shows, taken (what reads it next starts from all of it).
@@ -3065,6 +3135,11 @@ impl<'a> Compiler<'a> {
     fn color_inner(&self, c: &mut Cur) -> R<Color> {
         match c.peek() {
             Some(TokenKind::Color(k)) => {
+                if let Some(ids) = self.live_at(c) {
+                    self.live_used.borrow_mut().entry(Self::live_key(c)).or_insert(false);
+                    c.i += 1;
+                    return Ok([Expr::H(ids[0]), Expr::H(ids[1]), Expr::H(ids[2])]);
+                }
                 c.i += 1;
                 Ok(color(k[0], k[1], k[2]))
             }
@@ -3636,6 +3711,12 @@ impl<'a> Compiler<'a> {
             match word.as_str() {
                 // Already read, before everything (see `read_translations`).
                 "translations" => {}
+                // Read before everything (see `compile`).
+                "live" if !self.components.contains_key("live") => {
+                    if !is_live_values(&Entry::Node(n.clone())) {
+                        return Err(CompileError::at(n.line, n.col, "it is written `live values`, alone on its line: the scene's colours can then change without compiling it again"));
+                    }
+                }
                 "surface" => {
                     // A surface with a name is another window: it starts clean. A loose
                     // `clip` of the scene reached the end of its group

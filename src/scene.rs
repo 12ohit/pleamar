@@ -3020,6 +3020,15 @@ pub static SCENES_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// starts then hears it as it starts (`logic_luau`).
 pub static SCENES_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The colours of a scene with `live values`: by where each was written (its line, with the file's
+/// number in it as the compiler counts lines, and its column), its four facts and whether the
+/// fourth (how much of it shows) is read; and each file's text as it was compiled.
+#[derive(Clone, Debug, Default)]
+pub struct LiveValues {
+    pub colors: std::collections::HashMap<(usize, usize), ([FactId; 4], bool)>,
+    pub files: Vec<(std::path::PathBuf, String)>,
+}
+
 #[derive(Default)]
 pub struct Scene {
     /// The scenes brought into this one (`import scene "bar.plm" as Bar`, G22): the name it
@@ -3040,6 +3049,9 @@ pub struct Scene {
     /// The files it was written in, by their number, as paths from the scene's folder: what
     /// a zone's `line` points into.
     pub sources: Vec<String>,
+    /// `live values`: the colours written that are facts of their own, and the files as they were
+    /// read; what the reload compares a changed file with (`scenes::from_file`). None without it.
+    pub live: Option<std::sync::Arc<LiveValues>>,
     /// The groups with `z:`, drawn over or under their siblings by it.
     pub zblocks: Vec<ZBlock>,
     /// The `hints` elements of the scene, each with the group it walks.
@@ -3513,6 +3525,9 @@ pub enum ToRender {
     /// A fact said from outside (`--say fact x v`) that the logic has already been told, in its
     /// place among the texts and events said around it: the render sets it and does not tell it again.
     ExternalFactTold(&'static str, f32),
+    /// A file of a scene with `live values` changed only in its colours: their facts, set
+    /// (`scenes::from_file`). The scene is on screen with them in the next frame (`shown` again).
+    LiveValues(Vec<(FactId, f32)>),
     /// The boundary: the logic tells what happens, and nothing more.
     Fact(&'static str, f32),
     Text(&'static str, String),

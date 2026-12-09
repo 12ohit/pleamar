@@ -1,0 +1,10 @@
+// The colours written change without compiling the scene again: a saved file that differs only in them is set live.
+scene LiveValues {
+    surface { size: 200, 80; kind: window; title: "live" }
+    live values
+    fact on = false
+    let ink = #1d1f1c
+    ellipse { at: 170, 40; radius: 20; color: if(on, #e7e8e3, #f3f4f0) }
+    box { at: 10, 10; size: 60, 20; color: mix(ink, #34d399, 0.5); corner: 6 }
+    box { at: 80, 10; size: 60, 20; color: #ffffff1f }
+}
