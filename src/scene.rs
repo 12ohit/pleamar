@@ -1287,6 +1287,27 @@ impl Expr {
     pub fn is_true(&self, c: Ctx) -> bool {
         self.eval(c) > 0.5
     }
+    /// An element's opacity, worth what `eval` gives, but what it reads noted as the
+    /// drawing sees it. A `show:` is a factor of the opacity (`x * clamp(cond, 0, 1)`), and
+    /// with it at 0 the element is not drawn whatever `x` is, as long as `x` is a number:
+    /// then what `x` reads is not seen. A hidden dot that breathes with a `blink` (ola's
+    /// `opacity: 0.3 + 0.7 * pulse; show: link_state == 1`) kept the whole window awake,
+    /// working out rounds that drew nothing new. (Every opacity is checked `<= 0.001`
+    /// before it is drawn: a +0 and a -0 are both not drawn. Not a NaN or an infinity:
+    /// those are read as always.)
+    pub fn eval_shown(&self, c: Ctx) -> f32 {
+        if let (Expr::Mul(x, y), Some(_)) = (self, c.seen) {
+            let b = y.eval(c);
+            if b == 0.0 {
+                let a = x.eval(Ctx { seen: None, ..c });
+                if a.is_finite() {
+                    return a * b;
+                }
+            }
+            return x.eval(c) * b;
+        }
+        self.eval(c)
+    }
     /// How many nodes it has. A `let` is substituted where it is used, so this is
     /// what it costs each time it is named, and what decides whether it is worth
     /// computing it just once.

@@ -1863,7 +1863,7 @@ impl DrawList {
         let folder = t.folder.as_ref().map(|f| content_text(f, c, texts).into_owned());
         let env = t.env.as_ref().map(|f| content_text(f, c, texts).into_owned());
         self.terminals.push(crate::gpu::PlacedTerminal { name: t.name, zone: t.zone, origin: (x0, y0), cell: (cw, ch), cols, rows, run: t.run.eval(c) > 0.5, command: t.command.clone(), folder, env, colors });
-        let a = t.alpha.eval(c).clamp(0.0, 1.0) * mult;
+        let a = t.alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
         if a <= 0.001 {
             return;
         }
@@ -2989,7 +2989,7 @@ impl DrawList {
             let affine = transforms.last().copied().unwrap_or(Affine::IDENTITY);
             match i {
                 Instr::Opacity(Some(a)) => {
-                    let a = a.eval(c).clamp(0.0, 1.0);
+                    let a = a.eval_shown(c).clamp(0.0, 1.0);
                     if a <= 0.001 {
                         if let Some(past) = jump(here) {
                             hide(&mut self.hidden, idx, sequence[past - 1]);
@@ -3010,7 +3010,7 @@ impl DrawList {
                     }
                 }
                 Instr::Effect(fx) => {
-                    let a = fx.alpha.eval(c).clamp(0.0, 1.0);
+                    let a = fx.alpha.eval_shown(c).clamp(0.0, 1.0);
                     if a <= 0.001 {
                         if let Some(past) = jump(here) {
                             hide(&mut self.hidden, idx, sequence[past - 1]);
@@ -3109,7 +3109,7 @@ impl DrawList {
                     let life_max = life.0.max(life.1);
                     let burst = pp.burst.map_or(-1.0, |s| self.signal_times.get(s.0 as usize).copied().unwrap_or(-1.0));
                     let alive = st.on || now - st.stop < life_max || (burst >= 0.0 && now - burst < life_max + 0.1);
-                    let a = pp.alpha.eval(c).clamp(0.0, 1.0) * mult;
+                    let a = pp.alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     // Inside a group that is not shown, it is not shown either. Its
                     // emitter kept count above, so it does not burst late on appearing.
                     if !alive || a <= 0.001 || hidden {
@@ -3163,7 +3163,7 @@ impl DrawList {
                     }
                 }
                 Instr::Fade(a) => {
-                    let a = a.eval(c).clamp(0.0, 1.0);
+                    let a = a.eval_shown(c).clamp(0.0, 1.0);
                     if a <= 0.001 {
                         if let Some(past) = jump(here) {
                             hide(&mut self.hidden, idx, sequence[past - 1]);
@@ -3250,7 +3250,7 @@ impl DrawList {
                         let d = sd + 2.0;
                         bounds = union(Some(bounds), [bounds[0] + sx - d, bounds[1] + sy - d, bounds[2] + sx + d, bounds[3] + sy + d]);
                     }
-                    let a = alpha.eval(c).clamp(0.0, 1.0) * mult;
+                    let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     // What is invisible does not take up even a quad, as a loose
                     // shape does not: everything a body paints —its fill, its
                     // glass, its shadow, its border— is weighed by it, and the
@@ -3325,7 +3325,7 @@ impl DrawList {
                     });
                 }
                 Instr::Solid { shape, color: col, alpha, glass_spec } => {
-                    let a = alpha.eval(c).clamp(0.0, 1.0) * mult;
+                    let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     if a <= 0.001 {
                         continue; // what is invisible does not take up even a quad
                     }
@@ -3354,7 +3354,7 @@ impl DrawList {
                     });
                 }
                 Instr::Image { image, target, alpha, tint, cell, fit } => {
-                    let a = alpha.eval(c).clamp(0.0, 1.0) * mult;
+                    let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     // What is not seen does not move either: no frame, no waking up.
                     if a <= 0.001 {
                         continue;
@@ -3415,7 +3415,7 @@ impl DrawList {
                     }
                 }
                 Instr::Window { slot, target, alpha, ask, .. } => {
-                    let a = alpha.eval(c).clamp(0.0, 1.0) * mult;
+                    let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     if a <= 0.001 {
                         continue;
                     }
@@ -3471,7 +3471,7 @@ impl DrawList {
                     }
                 }
                 Instr::Shader { shader, target, corner, alpha, values, colors, time, pointer, behind } => {
-                    let a = alpha.eval(c).clamp(0.0, 1.0) * mult;
+                    let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     if a <= 0.001 {
                         continue;
                     }
@@ -3584,7 +3584,7 @@ impl DrawList {
                         [b[0], b[1], (b[2] - b[0]).max(1.0), b[3] - b[1]]
                     });
                     self.fields.push(PlacedField { text: k, zone, layout: if empty { None } else { m.clone() }, x0, scroll, y0, scroll_y, multi, enter_sends: send.eval(c) != 0.0, mentions: mentions.is_some(), secret: *secret, passive: *passive, paste_to_logic: *paste_to_logic, caret });
-                    let a = alpha.eval(c).clamp(0.0, 1.0) * mult;
+                    let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     if a <= 0.001 {
                         continue;
                     }
@@ -3788,7 +3788,7 @@ impl DrawList {
                         self.measurements.push((*w, m.size.0));
                         self.measurements.push((*h, m.size.1));
                     }
-                    let a = alpha.eval(c).clamp(0.0, 1.0) * mult;
+                    let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     if a <= 0.001 {
                         continue;
                     }
