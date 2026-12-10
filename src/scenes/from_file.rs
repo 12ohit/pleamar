@@ -91,9 +91,16 @@ fn read_file(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
 /// and says where it comes from (`Scene::origin`): the render, when it lets the scene go, hands
 /// it to `keep`. The files it returns are the ones to watch: the scene's and what they attach.
 fn read_noted(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
+    // Kept on disk, its files saying the same: read back, not compiled (`scene_cache`).
+    if let Some((e, files)) = crate::scene_cache::load(path) {
+        note_live(path, &e);
+        return Ok((e, files));
+    }
+    let rows_before = crate::language::rows::asked(path);
     let (r, noted) = crate::language::inputs::noting(|| read_file(path));
     let (mut e, mut files) = r?;
     files.extend(e.attachments.iter().cloned());
+    crate::scene_cache::store(path, &rows_before, &e, &noted, &files);
     // Asked after reading: a scene that only reads with all its rows asked for them while it was read.
     let rows = crate::language::rows::asked(path);
     e.origin = Some(Box::new(crate::language::inputs::Origin { path: path.to_owned(), rows, noted, files: files.clone(), prepared: None }));

@@ -840,7 +840,7 @@ fn say(line: String) {
         None => Some(line),
     });
     if let Some(line) = held {
-        eprintln!("{line}");
+        super::inputs::said(line);
     }
 }
 
@@ -4021,9 +4021,17 @@ impl<'a> Compiler<'a> {
                         let dir = self.dirs.get(n.line / super::PER_FILE);
                         let path = match dir { Some(k) if written.is_relative() => k.join(written), _ => written };
                         // A video is its first picture, as a still (`picture::still_or_same`).
-                        let path = crate::picture::still_or_same(&path);
+                        let still = crate::picture::still_or_same(&path);
+                        // A video's still is kept in the cache folder: the video and the still noted.
+                        if crate::picture::is_video(&path) {
+                            // (Without ffmpeg it stays the video: one installed later makes a still.)
+                            super::inputs::opened(&path);
+                            super::inputs::canonical(&path).ok();
+                            super::inputs::is_file(&still);
+                        }
+                        let path = still;
                         // And by its name, for a live image that says it (a model's `image` field).
-                        super::inputs::scene_picture(&name, std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
+                        super::inputs::scene_picture(&name, super::inputs::canonical(&path).unwrap_or_else(|_| path.clone()));
                         ImageSource::File(path)
                     } else if c.word("pixels") {
                         // The same, for pixel art: made bigger pixel by pixel.
@@ -4116,7 +4124,7 @@ impl<'a> Compiler<'a> {
                     let data = super::inputs::read(&path).map_err(|e| CompileError::at(n.line, n.col, format!("that svg cannot be read: {e}")))?;
                     let (fig, warnings) = super::figure::read(&data).map_err(|m| CompileError::at(n.line, n.col, m))?;
                     for a in warnings {
-                        eprintln!("figure · {}: {a}", path.display());
+                        say(format!("figure · {}: {a}", path.display()));
                     }
                     self.e.attachments.push(path);
                     self.figures.insert(name, fig);
@@ -4135,6 +4143,7 @@ impl<'a> Compiler<'a> {
                         _ => written,
                     };
                     let mut head = [0u8; 4];
+                    super::inputs::opened(&path);
                     std::io::Read::read_exact(&mut std::fs::File::open(&path).map_err(|e| CompileError::at(n.line, n.col, format!("that font cannot be read: {e}")))?, &mut head)
                         .map_err(|e| CompileError::at(n.line, n.col, format!("that font cannot be read: {e}")))?;
                     if !matches!(&head, [0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf") {

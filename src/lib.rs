@@ -30,6 +30,8 @@ macro_rules! eprint {
 
 pub mod scene;
 mod scenes;
+mod scene_disk;
+mod scene_cache;
 mod clock;
 mod skill;
 mod shaders;
@@ -562,7 +564,10 @@ fn args(given: Vec<String>) -> Args {
             }
             "--check" => {
                 let path = value();
-                std::process::exit(match scenes::from_file::read(&path) {
+                let read = scenes::from_file::read(&path);
+                // A scene just compiled is kept on disk before the process ends (`scene_cache`).
+                scene_cache::flush();
+                std::process::exit(match read {
                     Ok(e) => {
                         // Its logic and its plugins', read too: their mistakes with their file and line.
                         #[cfg(feature = "luau")]
@@ -881,6 +886,8 @@ pub fn run_with(options: Vec<String>) {
     if a.film.is_none() && std::env::var_os("PLEAMAR_NO_SKILL_REFRESH").is_none_or(|v| v.is_empty() || v == "0") {
         skill::refresh_quietly();
     }
+    // What tells this program's compiled scenes on disk apart, worked out meanwhile (`scene_cache`).
+    scene_cache::warm_up();
     let blocked = Arc::new(AtomicBool::new(false));
     let (to_render, from_render) = channel();
     terminal::set_waker(to_render.clone());

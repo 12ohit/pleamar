@@ -15,7 +15,57 @@ use std::time::Duration;
 
 /// A scene's names live as long as the program, but each one only once:
 /// reloading the same file a hundred times costs no more than the first.
-static INTERNED: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);
+static INTERNED: std::sync::Mutex<Option<NameTable>> = std::sync::Mutex::new(None);
+
+type NameTable = std::collections::HashSet<&'static str, std::hash::BuildHasherDefault<NameHasher>>;
+
+/// Hashes a name eight bytes at a time (SipHash was a tenth of reading a scene back from the disk).
+#[derive(Default)]
+pub struct NameHasher(u64);
+
+impl std::hash::Hasher for NameHasher {
+    fn finish(&self) -> u64 {
+        let h = self.0 ^ (self.0 >> 31);
+        h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (h >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+        let mut last = [0u8; 8];
+        last[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(last) ^ bytes.len() as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.0 = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+/// Many names interned one after another (a scene read back from the disk): the table held for a
+/// thousand at a time, not taken and let go for each.
+#[derive(Default)]
+pub struct Interner {
+    held: Option<std::sync::MutexGuard<'static, Option<NameTable>>>,
+    n: usize,
+}
+
+impl Interner {
+    pub fn get(&mut self, s: &str) -> &'static str {
+        self.n += 1;
+        if self.n % 1024 == 0 {
+            self.held = None;
+        }
+        let t = self.held.get_or_insert_with(|| INTERNED.lock().unwrap());
+        let table = t.get_or_insert_with(NameTable::default);
+        if let Some(existing) = table.get(s) {
+            return existing;
+        }
+        let new: &'static str = Box::leak(s.to_owned().into_boxed_str());
+        table.insert(new);
+        new
+    }
+}
 
 /// How many names are interned, their bytes, and the table's (`examples/scene-bytes.rs`).
 pub fn interned_stats() -> (usize, usize, usize) {
@@ -24,9 +74,8 @@ pub fn interned_stats() -> (usize, usize, usize) {
 }
 
 pub fn intern(s: &str) -> &'static str {
-    use std::collections::HashSet;
     let mut t = INTERNED.lock().unwrap();
-    let table = t.get_or_insert_with(HashSet::new);
+    let table = t.get_or_insert_with(NameTable::default);
     if let Some(existing) = table.get(s) {
         return existing;
     }
@@ -37,7 +86,8 @@ pub fn intern(s: &str) -> &'static str {
 
 // ── where the scene lives ───────────────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum SurfaceAnchor {
     Top,
     Bottom,
@@ -86,7 +136,8 @@ impl SurfaceAnchor {
 }
 
 /// Which layer of the desktop: behind the windows or in front.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Level {
     Background,
     Below,
@@ -100,7 +151,8 @@ pub fn monitor_names(text: &str) -> Vec<String> {
     text.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect()
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Screens {
     /// One surface on each monitor, and on the ones plugged in later.
     All,
@@ -113,7 +165,8 @@ pub enum Screens {
 
 /// The surface a scene asks for. The size is in logical pixels: on a monitor
 /// at scale 2 it is painted with twice as many real pixels.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Surface {
     /// What it is called. The main one, "".
     pub name: String,
@@ -221,7 +274,8 @@ pub struct Surface {
 
 /// Whether the surface wants the keyboard. `OnDemand` is the normal thing in a panel with
 /// something to type into; `Always` keeps it all to itself, like a launcher.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Keyboard {
     #[default]
     Never,
@@ -246,22 +300,29 @@ fn last_id(len: usize) -> u32 {
     u32::try_from(len - 1).expect("a scene with more than 4 294 967 296 of one kind of thing")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct PropId(pub u32);
 /// Something the logic (or a rule) says is true. A number; yes and no are 1 and 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct FactId(pub u32);
 /// Something that happens at an instant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct SignalId(pub u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct ZoneId(pub u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct GestureId(pub u32);
 /// A text the logic can change: a fact, but made of letters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct TextId(pub u32);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct ImageId(pub u32);
 
 /// What an expression is evaluated with: what moves and what is true.
@@ -898,9 +959,56 @@ impl From<Expr> for Kid {
     }
 }
 
+/// On disk (`scene_disk`): a leaf by its bits; a node the first time it is met by what it holds
+/// (numbered after its children), and by its number after that, so it comes back shared.
+impl serde::Serialize for Kid {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.tag() != 0 {
+            return s.serialize_newtype_variant("Kid", 0, "Leaf", &(self.0.get() as u64));
+        }
+        let address = self.0.get();
+        if let Some(n) = crate::scene_disk::kid_written(address) {
+            return s.serialize_newtype_variant("Kid", 1, "Again", &n);
+        }
+        // SAFETY: tag 0 is a node, alive while `self` holds it.
+        let r = s.serialize_newtype_variant("Kid", 2, "Node", unsafe { &(*(address as *const Node)).expr })?;
+        crate::scene_disk::kid_now_written(address);
+        Ok(r)
+    }
+}
+
+impl serde::Deserialize<'static> for Kid {
+    fn deserialize<D: serde::Deserializer<'static>>(d: D) -> Result<Kid, D::Error> {
+        use serde::de::Error;
+        #[derive(serde::Deserialize)]
+        #[serde(bound(deserialize = "'de: 'static"))]
+        enum On {
+            Leaf(u64),
+            Again(u32),
+            Node(Expr),
+        }
+        match On::deserialize(d)? {
+            On::Leaf(w) => {
+                let w = usize::try_from(w).map_err(D::Error::custom)?;
+                if w & Kid::TAG == 0 || w & Kid::TAG > Kid::PAYLOAD {
+                    return Err(D::Error::custom("a leaf without its kind"));
+                }
+                Ok(Kid::word(w))
+            }
+            On::Again(n) => crate::scene_disk::kid_numbered(n).ok_or_else(|| D::Error::custom("a node numbered before it was read")),
+            On::Node(e) => {
+                let k = Kid::node(e);
+                crate::scene_disk::kid_read(&k);
+                Ok(k)
+            }
+        }
+    }
+}
+
 /// A pure expression over the properties. Since it has no side effects, the render
 /// can evaluate it whenever and wherever it wants: it is what a binding would be.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Expr {
     K(f32),
     P(PropId),
@@ -1065,7 +1173,8 @@ thread_local! {
     pub static LETTER: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Un {
     Sqrt,
     Fract,
@@ -1081,7 +1190,8 @@ pub enum Un {
     Random,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Bin {
     Pow,
     /// The angle of the point (x, y), in degrees: `atan2(y, x)`.
@@ -1723,7 +1833,8 @@ pub type Point = (Expr, Expr);
 
 pub use crate::shapes::{Affine, PathStep, Shape};
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Shadow {
     /// Everything in it is an expression, as in the rest of the scene: a shadow
     /// that cannot change forces a choice between the halo a little ball wants
@@ -1744,7 +1855,8 @@ pub type Translations = Vec<(String, std::collections::HashMap<String, String>)>
 
 /// A glass: how much (`glass`, from 0 to 1) and whether it bends what is behind like a
 /// lens (`lens`, true or not) or only lets it be seen blurred.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Glass {
     pub amount: Expr,
     pub lens: Expr,
@@ -1780,7 +1892,8 @@ pub struct Glass {
 }
 
 /// A vertical gradient of lightness, so the body is not flat.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Light {
     pub amount: f32,
     pub from_y: Expr,
@@ -1792,7 +1905,8 @@ pub type Color = [Expr; 3];
 /// A text's effects: a gradient across its letters, an outline, a shadow,
 /// and each letter moved, faded or scaled on its own (`letter` is which one,
 /// `letters` how many). It goes right before the `Text` it belongs to.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct TextFx {
     pub gradient: Option<Paint>,
     pub outline: Option<(Expr, Color)>,
@@ -1809,7 +1923,8 @@ pub struct TextFx {
 /// thousands cost what their pixels cost. The only state is the emitter's: when
 /// it was switched on and off, when its last burst was, and where it was
 /// going, so that what it leaves behind stays where it was left.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Particles {
     pub at: Point,
     /// The emitter is a box this size, centred on `at`; 0, 0 is a point.
@@ -1837,7 +1952,8 @@ pub struct Particles {
     pub alpha: Expr,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum ParticleShape {
     Dot,
     Square,
@@ -1848,7 +1964,8 @@ pub enum ParticleShape {
 /// What a `group` does to what it holds when blending it: `blur: 12`,
 /// `glow: 16, 80%, mint`, `saturation: 0`, `brightness: 1.2`, `contrast: 1.1`,
 /// `hue: 40deg`, `mask: …`, `mode: add`, `shader: rain, 0.8`.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Effects {
     pub alpha: Expr,
     pub blur: Option<Expr>,
@@ -1868,7 +1985,8 @@ pub struct Effects {
 }
 
 /// `shader: rain, 0.8, open`: which one, its numbers, and the time if it reads it.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct GroupShader {
     pub shader: u32,
     pub values: Vec<Expr>,
@@ -1879,7 +1997,8 @@ pub struct GroupShader {
 }
 
 /// Where a group can be seen: whole at the start, nothing at the end.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Mask {
     /// `mask: x1, y1 to x2, y2`.
     Linear(Point, Point),
@@ -1915,7 +2034,8 @@ pub fn settle_effects(instrs: &mut [Instr]) {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Paint {
     Color(Color),
     /// A gradient from one point to another, or from a center outwards. The stops
@@ -1936,7 +2056,8 @@ impl From<Color> for Box<Paint> {
 /// Rotate, scale and move everything that comes after, around a point. It
 /// composes with any that were already there: the head rotates, and inside it an eye
 /// can rotate on its own.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Transform {
     // Kids, not expressions: eight bytes each, and a number or a property kept in them (most
     // of a slot's transform: no turn, no scale) takes no node. A transform was 224 bytes, in every
@@ -2009,7 +2130,8 @@ impl Transform {
 
 // ── text and images ─────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Content {
     Literal(String),
     /// A number that comes from an expression, with so many decimals and whatever goes after it: `54 %`.
@@ -2026,7 +2148,8 @@ pub enum Content {
     Pick(Expr, Vec<Content>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Piece {
     Literal(String),
     /// A live text, as is or turned to upper or lower case.
@@ -2048,7 +2171,8 @@ pub enum Piece {
     Pick(Expr, Vec<TextId>, LetterCase),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum LetterCase {
     AsIs,
     Upper,
@@ -2112,14 +2236,15 @@ impl Piece {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum TextAlign {
     Left,
     Center,
     Right,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Style {
     /// `None` is the system sans, whatever the system is.
     pub family: Option<&'static str>,
@@ -2175,7 +2300,8 @@ pub struct Style {
 
 /// A stretch of a text marked in the scene: bytes of the text as it is shown
 /// (with `markdown:`, without its marks), worked out at every frame.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct TextMark {
     pub from: Expr,
     pub to: Expr,
@@ -2214,7 +2340,8 @@ impl Style {
 }
 
 /// Where an image comes from.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum ImageSource {
     File(std::path::PathBuf),
     /// A file made of pixels meant to be seen: made bigger, each one stays a
@@ -2233,7 +2360,8 @@ pub fn color(r: f32, g: f32, b: f32) -> Color {
 
 /// The draw list. The render turns it into elements —one quad each—
 /// and paints them in order.
-#[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(bound(deserialize = "'de: 'static"))]
 // Every instruction takes as much room as the biggest kind of one: a text's style
 // (872 bytes) and a glass (480) made each 1440, a plain box too, and a settings page
 // of 10 000 instructions held 15 MB for them (pleamar#153). They are boxed: a few
@@ -2386,7 +2514,8 @@ impl std::fmt::Debug for Instr {
 }
 
 /// `Instr::Shader`'s, boxed: see there.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct ShaderInstr {
     pub shader: u32,
     pub target: (Expr, Expr, Expr, Expr),
@@ -2400,7 +2529,7 @@ pub struct ShaderInstr {
 }
 
 /// `Instr::Field`'s, boxed: see there.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct FieldInstr {
     pub text: TextId,
     pub zone: &'static str,
@@ -2419,7 +2548,7 @@ pub struct FieldInstr {
     pub paste_to_logic: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct TerminalSpec {
     pub name: &'static str,
     pub zone: &'static str,
@@ -2439,7 +2568,8 @@ pub struct TerminalSpec {
 
 // ── what the render does on its own ─────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Behavior {
     /// Takes the property from 1 to 0 and back, every now and then.
     Blink { prop: PropId, every: (f32, f32), duration: f32 },
@@ -2475,7 +2605,8 @@ pub enum Behavior {
     Gaze { x: PropId, y: PropId, center: Point, reach: (f32, f32), distance: f32, rest: Point },
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Transition {
     pub prop: PropId,
     /// Where to. An expression, evaluated when its time comes: `center - 220`.
@@ -2489,7 +2620,8 @@ pub fn go_to(prop: PropId, to: impl Into<Expr>, spring: Spring, delay_ms: u64) -
 }
 
 /// The keys that go along with another one.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Mods {
     pub ctrl: bool,
     pub alt: bool,
@@ -2497,7 +2629,8 @@ pub struct Mods {
     pub logo: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Cursor {
     #[default]
     Normal,
@@ -2579,7 +2712,7 @@ impl Cursor {
 
 /// A sensitive region: a shape with a name. The render does the hit-test with
 /// the same formula it paints with.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Zone {
     pub id: &'static str,
     pub shape: Shape,
@@ -2593,6 +2726,7 @@ pub struct Zone {
     /// The transforms it lives under, from outside in: what is seen
     /// rotated is pressed rotated. Shared by the zones under the same ones (a row's
     /// buttons): a list of a dozen transforms each took 3 KB of every zone (`Transform::identity`).
+    #[serde(with = "crate::scene_disk::shared")]
     pub under: std::sync::Arc<Vec<Transform>>,
     /// Where it was declared among the instructions, and the group with `z:`
     /// it is inside, if any: a zone is on top where what holds it is drawn.
@@ -2635,7 +2769,8 @@ pub struct Zone {
 
 /// Which window a zone is the handle of, and by which edges (none: it
 /// carries it). The edges are xdg-shell's: 1 top, 2 bottom, 4 left, 8 right.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Handle {
     /// Which window: `win.$i`'s place, or -1 for the scene's own (`handle: self`).
     pub window: Expr,
@@ -2643,7 +2778,7 @@ pub struct Handle {
 }
 
 /// What a zone says of itself for whoever cannot see it.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Told {
     /// `role: toggle`: what it is, when its rules do not say it.
     pub role: Option<&'static str>,
@@ -2656,7 +2791,8 @@ pub struct Told {
 }
 
 /// A value said as a text, or as a number (or a fact's name, `critical`).
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Said {
     Text(Content),
     Number(Expr),
@@ -2664,7 +2800,8 @@ pub enum Said {
 
 /// `agent: no` and `agent: hidden`: what an agent may do with a zone, a
 /// field or a surface, through the commands that read and act on the scene.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Reach {
     /// It reads it and acts on it.
     #[default]
@@ -2677,7 +2814,8 @@ pub enum Reach {
 
 /// A `group` with `z:`: its instructions, and which groups it is sorted
 /// among —the ones with `z:` beside it, in the same group or copy—.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct ZBlock {
     pub range: std::ops::Range<usize>,
     pub z: Expr,
@@ -2689,7 +2827,8 @@ pub struct ZBlock {
 /// It draws nothing of its own: what it says is which zones belong to it and
 /// which chords they answer to. The keys are taken while it is on, and picking
 /// one is a press, through the same path a hand takes.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Hint {
     /// The instructions of the group it is written in. A zone belongs to it
     /// when the instruction that places it falls in here —the same rule the
@@ -2729,14 +2868,16 @@ impl Default for Hint {
 /// Nothing here is drawn by the engine. The scene reads `walk.0.key`,
 /// `walk.0.x` … and paints them however it likes, with its own shapes, its own
 /// springs and its own gestures.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct HintRows {
     /// How many rows are worth reading now: `walk.count`.
     pub count: FactId,
     pub rows: Vec<HintRow>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct HintRow {
     /// The chord, as it is written over the zone.
     pub key: TextId,
@@ -2767,9 +2908,12 @@ pub const HINT_ROLES: &[&str] = &["button", "toggle", "tab", "link", "item", "fi
 /// order they are painted, and each zone's place in it (bigger, on top).
 /// Shared: a round hands it on to the drawing without copying it, and two
 /// rounds that have the same one see so without going through it.
-#[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct ZArrangement {
+    #[serde(with = "crate::scene_disk::shared")]
     pub order: std::sync::Arc<Vec<usize>>,
+    #[serde(with = "crate::scene_disk::shared")]
     pub zone_rank: std::sync::Arc<Vec<(usize, u8, usize)>>,
 }
 
@@ -2960,7 +3104,8 @@ impl Zone {
 // ── layers: who wins ────────────────────────────────────────────
 
 /// When a claim holds.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum When {
     Always,
     While(Expr),
@@ -2970,7 +3115,7 @@ pub enum When {
     FromUntil { from: Vec<SignalId>, until: Vec<SignalId> },
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Claim {
     pub name: &'static str,
     pub when: When,
@@ -2999,7 +3144,7 @@ impl Claim {
 
 /// A slot that many claim. The first claim that holds wins;
 /// when it stops holding, the next one shows, by itself. Nobody "turns off" anything.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Layer {
     pub name: &'static str,
     pub spring: Spring,
@@ -3021,7 +3166,8 @@ impl LayerRef {
 
 // ── gestures: timelines ─────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Curve {
     Linear,
     InQuad,
@@ -3087,7 +3233,8 @@ impl Curve {
 
 /// Who can interrupt whom: a gesture only cuts off another of its class or
 /// lower. A reflex does not take the face away from something that was asked for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Class {
     Ambient,
     Posture,
@@ -3096,7 +3243,8 @@ pub enum Class {
     State,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Keyframe {
     pub ms: u32,
     pub hold: u32,
@@ -3126,7 +3274,7 @@ impl Keyframe {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Gesture {
     pub name: &'static str,
     pub class: Class,
@@ -3135,7 +3283,8 @@ pub struct Gesture {
 
 // ── rules: what makes things change ─────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Trigger {
     Enter(ZoneId),
     Leave(ZoneId),
@@ -3199,7 +3348,7 @@ pub enum Trigger {
     On(SignalId),
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum Effect {
     Animate(Transition),
     /// A fact becomes worth whatever the expression is worth at that moment. It can
@@ -3283,7 +3432,8 @@ pub enum Effect {
 
 /// What a scene asks of the compositor for its own window (`Effect::OwnWindow`). The
 /// compositor decides: what it did comes back as `self.maximized`, `self.fullscreen`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum OwnWindow {
     /// Put away. The program is not told it was (Wayland has no such state), nor brought back.
     Minimize,
@@ -3296,7 +3446,8 @@ pub enum OwnWindow {
     ToggleFullscreen,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum WindowAction {
     /// The keyboard goes to it.
     Focus,
@@ -3316,7 +3467,8 @@ pub enum WindowAction {
 }
 
 /// What a rule makes a live text: words as written, or what another says.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum TextValue {
     Words(String),
     Of(TextId),
@@ -3349,7 +3501,8 @@ impl Effect {
 }
 
 /// Everything here is executed by the render, whatever state the logic is in.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Rule {
     pub when: Trigger,
     /// `on press x while open`: only if this is true at the moment it fires.
@@ -3379,7 +3532,8 @@ pub static SCENES_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// The colours of a scene with `live values`: by where each was written (its line, with the file's
 /// number in it as the compiler counts lines, and its column), its four facts and whether the
 /// fourth (how much of it shows) is read; and each file's text as it was compiled.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct LiveValues {
     pub colors: std::collections::HashMap<(usize, usize), ([FactId; 4], bool)>,
     pub files: Vec<(std::path::PathBuf, String)>,
@@ -3426,7 +3580,8 @@ pub fn exact<T>(v: &mut Vec<T>) {
     }
 }
 
-#[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Scene {
     /// The scenes brought into this one (`import scene "bar.plm" as Bar`, G22): the name it
     /// gives each, and the one `--say` reaches it by, its file's (`bar`).
@@ -3550,11 +3705,13 @@ pub struct Scene {
     /// Where it was read from, and what that reading took from the disk: a scene let go by
     /// the render is kept with it, and given back when its files say the same again
     /// (`scenes::from_file`). None for a scene not read from a file.
+    #[serde(skip)]
     pub origin: Option<Box<crate::language::inputs::Origin>>,
 }
 
 /// The rows not made yet of a scene read from a file (`language::rows`).
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Rows {
     /// The scene's file, to read it again with more rows. Empty: every row was made.
     pub path: String,
@@ -3567,7 +3724,8 @@ pub struct Rows {
 }
 
 /// A model whose `for`s made fewer rows than it holds, or a list inside one of its records.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct RowsMade {
     /// The list: a model (`said`), or the list of one of its records (`said.3.opts`).
     pub model: String,
@@ -3580,7 +3738,8 @@ pub struct RowsMade {
     pub capacity: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Span {
     pub surface: usize,
     pub instrs: std::ops::Range<usize>,
@@ -3589,7 +3748,8 @@ pub struct Span {
 }
 
 /// A part included with `while`: what of the scene's lists is its own, and when it is there.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Page {
     /// The file, as the `include` writes it: for what is said about it.
     pub file: String,
@@ -3605,7 +3765,8 @@ pub struct Page {
 /// A library with logic of its own. Its boundary —facts, texts, models, signals—
 /// lives under its name (`Clock.now`), its logic runs in its own Luau state, it can only
 /// name its own things, and what it touches of the system is decided by **its** permissions.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Plugin {
     pub name: String,
     pub logic: std::path::PathBuf,
@@ -3619,7 +3780,8 @@ pub struct Plugin {
 /// same fields. The logic hands it over whole (`model.rows = list`) and the scene
 /// walks through it (`for r in rows`). Inside, each field of each row is a live
 /// text or a named fact —`rows.3.label`—: the render does not know there are lists.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Model {
     pub name: String,
     /// How many rows fit. Whatever goes beyond that is not seen, but is counted: `rows.total`.
@@ -3633,7 +3795,8 @@ pub struct Model {
 
 /// A system service requested from the scene: whatever arrives fills
 /// `alias.field` without anyone writing logic. `service clock as now { time: text }`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Service {
     /// As the platform knows it: `clock`, `audio`, `battery`, `network`, `media`.
     pub name: String,
@@ -3645,7 +3808,8 @@ pub struct Service {
     pub models: Vec<(String, String)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Field {
     pub name: String,
     pub kind: FieldType,
@@ -3653,7 +3817,8 @@ pub struct Field {
     pub fallback: FieldValue,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum FieldType {
     Text,
     Number,
@@ -3670,7 +3835,8 @@ pub enum FieldType {
 /// What a fact that is not a plain number is. The scene only sees numbers; this
 /// is for whoever sets them and reads them from outside —the logic, `--say`, a placeholder in a
 /// text—, who talks about `true` and `critical`, not about 1 and 2.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum FactType {
     Bool,
     Enum(Vec<String>),
@@ -3693,7 +3859,8 @@ impl FactType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum FieldValue {
     Text(String),
     Number(f32),
@@ -3702,7 +3869,7 @@ pub enum FieldValue {
 /// A surface that comes out of the main one: a menu, a card. What it paints
 /// is one more piece of the scene —same springs, same zones, same rules—,
 /// drawn far away, at `origin`; the popup surface is a window onto that piece.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Popup {
     pub name: &'static str,
     /// It is open while this fact is true. If the system closes it
@@ -3723,7 +3890,8 @@ pub struct Popup {
 /// What this scene's logic can touch of the system. **Undeclared,
 /// nothing**: not a command, not a service. It is in the scene and not in the script
 /// so it can be read at a glance, before running anything, what it will be able to do.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Permissions {
     /// The commands that `run` and `spawn` can launch, by their exact name.
     pub commands: Vec<String>,
@@ -3840,7 +4008,8 @@ impl Scene {
 
 // ── messages ────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Spring {
     pub stiffness: f32,
     pub damping: f32,
@@ -4031,7 +4200,8 @@ pub enum ToRender {
 }
 
 /// `windows win max 6`: its name, and how many windows it holds at once.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Nest {
     pub name: String,
     pub max: usize,
@@ -4060,7 +4230,8 @@ pub struct Nest {
 
 /// A program pinned to the dock: the names its windows go by (their app id
 /// or class, lowercase), its icon, and how it is started.
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct DockPin {
     pub keys: Vec<String>,
     pub icon: String,
@@ -4069,7 +4240,8 @@ pub struct DockPin {
 }
 
 /// What `dock k` does to that item.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum DockAction {
     /// Its window (the next one, if one has the keyboard), or its program started.
     Go,

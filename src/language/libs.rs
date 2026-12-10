@@ -39,6 +39,11 @@ pub fn add_dir(dir: impl Into<PathBuf>) {
     FROM_COMMAND_LINE.lock().unwrap().push(dir.into());
 }
 
+/// The folders given with `--lib` (`scene_cache`'s key).
+pub fn command_line_dirs() -> Vec<PathBuf> {
+    FROM_COMMAND_LINE.lock().unwrap().clone()
+}
+
 /// Where libraries are looked for, in order (see the module), for a scene whose main file
 /// is in `scene_dir`. Each with where it comes from, for the errors.
 pub fn search_path(scene_dir: &Path) -> Vec<(PathBuf, &'static str)> {
@@ -183,7 +188,7 @@ fn resolve_with(command_line: &[PathBuf], spec: &str, version: Option<&str>, sce
     if !super::inputs::is_file(&file) {
         return Err(format!("the library '{name}' {} (in {}) has no '{sub}.plm'", manifest.version, root.display()));
     }
-    let file = file.canonicalize().map_err(|e| format!("{}: {e}", file.display()))?;
+    let file = super::inputs::canonical(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(Resolved { file, manifest })
 }
 

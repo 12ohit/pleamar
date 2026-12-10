@@ -2391,6 +2391,7 @@ dependencies = [
  "pulseaudio",
  "raw-window-handle",
  "resvg",
+ "serde",
  "serde_json",
  "smithay-client-toolkit",
  "swash",
