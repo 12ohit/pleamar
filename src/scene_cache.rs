@@ -19,11 +19,16 @@
 //! two processes writing the same scene leave one whole file, never half of each.
 
 use crate::language::inputs::{Noted, Origin};
+use crate::render::Prepared;
 use crate::scene::Scene;
 use std::path::{Path, PathBuf};
 
+/// What a file holds after its header and `Meta`: the scene, and what the render works out of it
+/// (`render::prepare_readers`), worked out once when it was compiled.
+type Body = (Scene, Option<Prepared>);
+
 /// The format's version: a change in how scenes are written makes every kept one another key.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 const MAGIC: &[u8; 8] = b"PLMSCENE";
 
 /// The variables a compilation reads (the language's, the libraries' search path, the system's
@@ -64,6 +69,11 @@ pub fn quick_hash(seed: u64, bytes: &[u8]) -> u64 {
     h ^= h >> 33;
     h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
     h ^ (h >> 29)
+}
+
+/// Whether scenes are kept on the disk.
+pub fn on() -> bool {
+    dir().is_some()
 }
 
 /// The folder, or None if turned off (or there is no cache folder).
@@ -179,7 +189,7 @@ enum Tried {
     Other(String),
     /// Not a whole file of this program and key: it goes.
     Broken(String),
-    Hit(Box<Scene>, Meta, usize, [std::time::Duration; 3]),
+    Hit(Box<Body>, Meta, usize, [std::time::Duration; 3]),
 }
 
 fn try_version(file: &Path, key: [u64; 2], path: &str, rows: &str) -> Tried {
@@ -223,13 +233,13 @@ fn try_version(file: &Path, key: [u64; 2], path: &str, rows: &str) -> Tried {
     if let Some(n) = std::env::var("PLEAMAR_SCENE_CACHE_BENCH").ok().and_then(|v| v.parse::<usize>().ok()) {
         for _ in 0..n {
             let t = std::time::Instant::now();
-            let s: Result<Scene, _> = crate::scene_disk::from_bytes(&body);
+            let s: Result<Body, _> = crate::scene_disk::from_bytes(&body);
             let t1 = t.elapsed();
             drop(s);
             println!("cache  · bench: read in {:.0} ms, let go in {:.0} ms", t1.as_secs_f64() * 1e3, (t.elapsed() - t1).as_secs_f64() * 1e3);
         }
     }
-    match crate::scene_disk::from_bytes::<Scene>(&body) {
+    match crate::scene_disk::from_bytes::<Body>(&body) {
         Ok(s) => Tried::Hit(Box::new(s), meta, size, [t_inputs, t_read - t_inputs, t0.elapsed() - t_read]),
         Err(e) => Tried::Broken(e.0),
     }
@@ -277,8 +287,8 @@ pub fn load(path: &str) -> Option<(Scene, Vec<PathBuf>)> {
                         t_scene.as_secs_f64() * 1e3
                     );
                 }
-                let mut scene = *scene;
-                scene.origin = Some(Box::new(Origin { path: path.to_owned(), rows, noted, files: files.clone(), prepared: None }));
+                let (mut scene, prepared) = *scene;
+                scene.origin = Some(Box::new(Origin { path: path.to_owned(), rows, noted, files: files.clone(), prepared }));
                 return Some((scene, files));
             }
         }
@@ -296,7 +306,7 @@ pub fn kept_on_disk(path: &str) -> bool {
 /// Keeps a scene just compiled of `path`, asked to make `rows` (what `rows::asked` said before it
 /// was read: one that asked for more while it was read is not kept), with what its reading noted.
 /// The bytes are made here; the file is written on a thread of its own.
-pub fn store(path: &str, rows_before: &str, scene: &Scene, noted: &Noted, files: &[PathBuf]) {
+pub fn store(path: &str, rows_before: &str, scene: &Scene, prepared: Option<&Prepared>, noted: &Noted, files: &[PathBuf]) {
     let Some(dir) = dir() else { return };
     if crate::language::rows::asked(path) != rows_before {
         return;
@@ -304,7 +314,7 @@ pub fn store(path: &str, rows_before: &str, scene: &Scene, noted: &Noted, files:
     let Some(key) = key(path, rows_before) else { return };
     let t0 = std::time::Instant::now();
     let meta = Meta { path: path.to_owned(), rows: rows_before.to_owned(), noted: noted.clone(), files: files.to_vec() };
-    let (meta, body) = match (crate::scene_disk::to_bytes(&meta), crate::scene_disk::to_bytes(scene)) {
+    let (meta, body) = match (crate::scene_disk::to_bytes(&meta), crate::scene_disk::to_bytes(&(scene, prepared))) {
         (Ok(m), Ok(b)) => (m, b),
         (Err(e), _) | (_, Err(e)) => {
             if log() {
@@ -317,7 +327,7 @@ pub fn store(path: &str, rows_before: &str, scene: &Scene, noted: &Noted, files:
     // `PLEAMAR_SCENE_CACHE_VERIFY`: the bytes read back and written again have to be the same
     // bytes (every field, every node shared as it was), or the scene is not kept.
     if std::env::var_os("PLEAMAR_SCENE_CACHE_VERIFY").is_some() {
-        let again = crate::scene_disk::from_bytes::<Scene>(&body).and_then(|back| crate::scene_disk::to_bytes(&back));
+        let again = crate::scene_disk::from_bytes::<Body>(&body).and_then(|(s, p)| crate::scene_disk::to_bytes(&(&s, p.as_ref())));
         match again {
             Ok(a) if a == body => println!("cache  · {path}: verified: read back, it writes the same {} bytes", a.len()),
             Ok(a) => {

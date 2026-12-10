@@ -9223,6 +9223,14 @@ static PREPARED_READERS: std::sync::Mutex<Option<PreparedReaders>> = std::sync::
 /// is given back it is put in place again (`put_prepared`) instead of worked out —half a
 /// second for a scene of 600 000 instructions—. The scene is the same one, where it was.
 pub fn prepare_readers(scene: &crate::scene::Scene) -> Prepared {
+    let prepared = work_out_prepared(scene);
+    put_prepared(&prepared, scene);
+    prepared
+}
+
+/// What `prepare_readers` works out, not put in place: to keep it with the scene (on the disk,
+/// `scene_cache`) while another scene may be on its way to the render.
+pub fn work_out_prepared(scene: &crate::scene::Scene) -> Prepared {
     // The two are independent: side by side (who sees what moves takes the longest).
     let (r, onlookers) = std::thread::scope(|s| {
         let onlookers = s.spawn(|| Onlookers::prepare(scene));
@@ -9232,21 +9240,24 @@ pub fn prepare_readers(scene: &crate::scene::Scene) -> Prepared {
     });
     let id = scene.behaviors.as_ptr() as usize ^ scene.behaviors.len();
     let readers = ((id, scene.facts.len(), scene.props.len()), r.facts, r.props);
-    let prepared = Prepared { readers: readers.clone(), onlookers: onlookers.clone() };
-    if let Ok(mut p) = PREPARED_READERS.lock() {
-        *p = Some(readers);
-    }
-    if let Ok(mut p) = PREPARED_ONLOOKERS.lock() {
-        *p = Some(onlookers);
-    }
-    prepared
+    Prepared { readers, onlookers }
 }
 
-/// What `prepare_readers` worked out for a scene.
-#[derive(Clone)]
+/// What `prepare_readers` worked out for a scene: kept with it, in memory (`from_file::keep`) and
+/// on the disk (`scene_cache`), and put in place again (`put_prepared`) when it comes back.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Prepared {
     readers: PreparedReaders,
     onlookers: PreparedOnlookers,
+}
+
+impl Prepared {
+    /// Whether two say the same of a scene, wherever it was (tests).
+    #[cfg(test)]
+    pub fn same_work(&self, other: &Prepared) -> bool {
+        (self.readers.1 == other.readers.1 && self.readers.2 == other.readers.2)
+            && (self.onlookers.1 == other.onlookers.1 && self.onlookers.2 == other.onlookers.2 && self.onlookers.3 == other.onlookers.3)
+    }
 }
 
 impl std::fmt::Debug for Prepared {
@@ -9255,13 +9266,20 @@ impl std::fmt::Debug for Prepared {
     }
 }
 
-/// What `prepare_readers` worked out for a scene, put where the render takes it.
-pub fn put_prepared(p: &Prepared) {
+/// What `prepare_readers` worked out for `scene`, put where the render takes it. Said again of
+/// where the scene is now: it is the same scene, but its lists may have moved since (made exact,
+/// read back from the disk), and the render knows a scene by where its behaviors are.
+pub fn put_prepared(p: &Prepared, scene: &crate::scene::Scene) {
+    let id = scene.behaviors.as_ptr() as usize ^ scene.behaviors.len();
     if let Ok(mut s) = PREPARED_READERS.lock() {
-        *s = Some(p.readers.clone());
+        let mut r = p.readers.clone();
+        r.0 = (id, scene.facts.len(), scene.props.len());
+        *s = Some(r);
     }
     if let Ok(mut s) = PREPARED_ONLOOKERS.lock() {
-        *s = Some(p.onlookers.clone());
+        let mut o = p.onlookers.clone();
+        o.0 = Onlookers::scene_id(scene);
+        *s = Some(o);
     }
 }
 

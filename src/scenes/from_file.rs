@@ -113,10 +113,13 @@ fn read_noted(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
     let (r, noted) = crate::language::inputs::noting(|| read_file(path));
     let (mut e, mut files) = r?;
     files.extend(e.attachments.iter().cloned());
-    crate::scene_cache::store(path, &rows_before, &e, &noted, &files);
+    // What the render works out of it, worked out here and kept on the disk with it: read back,
+    // it is not worked out again (half a second of a page opening on ola's scene).
+    let prepared = crate::scene_cache::on().then(|| crate::render::work_out_prepared(&e));
+    crate::scene_cache::store(path, &rows_before, &e, prepared.as_ref(), &noted, &files);
     // Asked after reading: a scene that only reads with all its rows asked for them while it was read.
     let rows = crate::language::rows::asked(path);
-    e.origin = Some(Box::new(crate::language::inputs::Origin { path: path.to_owned(), rows, noted, files: files.clone(), prepared: None }));
+    e.origin = Some(Box::new(crate::language::inputs::Origin { path: path.to_owned(), rows, noted, files: files.clone(), prepared }));
     note_live(path, &e);
     Ok((e, files))
 }
@@ -126,16 +129,20 @@ fn read_noted(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
 /// only put in place again.
 pub fn prepare(e: &mut Scene) {
     match e.origin.as_ref().and_then(|o| o.prepared.as_ref()) {
-        Some(p) => crate::render::put_prepared(p),
+        Some(p) => crate::render::put_prepared(p, e),
         None => {
             let p = crate::render::prepare_readers(e);
-            // Its copy is only for when it is given back (`kept`): a scene too big to be kept
-            // does not carry it (on ola's scene, tens of MB for as long as it is shown).
-            let keepable = could_be_kept(e);
-            if let Some(o) = e.origin.as_mut().filter(|_| keepable) {
+            if let Some(o) = e.origin.as_mut() {
                 o.prepared = Some(p);
             }
         }
+    }
+    // Its copy is only for when it is given back (`kept`): a scene too big to be kept does not
+    // carry it (on ola's scene, tens of MB for as long as it is shown).
+    if !could_be_kept(e)
+        && let Some(o) = e.origin.as_mut()
+    {
+        o.prepared = None;
     }
 }
 
@@ -729,7 +736,8 @@ fn read_ahead() {
                     let (r, noted) = crate::language::inputs::noting(|| read_file(&path));
                     r.map(|(e, mut files)| {
                         files.extend(e.attachments.iter().cloned());
-                        crate::scene_cache::store(&path, &rows_before, &e, &noted, &files);
+                        let prepared = crate::render::work_out_prepared(&e);
+                        crate::scene_cache::store(&path, &rows_before, &e, Some(&prepared), &noted, &files);
                     })
                 });
                 crate::alloc_report::collect();
@@ -2091,6 +2099,30 @@ scene Headed {
             }
             assert_eq!(arrived, ["scene", "logic"], "round {k}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scene read back from the disk cache brings what the render works out of it, worked out
+    /// when it was compiled, and it is what working it out of the scene read back makes.
+    #[test]
+    fn a_scene_read_back_from_the_disk_brings_what_the_render_works_out_of_it() {
+        if !crate::scene_cache::on() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pleamar-prepared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = dir.join("prepared.plm");
+        std::fs::write(&scene, ROWS).unwrap();
+        let path = scene.to_string_lossy().into_owned();
+        let (a, _) = super::read_noted(&path).unwrap();
+        let worked = a.origin.as_ref().and_then(|o| o.prepared.clone()).expect("worked out where it was read");
+        crate::scene_cache::flush();
+        drop(a);
+        let (b, _) = crate::scene_cache::load(&path).expect("kept on the disk");
+        let back = b.origin.as_ref().and_then(|o| o.prepared.clone()).expect("read back with the scene");
+        assert!(back.same_work(&crate::render::work_out_prepared(&b)), "what came back is what the scene read back makes");
+        assert!(back.same_work(&worked));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
