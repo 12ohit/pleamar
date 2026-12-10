@@ -510,6 +510,10 @@ pub fn run(
     let mut zone_memo = ZoneMemo::default();
     // The zones' hover and press springs, as they were last pointed (see where they are pointed).
     let mut zs = ZoneSprings::default();
+    // The properties written since the drawing was last remembered (`ComposeMemo`): the list, which
+    // of them are on it, and what was taken from `Props` this time.
+    let (mut memo_pend, mut memo_marked, mut memo_take): (Vec<u32>, Vec<bool>, Vec<u32>) = Default::default();
+    let mut draw_take: Vec<u32> = Vec::new();
     // Where a field's `.mention` text and `.mentioning` fact are (see where they are written).
     let mut mention_slots: ((usize, usize, usize, usize), Option<usize>, Option<usize>) = ((0, 0, 0, usize::MAX), None, None);
     // `PLEAMAR_MEMORY=1`: said again a while after the first frame (`alloc_report`).
@@ -5833,6 +5837,32 @@ pub fn run(
         // the whole scene again, every stretch of it, at every line).
         draw.forget_kept_for(letters.take_arrived());
         let term_versions = crate::terminal::versions(&draw.terminals);
+        // The properties written since the drawing was last put together: of what it read, only
+        // those can have changed (`memo_pend`, gathered until it is put together again).
+        props.take_written(LOOK_COMPOSE_MEMO, &mut memo_take);
+        // And the stretches of the drawing (`DrawList::compose`): gathered until it is put together.
+        props.take_written(LOOK_DRAW, &mut draw_take);
+        draw.written.extend_from_slice(&draw_take);
+        draw.check_written = check_dirty;
+        let c = Ctx { props: &props, facts: &facts, seen: None };
+        if memo_marked.len() != props.len() {
+            memo_marked = vec![false; props.len()];
+            memo_pend.clear();
+        }
+        for &k in &memo_take {
+            if !std::mem::replace(&mut memo_marked[k as usize], true) {
+                memo_pend.push(k);
+            }
+        }
+        let props_hold = |m: &ComposeMemo| memo_pend.iter().all(|&k| m.seen.read_prop(k as usize) != Some(true) || m.props[k as usize] == (props[k as usize].x, props[k as usize].v));
+        if check_dirty
+            && let Some(m) = compose_memo.as_ref().filter(|m| m.props.len() == props.len())
+        {
+            let full = m.seen.props().all(|k| m.props[k] == (props[k].x, props[k].v));
+            if full != props_hold(m) {
+                eprintln!("check dirty · whether the drawing's properties hold: by what was written {}, by all of them {full}", !full);
+            }
+        }
         let same_scene = !draw.timed
             && !draw.particles_alive
             && draw.wake_at.is_none()
@@ -5852,7 +5882,7 @@ pub fn run(
                     && m.facts.len() == facts.len()
                     && m.props.len() == props.len()
                     && m.seen.facts().all(|k| m.facts[k] == facts[k])
-                    && m.seen.props().all(|k| m.props[k] == (props[k].x, props[k].v))
+                    && props_hold(m)
             });
         let mut measured_in_frame = false;
         if !same_scene {
@@ -5864,6 +5894,7 @@ pub fn run(
             compose_seen.reset(facts.len(), props.len());
             let covers = |v: &crate::gpu::View| covers_its_monitor(&scene, v);
             draw.screen_edges = sheets.iter().any(|s| s.open) && sheets.iter().filter(|s| s.open).all(|s| covers(&s.view));
+            draw.track_written = true;
             draw.compose(to_paint, Ctx { seen: Some(&compose_seen), ..c }, &texts, &mut letters, view.clone(), size, op.hud);
             // A text's box is never a frame behind its text (T12). A text that changed shows its
             // new layout in the composing that measures it, and the boxes around it were worked
@@ -5900,6 +5931,9 @@ pub fn run(
                 }
                 compose_seen.watch_clock(scene.clock.map(|p| p.0));
                 compose_seen.reset(facts.len(), props.len());
+                props.take_written(LOOK_DRAW, &mut draw_take);
+                draw.written.extend_from_slice(&draw_take);
+                draw.track_written = true;
                 draw.compose(to_paint, Ctx { props: &props, facts: &facts, seen: Some(&compose_seen) }, &texts, &mut letters, view.clone(), size, op.hud);
             }
             let c = Ctx { props: &props, facts: &facts, seen: None };
@@ -6030,11 +6064,33 @@ pub fn run(
             m.view = view;
             m.views.clone_from(&draw.views);
             m.facts.clone_from(&facts);
-            m.texts.clone_from(&texts);
+            if m.texts.len() == texts.len() {
+                for (a, b) in m.texts.iter_mut().zip(&texts) {
+                    if a != b {
+                        a.clone_from(b);
+                    }
+                }
+            } else {
+                m.texts.clone_from(&texts);
+            }
             m.window_tex.clone_from(&draw.window_tex);
             m.terms = term_versions;
-            m.props.clear();
-            m.props.extend(props.iter().map(|a| (a.x, a.v)));
+            // Only what was written since it was last brought up to date (all of them for a new scene).
+            props.take_written(LOOK_COMPOSE_MEMO, &mut memo_take);
+            if m.props.len() != props.len() || memo_marked.len() != props.len() {
+                m.props.clear();
+                m.props.extend(props.iter().map(|a| (a.x, a.v)));
+            } else {
+                for &k in memo_pend.iter().chain(&memo_take) {
+                    m.props[k as usize] = (props[k as usize].x, props[k as usize].v);
+                }
+            }
+            for &k in &memo_pend {
+                if let Some(x) = memo_marked.get_mut(k as usize) {
+                    *x = false;
+                }
+            }
+            memo_pend.clear();
             m.seen.clone_from(&compose_seen);
             m.skip.clone_from(&draw.skip);
             m.order.clone_from(&draw.order);
@@ -9313,11 +9369,14 @@ impl Readers {
 
 /// Those that keep an eye on what the properties are (`Props::take_written`): each pass of the
 /// readers (before the rules, the behaviors, after the springs), the rules' `on change`s, the
-/// zones' hover and press springs, and the zones' boxes (`ZoneMemo`).
-const LOOKERS: usize = 6;
+/// zones' hover and press springs, the zones' boxes (`ZoneMemo`), the stretches of the drawing
+/// (`DrawList::compose`) and whether the drawing holds at all (`ComposeMemo`).
+const LOOKERS: usize = 8;
 const LOOK_RULES: usize = 3;
 const LOOK_ZONE_SPRINGS: usize = 4;
 const LOOK_ZONES: usize = 5;
+const LOOK_DRAW: usize = 6;
+const LOOK_COMPOSE_MEMO: usize = 7;
 
 /// The scene's properties, and which of them were written since each one that keeps an eye on
 /// them last looked. Whoever writes one goes through here (there is no other way to write them),
@@ -9340,7 +9399,7 @@ pub(crate) struct Props {
     pub(crate) writers: std::collections::HashMap<&'static std::panic::Location<'static>, u64>,
 }
 
-const LISTED_ALL: u8 = (1 << LOOKERS) - 1;
+const LISTED_ALL: u8 = ((1u16 << LOOKERS) - 1) as u8;
 
 /// Exactly still: where it is going, with no speed. A spring like this is not stepped (`Animated::step`
 /// returns at once) and rests (`at_rest`); settling it changes nothing.

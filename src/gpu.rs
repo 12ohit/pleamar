@@ -195,6 +195,35 @@ pub struct DrawList {
     one_stretch: Seen,
     /// Put together whole, copying nothing (to compare, see PLEAMAR_CHECK_SHORTCUTS).
     pub no_copy: bool,
+    /// The properties written since the stretches were last looked at, as the render hands them
+    /// over (`written`, with `track_written` set for the next composing only): a kept stretch none
+    /// of whose properties is among them read what it read, and its properties are not compared.
+    /// Without it (another caller), all of them are, as before.
+    pub written: Vec<u32>,
+    pub track_written: bool,
+    /// `PLEAMAR_CHECK_DIRTY`: a stretch taken as unchanged by what was written is compared all the same.
+    pub check_written: bool,
+    /// For each property, the stretches kept that read it (some no longer do: they are only
+    /// looked at more than they need), how many entries that is, and which stretches this
+    /// composing has to compare.
+    by_prop: Vec<Vec<u32>>,
+    by_prop_entries: usize,
+    suspect: Vec<bool>,
+    /// The field written in as the stretches kept saw it (see `compose`).
+    kept_field: Option<FieldView>,
+    /// PLEAMAR_DEBUG_STRETCHES: why stretches were put together, not copied.
+    pub why_debug: bool,
+    why: [u64; 9],
+    why_len: [u64; 9],
+    why_facts: std::collections::HashMap<u32, u64>,
+    why_props: std::collections::HashMap<u32, u64>,
+    why_rounds: u64,
+    why_aff: Vec<[f32; 6]>,
+    why_moves: Vec<(usize, usize, [f32; 6], [f32; 6])>,
+    why_not: std::collections::HashMap<&'static str, u64>,
+    why_parts: Vec<[u64; 3]>,
+    why_entry: [u64; 3],
+    why_time: [std::time::Duration; 3],
     /// This frame: stretches copied, and stretches put together.
     pub copied: (u32, u32),
     plan: Plan,
@@ -777,7 +806,6 @@ struct CopyKey {
     hud: bool,
     scale: f32,
     reduced_motion: bool,
-    field: Option<FieldView>,
     selected: Option<(usize, usize, usize)>,
     skip: Vec<std::ops::Range<usize>>,
     order: Option<std::sync::Arc<Vec<usize>>>,
@@ -1789,6 +1817,12 @@ impl DrawList {
         let keys = tip.recorded();
         let fact_values = facts.iter().map(|k| c.facts.get(*k as usize).copied().unwrap_or(f32::NAN)).collect();
         let prop_values = props.iter().map(|k| c.props.get(*k as usize).map_or((f32::NAN, f32::NAN), |p| (p.x, p.v))).collect();
+        if self.by_prop.len() == c.props.len() {
+            for &p in &props {
+                self.by_prop[p as usize].push(o.which as u32);
+            }
+            self.by_prop_entries += props.len();
+        }
         if let Some(slot) = self.kept.get_mut(o.which) {
             *slot = Some(Kept { entry: o.entry, starts: o.starts, ends, facts, props, fact_values, prop_values, keys, any_hidden, copyable });
         }
@@ -2606,6 +2640,9 @@ impl DrawList {
 
     pub fn compose(&mut self, instrs: &[Instr], c: Ctx, texts: &[String], tip: &mut Texts, field: Option<FieldView>, size: (f32, f32), hud: bool) {
         tip.begin_frame();
+        static WHY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.why_debug = *WHY.get_or_init(|| std::env::var_os("PLEAMAR_DEBUG_STRETCHES").is_some());
+        let why_t0 = self.why_debug.then(std::time::Instant::now);
         // Stretches copied from the frame before (see `Kept`): only if nothing the
         // whole drawing depends on besides facts and properties changed, and
         // knowing what is read.
@@ -2617,7 +2654,6 @@ impl DrawList {
                 && k.hud == hud
                 && k.scale == tip.scale()
                 && k.reduced_motion == self.reduced_motion
-                && k.field == field
                 && k.selected == self.selected
                 && k.skip == self.skip
                 && k.order == self.order
@@ -2625,6 +2661,13 @@ impl DrawList {
                 && k.window_tex == self.window_tex
         }) && self.copy_texts.len() == texts.len();
         let copying = !self.no_copy && c.seen.is_some() && !self.collect_texts && same_key;
+        if self.why_debug && !copying {
+            let k = self.copy_key.as_ref();
+            let r: &'static str = if self.no_copy { "no_copy" } else if c.seen.is_none() { "no seen" } else if self.collect_texts { "collect_texts" } else if let Some(k) = k {
+                if k.instrs != instrs_id { "instrs" } else if k.size != size { "size" } else if k.hud != hud { "hud" } else if k.scale != tip.scale() { "scale" } else if k.reduced_motion != self.reduced_motion { "reduced" } else if k.selected != self.selected { "selected" } else if k.skip != self.skip { "skip" } else if k.order != self.order { "order" } else if k.views != self.views { "views" } else if k.window_tex != self.window_tex { "window_tex" } else { "texts len" }
+            } else { "no key" };
+            *self.why_not.entry(r).or_default() += 1;
+        }
         if self.shape_memo_for != instrs_id || self.shape_memo.len() != instrs.len() {
             self.shape_memo_for = instrs_id;
             self.shape_memo.clear();
@@ -2639,7 +2682,6 @@ impl DrawList {
                 hud,
                 scale: tip.scale(),
                 reduced_motion: self.reduced_motion,
-                field: field.clone(),
                 selected: self.selected,
                 skip: self.skip.clone(),
                 order: self.order.clone(),
@@ -2819,6 +2861,56 @@ impl DrawList {
                 }
             }
         }
+        // The field being written in (its cursor, its selection, what an input method composes):
+        // only the stretches that name its text, the one it was and the one it is, show it.
+        // (A cursor blinking put the whole scene together again at every blink.)
+        if self.kept_field != field {
+            for t in [self.kept_field.as_ref(), field.as_ref()].into_iter().flatten().map(|v| v.text) {
+                for &k in self.text_stretches.get(t).map_or(&[][..], Vec::as_slice) {
+                    if let Some(x) = self.kept.get_mut(k as usize) {
+                        *x = None;
+                    }
+                }
+            }
+            self.kept_field.clone_from(&field);
+        }
+        // Which kept stretches read a property written since: only those have their properties compared.
+        let tracked = std::mem::take(&mut self.track_written);
+        if self.by_prop.len() != c.props.len() {
+            // A scene with other properties: nothing kept is known by them, and all is put together.
+            self.by_prop = vec![Vec::new(); c.props.len()];
+            self.by_prop_entries = 0;
+            for k in &mut self.kept {
+                *k = None;
+            }
+        } else if self.by_prop_entries > 4 * self.kept.iter().flatten().map(|k| k.props.len()).sum::<usize>() + 100_000 {
+            // Too many that no longer read it: made again from what is kept.
+            for v in &mut self.by_prop {
+                v.clear();
+            }
+            self.by_prop_entries = 0;
+            for (w, k) in self.kept.iter().enumerate() {
+                if let Some(k) = k {
+                    for &p in &k.props {
+                        self.by_prop[p as usize].push(w as u32);
+                    }
+                    self.by_prop_entries += k.props.len();
+                }
+            }
+        }
+        self.suspect.clear();
+        self.suspect.resize(self.stretch_list.len(), !tracked);
+        if tracked {
+            for &p in &self.written {
+                for &w in self.by_prop.get(p as usize).map_or(&[][..], Vec::as_slice) {
+                    if let Some(x) = self.suspect.get_mut(w as usize) {
+                        *x = true;
+                    }
+                }
+            }
+            self.written.clear();
+        }
+        let why_t1 = self.why_debug.then(std::time::Instant::now);
         let mut open_stretch: Option<Open> = None;
         // Jumped over from `p` (an opening that turned out hidden): past its close.
         let jump = |p: usize| -> Option<usize> {
@@ -2855,6 +2947,52 @@ impl DrawList {
             if open_stretch.is_none() && body.is_none() && text_fx.is_none() && text_select.is_none() {
                 if let Some(which) = self.stretch_at.get(here).copied().filter(|k| *k != u32::MAX).map(|k| k as usize) {
                     let to = self.stretch_list[which].to;
+                    if self.why_debug {
+                        let mut parts = [0u64; 3];
+                        let mut h = Fnv(0xcbf29ce484222325);
+                        let a = transforms.last().copied().unwrap_or(Affine::IDENTITY);
+                        for v in a.m.iter().chain(&a.t) {
+                            h.f(*v);
+                        }
+                        parts[0] = h.0;
+                        let mut h = Fnv(0xcbf29ce484222325);
+                        for (k, r) in &clips {
+                            h.u(*k as u64);
+                            for v in r {
+                                h.f(*v);
+                            }
+                        }
+                        parts[1] = h.0;
+                        let mut h = Fnv(0xcbf29ce484222325);
+                        for g in &opacity_groups {
+                            match g {
+                                OpacityGroup::Multiply(a) => h.f(*a),
+                                OpacityGroup::Hidden => h.u(2),
+                                OpacityGroup::Layer { alpha, .. } => h.f(*alpha + 7.0),
+                            }
+                        }
+                        parts[2] = h.0;
+                        if self.why_parts.len() != self.stretch_list.len() {
+                            self.why_parts = vec![[0; 3]; self.stretch_list.len()];
+                        }
+                        let was = self.why_parts[which];
+                        if self.kept.get(which).and_then(Option::as_ref).is_some_and(|k| k.entry != 0) {
+                            for x in 0..3 {
+                                if was[x] != parts[x] {
+                                    self.why_entry[x] += 1;
+                                }
+                            }
+                        }
+                        if self.why_aff.len() != self.stretch_list.len() {
+                            self.why_aff = vec![[0.0; 6]; self.stretch_list.len()];
+                        }
+                        let now = [a.m[0], a.m[1], a.m[2], a.m[3], a.t[0], a.t[1]];
+                        if was[0] != parts[0] && self.why_moves.len() < 12 && self.why_rounds % 300 > 250 {
+                            self.why_moves.push((which, sequence[here], self.why_aff[which], now));
+                        }
+                        self.why_aff[which] = now;
+                        self.why_parts[which] = parts;
+                    }
                     let entry = {
                         let mut h = Fnv(0xcbf29ce484222325);
                         let a = transforms.last().copied().unwrap_or(Affine::IDENTITY);
@@ -2906,6 +3044,9 @@ impl DrawList {
                     };
                     // Where it starts in the lists need not be where it started:
                     // what it made is moved along (see `moved_along`).
+                    let props_same = |k: &Kept| k.props.iter().zip(&k.prop_values).all(|(p, v)| c.props.get(*p as usize).is_some_and(|x| x.x.to_bits() == v.0.to_bits() && x.v.to_bits() == v.1.to_bits()));
+                    let suspect = self.suspect.get(which).copied().unwrap_or(true);
+                    let check_written = self.check_written;
                     let same = |k: &Kept| {
                         k.copyable
                             && k.entry == entry
@@ -2913,7 +3054,14 @@ impl DrawList {
                             && (k.starts.points + starts.points) % 2 == 0
                             && fits(k)
                             && k.facts.iter().zip(&k.fact_values).all(|(f, v)| c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()))
-                            && k.props.iter().zip(&k.prop_values).all(|(p, v)| c.props.get(*p as usize).is_some_and(|x| x.x.to_bits() == v.0.to_bits() && x.v.to_bits() == v.1.to_bits()))
+                            && if suspect {
+                                props_same(k)
+                            } else {
+                                if check_written && !props_same(k) {
+                                    eprintln!("check dirty · a stretch none of whose properties was written read something else: stretch {which}");
+                                }
+                                true
+                            }
                     };
                     if copying && self.kept.get(which).and_then(Option::as_ref).is_some_and(same) {
                         // Taken out while it is copied: the lists are moved along meanwhile.
@@ -2962,6 +3110,36 @@ impl DrawList {
                         copied += 1;
                         next = to;
                         continue;
+                    }
+                    if self.why_debug {
+                        let r = match self.kept.get(which).and_then(Option::as_ref) {
+                            _ if !copying => 0,
+                            None => 1,
+                            Some(k) if !k.copyable => 2,
+                            Some(k) if k.entry != entry => 3,
+                            Some(k) if (k.starts.points + starts.points) % 2 != 0 => 4,
+                            Some(k) if !fits(k) => 5,
+                            Some(k) => {
+                                let mut r = 8;
+                                for (f, v) in k.facts.iter().zip(&k.fact_values) {
+                                    if !c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()) {
+                                        *self.why_facts.entry(*f).or_default() += 1;
+                                        r = 6;
+                                    }
+                                }
+                                if r == 8 {
+                                    for (p, v) in k.props.iter().zip(&k.prop_values) {
+                                        if !c.props.get(*p as usize).is_some_and(|x| x.x.to_bits() == v.0.to_bits() && x.v.to_bits() == v.1.to_bits()) {
+                                            *self.why_props.entry(*p).or_default() += 1;
+                                            r = 7;
+                                        }
+                                    }
+                                }
+                                r
+                            }
+                        };
+                        self.why[r] += 1;
+                        self.why_len[r] += (to - here) as u64;
                     }
                     if let Some(seen) = c.seen {
                         seen.pass_to(&self.reads);
@@ -4098,6 +4276,7 @@ impl DrawList {
             seen.pass_to(&self.reads);
             seen.take_from(&self.reads);
         }
+        let why_t2 = self.why_debug.then(std::time::Instant::now);
         self.copied = (copied, made);
         self.plan = plan;
         for message in [self.shadow.end_frame(true), self.clipping.end_frame(false)].into_iter().flatten() {
@@ -4130,6 +4309,47 @@ impl DrawList {
             self.elements.resize(PER_ELEMENT, 0.0);
         }
         tip.end_frame();
+        if let (Some(t0), Some(t1), Some(t2)) = (why_t0, why_t1, why_t2) {
+            let t3 = std::time::Instant::now();
+            self.why_time[0] += t1 - t0;
+            self.why_time[1] += t2 - t1;
+            self.why_time[2] += t3 - t2;
+            self.why_rounds += 1;
+            if self.why_rounds % 300 == 0 {
+                let n = 300.0;
+                let mut f: Vec<_> = self.why_facts.drain().collect();
+                f.sort_by_key(|x| std::cmp::Reverse(x.1));
+                f.truncate(8);
+                let mut p: Vec<_> = self.why_props.drain().collect();
+                p.sort_by_key(|x| std::cmp::Reverse(x.1));
+                p.truncate(8);
+                eprintln!(
+                    "why · per round: before {:.3} · loop {:.3} · after {:.3} ms · made because (count/instrs per round): not copying {:.1}/{:.0} · none {:.1}/{:.0} · not copyable {:.1}/{:.0} · entry {:.1}/{:.0} · pairs {:.1}/{:.0} · fits {:.1}/{:.0} · facts {:.1}/{:.0} · props {:.1}/{:.0} · same?! {:.1}/{:.0} · facts {:?} · props {:?} · stretches {}",
+                    self.why_time[0].as_secs_f64() * 1e3 / n,
+                    self.why_time[1].as_secs_f64() * 1e3 / n,
+                    self.why_time[2].as_secs_f64() * 1e3 / n,
+                    self.why[0] as f64 / n, self.why_len[0] as f64 / n,
+                    self.why[1] as f64 / n, self.why_len[1] as f64 / n,
+                    self.why[2] as f64 / n, self.why_len[2] as f64 / n,
+                    self.why[3] as f64 / n, self.why_len[3] as f64 / n,
+                    self.why[4] as f64 / n, self.why_len[4] as f64 / n,
+                    self.why[5] as f64 / n, self.why_len[5] as f64 / n,
+                    self.why[6] as f64 / n, self.why_len[6] as f64 / n,
+                    self.why[7] as f64 / n, self.why_len[7] as f64 / n,
+                    self.why[8] as f64 / n, self.why_len[8] as f64 / n,
+                    f, p, self.stretch_list.len(),
+                );
+                eprintln!("why · not copying: {:?} · entry parts changed (move, clip, opacity), all stretches looked at: {:?}", self.why_not, self.why_entry);
+                for m in self.why_moves.drain(..) {
+                    eprintln!("why · moved: stretch {} at instr {} from {:?} to {:?}", m.0, m.1, m.2, m.3);
+                }
+                self.why_not.clear();
+                self.why_entry = [0; 3];
+                self.why = [0; 9];
+                self.why_len = [0; 9];
+                self.why_time = Default::default();
+            }
+        }
     }
 }
 
