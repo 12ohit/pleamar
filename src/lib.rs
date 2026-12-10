@@ -1577,6 +1577,39 @@ fn autostart() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    /// Size locks: what a scene's types take, at most. A million instructions on ola's design:
+    /// a byte more in `Instr` is a megabyte more, and a byte more in a boxed payload one more for
+    /// each of its hundreds of thousands. A type that grows past its lock is a choice to make
+    /// (and to write here), not something that happens; one that shrinks lowers its lock.
+    /// Measured 2026-12-10 (`docs/design-scene-parts.md` §8).
+    #[test]
+    fn the_scenes_types_do_not_grow() {
+        use std::mem::size_of;
+        let locks: &[(&str, usize, usize)] = &[
+            ("Instr", size_of::<super::scene::Instr>(), 64),
+            ("Expr", size_of::<super::scene::Expr>(), 32),
+            ("Kid", size_of::<super::scene::Kid>(), 8),
+            ("Option<Kid>", size_of::<Option<super::scene::Kid>>(), 8),
+            ("Transform", size_of::<super::scene::Transform>(), 56),
+            ("Content", size_of::<super::scene::Content>(), 64),
+            ("Zone", size_of::<super::scene::Zone>(), 544),
+            ("Rule", size_of::<super::scene::Rule>(), 112),
+            ("Effect", size_of::<super::scene::Effect>(), 104),
+            ("Trigger", size_of::<super::scene::Trigger>(), 56),
+            ("Behavior", size_of::<super::scene::Behavior>(), 152),
+            ("Style", size_of::<super::scene::Style>(), 312),
+            ("Shape", size_of::<super::shapes::Shape>(), 168),
+            ("Paint", size_of::<super::scene::Paint>(), 160),
+            ("Glass", size_of::<super::scene::Glass>(), 480),
+            ("Point", size_of::<super::scene::Point>(), 64),
+            ("Color", size_of::<super::scene::Color>(), 96),
+            ("Light", size_of::<super::scene::Light>(), 40),
+            ("Shadow", size_of::<super::scene::Shadow>(), 224),
+        ];
+        let grown: Vec<String> = locks.iter().filter(|(_, now, lock)| now > lock).map(|(n, now, lock)| format!("{n}: {now} bytes, locked at {lock}")).collect();
+        assert!(grown.is_empty(), "a scene's type grew: {}", grown.join(" · "));
+    }
+
     /// `--lib` counts wherever it is said, and as `--lib=DIR`; without a folder, an error.
     #[test]
     fn lib_is_taken_anywhere_and_never_let_pass() {
