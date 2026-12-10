@@ -139,6 +139,8 @@ impl<K: std::hash::Hash + Eq + stamp::Journaled, const M: u8> JSet<K, M> {
     }
 }
 
+#[path = "branch_names.rs"]
+mod branch_names;
 #[path = "lazy_compile.rs"]
 mod lazy_compile;
 #[path = "stamp.rs"]
@@ -813,7 +815,7 @@ struct Compiler<'a> {
     /// What each child of a `for`'s rows learned, to stamp the rest (`stamp`).
     stamps: stamp::Stamps<'a>,
     /// Lazy conditional branch prototypes and slots (`crate::lazy`).
-    lazy: lazy_compile::LazyCompile,
+    lazy: lazy_compile::LazyCompile<'a>,
 }
 
 /// A page being read: its place in `Scene::pages`, and how long each list was at its start.
@@ -8776,7 +8778,7 @@ impl<'a> Compiler<'a> {
                 if key.is_some() {
                     // (A row around this one being read to be stamped could not carry what this notes.)
                     stamp::refuse("it holds a branch made per row");
-                    let site = format!("{}:{}", child.line, child.col);
+                    let site = self.site_id(child);
                     // Stamped at run time from a prototype compiled once, in the rows whose record shows
                     // it (`crate::lazy`); what cannot be stamped yet is read again with it, below.
                     lazy_slot = shown_by.as_ref().and_then(|s| self.branch_proto(child, s));
@@ -8792,7 +8794,7 @@ impl<'a> Compiler<'a> {
                 if lazy_slot.is_none()
                     && let Some(key) = key
                 {
-                    let site = format!("{}:{}", child.line, child.col);
+                    let site = self.site_id(child);
                     let out = crate::language::rows::branch_left_out(&key, &site);
                     if out {
                         crate::language::rows::note_left_site(&site, || {
@@ -9269,14 +9271,14 @@ impl<'a> Compiler<'a> {
     /// shows it, and what it is asked for by (`rows::branch_key`): its `show:` reads nothing but its
     /// row's record (and constants), does not hold for a record as written (a chat's bubble, there for
     /// most records, is made in every row), and it weighs `rows::branch_min` at least.
-    fn row_branch(&self, child: &'a Node, show: &Expr, extra: usize) -> Option<String> {
+    fn row_branch(&mut self, child: &'a Node, show: &Expr, extra: usize) -> Option<String> {
         // The innermost row it is in: as a child of the row's layout, or deeper in it.
         let _ = extra;
-        let row = self.scopes.iter().rev().find_map(|s| s.row_of.as_ref())?;
+        let row = self.scopes.iter().rev().find_map(|s| s.row_of.as_ref())?.clone();
         let (mut props, mut facts) = (Vec::new(), Vec::new());
         show.inputs(&mut props, &mut facts);
         // Written where something outside names what is inside it (`rows::keep_branch_site`): made always.
-        if crate::language::rows::branch_site_kept(&format!("{}:{}", child.line, child.col)) {
+        if crate::language::rows::branch_site_kept(&self.site_id(child)) {
             return None;
         }
         let record = format!("{}.{}.", row.model, row.k);
@@ -9307,7 +9309,65 @@ impl<'a> Compiler<'a> {
         if weight < crate::language::rows::branch_min() {
             return None;
         }
+        // Something outside it names what it declares: made in every row, as before (a reading with it
+        // left out would not read). Decided from the tree, once for the place (`branch_names`).
+        if let Some((name, at)) = self.named_from_outside(child) {
+            if telling {
+                eprintln!("branch · {}: '{name}' is named from outside it (at {}): made in every row", super::location(self.files, child.line), super::location(self.files, at));
+            }
+            return None;
+        }
         Some(crate::language::rows::branch_key(&row.model, row.k, &format!("{}:{}", child.line, child.col)))
+    }
+
+    /// Whether something outside the branch `child` names what it declares (`branch_names`), once for
+    /// each place: the name.
+    fn named_from_outside(&mut self, child: &'a Node) -> Option<(String, usize)> {
+        let at = child as *const Node as usize;
+        if let Some(n) = self.lazy.named_outside.get(&at) {
+            return n.clone();
+        }
+        let top = self.top;
+        if self.lazy.outside.is_none() {
+            let foreign: std::collections::HashSet<usize> =
+                self.libraries.iter().map(|l| l.file).chain(self.brought_scenes.iter().flat_map(|b| b.files.iter().chain(&b.libs).copied())).collect();
+            self.lazy.outside = Some(branch_names::Outside::of(top, &|f| foreign.contains(&f)));
+        }
+        let n = self.lazy.outside.as_mut().and_then(|o| o.named_from_outside(child));
+        self.lazy.named_outside.insert(at, n.clone());
+        n
+    }
+
+    /// What a branch's place is known by between readings and windows (`rows::keep_branch_site`):
+    /// its file and what is written in it, not its line, so that an edit above it keeps it.
+    fn site_id(&mut self, child: &'a Node) -> String {
+        let at = child as *const Node as usize;
+        if let Some(s) = self.lazy.site_ids.get(&at) {
+            return s.clone();
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        fn feed(n: &Node, h: &mut std::collections::hash_map::DefaultHasher) {
+            for t in &n.head {
+                format!("{:?}", t.kind).hash(h);
+            }
+            for e in n.body.as_deref().unwrap_or(&[]) {
+                match e {
+                    Entry::Prop { name, value, .. } => {
+                        name.hash(h);
+                        for t in value {
+                            format!("{:?}", t.kind).hash(h);
+                        }
+                    }
+                    Entry::Node(x) => feed(x, h),
+                }
+            }
+        }
+        feed(child, &mut h);
+        let file = self.files.get(child.line / super::PER_FILE).map_or("", |f| f.rsplit('/').next().unwrap_or(f));
+        let id = format!("{file}@{:016x}", h.finish());
+        self.lazy.site_ids.insert(at, id.clone());
+        id
     }
 
     /// About how many instructions these entries make: each statement one, a component's body where it

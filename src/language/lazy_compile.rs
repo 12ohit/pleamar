@@ -11,7 +11,7 @@ use super::*;
 use crate::lazy::{IdCollector, LazyProto, LazySlot, SIZE_H_PLACEHOLDER, SIZE_W_PLACEHOLDER};
 
 #[derive(Default)]
-pub(super) struct LazyCompile {
+pub(super) struct LazyCompile<'a> {
     /// `(group_node_ptr, row_site)` → index in `Scene::lazy.protos`, or `u32::MAX` if refused.
     protos_by_key: HashMap<(usize, usize), u32>,
     /// True while compiling a prototype body (prevents nested lazy branches).
@@ -27,6 +27,11 @@ pub(super) struct LazyCompile {
     /// properties of its row declared before it (a named list's `.scroll`, declared early).
     pub proto_at_props: usize,
     pub springs: Vec<(PropId, Spring)>,
+    /// What the tree says of the names of a row's branches (`branch_names`), made at the first one.
+    pub outside: Option<super::branch_names::Outside<'a>>,
+    /// By place (its node): the name something outside it reads, and what it is known by.
+    pub named_outside: HashMap<usize, Option<(String, usize)>>,
+    pub site_ids: HashMap<usize, String>,
 }
 
 impl<'a> Compiler<'a> {
