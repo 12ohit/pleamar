@@ -1202,7 +1202,8 @@ pub fn run(
                     // Whoever follows names finds them again in the new one.
                     tails.iter_mut().for_each(crate::agent::Follow::lost);
                     let old_facts: std::collections::HashMap<&str, f32> = scene.facts.iter().map(|h| h.0).zip(facts.iter().copied()).collect();
-                    facts = fresh.facts.iter().map(|(n, initial)| old_facts.get(n).copied().unwrap_or(*initial)).collect();
+                    // (A live colour's facts are what its files say now: never what the scene before had.)
+                    facts = fresh.facts.iter().map(|(n, initial)| if n.starts_with(crate::language::LIVE_PREFIX) { *initial } else { old_facts.get(n).copied().unwrap_or(*initial) }).collect();
                     // What is held by a zone's, a text's or an instruction's place —pressed,
                     // dragged, typed in, selected— is found again by its name: a scene read
                     // again with more rows (`language::rows`) has the places after those rows
@@ -1660,6 +1661,17 @@ pub fn run(
                     }
                     None => eprintln!("render · I don't know the text '{name}'"),
                 },
+                ToRender::LiveValues(set, fonts) => {
+                    // A font file replaced at its path: what is written is laid out again with it.
+                    atlas_stale |= fonts;
+                    for (h, v) in set {
+                        if let Some(f) = facts.get_mut(h.0 as usize) {
+                            *f = v;
+                        }
+                    }
+                    scenes_placed += 1;
+                    shown_pending = Some((scenes_placed, crate::clock::now(), std::time::Instant::now()));
+                }
                 ToRender::Fact(name, v) => match names.fact(&scene, name) {
                     Some(i) if name == "drag.over" && v == 0.0 && !drops.is_empty() => over_later = Some(i),
                     Some(i) if !scene.rows.cut.is_empty() => facts[i] = rows_count(&scene, name, v, &mut rows_over),

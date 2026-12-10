@@ -3759,6 +3759,8 @@ impl DrawList {
                     // A size that changes, at the value it has now (whole quarter
                     // pixels: a size that glides does not shape a new layout each frame).
                     let key = match &style.size {
+                        // (Only numbers written, with `live values`: exactly, as a constant size is.)
+                        Some(e) if style.size_exact => key.sized(e.eval(c)),
                         Some(e) => key.sized((e.eval(c) * 4.0).round().max(4.0) / 4.0),
                         None => key,
                     };
@@ -3768,6 +3770,7 @@ impl DrawList {
                         None => key,
                     };
                     let key = match &style.weight_of {
+                        Some(e) if style.weight_exact => key.weighted(e.eval(c) as u16),
                         Some(e) => key.weighted((e.eval(c) / 100.0).round().clamp(1.0, 9.0) as u16 * 100),
                         None => key,
                     };

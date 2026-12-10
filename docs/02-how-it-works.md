@@ -201,6 +201,17 @@ To see it without a screen, film it: on a virtual clock, so the same scene and s
 
 A film is not a sandbox: the logic does what it does, so an Enter in a launcher launches the program.
 
+A program that films the same big scene many times (ola's previews: a change before and after, light and dark, in several views) can keep **one film server** instead of a pleamar per film (Unix): `pleamar --film-server [--idle S] [--keep N]` stays, reads a JSON line per film on its input and answers one per film when it has ended:
+
+```sh
+pleamar --film-server --idle 180 <<'EOF'
+{"id": 1, "scene": "/abs/app/ola.plm", "cwd": "/abs/app", "args": ["--no-hud", "--reduced-motion", "--film", "/abs/f1", "--fps", "4", "--seconds", "1.25", "--describe", "/abs/f1.json"], "env": {"XDG_DATA_HOME": "/abs/data1"}, "out": "/abs/f1.txt", "nice": 10}
+EOF
+# → {"id":1,"pid":4242}   then   {"id":1,"code":0,"compiled_ms":1650,"ms":2400,"cpu_ms":900,"rss_kb":310000}
+```
+
+Each scene is compiled once and kept (the last `--keep` ones, 3) while its files, and whatever its reading looked at, say the same; each film is a copy of the server (`fork`) that already holds it compiled and runs from there exactly what `pleamar --scene SCENE ARGS…` runs, with `env` added and what it says written to `out`: the same frames, the same `--describe`, for no compile. Films go side by side. A scene that does not compile is not kept: its film compiles it and says why, as always. It ends when its input closes, or after `--idle` seconds (120) with nothing to film. `pleamar --film-server --probe` prints `pleamar film-server 1` where there is one (elsewhere it prints nothing, or says it is not on this system, and ends with 2). See `src/film_server.rs`.
+
 To know whether it is laid out well without looking at it, ask for its layout: it is filmed a moment the same way, **with no permissions** (its logic runs nothing, uses no service and reaches no network, and its terminals start nothing, whatever it declares: `--no-permissions` does the same for a film), and the last line it prints is one JSON object with each text as painted (`bounds`, and how well its letters stand out from what is behind them, `contrast`) and the problems found: `text_overlap` (two texts over each other), `text_outside` (past the edge of its surface), `low_contrast` (under 3:1), `shadow_cut` and `drawing_cut` (a shadow or a shape that needs more room than its surface has; not on a surface that covers its monitor, `size: full, full`, whose edges are the screen's). And `warnings`, what is nearly right but not quite: `misaligned` (texts put by their left edge whose left edges are 0.5–2.5 px apart, meant to be on one edge; centred texts are left out), `uneven_spacing` (in a column of texts, a gap 1–3 px off the others), `tight_margin` (a text less than 8 px from an edge of its surface, unless that edge is the screen's) and `lines_overlap` (a text on fewer lines than its `lines:` allow, with another under it where the rest would go).
 
 ```sh

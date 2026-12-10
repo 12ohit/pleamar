@@ -28,6 +28,30 @@ static FILES: std::sync::Mutex<Option<(String, Vec<std::path::PathBuf>)>> = std:
 /// twice, the second time while the first frame was being made).
 static PLUGIN_LOGIC: std::sync::Mutex<Option<(String, Vec<String>)>> = std::sync::Mutex::new(None);
 
+/// The colours of the scene on screen with `live values`, and its files as they say now: what a
+/// change is compared with before compiling it (`language::live_changes`).
+static LIVE: std::sync::Mutex<Option<(String, std::sync::Arc<LiveValues>)>> = std::sync::Mutex::new(None);
+
+fn note_live(path: &str, e: &Scene) {
+    *LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = e.live.clone().map(|l| (path.to_owned(), l));
+}
+
+/// Files of `path` changed: when only in the colours of a scene with `live values`, their
+/// facts and the texts it knows them by now (None: it is compiled again, as always).
+fn live_now(path: &str, changed: &[std::path::PathBuf]) -> Option<(Vec<(FactId, f32)>, bool)> {
+    let mut held = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (p, live) = held.as_mut()?;
+    if p != path {
+        return None;
+    }
+    let (set, texts, fonts) = crate::language::live_changes(live, changed)?;
+    let live = std::sync::Arc::make_mut(live);
+    for (k, t) in texts {
+        live.files[k].1 = t;
+    }
+    Some((set, fonts))
+}
+
 fn note_plugins(path: &str, e: &Scene) {
     *PLUGIN_LOGIC.lock().unwrap() = Some((path.to_owned(), e.plugins.iter().map(|p| p.logic.to_string_lossy().into_owned()).collect()));
 }
@@ -72,6 +96,7 @@ fn read_noted(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
     // Asked after reading: a scene that only reads with all its rows asked for them while it was read.
     let rows = crate::language::rows::asked(path);
     e.origin = Some(Box::new(crate::language::inputs::Origin { path: path.to_owned(), rows, noted, files: files.clone(), prepared: None }));
+    note_live(path, &e);
     Ok((e, files))
 }
 
@@ -131,6 +156,7 @@ fn kept(path: &str) -> Option<(Scene, Vec<std::path::PathBuf>)> {
     drop(k);
     // Read again with more rows once, it is not that now: it is a scene saved.
     e.rows.grown = false;
+    note_live(path, &e);
     let o = e.origin.as_ref()?;
     o.noted.say_again();
     let files = o.files.clone();
@@ -215,6 +241,43 @@ fn compile(path: &str) -> Result<Scene, String> {
     *FILES.lock().unwrap() = Some((path.to_owned(), files));
     note_plugins(path, &e);
     Ok(e)
+}
+
+/// For `--film-server` (film_server.rs): a scene compiled, and what the render works out of it
+/// when it arrives, worked out too, to hand to each film of it.
+#[cfg(unix)]
+pub fn server_compile(path: &str) -> Result<Scene, String> {
+    let mut e = compile(path)?;
+    prepare(&mut e);
+    Ok(e)
+}
+
+/// Whether a scene compiled for `--film-server` says what its files (and what its reading looked
+/// at) say now, with the rows asked for now: if not, it is compiled again.
+#[cfg(unix)]
+pub fn server_fresh(e: &Scene, path: &str) -> bool {
+    e.origin.as_ref().is_some_and(|o| o.path == path && o.rows == crate::language::rows::asked(path) && o.noted.same_now())
+}
+
+/// A compiled scene handed to the next film (a copy of the process is made right after): what
+/// `read` gives instead of compiling, with what its compile left said outside it, as `kept` does.
+#[cfg(unix)]
+pub fn server_hand(path: &str, e: Scene) {
+    if let Some(o) = e.origin.as_ref() {
+        o.noted.say_again();
+        *FILES.lock().unwrap() = Some((path.to_owned(), o.files.clone()));
+    }
+    note_plugins(path, &e);
+    *READY.lock().unwrap() = Some((path.to_owned(), e));
+}
+
+/// And taken back by the process that keeps it, once the copy is made.
+#[cfg(unix)]
+pub fn server_take_back(path: &str) -> Option<Scene> {
+    match READY.lock().unwrap().take() {
+        Some((p, e)) if p == path => Some(e),
+        _ => None,
+    }
 }
 
 pub struct FromFile {
@@ -580,6 +643,29 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                 // the next turn. Taking the dates after reading took those writes as seen: a file
                 // read half written left the scene with an error that no reload came to mend.
                 let read_as = now.clone();
+                // Only colours changed, in a scene with `live values`: set, not compiled again.
+                let changed: Vec<std::path::PathBuf> = watched.iter().zip(read_as.iter().zip(&last)).filter(|(_, (n, l))| n != l).map(|(f, _)| f.clone()).collect();
+                let t_live = std::time::Instant::now();
+                if let Some((set, fonts)) = live_now(&path, &changed) {
+                    println!("reload · {path}: only its values changed ({} values{} in {} file(s)): set live in {:.1} ms, not compiled again", set.len(), if fonts { ", and a font" } else { "" }, changed.len(), t_live.elapsed().as_secs_f32() * 1000.0);
+                    *RELOAD_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(seen_at);
+                    crate::scene::SCENES_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if to_render.send(ToRender::LiveValues(set, fonts)).is_err() {
+                        return;
+                    }
+                    last = read_as;
+                    let waiting = {
+                        let mut t = scene_turn.lock().unwrap();
+                        t.seen = watched.iter().cloned().zip(last.iter().copied()).collect();
+                        t.reading = false;
+                        t.compiling = false;
+                        t.take()
+                    };
+                    if !waiting.is_empty() && to_the_logic.send(Event::ReloadLogicOf(waiting.into())).is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 let watched_before = watched.clone();
                 let t0 = std::time::Instant::now();
                 let cpu0 = crate::render::thread_cpu_ms();

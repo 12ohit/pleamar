@@ -1,0 +1,5 @@
+// expect: error «it is written `live values`»
+scene LiveWrong {
+    surface { size: 200, 80; kind: window; title: "live" }
+    live colours
+}

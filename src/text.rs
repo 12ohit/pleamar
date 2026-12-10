@@ -393,7 +393,9 @@ pub(crate) struct Typesetter {
     /// which version, and where. Asked for again with nothing new, it is left as it is.
     frames: HashMap<LiveKey, (u64, AtlasSlot)>,
     /// The scenes' own fonts already read.
-    fonts_read: HashSet<std::path::PathBuf>,
+    /// The font files loaded, with the date and size they had: one replaced at the same path
+    /// (a theme's font swapped) is loaded again, its old faces taken out.
+    fonts_read: HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, u64)>,
     /// How many real pixels the live images that are seen now take, as the render counts them
     /// with each one it asks for (`Job::Live`): whether a full atlas has to grow for them, or
     /// what fills it is gone and a rebuild packs what is left (`reserve_live`).
@@ -420,7 +422,7 @@ impl Typesetter {
         fonts.db_mut().load_font_data(PICTURE_FONT.to_vec());
         let (_, parsed, cached) = crate::fonts::last_read();
         println!("text   · {} system fonts in {} ms ({parsed} files read, {cached} from the cache)", fonts.db().len() - 1, t0.elapsed().as_millis());
-        Typesetter { fonts, swash: SwashCache::new(), scale_context: swash::scale::ScaleContext::new(), shelves: Shelves::new(), masks: Shelves::new(), glyphs: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), pending_fit: Vec::new(), pending_pictures: Vec::new(), last_picture: 0, scale: 1.0, exhausted: false, frames: HashMap::new(), fonts_read: HashSet::new(), live_seen_px: 0, live_kept: HashMap::new(), live_kept_bytes: 0, decoded: 0 }
+        Typesetter { fonts, swash: SwashCache::new(), scale_context: swash::scale::ScaleContext::new(), shelves: Shelves::new(), masks: Shelves::new(), glyphs: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), pending_fit: Vec::new(), pending_pictures: Vec::new(), last_picture: 0, scale: 1.0, exhausted: false, frames: HashMap::new(), fonts_read: HashMap::new(), live_seen_px: 0, live_kept: HashMap::new(), live_kept_bytes: 0, decoded: 0 }
     }
 
     /// When the scale changes, everything painted stops being valid.
@@ -1339,7 +1341,16 @@ impl Typesetter {
             }
             Job::Fonts(list) => {
                 for path in list {
-                    if self.fonts_read.insert(path.clone()) {
+                    let meta = std::fs::metadata(&path).ok();
+                    let stamp = (meta.as_ref().and_then(|m| m.modified().ok()), meta.as_ref().map_or(0, |m| m.len()));
+                    let was = self.fonts_read.insert(path.clone(), stamp);
+                    if was != Some(stamp) {
+                        if was.is_some() {
+                            let gone: Vec<_> = self.fonts.db().faces().filter(|f| matches!(&f.source, cosmic_text::fontdb::Source::File(p) if *p == path)).map(|f| f.id).collect();
+                            for id in gone {
+                                self.fonts.db_mut().remove_face(id);
+                            }
+                        }
                         let before = self.fonts.db().len();
                         if let Err(e) = self.fonts.db_mut().load_font_file(&path) {
                             eprintln!("text   · {}: {e}", path.display());

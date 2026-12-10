@@ -638,6 +638,12 @@ struct Compiler<'a> {
     /// language, the texts found without a translation, to say so once at the end.
     translations: Vec<(String, std::collections::HashMap<String, String>)>,
     untranslated: std::cell::RefCell<Vec<std::collections::BTreeSet<String>>>,
+    /// `live values`: each colour written (by where: its line with the file in it, and its column) has
+    /// facts of its own for red, green, blue and how much of it shows, so a file that changes only
+    /// in its colours is put on screen by setting them (`Scene::live`), not by compiling it again.
+    live: std::collections::HashMap<(usize, usize), [FactId; 4]>,
+    /// The ones read into something drawn, and whether their alpha slot is read too.
+    live_used: std::cell::RefCell<std::collections::HashMap<(usize, usize), bool>>,
     props: JMap<String, PropId, 1>,
     facts: JMap<String, FactId, 2>,
     signals: JMap<String, SignalId, 3>,
@@ -838,7 +844,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
         hint_names: Default::default(),
         hint_at: Vec::new(),
         generated: &generated,
-        translations: Vec::new(), untranslated: Default::default(),
+        translations: Vec::new(), untranslated: Default::default(), live: Default::default(), live_used: Default::default(),
         props: Default::default(), facts: Default::default(), signals: Default::default(), texts: Default::default(), images: Default::default(), figures: Default::default(), shaders: Default::default(), models: Default::default(),
         measurements: Default::default(), gestures: Default::default(), zones: Default::default(), zones_twice: Default::default(), lets: Default::default(), let_lines: Default::default(), scene_let_lines: Default::default(), twice_noted: Default::default(), auto_window: None, last_alpha: std::cell::RefCell::new(Expr::K(1.0)), color_alpha: Default::default(), loose_lets: Default::default(), groups: Vec::new(), colors: Default::default(),
         springs: vocab::SPRINGS.iter().map(|n| ((*n).to_owned(), match *n {
@@ -869,6 +875,48 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     // A signal that always exists: `--demo` fires it, for scenes without a mouse.
     let demo = o.e.signal("demo");
     o.signals.insert("demo".into(), demo);
+    crate::scene::live_literals_begin(None);
+    // `live values` (or PLEAMAR_LIVE_VALUES=1): every colour and number written gets facts of its own.
+    if scene.body.as_deref().is_some_and(|b| b.iter().any(is_live_values)) || std::env::var_os("PLEAMAR_LIVE_VALUES").is_some_and(|v| v != "0" && !v.is_empty()) {
+        fn walk(entries: &[Entry], found: &mut Vec<(usize, usize, [f32; 4])>) {
+            fn take(t: &Token, found: &mut Vec<(usize, usize, [f32; 4])>) {
+                match &t.kind {
+                    TokenKind::Color(k) => found.push((t.line, t.col, *k)),
+                    // A number: one fact (its value in the first place, NaN in the others).
+                    TokenKind::Num(n) | TokenKind::Angle(n) | TokenKind::Dur(n) => found.push((t.line, t.col, [*n, f32::NAN, f32::NAN, f32::NAN])),
+                    _ => {}
+                }
+            }
+            for e in entries {
+                match e {
+                    Entry::Prop { value, .. } => value.iter().for_each(|t| take(t, found)),
+                    Entry::Node(n) => {
+                        n.head.iter().for_each(|t| take(t, found));
+                        if let Some(b) = &n.body {
+                            walk(b, found);
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(tree, &mut found);
+        for (line, col, k) in found {
+            if o.live.contains_key(&(line, col)) {
+                continue;
+            }
+            let ids = if k[1].is_nan() {
+                let h = o.e.fact(interned(&format!("{LIVE_PREFIX}{line}:{col}")), k[0]);
+                [h; 4]
+            } else {
+                [0, 1, 2, 3].map(|c| o.e.fact(interned(&format!("{LIVE_PREFIX}{line}:{col}.{c}")), k[c]))
+            };
+            o.live.insert((line, col), ids);
+        }
+        let values: Vec<f32> = o.e.facts.iter().map(|f| f.1).collect();
+        let at = o.live.iter().filter(|(_, ids)| ids[0] == ids[1]).map(|(k, ids)| (ids[0].0, *k)).collect();
+        crate::scene::live_literals_begin(Some((values, at)));
+    }
     let Some(body) = scene.body.as_ref() else {
         return (Err(vec![CompileError::at(scene.line, scene.col, "this scene is missing its `{ … }` block")]), Vec::new());
     };
@@ -1143,7 +1191,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
         let mut c = Cur::new(tokens, l, col);
         match o.expr(&mut c) {
             Ok(e) => {
-                if let Some(z) = e.constant().filter(|z| !(z.is_finite() && *z > 0.0)) {
+                if let Some(z) = e.literal_value().filter(|z| !(z.is_finite() && *z > 0.0)) {
                     o.errors.push(CompileError::at(l, col, format!("a zoom is how much bigger it is drawn, above 0 (1 is as it is): not {z}")));
                     continue;
                 }
@@ -1361,6 +1409,13 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     if timing {
         eprintln!("timing · compiling: {}", laps.iter().skip(1).map(|(w, ms)| format!("{w} {ms:.0} ms")).collect::<Vec<_>>().join(" · "));
     }
+    if !o.live.is_empty() {
+        let used = o.live_used.take();
+        // What was read when loading (a `repeat`'s bounds, a model's place, a `span`) is not live.
+        let fixed = crate::scene::live_literals_end();
+        let colors = used.into_iter().filter(|(at, _)| !fixed.contains(at)).filter_map(|(at, alpha)| Some((at, (*o.live.get(&at)?, alpha)))).collect();
+        o.e.live = Some(std::sync::Arc::new(LiveValues { colors, files: Vec::new(), fonts: Vec::new() }));
+    }
     (if o.errors.is_empty() { Ok(o.e) } else { Err(o.errors) }, symbols)
 }
 
@@ -1496,6 +1551,15 @@ fn is_declaration(n: &Node) -> bool {
 /// `a[i] = ...`: an element of an array being defined.
 fn is_definition(n: &Node) -> bool {
     matches!((n.head.first().map(|t| &t.kind), n.head.get(1).map(|t| &t.kind)), (Some(TokenKind::Id(_)), Some(TokenKind::Sym("["))))
+}
+
+/// The facts of a live colour are named from this (`live values`): never a name written.
+pub const LIVE_PREFIX: &str = "\u{2}live:";
+
+/// `live values`.
+fn is_live_values(e: &Entry) -> bool {
+    matches!(e, Entry::Node(n) if n.body.is_none() && n.head.len() == 2
+        && matches!(&n.head[0].kind, TokenKind::Id(w) if w == "live") && matches!(&n.head[1].kind, TokenKind::Id(w) if w == "values"))
 }
 
 /// `x = ...`, `x += ...`: a link of a fold. Not a statement that starts the
@@ -2476,9 +2540,9 @@ impl<'a> Compiler<'a> {
         let at = c.pos();
         let e = self.expr(c)?;
         c.expect_end()?;
-        match e {
-            Expr::K(v) => Ok(v),
-            _ => Err(CompileError::at(at.0, at.1, format!("{what} is read once, when the scene loads: a number, or one worked out from numbers and `let`s of numbers, not from something that changes while it runs"))),
+        match e.literal_value() {
+            Some(v) => Ok(v),
+            None => Err(CompileError::at(at.0, at.1, format!("{what} is read once, when the scene loads: a number, or one worked out from numbers and `let`s of numbers, not from something that changes while it runs"))),
         }
     }
 
@@ -2624,13 +2688,16 @@ impl<'a> Compiler<'a> {
             return Ok(e);
         }
         match c.peek() {
-            Some(TokenKind::Num(n) | TokenKind::Angle(n)) => {
+            Some(TokenKind::Num(n) | TokenKind::Angle(n) | TokenKind::Dur(n)) => {
+                // Live (`live values`): a fact of its own, unless what reads it needs its value
+                // when loading (`literal_value`: then it is fixed, and a change to it is a reload).
+                if let Some(ids) = self.live_at(c) {
+                    self.live_used.borrow_mut().entry(Self::live_key(c)).or_insert(false);
+                    c.i += 1;
+                    return Ok(Expr::H(ids[0]));
+                }
                 c.i += 1;
                 Ok(Expr::K(*n))
-            }
-            Some(TokenKind::Dur(s)) => {
-                c.i += 1;
-                Ok(Expr::K(*s))
             }
             Some(TokenKind::Id(n)) => {
                 c.mark_name();
@@ -2692,7 +2759,7 @@ impl<'a> Compiler<'a> {
         };
         let element = |k: i64| format!("{base}.{k}{rest}");
         let length = self.arrays.get(&self.global_quiet(base)).map(|a| a.0);
-        if let Expr::K(v) = i {
+        if let Some(v) = i.literal_value() {
             let k = v.round() as i64;
             return match length {
                 Some(n) if k < 0 || k >= n as i64 => Ok(Expr::K(-1.0)),
@@ -2720,9 +2787,9 @@ impl<'a> Compiler<'a> {
     /// follows it is looked for at its first place (`win.3.reserved.0.top`).
     fn present(&self, base: &str, parts: &[(Expr, String)]) -> bool {
         if let Some(((i, rest), more)) = parts.split_first() {
-            let k = match i {
-                Expr::K(v) => v.round() as i64,
-                _ => 0,
+            let k = match i.literal_value() {
+                Some(v) => v.round() as i64,
+                None => 0,
             };
             return k >= 0 && self.present(&format!("{base}.{k}{rest}"), more);
         }
@@ -2863,9 +2930,9 @@ impl<'a> Compiler<'a> {
                 return Err(CompileError::at(t.line, t.col, format!("`{name}` takes the angle in degrees as a plain number: `{name}(30)`, not `{name}(30deg)` —`deg` turns it into radians, which is what `rotate` wants—")));
             }
         }
-        let constant = |e: &Expr| match e {
-            Expr::K(v) => Ok(*v),
-            _ => Err(CompileError::at(l, col, format!("in '{name}', the first two have to be numbers"))),
+        let constant = |e: &Expr| match e.literal_value() {
+            Some(v) => Ok(v),
+            None => Err(CompileError::at(l, col, format!("in '{name}', the first two have to be numbers"))),
         };
         // More than it takes are not read: said, not refused, so a scene that
         // has them still loads. `min(a, b, c)` was the smaller of `a` and `b`.
@@ -3037,7 +3104,15 @@ impl<'a> Compiler<'a> {
     /// A colour; how much of it shows, if it says (`#ffffff1f`), is left in `last_alpha`.
     fn color(&self, c: &mut Cur) -> R<Color> {
         let alpha = match c.peek() {
-            Some(TokenKind::Color(k)) => Some(Expr::K(k[3])),
+            Some(TokenKind::Color(k)) => Some(match self.live_at(c) {
+                // Live, how much of it shows is a fact only when it says (`#ffffff1f`): one that says
+                // nothing stays opaque, so what is drawn is drawn as it was.
+                Some(ids) if k[3] != 1.0 => {
+                    self.live_used.borrow_mut().insert(Self::live_key(c), true);
+                    Expr::H(ids[3])
+                }
+                _ => Expr::K(k[3]),
+            }),
             Some(TokenKind::Id(n)) if !matches!(c.tokens.get(c.i + 1).map(|x| &x.kind), Some(TokenKind::Sym("("))) => {
                 Some(self.scopes.iter().rev().find_map(|e| e.color_alpha.get(n)).or_else(|| self.color_alpha.get(&self.colored(n))).cloned().unwrap_or(Expr::K(1.0)))
             }
@@ -3049,6 +3124,18 @@ impl<'a> Compiler<'a> {
             *self.last_alpha.borrow_mut() = a;
         }
         found
+    }
+
+    fn live_key(c: &Cur) -> (usize, usize) {
+        c.tokens.get(c.i).map_or((0, 0), |t| (t.line, t.col))
+    }
+
+    /// The facts of the colour under the cursor, when the scene's colours are live.
+    fn live_at(&self, c: &Cur) -> Option<[FactId; 4]> {
+        if self.live.is_empty() {
+            return None;
+        }
+        self.live.get(&Self::live_key(c)).copied()
     }
 
     /// How much of the last colour read shows, taken (what reads it next starts from all of it).
@@ -3065,6 +3152,11 @@ impl<'a> Compiler<'a> {
     fn color_inner(&self, c: &mut Cur) -> R<Color> {
         match c.peek() {
             Some(TokenKind::Color(k)) => {
+                if let Some(ids) = self.live_at(c) {
+                    self.live_used.borrow_mut().entry(Self::live_key(c)).or_insert(false);
+                    c.i += 1;
+                    return Ok([Expr::H(ids[0]), Expr::H(ids[1]), Expr::H(ids[2])]);
+                }
                 c.i += 1;
                 Ok(color(k[0], k[1], k[2]))
             }
@@ -3636,6 +3728,12 @@ impl<'a> Compiler<'a> {
             match word.as_str() {
                 // Already read, before everything (see `read_translations`).
                 "translations" => {}
+                // Read before everything (see `compile`).
+                "live" if !self.components.contains_key("live") => {
+                    if !is_live_values(&Entry::Node(n.clone())) {
+                        return Err(CompileError::at(n.line, n.col, "it is written `live values`, alone on its line: the scene's colours can then change without compiling it again"));
+                    }
+                }
                 "surface" => {
                     // A surface with a name is another window: it starts clean. A loose
                     // `clip` of the scene reached the end of its group
@@ -3954,6 +4052,10 @@ impl<'a> Compiler<'a> {
                         return Err(CompileError::at(n.line, n.col, "that is not a font: a TrueType or OpenType file (.ttf, .otf, .ttc)".to_string()));
                     }
                     if !self.e.fonts.contains(&path) {
+                        // Watched too: a font replaced at the same path is read again (`text`'s `fonts_read`).
+                        if !self.e.attachments.contains(&path) {
+                            self.e.attachments.push(path.clone());
+                        }
                         self.e.fonts.push(path);
                     }
                 }
@@ -4084,7 +4186,7 @@ impl<'a> Compiler<'a> {
                         let at = c.i;
                         let every = self.expr(&mut c)?;
                         c.expect_end()?;
-                        if let Expr::K(s) = &every {
+                        if let Some(s) = &every.literal_value() {
                             let (least, most) = crate::lens::INTERVAL_RANGE;
                             if !(least..=most).contains(s) {
                                 c.i = at;
@@ -5347,7 +5449,7 @@ impl<'a> Compiler<'a> {
             _ => String::new(),
         };
         let text = |k: usize| self.texts.get(&self.global_quiet(&format!("{base}.{k}{rest}"))).copied();
-        if let Expr::K(k) = i {
+        if let Some(k) = i.literal_value() {
             let found = (k >= 0.0).then(|| text(k.round() as usize)).flatten().map(|t| Piece::Live(t, case));
             // Past the end of a list that is there, an empty text, as a number past it is
             // -1: `TableRow` reads six cells of a row that has three (`list cells max 3`).
@@ -5471,14 +5573,20 @@ impl<'a> Compiler<'a> {
         if let Some(c) = p.get_mut("size") {
             match self.expr(c)? {
                 Expr::K(v) => style.px = v,
-                e => style.size = Some(e),
+                e => {
+                    style.size_exact = e.live_literal_only();
+                    style.size = Some(e)
+                }
             }
             c.expect_end()?;
         }
         if let Some(c) = p.get_mut("weight") {
             match self.expr(c)? {
                 Expr::K(v) => style.weight = v as u16,
-                e => style.weight_of = Some(e),
+                e => {
+                    style.weight_exact = e.live_literal_only();
+                    style.weight_of = Some(e)
+                }
             }
             c.expect_end()?;
         }
@@ -7911,9 +8019,9 @@ impl<'a> Compiler<'a> {
         }
         while c.sym("[") {
             let at = c.pos();
-            let k = match self.expr(&mut c)? {
-                Expr::K(v) => v.round() as i64,
-                _ => return Err(CompileError::at(at.0, at.1, "which element is defined is known when loading: a number, or a `repeat`'s counter")),
+            let k = match self.expr(&mut c)?.literal_value() {
+                Some(v) => v.round() as i64,
+                None => return Err(CompileError::at(at.0, at.1, "which element is defined is known when loading: a number, or a `repeat`'s counter")),
             };
             c.expect_sym("]")?;
             let Some(&(length, _)) = self.arrays.get(&g) else {
@@ -7959,9 +8067,9 @@ impl<'a> Compiler<'a> {
         let var = c.id("a name for the counter")?;
         c.expect_word("in")?;
         let constant = |o: &Self, c: &mut Cur| -> R<i64> {
-            match o.expr(c)? {
-                Expr::K(v) => Ok(v as i64),
-                _ => c.error("the bounds of a `repeat` have to be numbers: it unfolds when loading"),
+            match o.expr(c)?.literal_value() {
+                Some(v) => Ok(v as i64),
+                None => c.error("the bounds of a `repeat` have to be numbers: it unfolds when loading"),
             }
         };
         let from = constant(self, c)?;
@@ -8668,7 +8776,7 @@ impl<'a> Compiler<'a> {
             None => {
                 let mut along = running + padding.clone();
                 if let Some(last) = placed_items.last()
-                    && !matches!(gap, Expr::K(g) if g == 0.0)
+                    && gap.literal_value() != Some(0.0)
                     && !matches!(last.visible, Expr::K(v) if v == 1.0)
                 {
                     let before = placed_items[..placed_items.len() - 1].iter().filter(|p| !p.separator).fold(Expr::K(0.0), |a, p| a + p.visible.clone());
@@ -8887,7 +8995,7 @@ impl<'a> Compiler<'a> {
                 self.scopes.truncate(self.scopes.len() - scope.len());
                 let (var, model, capacity, from, keyed) = head?;
                 // In a window the layout works out (see `stack`): from its first, and marked so.
-                let auto = match (&mut self.auto_window, keyed, matches!(from, Expr::K(k) if k == 0.0)) {
+                let auto = match (&mut self.auto_window, keyed, from.literal_value() == Some(0.0)) {
                     (Some((f, _, m)), false, true) if m.as_ref().is_none_or(|m| *m == model) => {
                         *m = Some(model.clone());
                         Some(f.e())
@@ -9171,9 +9279,9 @@ impl<'a> Compiler<'a> {
                 if let Entry::Prop { name, value, line, col: pc } = e {
                     if name == "span" {
                         let mut c = Cur::new(value, *line, *pc);
-                        span = match self.expr(&mut c)? {
-                            Expr::K(k) => (k.round().max(1.0) as usize).min(columns),
-                            _ => return Err(CompileError::at(*line, *pc, "`span` is a number known when reading the scene: how many columns the child takes")),
+                        span = match self.expr(&mut c)?.literal_value() {
+                            Some(k) => (k.round().max(1.0) as usize).min(columns),
+                            None => return Err(CompileError::at(*line, *pc, "`span` is a number known when reading the scene: how many columns the child takes")),
                         };
                     }
                 }
@@ -9719,7 +9827,7 @@ impl<'a> Compiler<'a> {
         // Its zone: where it is drawn, and only while it can be seen. Not for a
         // picture of it (`ask: -1, -1`, a preview): the mouse over the picture
         // is not over the window.
-        let picture = matches!((&ask.0, &ask.1), (Expr::K(a), Expr::K(b)) if *a < 0.0 && *b < 0.0);
+        let picture = matches!((ask.0.literal_value(), ask.1.literal_value()), (Some(a), Some(b)) if a < 0.0 && b < 0.0);
         if picture {
             self.e.paint(Instr::Window { slot, target: Box::new((x, y, w, h)), alpha, ask, maximized: None });
             return Ok(());
@@ -9997,7 +10105,7 @@ impl<'a> Compiler<'a> {
     /// `for` makes the ones its list has reached so far (`rows`), and the scene says so.
     /// One that starts further on (`from`) is a window over its list: all of them.
     fn rows_made(&mut self, model: &str, capacity: usize, from: &Expr) -> usize {
-        if !matches!(from, Expr::K(z) if *z == 0.0) {
+        if from.literal_value() != Some(0.0) {
             return capacity;
         }
         if !self.e.models.iter().any(|m| m.name == model) {
@@ -10255,7 +10363,7 @@ impl<'a> Compiler<'a> {
         c.expect_sym("=")?;
         let v = self.expr(c)?;
         let fact = |k: usize| self.facts.get(&self.global_quiet(&format!("{base}.{k}{rest}"))).copied();
-        if let Expr::K(k) = i {
+        if let Some(k) = i.literal_value() {
             return match (k >= 0.0).then(|| fact(k.round() as usize)).flatten() {
                 Some(h) => Ok(Effect::Fact(h, v)),
                 None => c.error(format!("there is no fact '{base}.{}{rest}' to write", k.round())),
@@ -10973,7 +11081,7 @@ impl Compiler<'_> {
         self.in_cursor.set(false);
         let e = e?;
         c.expect_end()?;
-        Ok(match e {
+        Ok(match e.literal_value().map(Expr::K).unwrap_or(e) {
             Expr::K(v) => (Cursor::from_code(v.round().clamp(0.0, Cursor::LAST_CODE as f32) as u8), None),
             e => (Cursor::Normal, Some(e)),
         })

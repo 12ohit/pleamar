@@ -1340,6 +1340,45 @@ impl Expr {
             _ => None,
         }
     }
+    /// Its value when the scene is read, for what needs it then (a `repeat`'s bounds, a place in a
+    /// list): `constant`, or, in a scene with `live values`, one made only of numbers written there,
+    /// which are then fixed (a change to them is a reload, not a value set live).
+    pub fn literal_value(&self) -> Option<f32> {
+        if let Some(v) = self.constant() {
+            return Some(v);
+        }
+        LIVE_LITERALS.with(|l| {
+            let mut l = l.borrow_mut();
+            let (values, at, fixed) = l.as_mut()?;
+            if !self.only_inputs() {
+                return None;
+            }
+            let (mut props, mut facts) = (Vec::new(), Vec::new());
+            self.inputs(&mut props, &mut facts);
+            if !props.is_empty() || facts.is_empty() || !facts.iter().all(|f| at.contains_key(f)) {
+                return None;
+            }
+            for f in &facts {
+                fixed.insert(at[f]);
+            }
+            Some(self.eval(Ctx { props: &[], facts: values, seen: None }))
+        })
+    }
+    /// Whether, in a scene with `live values`, it is made only of numbers written there (facts of
+    /// their own, that change only when the file is swapped): such a value is used as it is, as a
+    /// constant would be, not rounded as one that glides. Fixes nothing (unlike `literal_value`).
+    pub fn live_literal_only(&self) -> bool {
+        LIVE_LITERALS.with(|l| {
+            let l = l.borrow();
+            let Some((_, at, _)) = l.as_ref() else { return false };
+            if !self.only_inputs() {
+                return false;
+            }
+            let (mut props, mut facts) = (Vec::new(), Vec::new());
+            self.inputs(&mut props, &mut facts);
+            props.is_empty() && !facts.is_empty() && facts.iter().all(|f| at.contains_key(f))
+        })
+    }
     /// Whatever can be known when reading the scene is known once, not every frame:
     /// `2 * 3` is `6`, `-4` is `-4` (and not `0 - 4`), `x * 1` is `x`. The children
     /// come already folded, because it is built bottom up.
@@ -1911,6 +1950,11 @@ pub struct Style {
     /// Its size when it changes while the scene runs (`size: 12 + 4 * lane`),
     /// worked out at every frame; otherwise it is `px`.
     pub size: Option<Expr>,
+    /// `size` is only numbers written in a scene with `live values`: used exactly, as `px` would
+    /// be, not in whole quarter pixels (the same frames with live values on and off).
+    pub size_exact: bool,
+    /// The same for `weight_of`: as `weight` would be, not in whole hundreds.
+    pub weight_exact: bool,
     /// The same for its weight (`weight: 500 + 200 * if(today, 1, 0)`).
     pub weight_of: Option<Expr>,
     /// And for how many lines it takes (`lines: if(open, 12, 2)`): 0 or less, as many as it has.
@@ -1955,7 +1999,7 @@ pub const MOST_MARKS: usize = 16;
 
 impl Style {
     pub fn new(px: f32, color: Color) -> Self {
-        Style { family: None, px, weight: 400, color, line_height: 1.3, align: TextAlign::Left, max_lines: None, markdown: false, tight: false, size: None, weight_of: None, lines_of: None, family_from: None, marks: Vec::new(), markdown_colors: None, images: None, code_block: None, paragraph: None, list_indent: 0 }
+        Style { family: None, px, weight: 400, color, line_height: 1.3, align: TextAlign::Left, max_lines: None, markdown: false, tight: false, size: None, size_exact: false, weight_exact: false, weight_of: None, lines_of: None, family_from: None, marks: Vec::new(), markdown_colors: None, images: None, code_block: None, paragraph: None, list_indent: 0 }
     }
     /// With `markdown:`, the colour said for what it marks: 0 link, 1 code, 2 quote, 3 heading, 4 strike.
     pub fn markdown_color(&self, k: usize) -> Option<&Color> {
@@ -3041,6 +3085,33 @@ pub static SCENES_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// starts then hears it as it starts (`logic_luau`).
 pub static SCENES_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The colours of a scene with `live values`: by where each was written (its line, with the file's
+/// number in it as the compiler counts lines, and its column), its four facts and whether the
+/// fourth (how much of it shows) is read; and each file's text as it was compiled.
+#[derive(Clone, Debug, Default)]
+pub struct LiveValues {
+    pub colors: std::collections::HashMap<(usize, usize), ([FactId; 4], bool)>,
+    pub files: Vec<(std::path::PathBuf, String)>,
+    /// Its font files (`font file`), whole: one replaced at the same path is read again, not compiled.
+    pub fonts: Vec<std::path::PathBuf>,
+}
+
+type LiveLiterals = (Vec<f32>, std::collections::HashMap<u32, (usize, usize)>, std::collections::HashSet<(usize, usize)>);
+thread_local! {
+    /// While a scene with `live values` is compiled: each fact's first value, the numbers written
+    /// that are facts (by fact, where they were written), and those read when loading (`literal_value`).
+    static LIVE_LITERALS: std::cell::RefCell<Option<LiveLiterals>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn live_literals_begin(given: Option<(Vec<f32>, std::collections::HashMap<u32, (usize, usize)>)>) {
+    LIVE_LITERALS.with(|l| *l.borrow_mut() = given.map(|(v, a)| (v, a, Default::default())));
+}
+
+/// The numbers written that were read when loading: fixed. And the compiling of live literals ends.
+pub fn live_literals_end() -> std::collections::HashSet<(usize, usize)> {
+    LIVE_LITERALS.with(|l| l.borrow_mut().take().map(|x| x.2).unwrap_or_default())
+}
+
 #[derive(Default)]
 pub struct Scene {
     /// The scenes brought into this one (`import scene "bar.plm" as Bar`, G22): the name it
@@ -3061,6 +3132,9 @@ pub struct Scene {
     /// The files it was written in, by their number, as paths from the scene's folder: what
     /// a zone's `line` points into.
     pub sources: Vec<String>,
+    /// `live values`: the colours written that are facts of their own, and the files as they were
+    /// read; what the reload compares a changed file with (`scenes::from_file`). None without it.
+    pub live: Option<std::sync::Arc<LiveValues>>,
     /// The groups with `z:`, drawn over or under their siblings by it.
     pub zblocks: Vec<ZBlock>,
     /// The `hints` elements of the scene, each with the group it walks.
@@ -3534,6 +3608,9 @@ pub enum ToRender {
     /// A fact said from outside (`--say fact x v`) that the logic has already been told, in its
     /// place among the texts and events said around it: the render sets it and does not tell it again.
     ExternalFactTold(&'static str, f32),
+    /// A file of a scene with `live values` changed only in its colours: their facts, set
+    /// (`scenes::from_file`). The scene is on screen with them in the next frame (`shown` again).
+    LiveValues(Vec<(FactId, f32)>, bool),
     /// The boundary: the logic tells what happens, and nothing more.
     Fact(&'static str, f32),
     Text(&'static str, String),
