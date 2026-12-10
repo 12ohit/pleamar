@@ -844,6 +844,31 @@ mod tests {
     /// Language 0.15: `image cam = stream "cam"` is a live text that says `stream:cam` and the
     /// facts the render sets for it; `hosts:` in `permissions` is read one or several to a string.
     /// A name that cannot be read as `stream.NAME.live`, or a host that is not one, is refused.
+    /// Live values never keep a scene from opening: a number the compiler needs when loading is
+    /// fixed (`Expr::settled`), and were one place forgotten, the scene is compiled again without
+    /// live values, opens, and says it has none (`Scene::live`, `sys.ask("live values")`).
+    #[test]
+    fn live_values_never_keep_a_scene_from_opening() {
+        let path = std::env::temp_dir().join(format!("pleamar-live-fallback-{}.plm", std::process::id()));
+        std::fs::write(&path, "scene S {
+    surface { size: 100, 100 }
+    live values
+    let n = 220
+    particles { at: 50, 50; count: n; shape: dot }
+    box { at: 0, 0; size: n / 10, 10; color: #ff0000 }
+}
+").unwrap();
+        let (scene, _) = super::read_file(path.to_str().unwrap()).unwrap();
+        let live = scene.live.as_ref().expect("live values on");
+        assert!(!live.colors.is_empty(), "the colour and the size are live");
+        crate::scene::NO_SETTLING.with(|s| s.set(true));
+        let r = super::read_file(path.to_str().unwrap());
+        crate::scene::NO_SETTLING.with(|s| s.set(false));
+        let (scene, _) = r.expect("compiled again without live values");
+        assert!(scene.live.is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn a_live_picture_is_declared_with_what_the_scene_reads_of_it() {
         let path = std::env::temp_dir().join(format!("pleamar-stream-{}.plm", std::process::id()));

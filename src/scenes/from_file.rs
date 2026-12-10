@@ -33,6 +33,7 @@ static PLUGIN_LOGIC: std::sync::Mutex<Option<(String, Vec<String>)>> = std::sync
 static LIVE: std::sync::Mutex<Option<(String, std::sync::Arc<LiveValues>)>> = std::sync::Mutex::new(None);
 
 fn note_live(path: &str, e: &Scene) {
+    LIVE_VALUES_ON.store(e.live.is_some(), std::sync::atomic::Ordering::Relaxed);
     *LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = e.live.clone().map(|l| (path.to_owned(), l));
 }
 

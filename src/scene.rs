@@ -1465,6 +1465,10 @@ impl Expr {
         if let Some(v) = self.constant() {
             return Some(v);
         }
+        #[cfg(test)]
+        if NO_SETTLING.with(std::cell::Cell::get) {
+            return None;
+        }
         LIVE_LITERALS.with(|l| {
             let mut l = l.borrow_mut();
             let (values, at, fixed) = l.as_mut()?;
@@ -1481,6 +1485,37 @@ impl Expr {
             }
             Some(self.eval(Ctx { props: &[], facts: values, seen: None }))
         })
+    }
+    /// What the compiler asks of a value it needs when loading (a count, a length, a size it
+    /// reserves): the constant it is, `Expr::K`, also when it is made of numbers written in a scene
+    /// with `live values` (which are then fixed, as in `literal_value`). Anything else, as it is.
+    /// Every place that wants a constant reads through this, so a live number never reaches one.
+    pub fn settled(self) -> Expr {
+        match self.literal_value() {
+            Some(v) if !matches!(self, Expr::K(_)) => Expr::K(v),
+            _ => self,
+        }
+    }
+    /// Its value when reading the scene, to estimate (how many points a path has), without fixing
+    /// anything: `constant`, or what the numbers written that make it say now.
+    pub fn written_value(&self) -> Option<f32> {
+        if let Some(v) = self.constant() {
+            return Some(v);
+        }
+        if !self.live_literal_only() {
+            return None;
+        }
+        LIVE_LITERALS.with(|l| l.borrow().as_ref().map(|(values, _, _)| self.eval(Ctx { props: &[], facts: values, seen: None })))
+    }
+    /// The same, for one held by reference.
+    pub fn settled_ref(&self) -> std::borrow::Cow<'_, Expr> {
+        match self {
+            Expr::K(_) => std::borrow::Cow::Borrowed(self),
+            _ => match self.literal_value() {
+                Some(v) => std::borrow::Cow::Owned(Expr::K(v)),
+                None => std::borrow::Cow::Borrowed(self),
+            },
+        }
     }
     /// Whether, in a scene with `live values`, it is made only of numbers written there (facts of
     /// their own, that change only when the file is swapped): such a value is used as it is, as a
@@ -3357,6 +3392,18 @@ thread_local! {
     /// While a scene with `live values` is compiled: each fact's first value, the numbers written
     /// that are facts (by fact, where they were written), and those read when loading (`literal_value`).
     static LIVE_LITERALS: std::cell::RefCell<Option<LiveLiterals>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the scene on screen has live values (`live values`, `PLEAMAR_LIVE_VALUES=1`): false
+/// when it does not ask for them, or when they had to be left off because with them it did not
+/// compile. What `sys.ask("live values")` answers.
+pub static LIVE_VALUES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's: numbers written are never settled, as if a place that needs a constant had been
+    /// forgotten, to see that the scene then opens without live values.
+    pub static NO_SETTLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn live_literals_begin(given: Option<(Vec<f32>, std::collections::HashMap<u32, (usize, usize)>)>) {

@@ -24,6 +24,26 @@ for f in tests/*.plm examples/*.plm "$examples"/*.plm; do
     esac
 done
 
+# Live values never change what a scene is: with PLEAMAR_LIVE_VALUES=1 every scene (and ola's, when
+# OLA_SCENES names their folders) loads or fails exactly as without, with the same notes and errors;
+# only the count of properties on the last line may differ, and no scene may need to leave them off.
+# (ola 0.10.73 did not open: a particles' `count: 220` had become a number that changes.)
+same=$(mktemp -d)
+for f in tests/*.plm examples/*.plm "$examples"/*.plm $(for d in $OLA_SCENES; do ls "$d"/*.plm; done); do
+    d=$(dirname "$f"); b=$(basename "$f")
+    (cd "$d" && env -u PLEAMAR_LIVE_VALUES "$OLDPWD/target/release/pleamar" --check "$b" 2>&1) | grep -v '^timing ·' | sed 's/: ok · .*/: ok/' > "$same/off"
+    (cd "$d" && PLEAMAR_LIVE_VALUES=1 "$OLDPWD/target/release/pleamar" --check "$b" 2>&1) | grep -v '^timing ·' | sed 's/: ok · .*/: ok/' > "$same/on"
+    if grep -q "live values are off for this scene" "$same/on"; then
+        echo "✗ $f: with live values it does not compile, and they were left off:"; grep "live values are off" "$same/on" | head -1
+        bad=$((bad + 1))
+    elif ! cmp -s "$same/off" "$same/on"; then
+        echo "✗ $f: with live values its answer is not the same:"; diff "$same/off" "$same/on" | head -4
+        bad=$((bad + 1))
+    fi
+done
+rm -rf "$same"
+n=$((n + 1))
+
 # The vocabulary in the reference has to be the one the compiler consults, word for word.
 awk '/^```vocabulary$/ { inside = 1; next } /^```$/ { inside = 0 } inside' docs/11-language-reference.md > "$examples/written.txt"
 ./target/release/pleamar --grammar > "$examples/actual.txt"

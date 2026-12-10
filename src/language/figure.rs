@@ -48,10 +48,7 @@ impl Figure {
 /// splitting its curves. It is counted here to be able to say "that layer has 300
 /// points" on load, and not find out with half a piece drawn.
 fn point_count(origin: &Point, steps: &[PathStep]) -> usize {
-    let val = |e: &crate::scene::Expr| match e {
-        crate::scene::Expr::K(k) => *k,
-        _ => 0.0,
-    };
+    let val = |e: &crate::scene::Expr| e.written_value().unwrap_or(0.0);
     let mut d = (val(&origin.0), val(&origin.1));
     let mut n = 1;
     for p in steps {

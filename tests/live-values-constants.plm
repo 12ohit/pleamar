@@ -1,0 +1,23 @@
+// expect: ok
+// With `live values`, a number written that the compiler needs when loading (how many particles
+// there are, an array's length, the slots a `sort` orders, a `repeat`'s bounds, a text's lines,
+// a name with `$i`) is fixed, also through a `let` that is used for something drawn as well:
+// the scene compiles as it does without live values (ola 0.10.73: `count: 220` did not).
+scene LiveConstants {
+    surface { size: 300, 200; kind: window; title: "live constants" }
+    live values
+    let n = 220
+    let k = 4
+    particles { at: 150, 100; area: 30, 30; count: 220; life: 1s; shape: dot }
+    particles { at: 150, 100; count: n; shape: dot }
+    box { at: 10, 10; size: n / 10, 20; color: #34d399 }
+    let slots[k]
+    let grid[2][3]
+    repeat i in 0..k {
+        slots[i] = i * 2
+        fact seen.$i = 0
+    }
+    repeat i in 0..2 { repeat j in 0..3 { grid[i][j] = i + j } }
+    let ord[4] = sort(i in 0..4 by slots[i])
+    text "{seen.1} {grid[1][2]} {ord[0]}" { at: 10, 60; width: 200; lines: 2; size: 13; color: #f5f7f5 }
+}

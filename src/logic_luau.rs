@@ -2078,6 +2078,11 @@ impl LuauScript {
         // The same, but it answers: `sys.ask("tray.menu", key)` returns the menu.
         let (c, mine) = (self.c.clone(), who.clone());
         sys.set("ask", lua.create_function(move |lua, (name, args): (String, mlua::Variadic<Value>)| {
+            // Whether the scene on screen really has live values (they may have been asked for
+            // and left off, because with them it did not compile): about the scene, no permission.
+            if name == "live values" {
+                return Ok(Value::Boolean(crate::scene::LIVE_VALUES_ON.load(std::sync::atomic::Ordering::Relaxed)));
+            }
             if !name.starts_with("terminal.") {
                 check_service_permission(&c, &name, false)?;
             }

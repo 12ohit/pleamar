@@ -819,7 +819,77 @@ pub struct Symbol {
     pub col: usize,
 }
 
+thread_local! {
+    /// While a scene is compiled with `live values` to see whether it can be: what it would say
+    /// (notes, translations), held back. Said if it compiles; dropped if it is compiled again
+    /// without live values, which says it all again.
+    static HELD: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    /// Compiling again without live values (`compile`): the scene's `live values` and
+    /// `PLEAMAR_LIVE_VALUES` are not heard.
+    static LIVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What the compiler says while it reads (a note, the translations missing): on stderr, or
+/// held while a compilation with live values may be thrown away (`compile`).
+fn say(line: String) {
+    let held = HELD.with(|h| match h.borrow_mut().as_mut() {
+        Some(v) => {
+            v.push(line);
+            None
+        }
+        None => Some(line),
+    });
+    if let Some(line) = held {
+        eprintln!("{line}");
+    }
+}
+
+/// Whether the scene asks for live values: `live values` in it, or `PLEAMAR_LIVE_VALUES=1`.
+fn live_asked(tree: &[Entry]) -> bool {
+    let written = match tree {
+        [Entry::Node(n)] => n.body.as_deref().is_some_and(|b| b.iter().any(is_live_values)),
+        _ => false,
+    };
+    !LIVE_REFUSED.with(std::cell::Cell::get) && (written || std::env::var_os("PLEAMAR_LIVE_VALUES").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
+/// Compiles a scene. With live values asked for, it is compiled with them; if that fails, it is
+/// compiled again without them and that answer is the one given, as if they had not been asked:
+/// live values never keep a scene from opening, nor change what `--check` says of it (but for one
+/// note when they had to be left off). A scene compiled so has no `Scene::live`, and
+/// `sys.ask("live values")` says false.
 pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path::PathBuf], strict_files: &'a [usize], libraries: &'a [Library], brought_scenes: &'a [BroughtScene], symbols: bool) -> (Result<Scene, Vec<CompileError>>, Vec<Symbol>) {
+    if !live_asked(tree) {
+        return compile_once(tree, files, dirs, strict_files, libraries, brought_scenes, symbols);
+    }
+    let before = HELD.with(|h| h.replace(Some(Vec::new())));
+    let (r, s) = compile_once(tree, files, dirs, strict_files, libraries, brought_scenes, symbols);
+    let said = HELD.with(|h| h.replace(before)).unwrap_or_default();
+    let errors = match r {
+        Ok(e) => {
+            for line in said {
+                say(line);
+            }
+            return (Ok(e), s);
+        }
+        Err(errors) => errors,
+    };
+    let refused = LIVE_REFUSED.with(|l| l.replace(true));
+    let (r, s) = compile_once(tree, files, dirs, strict_files, libraries, brought_scenes, symbols);
+    LIVE_REFUSED.with(|l| l.set(refused));
+    if r.is_ok() {
+        // A number the compiler needs when loading that live values took for one that changes:
+        // a mistake of pleamar's, not of the scene. Said once, with where.
+        let first = errors.first().map(|e| {
+            let file = files.get(e.line / super::PER_FILE).map_or("", String::as_str);
+            format!("{file}:{}:{}: {}", e.line % super::PER_FILE, e.col, e.message)
+        });
+        say(format!("note   · live values are off for this scene: with them it does not compile ({})", first.unwrap_or_default()));
+    }
+    (r, s)
+}
+
+fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path::PathBuf], strict_files: &'a [usize], libraries: &'a [Library], brought_scenes: &'a [BroughtScene], symbols: bool) -> (Result<Scene, Vec<CompileError>>, Vec<Symbol>) {
     // The trees read are shared by their shape while it reads (see `scene::Kid`): a `for`'s
     // rows write the same formulas once per row, and each one that reads nothing of its row
     // is kept once.
@@ -877,7 +947,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     o.signals.insert("demo".into(), demo);
     crate::scene::live_literals_begin(None);
     // `live values` (or PLEAMAR_LIVE_VALUES=1): every colour and number written gets facts of its own.
-    if scene.body.as_deref().is_some_and(|b| b.iter().any(is_live_values)) || std::env::var_os("PLEAMAR_LIVE_VALUES").is_some_and(|v| v != "0" && !v.is_empty()) {
+    if live_asked(tree) {
         fn walk(entries: &[Entry], found: &mut Vec<(usize, usize, [f32; 4])>) {
             fn take(t: &Token, found: &mut Vec<(usize, usize, [f32; 4])>) {
                 match &t.kind {
@@ -1371,7 +1441,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     // A scene used and not here: said, once, where it is read.
     if o.errors.is_empty() {
         for b in brought_scenes.iter().filter(|b| b.absent) {
-            eprintln!("scenes · {} is not brought in here: its facts keep their first values and its events do not come", b.name);
+            say(format!("scenes · {} is not brought in here: its facts keep their first values and its events do not come", b.name));
         }
     }
     // A scene brought in with a `.luau` next to it: its logic, with its own permissions, under its name (G22).
@@ -1395,7 +1465,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
             if !missing.is_empty() {
                 let list: Vec<String> = missing.iter().take(6).map(|t| format!("«{t}»")).collect();
                 let more = if missing.len() > 6 { format!(" and {} more", missing.len() - 6) } else { String::new() };
-                eprintln!("translations · {code}: {} text{} without a translation, shown as written: {}{more}", missing.len(), if missing.len() == 1 { "" } else { "s" }, list.join(", "));
+                say(format!("translations · {code}: {} text{} without a translation, shown as written: {}{more}", missing.len(), if missing.len() == 1 { "" } else { "s" }, list.join(", ")));
             }
         }
     }
@@ -1678,7 +1748,7 @@ impl<'a> Compiler<'a> {
         }
         n.split('.')
             .map(|segment| match segment.strip_prefix('$') {
-                Some(var) => match self.scopes.iter().rev().find_map(|e| e.exprs.get(var)) {
+                Some(var) => match self.scopes.iter().rev().find_map(|e| e.exprs.get(var)).map(Expr::settled_ref).as_deref() {
                     Some(Expr::K(v)) => format!("{}", *v as i64),
                     _ => segment.to_owned(),
                 },
@@ -2964,7 +3034,7 @@ impl<'a> Compiler<'a> {
         if a.len() > takes && self.extra_noted.borrow_mut().insert((l, col)) {
             let file = self.files.get(l / super::PER_FILE).map_or("", String::as_str);
             let extra = a.len() - takes;
-            eprintln!("note   \u{b7} {file}:{}:{col}: `{name}` takes {takes} argument{}: the {extra} after {} are not read", l % super::PER_FILE, if takes == 1 { "" } else { "s" }, if takes == 1 { "it" } else { "them" });
+            say(format!("note   \u{b7} {file}:{}:{col}: `{name}` takes {takes} argument{}: the {extra} after {} are not read", l % super::PER_FILE, if takes == 1 { "" } else { "s" }, if takes == 1 { "it" } else { "them" }));
         }
         let mut a = a.into_iter();
         let mut take = || a.next().ok_or_else(|| CompileError::at(l, col, format!("'{name}' is missing arguments")));
@@ -4305,7 +4375,7 @@ impl<'a> Compiler<'a> {
                         if let Some(before) = before.filter(|b| b / super::PER_FILE != n.line / super::PER_FILE) {
                             if self.twice_noted.borrow_mut().insert(name.clone()) {
                                 let file = |line: usize| self.files.get(line / super::PER_FILE).map_or("", String::as_str);
-                                eprintln!("note   · {}:{}: there is already a `let {name}` in {}:{}: this one changes what `{name}` means in everything after it, and in a scene copied per monitor each copy may take one or the other. Give one of them another name", file(n.line), n.line % super::PER_FILE, file(before), before % super::PER_FILE);
+                                say(format!("note   · {}:{}: there is already a `let {name}` in {}:{}: this one changes what `{name}` means in everything after it, and in a scene copied per monitor each copy may take one or the other. Give one of them another name", file(n.line), n.line % super::PER_FILE, file(before), before % super::PER_FILE));
                             }
                         }
                     }
@@ -4313,7 +4383,7 @@ impl<'a> Compiler<'a> {
                         let what = if self.facts.contains_key(&name) { Some("fact") } else if self.props.contains_key(&name) { Some("prop") } else { None };
                         if let Some(what) = what {
                             let file = self.files.get(n.line / super::PER_FILE).map_or("", String::as_str);
-                            eprintln!("note   · {file}:{}: there is already a `{what} {name}`: this `let` hides it from everything that reads `{name}` after it. Give one of them another name", n.line % super::PER_FILE);
+                            say(format!("note   · {file}:{}: there is already a `{what} {name}`: this `let` hides it from everything that reads `{name}` after it. Give one of them another name", n.line % super::PER_FILE));
                         }
                     }
                     // A group does not keep its `let`s: one written in it is seen
@@ -5615,7 +5685,7 @@ impl<'a> Compiler<'a> {
         // How many lines: a number, or —like its size— an expression worked out
         // at every frame (`lines: if(open, 12, 2)`); 0 is as many as it has.
         if let Some(c) = p.get_mut("lines") {
-            match self.expr(c)? {
+            match self.expr(c)?.settled() {
                 Expr::K(v) if v >= 1.0 => style.max_lines = Some(v as usize),
                 Expr::K(_) => style.max_lines = None,
                 e => style.lines_of = Some(e),
@@ -6260,8 +6330,9 @@ impl<'a> Compiler<'a> {
             Some(c) => {
                 let which = self.expr(c)?;
                 c.expect_sym(",")?;
-                let columns = self.expr(c)?;
-                let rows = if c.sym(",") { self.expr(c)? } else { Expr::K(1.0) };
+                // Its grid is cut cell by cell when it is known (`text::sheet_images`): settled.
+                let columns = self.expr(c)?.settled();
+                let rows = if c.sym(",") { self.expr(c)?.settled() } else { Expr::K(1.0) };
                 Some((which, columns, rows))
             }
             None => None,
@@ -6413,7 +6484,7 @@ impl<'a> Compiler<'a> {
             None => (Expr::K(0.0), Expr::K(0.0)),
         };
         let count = match p.get_mut("count") {
-            Some(c) => match self.expr(c)? {
+            Some(c) => match self.expr(c)?.settled() {
                 Expr::K(v) if (1.0..=4096.0).contains(&v) => v as u32,
                 Expr::K(_) => return c.error("between 1 and 4096 particles per emitter"),
                 _ => return c.error("how many particles there are is a number, not something that changes: it is how many the card reserves"),
@@ -6520,7 +6591,7 @@ impl<'a> Compiler<'a> {
             let file = self.files.get(n.line / super::PER_FILE).map_or("", String::as_str);
             let line = n.line % super::PER_FILE;
             let limit = until.map_or("the end of the scene".to_owned(), |m| format!("`surface` on line {}", m.line % super::PER_FILE));
-            eprintln!("note   · {file}:{line}: this `clip` is loose in the scene: it also clips the {reached} drawings after it, up to {limit}. To clip only some, put it inside a `group` with them");
+            say(format!("note   · {file}:{line}: this `clip` is loose in the scene: it also clips the {reached} drawings after it, up to {limit}. To clip only some, put it inside a `group` with them"));
         }
     }
 
@@ -7763,11 +7834,12 @@ impl<'a> Compiler<'a> {
             let mut c = Cur::new(&n.head[3..], n.line, n.col);
             let value = self.expr(&mut c).ok().filter(|_| c.at_end());
             self.unwatched.set(before);
-            if let Some(Expr::K(v)) = value {
+            // A number written in a scene with live values is one too (a repeat's bounds settle it).
+            if let Some(v) = value.filter(|v| matches!(v, Expr::K(_)) || v.live_literal_only()) {
                 if let Some(b) = owner {
                     self.boundary_of.entry(b.files[0]).or_default().insert(name.clone(), key.clone());
                 }
-                self.lets.insert(key.clone(), Expr::K(v));
+                self.lets.insert(key.clone(), v);
                 added.push(key);
             }
         }
@@ -7895,7 +7967,7 @@ impl<'a> Compiler<'a> {
     /// `let a[16]`: an array, whose elements are each defined once (`a[i] = ...`).
     fn array(&mut self, n: &Node, name: &str, c: &mut Cur) -> R<()> {
         let at = c.pos();
-        let length = match self.expr(c)? {
+        let length = match self.expr(c)?.settled() {
             Expr::K(v) if v >= 1.0 && v <= 4096.0 => v as usize,
             _ => return Err(CompileError::at(at.0, at.1, "an array's length is read when loading: a number from 1 to 4096, a `let` of one, or `win.max`")),
         };
@@ -7903,7 +7975,7 @@ impl<'a> Compiler<'a> {
         // `let dka[4][12]`: each of its elements is an array of its own.
         let columns = if c.sym("[") {
             let at = c.pos();
-            let m = match self.expr(c)? {
+            let m = match self.expr(c)?.settled() {
                 Expr::K(v) if v >= 1.0 && v <= 4096.0 => v as usize,
                 _ => return Err(CompileError::at(at.0, at.1, "an array's length is read when loading: a number from 1 to 4096, a `let` of one, or `win.max`")),
             };
@@ -7955,7 +8027,7 @@ impl<'a> Compiler<'a> {
             Some(TokenKind::Id(_)) if !range => {
                 let what = c.id("what to sort")?;
                 let w = self.global_quiet(&what);
-                let max = match self.lets.get(&format!("{w}.max")) {
+                let max = match self.lets.get(&format!("{w}.max")).map(Expr::settled_ref).as_deref() {
                     Some(Expr::K(v)) => Some(*v as usize),
                     _ => None,
                 };
@@ -7964,7 +8036,7 @@ impl<'a> Compiler<'a> {
             _ => {
                 let from = self.expr(c)?;
                 c.expect_sym("..")?;
-                match (from, self.expr(c)?) {
+                match (from.settled(), self.expr(c)?.settled()) {
                     (Expr::K(a), Expr::K(b)) if a == 0.0 && b >= 1.0 => b as usize,
                     _ => return Err(CompileError::at(at.0, at.1, "the slots a `sort` orders are known when loading, from 0: `0..16`")),
                 }
@@ -10299,11 +10371,11 @@ impl<'a> Compiler<'a> {
                     // Said only across files: twice in one file is written so on purpose (ola's
                     // two fields of a key, one hidden and one shown, on the same text).
                     if first / super::PER_FILE != k.line / super::PER_FILE && self.twice_noted.borrow_mut().insert(format!("zone {first} {}", k.line)) {
-                        eprintln!(
+                        say(format!(
                             "note   · {}: there is already a zone called '{bare}' here, at {}: a rule takes the one written in its own file, but `{bare}.hover`, `{bare}.pressed` and an agent's press name only one of them. Give one of them another name",
                             super::location(self.files, k.line),
                             super::location(self.files, first)
-                        );
+                        ));
                     }
                 }
                 self.zones.insert(k.name, z);
