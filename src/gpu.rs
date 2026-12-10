@@ -222,6 +222,9 @@ pub struct DrawList {
     why_moves: Vec<(usize, usize, [f32; 6], [f32; 6])>,
     why_not: std::collections::HashMap<&'static str, u64>,
     why_parts: Vec<[u64; 3]>,
+    /// PLEAMAR_DEBUG_CLOCK: the instructions that read the scene's `time` as it is (not in
+    /// steps) in the last composing: what keeps the frames coming while it is on screen.
+    pub clock_readers: Vec<usize>,
     why_entry: [u64; 3],
     why_time: [std::time::Duration; 3],
     /// This frame: stretches copied, and stretches put together.
@@ -2933,6 +2936,10 @@ impl DrawList {
             }
         }
         let mut next = 0usize;
+        static CLOCK_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let clock_debug = *CLOCK_DEBUG.get_or_init(|| std::env::var_os("PLEAMAR_DEBUG_CLOCK").is_some());
+        let mut last_idx = usize::MAX;
+        self.clock_readers.clear();
         while next < sequence.len() {
             let here = next;
             // A stretch that has just closed is kept.
@@ -3154,6 +3161,15 @@ impl DrawList {
             }
             let idx = sequence[here];
             next += 1;
+            if clock_debug {
+                if let Some(s) = c.seen {
+                    if s.clock_reads().0 {
+                        self.clock_readers.push(last_idx);
+                        s.set_clock_steady(false);
+                    }
+                }
+                last_idx = idx;
+            }
             if asleep[idx] {
                 continue;
             }
@@ -3167,6 +3183,18 @@ impl DrawList {
             let layered: f32 = opacity_groups.iter().map(|g| if let OpacityGroup::Layer { alpha, .. } = g { *alpha } else { 1.0 }).product::<f32>();
             let affine = transforms.last().copied().unwrap_or(Affine::IDENTITY);
             match i {
+                // A group opened inside one that is not shown (walked, not jumped over, only because
+                // an emitter is inside it): it is not shown either, whatever its opacity says. Its
+                // opacity is not worked out, so what it reads —a `sin(time)` breathing, a blink— is
+                // not seen and does not keep the scene going round, nor takes a layer of its own.
+                Instr::Opacity(Some(_)) | Instr::Effect(_) | Instr::Fade(_) if hidden => {
+                    if let Some(past) = jump(here) {
+                        hide(&mut self.hidden, idx, sequence[past - 1]);
+                        next = past;
+                        continue;
+                    }
+                    opacity_groups.push(OpacityGroup::Hidden);
+                }
                 Instr::Opacity(Some(a)) => {
                     let a = a.eval_shown(c).clamp(0.0, 1.0);
                     if a <= 0.001 {
@@ -3266,6 +3294,9 @@ impl DrawList {
                         continue;
                     }
                     let now = self.clock;
+                    // Inside a group that is not shown it keeps count (below) with what it reads not
+                    // seen: an emitter nobody can see does not keep the scene going round.
+                    let c = if hidden { Ctx { seen: None, ..c } } else { c };
                     let at = (pp.at.0.eval(c), pp.at.1.eval(c));
                     let st = self.emitters.entry(idx).or_insert(Emitter { on: false, start: f32::MIN, stop: f32::MIN, at, velocity: (0.0, 0.0), seen: now });
                     // Where the emitter is going, softened: what it leaves behind is
@@ -4274,6 +4305,14 @@ impl DrawList {
         if let Some(o) = open_stretch.take() {
             let closed = body.is_none() && text_fx.is_none() && text_select.is_none();
             self.keep(o, c, tip, placed_stops.len(), (transforms.len(), clips.len(), opacity_groups.len()), closed, sequence);
+        }
+        if clock_debug {
+            if let Some(s) = c.seen {
+                if s.clock_reads().0 {
+                    self.clock_readers.push(last_idx);
+                }
+                s.set_clock_steady(!self.clock_readers.is_empty());
+            }
         }
         // What the whole drawing read: each stretch's, the copied ones', and what is between them.
         if let Some(seen) = c.seen {
