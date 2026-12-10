@@ -878,6 +878,8 @@ pub fn run(
     let mut laps = [0f64; 24];
     // (`PLEAMAR_TIMING`) the behaviors: of their order walked, those visited, and those that act every round.
     let mut beh_counts = [0u64; 3];
+    // (`PLEAMAR_TIMING`) the behaviors visited, by kind.
+    let mut beh_kinds: std::collections::BTreeMap<&'static str, u64> = Default::default();
     let mut lap_c = 0f64;
     macro_rules! lap {
         ($i:expr) => {
@@ -3444,7 +3446,7 @@ pub fn run(
         // Zones: who has the mouse over them.
         let mut edges: Vec<(bool, usize)> = Vec::new(); // (enters, zone)
         {
-            zone_memo.update(&scene, &facts, &mut props, &draw.hidden, &absent, check_shortcuts);
+            zone_memo.update(&scene, &facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
             let c = Ctx { props: &props, facts: &facts, seen: None };
             // Whatever it offered must still be there: a zone that went away —the panel closed,
             // the page changed, a row scrolled out— would be pressed blind, and its badge would
@@ -5207,6 +5209,20 @@ pub fn run(
                 w * 64 + b
             };
             let (kw, kb) = (k >> 6, k & 63);
+            if timing {
+                let kind = match &scene.behaviors[k] {
+                    Behavior::Bind { .. } if readers.dirty[k] => "bind (read something that changed)",
+                    Behavior::Bind { .. } => "bind (nothing it reads changed)",
+                    Behavior::Follow { .. } if readers.dirty[k] => "follow (read something that changed)",
+                    Behavior::Follow { .. } => "follow (its property written)",
+                    Behavior::Blink { .. } => "blink",
+                    Behavior::Wave { .. } => "wave",
+                    Behavior::Advance { .. } => "spin",
+                    Behavior::Gaze { .. } => "gaze",
+                    _ => "other",
+                };
+                *beh_kinds.entry(kind).or_default() += 1;
+            }
             if profiling {
                 beh_counts[1] += 1;
                 if matches!(scene.behaviors[k], Behavior::Blink { .. } | Behavior::Wave { .. } | Behavior::Advance { .. }) {
@@ -6163,7 +6179,7 @@ pub fn run(
                 // The zones as they are now (only what changed since the round's start is
                 // worked out again), and the scene's lookups: a scene of ten thousand zones
                 // took a quarter of a second here, on the thread that paints, at every look.
-                zone_memo.update(&scene, &facts, &mut props, &draw.hidden, &absent, check_shortcuts);
+                zone_memo.update(&scene, &facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
                 let c = Ctx { props: &props, facts: &facts, seen: None };
                 let index = agent_index.get_or_insert_with(|| crate::agent::Index::new(&scene));
                 let sight = crate::agent::Sight {
@@ -6648,7 +6664,7 @@ pub fn run(
             .chain(scene.surfaces.iter().filter(|s| s.open.as_ref().is_some_and(|e| !e.is_true(c))).map(|s| [s.origin.0, s.origin.1, s.origin.0 + s.width.max(1) as f32, s.origin.1 + s.height.max(1) as f32]))
             .collect();
         // From the zones as they are now: the rules may have moved some since the mouse looked.
-        zone_memo.update(&scene, &facts, &mut props, &draw.hidden, &absent, check_shortcuts);
+        zone_memo.update(&scene, &facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
         let c = Ctx { props: &props, facts: &facts, seen: None };
         let open = |k: usize| scene.surfaces.get(k).and_then(|s| s.open.as_ref()).is_none_or(|e| e.is_true(c));
         let boxes: Vec<[i32; 4]> = zone_memo
@@ -7771,6 +7787,7 @@ pub fn run(
                 laps = [0.0; 24];
                 println!("timing · behaviors a round: {:.0} of their order walked, {:.0} visited, {:.0} that act every round (of {})", beh_counts[0] as f64 / f, beh_counts[1] as f64 / f, beh_counts[2] as f64 / f, scene.behaviors.len());
                 beh_counts = [0; 3];
+                println!("timing · behaviors visited a round, by kind: {}", std::mem::take(&mut beh_kinds).iter().map(|(k, n)| format!("{k} {:.0}", *n as f64 / f)).collect::<Vec<_>>().join(" · "));
                 println!("timing · blinks and waves nobody sees, asleep: {} (worked out again {} times in 300 rounds, {} woken)", sleepers.count, std::mem::take(&mut sleepers.worked_out), std::mem::take(&mut sleepers.woken));
                 let mut by: Vec<_> = props.writers.drain().collect();
                 by.sort_by(|a, b| b.1.cmp(&a.1));
@@ -10804,7 +10821,8 @@ struct ZoneMemo {
     read_props: Vec<u32>,
     facts: Vec<f32>,
     props: Vec<(f32, f32)>,
-    hidden: Vec<bool>,
+    /// The drawing's hidden instructions it was worked out with: their version and how many (`DrawList::hidden_version`).
+    hidden: (u64, usize),
     absent: Vec<std::ops::Range<usize>>,
     /// The properties written since it last looked (`Props::take_written`); which of all the
     /// properties it read (`read_props`), and what each of those was: only those written are
@@ -10864,9 +10882,9 @@ impl ZoneMemo {
     }
 
     /// Whether what was worked out still holds.
-    fn holds(&self, facts: &[f32], props: &[crate::scene::Animated], hidden: &[bool], absent: &[std::ops::Range<usize>]) -> bool {
+    fn holds(&self, facts: &[f32], props: &[crate::scene::Animated], hidden: (&[bool], u64), absent: &[std::ops::Range<usize>]) -> bool {
         self.valid
-            && self.hidden == hidden
+            && self.hidden == (hidden.1, hidden.0.len())
             && self.absent == absent
             && self.read_mask.len() == props.len()
             && self.read_facts.iter().zip(&self.facts).all(|(k, v)| facts.get(*k as usize).is_some_and(|f| f.to_bits() == v.to_bits()))
@@ -10885,10 +10903,10 @@ impl ZoneMemo {
 
     /// Worked out again, if something it read changed. `check`: when it holds, it
     /// is worked out anyway and a difference is said.
-    fn update(&mut self, scene: &Scene, facts: &[f32], props: &mut Props, hidden: &[bool], absent: &[std::ops::Range<usize>], check: bool) {
+    fn update(&mut self, scene: &Scene, facts: &[f32], props: &mut Props, (hidden, hidden_version): (&[bool], u64), absent: &[std::ops::Range<usize>], check: bool) {
         props.take_written(LOOK_ZONES, &mut self.written);
         let props: &[crate::scene::Animated] = props;
-        if self.holds(facts, props, hidden, absent) {
+        if self.holds(facts, props, (hidden, hidden_version), absent) {
             if check {
                 let (live, bounds) = Self::fresh(scene, Ctx { props, facts, seen: None }, hidden, absent);
                 if live != self.live || bounds != self.bounds {
@@ -10974,7 +10992,7 @@ impl ZoneMemo {
             self.read_mask[k as usize] = true;
             self.read_at[k as usize] = v;
         }
-        self.hidden = hidden.to_vec();
+        self.hidden = (hidden_version, hidden.len());
         self.absent = absent.to_vec();
         self.valid = true;
     }
@@ -11585,7 +11603,7 @@ fn memory_parts(draw: &crate::gpu::DrawList, props: &[Animated], facts: &[f32], 
     ));
     parts.push((
         "zones: boxes, aliveness and what each read",
-        zones.read_facts.capacity() * 4 + zones.read_props.capacity() * 4 + zones.facts.capacity() * 4 + zones.props.capacity() * 8 + zones.hidden.capacity() + zones.live.capacity() + zones.bounds.capacity() * size_of::<Option<[f32; 4]>>() + zones.each.capacity() * size_of::<OneZone>() + zones.each.iter().map(OneZone::heap).sum::<usize>() + zones.seen.heap(),
+        zones.read_facts.capacity() * 4 + zones.read_props.capacity() * 4 + zones.facts.capacity() * 4 + zones.props.capacity() * 8 + zones.live.capacity() + zones.bounds.capacity() * size_of::<Option<[f32; 4]>>() + zones.each.capacity() * size_of::<OneZone>() + zones.each.iter().map(OneZone::heap).sum::<usize>() + zones.seen.heap(),
     ));
     parts
 }
