@@ -379,7 +379,18 @@ pub(crate) fn note_stamped_site(site: &str, names: impl FnOnce() -> Vec<String>)
 /// prototype compiled once (`crate::lazy`, the default), or every one of them is made by reading the
 /// scene again (`PLEAMAR_BRANCHES=reread`, the road before it, kept to compare).
 pub fn stamp_branches() -> bool {
+    #[cfg(test)]
+    if REREAD_HERE.with(std::cell::Cell::get) {
+        return false;
+    }
     let_go_branches() && !std::env::var("PLEAMAR_BRANCHES").is_ok_and(|v| v.trim() == "reread")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test of the road that reads the scene again sets it for its own thread (`PLEAMAR_BRANCHES=reread`
+    /// would reach the tests running beside it).
+    pub(crate) static REREAD_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The places of the branches the last reading on this thread left out whose names `name` is

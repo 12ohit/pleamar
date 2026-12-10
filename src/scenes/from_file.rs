@@ -2669,6 +2669,7 @@ scene Headed {
     /// as before. Something outside naming it makes every branch; `--check`'s reading makes each once.
     #[test]
     fn a_rows_branch_is_made_only_in_the_rows_asked_for() {
+        crate::language::rows::REREAD_HERE.with(|r| r.set(true));
         let dir = std::env::temp_dir().join(format!("pleamar-branch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("branch.plm");
@@ -2712,6 +2713,7 @@ scene Headed {
     /// and only it: the other stays out.
     #[test]
     fn a_rows_branch_deeper_in_it_and_one_named_from_outside() {
+        crate::language::rows::REREAD_HERE.with(|r| r.set(true));
         let dir = std::env::temp_dir().join(format!("pleamar-branch-deep-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let heavy = |name: &str, n: u32| {
