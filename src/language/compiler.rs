@@ -5573,14 +5573,20 @@ impl<'a> Compiler<'a> {
         if let Some(c) = p.get_mut("size") {
             match self.expr(c)? {
                 Expr::K(v) => style.px = v,
-                e => style.size = Some(e),
+                e => {
+                    style.size_exact = e.live_literal_only();
+                    style.size = Some(e)
+                }
             }
             c.expect_end()?;
         }
         if let Some(c) = p.get_mut("weight") {
             match self.expr(c)? {
                 Expr::K(v) => style.weight = v as u16,
-                e => style.weight_of = Some(e),
+                e => {
+                    style.weight_exact = e.live_literal_only();
+                    style.weight_of = Some(e)
+                }
             }
             c.expect_end()?;
         }

@@ -1455,6 +1455,8 @@ impl<'c, 'a> Reloc<'c, 'a> {
             markdown: s.markdown,
             tight: s.tight,
             size: self.opt(&s.size),
+            size_exact: s.size_exact,
+            weight_exact: s.weight_exact,
             weight_of: self.opt(&s.weight_of),
             lines_of: self.opt(&s.lines_of),
             family_from: s.family_from.map(|t| self.text(t)),

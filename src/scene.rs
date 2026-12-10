@@ -1364,6 +1364,21 @@ impl Expr {
             Some(self.eval(Ctx { props: &[], facts: values, seen: None }))
         })
     }
+    /// Whether, in a scene with `live values`, it is made only of numbers written there (facts of
+    /// their own, that change only when the file is swapped): such a value is used as it is, as a
+    /// constant would be, not rounded as one that glides. Fixes nothing (unlike `literal_value`).
+    pub fn live_literal_only(&self) -> bool {
+        LIVE_LITERALS.with(|l| {
+            let l = l.borrow();
+            let Some((_, at, _)) = l.as_ref() else { return false };
+            if !self.only_inputs() {
+                return false;
+            }
+            let (mut props, mut facts) = (Vec::new(), Vec::new());
+            self.inputs(&mut props, &mut facts);
+            props.is_empty() && !facts.is_empty() && facts.iter().all(|f| at.contains_key(f))
+        })
+    }
     /// Whatever can be known when reading the scene is known once, not every frame:
     /// `2 * 3` is `6`, `-4` is `-4` (and not `0 - 4`), `x * 1` is `x`. The children
     /// come already folded, because it is built bottom up.
@@ -1935,6 +1950,11 @@ pub struct Style {
     /// Its size when it changes while the scene runs (`size: 12 + 4 * lane`),
     /// worked out at every frame; otherwise it is `px`.
     pub size: Option<Expr>,
+    /// `size` is only numbers written in a scene with `live values`: used exactly, as `px` would
+    /// be, not in whole quarter pixels (the same frames with live values on and off).
+    pub size_exact: bool,
+    /// The same for `weight_of`: as `weight` would be, not in whole hundreds.
+    pub weight_exact: bool,
     /// The same for its weight (`weight: 500 + 200 * if(today, 1, 0)`).
     pub weight_of: Option<Expr>,
     /// And for how many lines it takes (`lines: if(open, 12, 2)`): 0 or less, as many as it has.
@@ -1979,7 +1999,7 @@ pub const MOST_MARKS: usize = 16;
 
 impl Style {
     pub fn new(px: f32, color: Color) -> Self {
-        Style { family: None, px, weight: 400, color, line_height: 1.3, align: TextAlign::Left, max_lines: None, markdown: false, tight: false, size: None, weight_of: None, lines_of: None, family_from: None, marks: Vec::new(), markdown_colors: None, images: None, code_block: None, paragraph: None, list_indent: 0 }
+        Style { family: None, px, weight: 400, color, line_height: 1.3, align: TextAlign::Left, max_lines: None, markdown: false, tight: false, size: None, size_exact: false, weight_exact: false, weight_of: None, lines_of: None, family_from: None, marks: Vec::new(), markdown_colors: None, images: None, code_block: None, paragraph: None, list_indent: 0 }
     }
     /// With `markdown:`, the colour said for what it marks: 0 link, 1 code, 2 quote, 3 heading, 4 strike.
     pub fn markdown_color(&self, k: usize) -> Option<&Color> {
