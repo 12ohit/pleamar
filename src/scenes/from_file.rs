@@ -129,10 +129,186 @@ pub fn prepare(e: &mut Scene) {
         Some(p) => crate::render::put_prepared(p),
         None => {
             let p = crate::render::prepare_readers(e);
-            if let Some(o) = e.origin.as_mut() {
+            // Its copy is only for when it is given back (`kept`): a scene too big to be kept
+            // does not carry it (on ola's scene, tens of MB for as long as it is shown).
+            let keepable = could_be_kept(e);
+            if let Some(o) = e.origin.as_mut().filter(|_| keepable) {
                 o.prepared = Some(p);
             }
         }
+    }
+}
+
+/// The scenes thread: where every scene the window shows is read (compiled or read back from the
+/// disk), worked out (`prepare`), and let go, and where the heap is collected after each (step 0
+/// of `docs/design-scene-parts.md`). A block freed by a thread that does not own its page is
+/// only put on the page's list of blocks freed from elsewhere: the page stays the owner's, and
+/// in the system's memory, until the owner allocates there again or collects. A scene read on
+/// the watcher's thread and let go on another one stayed resident until the next reading, and
+/// `mi_collect` on the thread that let it go collects only its own heap. Here what is let go was
+/// allocated here, and is given back at once. `PLEAMAR_SCENES_THREAD=off`: as before (each
+/// reading on its caller's thread, the old scene let go on a thread of its own).
+type SceneJob = Box<dyn FnOnce() + Send>;
+
+thread_local! {
+    static ON_SCENES_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn scenes_thread() -> Option<&'static std::sync::Mutex<Sender<SceneJob>>> {
+    static T: std::sync::OnceLock<Option<std::sync::Mutex<Sender<SceneJob>>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        if std::env::var("PLEAMAR_SCENES_THREAD").is_ok_and(|v| v.trim() == "off" || v.trim() == "0") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<SceneJob>();
+        std::thread::Builder::new()
+            .name("scenes".into())
+            .spawn(move || {
+                ON_SCENES_THREAD.with(|o| o.set(true));
+                for job in rx {
+                    job();
+                    // What the job let go of (a reading's temporaries, a scene) goes back to the
+                    // system now: this thread's pages, and the arenas' free ones.
+                    crate::alloc_report::collect();
+                    collect_elsewhere();
+                }
+            })
+            .ok()
+            .map(|_| std::sync::Mutex::new(tx))
+    })
+    .as_ref()
+}
+
+/// `f` run on the scenes thread, waited for (a panic in it goes on here). Here if this is the
+/// scenes thread already, if it is off, or if a reading on this thread is asked for other rows
+/// (`rows::as_if`, a reading ahead): that is said on this thread only.
+pub fn on_scenes_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    let here = ON_SCENES_THREAD.with(std::cell::Cell::get) || crate::language::rows::as_if_here();
+    let Some(t) = scenes_thread().filter(|_| !here) else { return f() };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let job: SceneJob = Box::new(move || {
+        let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+    });
+    let sent = t.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(job);
+    if let Err(std::sync::mpsc::SendError(job)) = sent {
+        job();
+    }
+    match rx.recv() {
+        Ok(Ok(r)) => r,
+        Ok(Err(p)) => std::panic::resume_unwind(p),
+        Err(_) => panic!("the scenes thread ended"),
+    }
+}
+
+/// `f` run on the scenes thread when it is free, not waited for (a scene let go: `keep`).
+/// Off, on a thread of its own, as before.
+fn later_on_scenes_thread(f: impl FnOnce() + Send + 'static) {
+    let job: SceneJob = Box::new(f);
+    let job = match scenes_thread() {
+        Some(t) => match t.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(job) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::SendError(job)) => job,
+        },
+        None => job,
+    };
+    let _ = std::thread::Builder::new().name("old scene".into()).spawn(job);
+}
+
+/// The heaps of the scenes alive (`alloc_report::Arena`), by their instructions' place.
+static SCENE_HEAPS: std::sync::Mutex<Vec<(usize, crate::alloc_report::Arena)>> = std::sync::Mutex::new(Vec::new());
+
+fn heap_key(e: &Scene) -> Option<usize> {
+    (!e.instrs.is_empty()).then(|| e.instrs.as_ptr() as usize)
+}
+
+/// A reading of the scene at `path` on the scenes thread, in a heap of its own (kept with the
+/// scene until it is let go, `drop_scene`), its lists made exact and what it left free given back.
+fn read_on_scenes_thread(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
+    let at = path.to_owned();
+    on_scenes_thread(move || {
+        let heap = if ON_SCENES_THREAD.with(std::cell::Cell::get) { crate::alloc_report::Arena::new() } else { None };
+        let read = || {
+            read_noted(&at).map(|(mut e, files)| {
+                e.shrink();
+                (e, files)
+            })
+        };
+        let r = match &heap {
+            Some(h) => h.within(read),
+            None => read(),
+        };
+        if let Some(h) = heap {
+            match r.as_ref().ok().and_then(|(e, _)| heap_key(e)) {
+                Some(k) => {
+                    let mut heaps = SCENE_HEAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // One at the same place is of a scene gone without `drop_scene` (a film server's).
+                    if let Some(at) = heaps.iter().position(|(h, _)| *h == k) {
+                        heaps.swap_remove(at).1.delete();
+                    }
+                    heaps.push((k, h));
+                }
+                None => h.delete(),
+            }
+        }
+        crate::alloc_report::collect();
+        r
+    })
+}
+
+/// `prepare` on the scenes thread, in the scene's heap.
+fn prepare_on_scenes_thread(e: Scene) -> Scene {
+    on_scenes_thread(move || {
+        let mut e = e;
+        let key = heap_key(&e);
+        let heaps = SCENE_HEAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match heaps.iter().find(|(k, _)| Some(*k) == key) {
+            Some((_, h)) => h.within(|| prepare(&mut e)),
+            None => prepare(&mut e),
+        }
+        drop(heaps);
+        e
+    })
+}
+
+/// A scene let go, and its heap after it (on the scenes thread).
+fn drop_scene(e: Scene) {
+    let key = heap_key(&e);
+    drop(e);
+    let heap = key.and_then(|k| {
+        let mut heaps = SCENE_HEAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = heaps.iter().position(|(h, _)| *h == k)?;
+        Some(heaps.swap_remove(at).1)
+    });
+    if let Some(h) = heap {
+        if ON_SCENES_THREAD.with(std::cell::Cell::get) {
+            h.delete();
+        } else {
+            later_on_scenes_thread(move || h.delete());
+        }
+    }
+}
+
+/// A scene the render has let go, to `keep` on the scenes thread (where it was read): called by
+/// the render, which does not wait for it.
+pub fn let_go(scene: Scene) {
+    later_on_scenes_thread(move || keep(scene));
+}
+
+/// Threads that own pages a scene let go of may hold some of its blocks (the render's own
+/// parts of a scene, the logic's copies): they collect their heap at their next turn.
+static COLLECT_WANTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn collect_elsewhere() {
+    COLLECT_WANTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For a long-lived thread (the render's) at a quiet moment of its round: collects its heap if
+/// a scene was let go since it last did (`seen` is its own count).
+pub fn collect_if_let_go(seen: &mut u32) {
+    let now = COLLECT_WANTED.load(std::sync::atomic::Ordering::Relaxed);
+    if now != *seen {
+        *seen = now;
+        crate::alloc_report::collect();
     }
 }
 
@@ -160,6 +336,28 @@ fn kept_instrs() -> usize {
     *N.get_or_init(|| std::env::var("PLEAMAR_SCENES_KEPT_INSTRS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1_000_000))
 }
 
+/// How big the kept scenes may be together, in MB of memory: `PLEAMAR_SCENES_KEPT_MB` (300).
+/// A scene's memory is reckoned by its instructions (`scene_bytes`). 300 keeps ola's factory
+/// window's two (some 340 000 instructions, ~140 MB each), and no scene bigger than ~700 000
+/// instructions: one of those kept was as much again as the window at rest, for ten minutes after
+/// every save, to save a compile only when the file was put back as it was. Both budgets hold.
+fn kept_bytes() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("PLEAMAR_SCENES_KEPT_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(300).saturating_mul(1 << 20))
+}
+
+/// Whether `keep` would keep this scene by itself (with none other kept).
+fn could_be_kept(e: &Scene) -> bool {
+    scenes_kept() > 0 && e.instrs.len() <= kept_instrs() && scene_bytes(e) <= kept_bytes()
+}
+
+/// What a scene takes in memory, reckoned: 420 bytes an instruction with what it holds (its
+/// payloads, its expressions, its share of properties, zones and rules), as ola's scene measured
+/// (`PLEAMAR_MEMORY=1`: 444 MB live for 1 094 635 instructions).
+pub fn scene_bytes(e: &Scene) -> usize {
+    e.instrs.len().saturating_mul(420)
+}
+
 /// How long a kept scene waits to be given back before it is let go: `PLEAMAR_SCENES_KEPT_FOR`,
 /// in seconds (600). ola's scene is some 250 MB: a theme swapped once and never back held it
 /// for as long as the window lived.
@@ -185,8 +383,8 @@ fn expire_kept() -> &'static std::thread::Thread {
                 println!("reload · {} kept scene(s) let go: not asked for in {:.0} s", gone.len(), kept_for().as_secs_f64());
             }
             if !gone.is_empty() {
-                drop(gone);
-                crate::alloc_report::collect();
+                // Let go where they were read (`on_scenes_thread`).
+                later_on_scenes_thread(move || gone.into_iter().for_each(|(e, _)| drop_scene(e)));
             }
             match next {
                 Some(due) => std::thread::park_timeout(due.saturating_duration_since(std::time::Instant::now())),
@@ -207,7 +405,7 @@ pub fn keep(scene: Scene) {
     // One read with fewer rows than are asked for now (more rows were made since) will never
     // be given back: it would only take the place of one that may.
     if n == 0 || scene.origin.as_ref().is_none_or(|o| o.rows != crate::language::rows::asked(&o.path)) {
-        drop(scene);
+        drop_scene(scene);
         crate::alloc_report::collect();
         return;
     }
@@ -215,10 +413,11 @@ pub fn keep(scene: Scene) {
         let mut k = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         k.insert(0, (scene, std::time::Instant::now()));
         let mut past = k.len().min(n);
-        let (budget, mut sum) = (kept_instrs(), 0usize);
+        let (budget, mut sum, bytes, mut sum_bytes) = (kept_instrs(), 0usize, kept_bytes(), 0usize);
         for (i, (e, _)) in k.iter().enumerate().take(past) {
             sum += e.instrs.len();
-            if sum > budget {
+            sum_bytes += scene_bytes(e);
+            if sum > budget || sum_bytes > bytes {
                 past = i;
                 break;
             }
@@ -226,7 +425,9 @@ pub fn keep(scene: Scene) {
         k.split_off(past)
     };
     if !gone.is_empty() {
-        drop(gone);
+        for (e, _) in gone {
+            drop_scene(e);
+        }
         crate::alloc_report::collect();
     }
     expire_kept().unpark();
@@ -553,14 +754,12 @@ fn read_again(path: String, what: &'static str, said: Vec<String>, to_render: Se
             if let Some(ms) = std::env::var("PLEAMAR_ROWS_SLOW_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
                 std::thread::sleep(Duration::from_millis(ms));
             }
-            match read_noted(&path) {
+            match read_on_scenes_thread(&path) {
                 Ok((mut e, _)) => {
-                    e.shrink();
-                    crate::alloc_report::collect();
                     e.rows.grown = true;
                     println!("rows   · {what} ({}): read again in {:.0} ms", said.join(", "), t0.elapsed().as_secs_f32() * 1000.0);
                     let _ = to_logic.send(new_scene(&e));
-                    prepare(&mut e);
+                    let e = prepare_on_scenes_thread(e);
                     let _ = to_render.send(ToRender::Scene(e));
                     busy_now();
                 }
@@ -575,10 +774,8 @@ fn read_again(path: String, what: &'static str, said: Vec<String>, to_render: Se
 }
 
 fn compile(path: &str) -> Result<Scene, String> {
-    let (mut e, files) = read_noted(path)?;
-    e.shrink();
     // What reading it left free goes back to the system (`alloc_report::collect`).
-    crate::alloc_report::collect();
+    let (e, files) = read_on_scenes_thread(path)?;
     let peak = crate::alloc_report::peak_take().map_or(String::new(), |b| format!(", {:.1} MB at most while reading", b as f64 / (1024.0 * 1024.0)));
     crate::alloc_report::say(&format!("the scene read ({} properties, {} instructions{peak})", e.props.len(), e.instrs.len()), &[]);
     *FILES.lock().unwrap() = Some((path.to_owned(), files));
@@ -1019,11 +1216,7 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                 let was_kept = given_back.is_some();
                 let read = match given_back {
                     Some(k) => Ok(k),
-                    None => read_noted(&path).map(|(mut e, files)| {
-                        e.shrink();
-                        crate::alloc_report::collect();
-                        (e, files)
-                    }),
+                    None => read_on_scenes_thread(&path),
                 };
                 // Written again while it was read —several files saved one after another, a theme
                 // put in place file by file—: what was read is already old, and is not sent (a
@@ -1037,7 +1230,9 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                     if let Ok((e, _)) = read {
                         // Kept all the same: a scene that was right is right again if its files go back.
                         if e.origin.is_some() {
-                            keep(e);
+                            let_go(e);
+                        } else {
+                            later_on_scenes_thread(move || drop_scene(e));
                         }
                     }
                     last = read_as;
@@ -1063,8 +1258,7 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                         // What the render would work out when it arrives, worked out here instead
                         // (or put in place again, for a scene given back).
                         let t1 = std::time::Instant::now();
-                        let mut e = e;
-                        prepare(&mut e);
+                        let e = prepare_on_scenes_thread(e);
                         if crate::gpu::timing_enabled() {
                             println!("timing · reload: who reads what worked out in {:.0} ms", t1.elapsed().as_secs_f32() * 1000.0);
                         }

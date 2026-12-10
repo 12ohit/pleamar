@@ -96,6 +96,11 @@ pub fn as_if<T>(path: &str, wanted: HashMap<String, usize>, read: impl FnOnce() 
     r
 }
 
+/// Whether a reading on this thread is asked for something else (`as_if`): it has to stay on it.
+pub fn as_if_here() -> bool {
+    AS_IF.with(|a| a.borrow().is_some())
+}
+
 /// The same with page `def` made too.
 pub fn with_page(mut wanted: HashMap<String, usize>, def: usize) -> HashMap<String, usize> {
     wanted.insert(page_key(def), 1);

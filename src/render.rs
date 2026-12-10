@@ -518,6 +518,10 @@ pub fn run(
     let mut mention_slots: ((usize, usize, usize, usize), Option<usize>, Option<usize>) = ((0, 0, 0, usize::MAX), None, None);
     // `PLEAMAR_MEMORY=1`: said again a while after the first frame (`alloc_report`).
     let mut memory_again_at: Option<Instant> = None;
+    // `PLEAMAR_MEMORY=1`: what is resident a while after a reload, when what it let go has gone back.
+    let mut memory_after_reload_at: Option<Instant> = None;
+    // Scenes let go that this thread has collected its heap after (`from_file::collect_if_let_go`).
+    let mut let_go_seen = 0u32;
     // What an agent's look needs of the scene, made at the first look and kept until it changes.
     let mut agent_index: Option<crate::agent::Index> = None;
     // The `keep: visible` behaviors, and for each the first child it saw and where that child started.
@@ -1366,7 +1370,8 @@ pub fn run(
                         }
                     }
                     // Or kept, to be given back if its files say the same again (`from_file::keep`).
-                    let _ = std::thread::Builder::new().name("old scene".into()).spawn(move || crate::scenes::from_file::keep(gone));
+                    // On the scenes thread, where it was read: what it held goes back to the system.
+                    crate::scenes::from_file::let_go(gone);
                     if !grown {
                         scenes_placed += 1;
                         shown_pending = Some((scenes_placed, crate::clock::now(), swapping_real));
@@ -7493,9 +7498,16 @@ pub fn run(
                     // `PLEAMAR_MEMORY=1`: what is live once the new scene is on screen, and the old one let go.
                     if crate::alloc_report::on() {
                         crate::alloc_report::say("a reload", &memory_parts(&draw, &props, &facts, &texts, compose_memo.as_ref(), &zone_memo));
+                        memory_after_reload_at = Some(crate::clock::now() + Duration::from_secs(15));
                     }
                 }
             }
+        }
+        // What the render held of a scene let go (its own parts of it) goes back to the system too.
+        crate::scenes::from_file::collect_if_let_go(&mut let_go_seen);
+        if memory_after_reload_at.is_some_and(|at| crate::clock::now() >= at) {
+            memory_after_reload_at = None;
+            crate::alloc_report::say("15 s after a reload", &[]);
         }
         if memory_again_at.is_some_and(|at| crate::clock::now() >= at) {
             memory_again_at = None;
