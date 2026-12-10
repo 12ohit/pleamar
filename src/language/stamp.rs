@@ -372,6 +372,11 @@ thread_local! {
     static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether stamping is forced on this thread (a test): its readings have to stay on it.
+pub fn forced_here() -> bool {
+    FORCED.with(std::cell::Cell::get).is_some()
+}
+
 /// `PLEAMAR_STAMP=0` reads every row (to compare, or if stamping were ever wrong).
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

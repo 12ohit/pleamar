@@ -181,9 +181,9 @@ fn scenes_thread() -> Option<&'static std::sync::Mutex<Sender<SceneJob>>> {
 
 /// `f` run on the scenes thread, waited for (a panic in it goes on here). Here if this is the
 /// scenes thread already, if it is off, or if a reading on this thread is asked for other rows
-/// (`rows::as_if`, a reading ahead): that is said on this thread only.
+/// (`rows::as_if`, a reading ahead) or stamping is forced (a test): that is said on this thread only.
 pub fn on_scenes_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
-    let here = ON_SCENES_THREAD.with(std::cell::Cell::get) || crate::language::rows::as_if_here();
+    let here = ON_SCENES_THREAD.with(std::cell::Cell::get) || crate::language::rows::as_if_here() || crate::language::stamp_forced_here();
     let Some(t) = scenes_thread().filter(|_| !here) else { return f() };
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let job: SceneJob = Box::new(move || {

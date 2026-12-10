@@ -14,6 +14,11 @@ mod tokens;
 mod tree;
 pub mod vocabulary;
 
+/// Whether a test forced stamping on this thread: its readings stay on it (`from_file::on_scenes_thread`).
+pub(crate) fn stamp_forced_here() -> bool {
+    compiler::stamp_forced_here()
+}
+
 use crate::scene::Scene;
 use std::path::{Path, PathBuf};
 

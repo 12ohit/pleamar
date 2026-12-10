@@ -142,6 +142,11 @@ impl<K: std::hash::Hash + Eq + stamp::Journaled, const M: u8> JSet<K, M> {
 #[path = "stamp.rs"]
 mod stamp;
 
+/// Whether stamping is forced on this thread (`stamp::forced_here`).
+pub(crate) fn stamp_forced_here() -> bool {
+    stamp::forced_here()
+}
+
 type R<T> = Result<T, CompileError>;
 
 fn interned(s: &str) -> &'static str {
