@@ -1226,7 +1226,8 @@ scene W {
             }
             let c = Ctx { props: &props, facts: &facts, seen: None };
             scene.instrs.iter().enumerate().filter_map(|(k, i)| match i {
-                Instr::Fill { alpha, .. } | Instr::Solid { alpha, .. } => Some((copy_of(k), alpha.eval(c))),
+                Instr::Fill { alpha, .. } => Some((copy_of(k), alpha.eval(c))),
+                Instr::Solid { alpha, .. } => Some((copy_of(k), alpha.eval(c))),
                 _ => None,
             }).collect()
         };
@@ -1284,7 +1285,8 @@ scene W {
             let c = Ctx { props: &props, facts: &facts, seen: None };
             scene.instrs.iter().filter_map(|i| match i {
                 Instr::Fill { paint, alpha, .. } if matches!(**paint, Paint::Color(_)) => Some((alpha.eval(c) * 255.0).round()),
-                Instr::Solid { alpha, .. } | Instr::Text { alpha, .. } => Some((alpha.eval(c) * 255.0).round()),
+                Instr::Solid { alpha, .. } => Some((alpha.eval(c) * 255.0).round()),
+                Instr::Text { alpha, .. } => Some((alpha.eval(c) * 255.0).round()),
                 _ => None,
             }).collect()
         };
@@ -1321,7 +1323,8 @@ scene W {
         let (scene, _) = super::read_file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/family-from-a-text.plm")).unwrap();
         let face = scene.texts.iter().position(|t| t.0 == "face").expect("the text face");
         let styles: Vec<(Option<&str>, Option<usize>)> = scene.instrs.iter().filter_map(|i| match i {
-            Instr::Text { style, .. } | Instr::Field { style, .. } => Some((style.family, style.family_from.map(|t| t.0 as usize))),
+            Instr::Text { style, .. } => Some((style.family, style.family_from.map(|t| t.0 as usize))),
+                Instr::Field(f) => Some((f.style.family, f.style.family_from.map(|t| t.0 as usize))),
             _ => None,
         }).collect();
         // The text itself follows it; a component given a name in quotes keeps

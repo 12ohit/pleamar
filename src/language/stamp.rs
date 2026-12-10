@@ -938,7 +938,7 @@ impl std::fmt::Write for HashSink {
 }
 
 fn same_transform(a: &Transform, b: &Transform) -> bool {
-    let p = |x: &Point, y: &Point| x.0.same(&y.0) && x.1.same(&y.1);
+    let p = |x: &KidPoint, y: &KidPoint| x.0.same(&y.0) && x.1.same(&y.1);
     p(&a.pivot, &b.pivot) && a.rotate.same(&b.rotate) && p(&a.scale, &b.scale) && p(&a.translate, &b.translate)
 }
 
@@ -1353,6 +1353,10 @@ impl<'c, 'a> Reloc<'c, 'a> {
         e.as_ref().map(|e| self.expr(e))
     }
 
+    fn opt_kid(&mut self, e: &Option<Kid>) -> Option<Kid> {
+        e.as_ref().map(|e| self.kid(e))
+    }
+
     fn opt_color(&mut self, c: &Option<Color>) -> Option<Color> {
         c.as_ref().map(|c| self.color(c))
     }
@@ -1378,7 +1382,11 @@ impl<'c, 'a> Reloc<'c, 'a> {
     }
 
     fn transform(&mut self, t: &Transform) -> Transform {
-        Transform { pivot: self.point(&t.pivot), rotate: self.expr(&t.rotate), scale: self.point(&t.scale), translate: self.point(&t.translate) }
+        Transform { pivot: self.kid_point(&t.pivot), rotate: self.kid(&t.rotate), scale: self.kid_point(&t.scale), translate: self.kid_point(&t.translate) }
+    }
+
+    fn kid_point(&mut self, p: &KidPoint) -> KidPoint {
+        (self.kid(&p.0), self.kid(&p.1))
     }
 
     fn shadow(&mut self, s: &Shadow) -> Shadow {
@@ -1484,17 +1492,17 @@ impl<'c, 'a> Reloc<'c, 'a> {
 
     fn instruction(&mut self, i: &Instr) -> Instr {
         match i {
-            Instr::Group { shadow } => Instr::Group { shadow: shadow.as_ref().map(|s| self.shadow(s)) },
-            Instr::Shape { shape, fusion } => Instr::Shape { shape: self.shape(shape), fusion: self.expr(fusion) },
+            Instr::Group { shadow } => Instr::Group { shadow: shadow.as_ref().map(|s| Box::new(self.shadow(s))) },
+            Instr::Shape { shape, fusion } => Instr::Shape { shape: Box::new(self.shape(shape)), fusion: self.expr(fusion) },
             Instr::Fill { paint, alpha, rim, light, border, glass_spec } => Instr::Fill {
                 paint: Box::new(self.paint(paint)),
-                alpha: self.expr(alpha),
-                rim: self.expr(rim),
+                alpha: self.kid(alpha),
+                rim: self.kid(rim),
                 light: light.as_ref().map(|l| Box::new(Light { amount: l.amount, from_y: self.expr(&l.from_y), height: l.height })),
                 border: border.as_ref().map(|b| Box::new((self.expr(&b.0), self.color(&b.1), self.expr(&b.2)))),
                 glass_spec: glass_spec.as_ref().map(|g| Box::new(self.glass(g))),
             },
-            Instr::Clip(c) => Instr::Clip(c.as_ref().map(|(s, f)| (self.shape(s), *f))),
+            Instr::Clip(c) => Instr::Clip(c.as_ref().map(|c| Box::new((self.shape(&c.0), c.1)))),
             Instr::Transform(t) => Instr::Transform(t.as_ref().map(|t| self.transform(t))),
             Instr::Opacity(o) => Instr::Opacity(self.opt(o)),
             Instr::Particles(p) => Instr::Particles(Box::new(Particles {
@@ -1523,7 +1531,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
                 letter_opacity: self.opt(&f.letter_opacity),
                 letter_scale: self.opt(&f.letter_scale),
             })),
-            Instr::Selectable(c) => Instr::Selectable(self.color(c)),
+            Instr::Selectable(c) => Instr::Selectable(Box::new(self.color(c))),
             Instr::Effect(x) => Instr::Effect(Box::new(Effects {
                 alpha: self.expr(&x.alpha),
                 blur: self.opt(&x.blur),
@@ -1541,48 +1549,48 @@ impl<'c, 'a> Reloc<'c, 'a> {
             })),
             Instr::Fade(e) => Instr::Fade(self.expr(e)),
             Instr::Solid { shape, color, alpha, glass_spec } => Instr::Solid {
-                shape: self.shape(shape),
+                shape: Box::new(self.shape(shape)),
                 color: Box::new(self.color(color)),
                 alpha: self.expr(alpha),
                 glass_spec: glass_spec.as_ref().map(|g| Box::new(self.glass(g))),
             },
-            Instr::Shader { shader, target, corner, alpha, values, colors, time, pointer, behind } => Instr::Shader {
-                shader: *shader,
-                target: Box::new((self.expr(&target.0), self.expr(&target.1), self.expr(&target.2), self.expr(&target.3))),
-                corner: self.expr(corner),
-                alpha: self.expr(alpha),
-                values: self.exprs(values),
-                colors: colors.iter().map(|c| self.color(c)).collect(),
-                time: self.opt(time),
-                pointer: pointer.as_ref().map(|p| Box::new(self.point(p))),
-                behind: *behind,
-            },
+            Instr::Shader(s) => Instr::Shader(Box::new(ShaderInstr {
+                shader: s.shader,
+                target: (self.expr(&s.target.0), self.expr(&s.target.1), self.expr(&s.target.2), self.expr(&s.target.3)),
+                corner: self.expr(&s.corner),
+                alpha: self.expr(&s.alpha),
+                values: self.exprs(&s.values),
+                colors: s.colors.iter().map(|c| self.color(c)).collect(),
+                time: self.opt(&s.time),
+                pointer: s.pointer.as_ref().map(|p| Box::new(self.point(p))),
+                behind: s.behind,
+            })),
             Instr::Text { content, at, anchor, width, style, alpha, measure } => Instr::Text {
-                content: self.content(content),
-                at: self.point(at),
+                content: Box::new(self.content(content)),
+                at: Box::new(self.point(at)),
                 anchor: *anchor,
-                width: self.opt(width),
+                width: self.opt_kid(width),
                 style: Box::new(self.style(style)),
-                alpha: self.expr(alpha),
+                alpha: self.kid(alpha),
                 measure: measure.map(|(a, b)| (self.prop(a), self.prop(b))),
             },
-            Instr::Field { text, zone, at, width, style, alpha, placeholder, selection, secret, passive, lines, height, send, mentions, paste_to_logic } => Instr::Field {
-                text: self.text(*text),
-                zone: self.sname(zone),
-                at: Box::new(self.point(at)),
-                width: self.expr(width),
-                style: Box::new(self.style(style)),
-                alpha: self.expr(alpha),
-                placeholder: Box::new(self.content(placeholder)),
-                selection: Box::new(self.color(selection)),
-                secret: *secret,
-                passive: *passive,
-                lines: *lines,
-                height: self.opt(height),
-                send: self.expr(send),
-                mentions: mentions.as_ref().map(|m| Box::new((self.color(&m.0), self.opt_color(&m.1)))),
-                paste_to_logic: *paste_to_logic,
-            },
+            Instr::Field(f) => Instr::Field(Box::new(FieldInstr {
+                text: self.text(f.text),
+                zone: self.sname(f.zone),
+                at: self.point(&f.at),
+                width: self.expr(&f.width),
+                style: Box::new(self.style(&f.style)),
+                alpha: self.expr(&f.alpha),
+                placeholder: Box::new(self.content(&f.placeholder)),
+                selection: Box::new(self.color(&f.selection)),
+                secret: f.secret,
+                passive: f.passive,
+                lines: f.lines,
+                height: self.opt(&f.height),
+                send: self.expr(&f.send),
+                mentions: f.mentions.as_ref().map(|m| Box::new((self.color(&m.0), self.opt_color(&m.1)))),
+                paste_to_logic: f.paste_to_logic,
+            })),
             Instr::Image { image, target, alpha, tint, cell, fit } => Instr::Image {
                 image: self.image(*image),
                 target: Box::new((self.expr(&target.0), self.expr(&target.1), self.expr(&target.2), self.expr(&target.3))),

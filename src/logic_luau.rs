@@ -2225,6 +2225,16 @@ impl Script for LuauScript {
     }
 
     fn on_event(&mut self, e: Event, ctx: &mut Context) {
+        // `PLEAMAR_MEMORY=1`: what the Luau VM holds, now and then (`alloc_report`).
+        if crate::alloc_report::on() {
+            static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            if let (Some(lua), Ok(mut said)) = (self.lua.as_ref(), SAID.lock()) {
+                if said.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    *said = Some(std::time::Instant::now());
+                    println!("memory · the logic's Luau VM{}: {:.1} MB", self.prefix.as_ref().map_or(String::new(), |p| format!(" ({p})")), lua.used_memory() as f64 / (1024.0 * 1024.0));
+                }
+            }
+        }
         // Every plugin receives the same, but only has handlers with its name in front:
         // it does not find out about what is not its own.
         // What crosses from a scene brought in, the other scenes brought in hear too (G22):

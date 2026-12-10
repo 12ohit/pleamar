@@ -953,6 +953,10 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     let mut lap = std::time::Instant::now();
     let mut laps: Vec<(&str, f64)> = Vec::new();
     let mut note = |what: &'static str, laps: &mut Vec<(&str, f64)>| {
+        // With `PLEAMAR_MEMORY` (and `alloc-report`): what is live after each pass, and the most so far.
+        if let (true, Some(live), Some(most)) = (crate::alloc_report::on(), crate::alloc_report::live(), crate::alloc_report::peak()) {
+            println!("memory · compiling, after {what}: {:.1} MB live, {:.1} MB at most", live as f64 / 1048576.0, most as f64 / 1048576.0);
+        }
         if timing {
             let now = std::time::Instant::now();
             laps.push((what, (now - lap).as_secs_f64() * 1000.0));
@@ -1017,7 +1021,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
             // Each copy's groups with `z:` are sorted among themselves.
             o.zparents.push(o.next_zparent);
             o.next_zparent += 1;
-            let t = Transform { translate: (ox.into(), oy.into()), ..Transform::at((0.0.into(), 0.0.into())) };
+            let t = Transform { translate: (Expr::from(ox).into(), Expr::from(oy).into()), ..Transform::at((0.0.into(), 0.0.into())) };
             o.e.paint(Instr::Transform(Some(t.clone())));
             o.under.push(t);
             o.later_copy = o.e.surfaces.get(k).is_some_and(|s| s.instance > 0);
@@ -1406,6 +1410,21 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     o.inner_rows_cut();
     o.note_loose_clips(body);
     note("the rest", &mut laps);
+    // With `PLEAMAR_MEMORY`: what the compiler's own tables hold at the end, each let go in turn.
+    if let (true, Some(_)) = (crate::alloc_report::on(), crate::alloc_report::live()) {
+        let mut said = Vec::new();
+        macro_rules! gone {
+            ($($f:ident)*) => {$(
+                let a = crate::alloc_report::live().unwrap_or(0);
+                drop(std::mem::take(&mut o.$f));
+                let b = crate::alloc_report::live().unwrap_or(0);
+                said.push((a.saturating_sub(b), stringify!($f)));
+            )*};
+        }
+        gone!(props facts signals texts images figures shaders models measurements gestures zones zones_twice lets let_lines scene_let_lines twice_noted loose_lets colors springs candidates rules declared used scopes components let_props copy_props twins bound bound_by_read bound_twins prop_sites image_sites arrays elements hoisted rows turns folds stamps instance_children values hint_names hint_at type_index scrolls color_alpha zparents translations untranslated event_fields boundary_of permissions_of under inner_cut page_names page_parts);
+        said.sort_by(|x, y| y.0.cmp(&x.0));
+        println!("memory · the compiler's tables at the end: {}", said.iter().filter(|s| s.0 > 256 * 1024).map(|(b, f)| format!("{f} {:.1} MB", *b as f64 / 1048576.0)).collect::<Vec<_>>().join(" · "));
+    }
     if timing {
         eprintln!("timing · compiling: {}", laps.iter().skip(1).map(|(w, ms)| format!("{w} {ms:.0} ms")).collect::<Vec<_>>().join(" · "));
     }
@@ -4504,7 +4523,7 @@ impl<'a> Compiler<'a> {
                 "ellipse" | "box" | "arc" | "line" | "path" => {
                     let f = self.shape(n, 0)?;
                     self.last_size = f.size;
-                    self.e.paint(Instr::Solid { shape: f.shape, color: Box::new(f.color.unwrap_or_else(|| color(1.0, 1.0, 1.0))), alpha: f.opacity.unwrap_or(Expr::K(1.0)), glass_spec: f.glass_spec.map(Box::new) });
+                    self.e.paint(Instr::Solid { shape: Box::new(f.shape), color: Box::new(f.color.unwrap_or_else(|| color(1.0, 1.0, 1.0))), alpha: f.opacity.unwrap_or(Expr::K(1.0)), glass_spec: f.glass_spec.map(Box::new) });
                 }
                 "text" => self.text(n)?,
                 "image" => self.image(n)?,
@@ -4519,7 +4538,7 @@ impl<'a> Compiler<'a> {
                     let margin = if c.word("inset") { c.num()? } else { 0.0 };
                     let from = c.i;
                     let f = self.shape(n, from)?;
-                    self.e.paint(Instr::Clip(Some((f.shape, margin))));
+                    self.e.paint(Instr::Clip(Some(Box::new((f.shape, margin)))));
                     *clips += 1;
                 }
                 "group" => self.group_with_properties(n, n.body.as_deref().unwrap_or(&[]))?,
@@ -4594,19 +4613,19 @@ impl<'a> Compiler<'a> {
         let mut t = Transform::at((0.0.into(), 0.0.into()));
         let mut transforms = false;
         if let Some(c) = p.get_mut("pivot") {
-            t.pivot = self.point(c)?;
+            t.pivot = kid_point(self.point(c)?);
         }
         if let Some(c) = p.get_mut("rotate") {
-            t.rotate = self.expr(c)?;
+            t.rotate = self.expr(c)?.into();
             transforms = true;
         }
         if let Some(c) = p.get_mut("scale") {
             let x = self.expr(c)?;
-            t.scale = if c.sym(",") { (x, self.expr(c)?) } else { (x.clone(), x) };
+            t.scale = kid_point(if c.sym(",") { (x, self.expr(c)?) } else { (x.clone(), x) });
             transforms = true;
         }
         if let Some(c) = p.get_mut("move") {
-            t.translate = self.point(c)?;
+            t.translate = kid_point(self.point(c)?);
             transforms = true;
         }
         let opacity = match p.get_mut("opacity") {
@@ -4850,7 +4869,7 @@ impl<'a> Compiler<'a> {
             None => None,
         };
         if let Some(m) = &translate {
-            let t = Transform { translate: m.clone(), ..Transform::at((0.0.into(), 0.0.into())) };
+            let t = Transform { translate: kid_point(m.clone()), ..Transform::at((0.0.into(), 0.0.into())) };
             self.e.paint(Instr::Transform(Some(t.clone())));
             self.under.push(t);
         }
@@ -4913,7 +4932,7 @@ impl<'a> Compiler<'a> {
         self.next_origin += 10000.0;
         let origin = (0.0, self.next_origin);
         let t = Transform::at((origin.0.into(), origin.1.into()));
-        let t = Transform { translate: (origin.0.into(), origin.1.into()), ..t };
+        let t = Transform { translate: (Expr::from(origin.0).into(), Expr::from(origin.1).into()), ..t };
         self.e.paint(Instr::Transform(Some(t.clone())));
         self.under.push(t);
         self.group(n.body.as_deref().unwrap_or(&[]).iter());
@@ -4943,7 +4962,7 @@ impl<'a> Compiler<'a> {
             }
             None => None,
         };
-        self.e.paint(Instr::Group { shadow });
+        self.e.paint(Instr::Group { shadow: shadow.map(Box::new) });
         let mut shapes = 0;
         for e in n.body.as_deref().unwrap_or(&[]) {
             if let Entry::Node(h) = e {
@@ -4958,7 +4977,7 @@ impl<'a> Compiler<'a> {
                 if shapes == 0 {
                     size = f.size;
                 }
-                self.e.paint(Instr::Shape { shape: f.shape, fusion: f.blend.unwrap_or(Expr::K(0.0)) });
+                self.e.paint(Instr::Shape { shape: Box::new(f.shape), fusion: f.blend.unwrap_or(Expr::K(0.0)) });
                 shapes += 1;
             }
         }
@@ -5020,7 +5039,7 @@ impl<'a> Compiler<'a> {
             None => alpha,
         };
         let alpha = if opaque(&body_alpha) { alpha } else { alpha * body_alpha };
-        self.e.paint(Instr::Fill { paint: Box::new(paint), alpha, rim, light: light.map(Box::new), border: border.map(Box::new), glass_spec: glass_spec.map(Box::new) });
+        self.e.paint(Instr::Fill { paint: Box::new(paint), alpha: alpha.into(), rim: rim.into(), light: light.map(Box::new), border: border.map(Box::new), glass_spec: glass_spec.map(Box::new) });
         self.last_size = size;
         Ok(())
     }
@@ -5825,9 +5844,9 @@ impl<'a> Compiler<'a> {
             None => color(0.25, 0.42, 0.62),
         };
         if selectable {
-            self.e.paint(Instr::Selectable(selection));
+            self.e.paint(Instr::Selectable(Box::new(selection)));
         }
-        self.e.paint(Instr::Text { content, at, anchor, width, style: style.into(), alpha, measure });
+        self.e.paint(Instr::Text { content: Box::new(content), at: Box::new(at), anchor, width: width.map(Kid::from), style: style.into(), alpha: alpha.into(), measure });
         Ok(())
     }
 
@@ -6056,7 +6075,7 @@ impl<'a> Compiler<'a> {
             active: None, visible: shown, under: self.under.clone(), forced: true, cursor: Cursor::Text, cursor_when: None, carries: None, carry_icon: None, label, reach, within: None, told: None, handle: None, yields: None,
         });
         self.last_size = Some((width.clone(), height));
-        self.e.paint(Instr::Field { text, zone: interned(&zone), at: Box::new(at), width, style: style.into(), alpha, placeholder: Box::new(placeholder), selection: Box::new(selection), secret, passive, lines, height: height_of, send, mentions: mentions.map(Box::new), paste_to_logic });
+        self.e.paint(Instr::Field(Box::new(FieldInstr { text, zone: interned(&zone), at, width, style: style.into(), alpha, placeholder: Box::new(placeholder), selection: Box::new(selection), secret, passive, lines, height: height_of, send, mentions: mentions.map(Box::new), paste_to_logic })));
         Ok(())
     }
 
@@ -6180,7 +6199,7 @@ impl<'a> Compiler<'a> {
             at.0 + pivot.0.clone() * (scale.0.clone() - Expr::K(1.0)),
             at.1 + pivot.1.clone() * (scale.1.clone() - Expr::K(1.0)),
         );
-        Ok((Transform { pivot, rotate, scale, translate }, placed_items, blend))
+        Ok((Transform { pivot: kid_point(pivot), rotate: rotate.into(), scale: kid_point(scale), translate: kid_point(translate) }, placed_items, blend))
     }
 
     /// Loose: each stroke, a solid shape.
@@ -6188,7 +6207,7 @@ impl<'a> Compiler<'a> {
         let (affine, strokes, _) = self.placed_figure(n)?;
         self.e.paint(Instr::Transform(Some(affine)));
         for (shape, color, alpha) in strokes {
-            self.e.paint(Instr::Solid { shape, color: Box::new(color), alpha, glass_spec: None });
+            self.e.paint(Instr::Solid { shape: Box::new(shape), color: Box::new(color), alpha, glass_spec: None });
         }
         self.e.paint(Instr::Transform(None));
         Ok(())
@@ -6201,7 +6220,7 @@ impl<'a> Compiler<'a> {
         let how_many = strokes.len();
         self.e.paint(Instr::Transform(Some(affine)));
         for (shape, _, _) in strokes {
-            self.e.paint(Instr::Shape { shape, fusion: blend.clone() });
+            self.e.paint(Instr::Shape { shape: Box::new(shape), fusion: blend.clone() });
         }
         self.e.paint(Instr::Transform(None));
         Ok(how_many)
@@ -6365,7 +6384,7 @@ impl<'a> Compiler<'a> {
         // a surface of its own, or in a monitor's copy, reads it as the rules do.
         let here = |n: &str| self.scopes.iter().rev().find_map(|e| e.exprs.get(n)).cloned().unwrap_or_else(|| self.facts[n].e());
         let pointer = u.pointer.then(|| (here("pointer.x"), here("pointer.y")));
-        self.e.paint(Instr::Shader { shader: k, target: Box::new((x, y, w, h)), corner, alpha, values, colors, time, pointer: pointer.map(Box::new), behind: u.behind });
+        self.e.paint(Instr::Shader(Box::new(ShaderInstr { shader: k, target: (x, y, w, h), corner, alpha, values, colors, time, pointer: pointer.map(Box::new), behind: u.behind })));
         Ok(())
     }
 
@@ -6608,7 +6627,7 @@ impl<'a> Compiler<'a> {
                 if let Some(env) = env {
                     self.scopes.push(Rc::new(env));
                 }
-                let t = Transform { translate: (ox.into(), oy.into()), ..Transform::at((0.0.into(), 0.0.into())) };
+                let t = Transform { translate: (Expr::from(ox).into(), Expr::from(oy).into()), ..Transform::at((0.0.into(), 0.0.into())) };
                 self.e.paint(Instr::Transform(Some(t.clone())));
                 self.under.push(t);
                 self.group(n.body.as_deref().unwrap_or(&[]).iter());
@@ -8388,10 +8407,10 @@ impl<'a> Compiler<'a> {
                 None => self.e.prop_with(interned(&self.counted("·scroll")), 0.0, spring.unwrap_or(Spring::QUICK)),
             };
             let bounds = Shape::Rect { center: (vw.clone() * 0.5, vh.clone() * 0.5), half_size: (vw.clone() * 0.5, vh.clone() * 0.5), radius: corner.clone() };
-            self.e.paint(Instr::Clip(Some((bounds, 0.0))));
+            self.e.paint(Instr::Clip(Some(Box::new((bounds, 0.0)))));
             let scroll = Expr::K(0.0) - prop.e();
             let translate = if is_row { (scroll, Expr::K(0.0)) } else { (Expr::K(0.0), scroll) };
-            let t = Transform { translate, ..Transform::at((0.0.into(), 0.0.into())) };
+            let t = Transform { translate: kid_point(translate), ..Transform::at((0.0.into(), 0.0.into())) };
             // (Where it is: once what is inside is measured, the shift is kept within it, see below.)
             scroll_transform = self.e.instrs.len();
             self.e.paint(Instr::Transform(Some(t.clone())));
@@ -8624,7 +8643,7 @@ impl<'a> Compiler<'a> {
                 for k in p.own_instrs.clone() {
                     if let Instr::Text { width, .. } = &mut self.e.instrs[k] {
                         if width.is_none() {
-                            *width = Some(part.clone());
+                            *width = Some(part.clone().into());
                         }
                     }
                 }
@@ -8747,10 +8766,10 @@ impl<'a> Compiler<'a> {
             }
             let translate = if is_row { (along, across) } else { (across, along) };
             if let Instr::Transform(Some(t)) = &mut self.e.instrs[p.instr] {
-                t.translate = translate.clone();
+                t.translate = kid_point(translate.clone());
             }
             for c in &mut self.candidates[p.candidates.clone()] {
-                c.under[level].translate = translate.clone();
+                c.under[level].translate = kid_point(translate.clone());
             }
             let last = k + 1 == placed_items.len();
             running = self.shared("along", running + (length_of(p) + if last || p.separator { Expr::K(0.0) } else { gap.clone() }) * p.visible.clone());
@@ -8816,11 +8835,11 @@ impl<'a> Compiler<'a> {
             let shift = Expr::K(0.0) - prop.e().max(Expr::K(0.0)).min(until);
             let translate = if is_row { (shift, Expr::K(0.0)) } else { (Expr::K(0.0), shift) };
             if let Instr::Transform(Some(t)) = &mut self.e.instrs[scroll_transform] {
-                t.translate = translate.clone();
+                t.translate = kid_point(translate.clone());
             }
             for c in &mut self.candidates[base_candidates..] {
                 if let Some(u) = c.under.get_mut(level - 1) {
-                    u.translate = translate.clone();
+                    u.translate = kid_point(translate.clone());
                 }
             }
         }
@@ -8839,11 +8858,11 @@ impl<'a> Compiler<'a> {
                 Expr::K(_) => Expr::K(0.0),
                 _ => alpha * w.clone().gt(0.0),
             };
-            self.e.instrs[k] = Instr::Solid { shape: rect.stroke(w), color: Box::new(color), alpha, glass_spec: None };
+            self.e.instrs[k] = Instr::Solid { shape: Box::new(rect.stroke(w)), color: Box::new(color), alpha, glass_spec: None };
         }
         if let (Some(k), Some(color)) = (background_slot, fill) {
             self.e.instrs[k] = Instr::Solid {
-                shape: Shape::Rect { center: (size.0.clone() * 0.5, size.1.clone() * 0.5), half_size: (size.0.clone() * 0.5, size.1.clone() * 0.5), radius: corner },
+                shape: Box::new(Shape::Rect { center: (size.0.clone() * 0.5, size.1.clone() * 0.5), half_size: (size.0.clone() * 0.5, size.1.clone() * 0.5), radius: corner }),
                 color: Box::new(color),
                 alpha: fill_alpha,
                 glass_spec: fill_glass.map(Box::new),
@@ -8852,10 +8871,10 @@ impl<'a> Compiler<'a> {
         if anchor != (0.0, 0.0) {
             let translate = (origin.0 - size.0.clone() * anchor.0, origin.1 - size.1.clone() * anchor.1);
             if let Instr::Transform(Some(t)) = &mut self.e.instrs[instr_base] {
-                t.translate = translate.clone();
+                t.translate = kid_point(translate.clone());
             }
             for c in &mut self.candidates[base_candidates..] {
-                c.under[base_level].translate = translate.clone();
+                c.under[base_level].translate = kid_point(translate.clone());
             }
         }
         if scroller.is_some() {
@@ -9352,10 +9371,10 @@ impl<'a> Compiler<'a> {
         for c in &cells {
             let y = tops[c.row].clone();
             if let Instr::Transform(Some(t)) = &mut self.e.instrs[c.instr] {
-                t.translate.1 = y.clone();
+                t.translate.1 = y.clone().into();
             }
             for k in &mut self.candidates[c.candidates.clone()] {
-                k.under[level].translate.1 = y.clone();
+                k.under[level].translate.1 = y.clone().into();
             }
         }
         if opacity.is_some() {
@@ -9829,7 +9848,7 @@ impl<'a> Compiler<'a> {
         // is not over the window.
         let picture = matches!((ask.0.literal_value(), ask.1.literal_value()), (Some(a), Some(b)) if a < 0.0 && b < 0.0);
         if picture {
-            self.e.paint(Instr::Window { slot, target: Box::new((x, y, w, h)), alpha, ask, maximized: None });
+            self.e.paint(Instr::Window { slot, target: Box::new((x, y, w, h)), alpha: alpha.into(), ask: kid_point(ask), maximized: None });
             return Ok(());
         }
         let zone = self.declare_zone(&local);
@@ -9853,7 +9872,7 @@ impl<'a> Compiler<'a> {
             handle: None,
             yields: None,
         });
-        self.e.paint(Instr::Window { slot, target: Box::new((x, y, w, h)), alpha, ask, maximized });
+        self.e.paint(Instr::Window { slot, target: Box::new((x, y, w, h)), alpha: alpha.into(), ask: kid_point(ask), maximized: maximized.map(Kid::from) });
         Ok(())
     }
 
@@ -10237,14 +10256,23 @@ impl<'a> Compiler<'a> {
         self.unwatched.set(false);
         self.scopes.clear();
         self.rules = rules;
+        // Zones under the same transforms share them (`Zone::under`).
+        let mut unders: HashMap<Vec<u64>, std::sync::Arc<Vec<Transform>>> = HashMap::default();
+        let mut words = Vec::new();
         for k in std::mem::take(&mut self.candidates) {
             if k.forced || k.active.is_some() || named.contains(&k.name) {
+                words.clear();
+                let under = if k.under.iter().all(|t| t.identity(&mut words)) {
+                    unders.entry(std::mem::take(&mut words)).or_insert_with(|| std::sync::Arc::new(k.under)).clone()
+                } else {
+                    std::sync::Arc::new(k.under)
+                };
                 // A zone of something that is not there does not stop anyone's click.
                 let active = match (k.active, k.visible) {
                     (Some(a), Some(v)) => a * v,
                     (a, v) => a.or(v).unwrap_or(Expr::K(1.0)),
                 };
-                let z = self.e.zone_under(interned(&k.name), k.shape, active, k.under);
+                let z = self.e.zone_under(interned(&k.name), k.shape, active, under);
                 self.e.zones[z.0 as usize].cursor = k.cursor;
                 self.e.zones[z.0 as usize].cursor_when = k.cursor_when;
                 self.e.zones[z.0 as usize].at = k.at;

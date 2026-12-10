@@ -34,27 +34,27 @@ impl Script for Island {
         let drop_x = CX + width * 0.5 - 18.0 + drop * 48.0;
         let drop_y = TOP + 18.0;
 
-        e.paint(Instr::Group { shadow: Some(Shadow { offset: (0.0.into(), 8.0.into()), blur: 26.0.into(), alpha: 0.3.into(), color: None }) });
-        e.paint(Instr::Shape { shape: island.clone(), fusion: 0.0.into() });
-        e.paint(Instr::Shape { shape: Shape::circle((drop_x.clone(), drop_y.into()), 18.0 * drop.e().smoothstep(0.0, 0.35)), fusion: fusion.e() });
+        e.paint(Instr::Group { shadow: Some(Box::new(Shadow { offset: (0.0.into(), 8.0.into()), blur: 26.0.into(), alpha: 0.3.into(), color: None })) });
+        e.paint(Instr::Shape { shape: Box::new(island.clone()), fusion: 0.0.into() });
+        e.paint(Instr::Shape { shape: Box::new(Shape::circle((drop_x.clone(), drop_y.into()), 18.0 * drop.e().smoothstep(0.0, 0.35))), fusion: fusion.e() });
         e.paint(Instr::Fill { paint: color(0.04, 0.043, 0.045).into(), alpha: 1.0.into(), rim: 0.06.into(), light: None, border: None, glass_spec: None });
 
         // The drop's pilot light, which pulses by itself.
         e.paint(Instr::Solid {
-            shape: Shape::circle((drop_x, drop_y.into()), 4.5 + pulse),
+            shape: Box::new(Shape::circle((drop_x, drop_y.into()), 4.5 + pulse)),
             color: Box::new(color(0.95, 0.36, 0.32)),
             alpha: drop.e().smoothstep(0.6, 1.0), glass_spec: None,
         });
 
-        e.paint(Instr::Clip(Some((island.clone(), 1.0))));
+        e.paint(Instr::Clip(Some(Box::new((island.clone(), 1.0)))));
         let t = detail.e().clamp(0.0, 1.0);
         let white = color(0.96, 0.97, 0.96);
         let time = e.live_text("time", "--:--");
         let elapsed = e.live_text("elapsed", "0:00 / 4:43");
         // The time travels from the center to its corner when the island grows.
         e.paint(Instr::Text {
-            content: Content::Live(time),
-            at: (mix(CX, CX - OPEN.0 * 0.5 + 84.0, t.clone()), mix(TOP + 18.0, TOP + 24.0, t.clone())),
+            content: Box::new(Content::Live(time)),
+            at: Box::new((mix(CX, CX - OPEN.0 * 0.5 + 84.0, t.clone()), mix(TOP + 18.0, TOP + 24.0, t.clone()))),
             anchor: (0.5, 0.5),
             width: None,
             style: Style::new(15.0, white.clone()).weight(600).into(),
@@ -63,11 +63,11 @@ impl Script for Island {
         let icon = e.image(ImageSource::Icon("firefox".into()), 28, 28);
         e.paint(Instr::Image { image: icon, target: Box::new(((CX - OPEN.0 * 0.5 + 22.0).into(), (TOP + 10.0).into(), 28.0.into(), 28.0.into())), alpha: t.clone(), tint: None, cell: None, fit: 0 });
         let left = CX - OPEN.0 * 0.5;
-        e.paint(Instr::Text { content: Content::Literal("Tycho — Awake".into()), at: ((left + 26.0).into(), (TOP + 58.0).into()), anchor: (0.0, 0.5), width: Some(250.0.into()), style: (Style::new(16.0, white.clone()).weight(500).lines(1)).into(), alpha: t.clone(), measure: None });
-        e.paint(Instr::Text { content: Content::Literal("Now playing".into()), at: ((left + OPEN.0 - 26.0).into(), (TOP + 24.0).into()), anchor: (1.0, 0.5), width: None, style: (Style::new(12.5, white.clone())).into(), alpha: t.clone() * 0.55, measure: None });
-        e.paint(Instr::Text { content: Content::Live(elapsed), at: ((left + OPEN.0 - 26.0).into(), (TOP + 76.0).into()), anchor: (1.0, 0.5), width: None, style: (Style::new(12.5, white)).into(), alpha: t.clone() * 0.6, measure: None });
+        e.paint(Instr::Text { content: Box::new(Content::Literal("Tycho — Awake".into())), at: Box::new(((left + 26.0).into(), (TOP + 58.0).into())), anchor: (0.0, 0.5), width: Some(250.0.into()), style: (Style::new(16.0, white.clone()).weight(500).lines(1)).into(), alpha: Kid::from(t.clone()), measure: None });
+        e.paint(Instr::Text { content: Box::new(Content::Literal("Now playing".into())), at: Box::new(((left + OPEN.0 - 26.0).into(), (TOP + 24.0).into())), anchor: (1.0, 0.5), width: None, style: (Style::new(12.5, white.clone())).into(), alpha: Kid::from(t.clone() * 0.55), measure: None });
+        e.paint(Instr::Text { content: Box::new(Content::Live(elapsed)), at: Box::new(((left + OPEN.0 - 26.0).into(), (TOP + 76.0).into())), anchor: (1.0, 0.5), width: None, style: (Style::new(12.5, white)).into(), alpha: Kid::from(t.clone() * 0.6), measure: None });
         e.paint(Instr::Solid {
-            shape: Shape::Rect { center: ((CX - 60.0).into(), (TOP + 76.0).into()), half_size: (130.0.into(), 1.5.into()), radius: 1.5.into() },
+            shape: Box::new(Shape::Rect { center: ((CX - 60.0).into(), (TOP + 76.0).into()), half_size: (130.0.into(), 1.5.into()), radius: 1.5.into() }),
             color: Box::new(color(0.62, 0.84, 0.74)),
             alpha: t, glass_spec: None,
         });

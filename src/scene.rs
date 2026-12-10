@@ -15,11 +15,17 @@ use std::time::Duration;
 
 /// A scene's names live as long as the program, but each one only once:
 /// reloading the same file a hundred times costs no more than the first.
+static INTERNED: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);
+
+/// How many names are interned, their bytes, and the table's (`examples/scene-bytes.rs`).
+pub fn interned_stats() -> (usize, usize, usize) {
+    let t = INTERNED.lock().unwrap();
+    t.as_ref().map_or((0, 0, 0), |t| (t.len(), t.iter().map(|s| s.len()).sum(), t.capacity() * 17))
+}
+
 pub fn intern(s: &str) -> &'static str {
     use std::collections::HashSet;
-    use std::sync::Mutex;
-    static TABLE: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut t = TABLE.lock().unwrap();
+    let mut t = INTERNED.lock().unwrap();
     let table = t.get_or_insert_with(HashSet::new);
     if let Some(existing) = table.get(s) {
         return existing;
@@ -499,7 +505,7 @@ impl Seen {
 /// `for`'s rows, which write the same formulas over and over, keep each formula that
 /// reads nothing of the row once. A node never changes once made, so sharing it is not
 /// seen: it prints, evaluates and compares as the tree it is.
-pub struct Kid(usize);
+pub struct Kid(std::num::NonZeroUsize);
 
 // A leaf, or a counted pointer to a node that never changes: shared like an `Arc<Expr>`,
 // which is `Send` and `Sync`.
@@ -529,7 +535,7 @@ impl NodeKey {
     /// options are written inline.
     fn of(e: &Expr) -> Option<NodeKey> {
         use Expr::*;
-        let w = |k: &Kid| k.0;
+        let w = |k: &Kid| k.0.get();
         let key = |kind: u8, op: u8, numbers: u64, kids: [usize; 3]| Some(NodeKey { kind, op, numbers, kids });
         match e {
             K(_) | P(_) | H(_) | Vel(_) | Letter(_) | Payload | Pick(..) => None,
@@ -580,7 +586,89 @@ impl std::hash::Hasher for KeyHasher {
     }
 }
 
-type NodeTable = std::collections::HashMap<NodeKey, usize, std::hash::BuildHasherDefault<KeyHasher>>;
+/// The table holds each node's address and its key's hash (16 bytes, not the 48 of its key and
+/// address: ola's scene has half a million nodes, and its table took some 50 MB while it was
+/// read); the key is worked out of the node it points to only to compare two of the same hash.
+/// It is looked for as `dyn Keyed`.
+type NodeTable = std::collections::HashSet<SharedNode, std::hash::BuildHasherDefault<KeyHasher>>;
+
+/// A node in the table, by its address, and its key's hash. Alive while it is there: a node
+/// gone takes itself out first.
+struct SharedNode(usize, u64);
+
+impl SharedNode {
+    fn new(node: usize, key: &NodeKey) -> SharedNode {
+        SharedNode(node, key.hashed())
+    }
+}
+
+impl NodeKey {
+    fn hashed(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = KeyHasher::default();
+        self.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// What can be looked for in the table: a key, or a node there.
+trait Keyed {
+    fn key(&self) -> NodeKey;
+    fn hashed(&self) -> u64;
+}
+
+impl Keyed for NodeKey {
+    fn key(&self) -> NodeKey {
+        *self
+    }
+    fn hashed(&self) -> u64 {
+        NodeKey::hashed(self)
+    }
+}
+
+impl Keyed for SharedNode {
+    fn hashed(&self) -> u64 {
+        self.1
+    }
+    fn key(&self) -> NodeKey {
+        // SAFETY: a node in the table is alive; only shared shapes are put there.
+        NodeKey::of(unsafe { &(*(self.0 as *const Node)).expr }).expect("a node in the table has a key")
+    }
+}
+
+impl std::hash::Hash for dyn Keyed + '_ {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u64(self.hashed())
+    }
+}
+
+impl PartialEq for dyn Keyed + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.hashed() == other.hashed() && self.key() == other.key()
+    }
+}
+
+impl Eq for dyn Keyed + '_ {}
+
+impl std::hash::Hash for SharedNode {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        (self as &dyn Keyed).hash(h)
+    }
+}
+
+impl PartialEq for SharedNode {
+    fn eq(&self, other: &Self) -> bool {
+        (self as &dyn Keyed) == (other as &dyn Keyed)
+    }
+}
+
+impl Eq for SharedNode {}
+
+impl<'a> std::borrow::Borrow<dyn Keyed + 'a> for SharedNode {
+    fn borrow(&self) -> &(dyn Keyed + 'a) {
+        self
+    }
+}
 
 thread_local! {
     /// While a scene is read on this thread: its nodes by what they are, and how many
@@ -617,8 +705,8 @@ fn forget_shared(node: usize) {
     let Some(key) = NodeKey::of(unsafe { &(*(node as *const Node)).expr }) else { return };
     let _ = SHARED.try_with(|t| {
         let mut t = t.borrow_mut();
-        if t.0 > 0 && t.1.get(&key) == Some(&node) {
-            t.1.remove(&key);
+        if t.0 > 0 && t.1.get(&key as &dyn Keyed).is_some_and(|n| n.0 == node) {
+            t.1.remove(&key as &dyn Keyed);
         }
     });
 }
@@ -653,7 +741,7 @@ impl Kid {
     pub fn new(e: Expr) -> Kid {
         #[cfg(target_pointer_width = "64")]
         {
-            let leaf = |tag: usize, value: u32| Kid(((value as usize) << 8) | tag);
+            let leaf = |tag: usize, value: u32| Kid::word(((value as usize) << 8) | tag);
             match e {
                 Expr::K(v) => return leaf(Self::K, v.to_bits()),
                 Expr::P(p) => return leaf(Self::P, p.0),
@@ -672,7 +760,7 @@ impl Kid {
             if t.0 == 0 {
                 return None;
             }
-            let node = *t.1.get(&key)?;
+            let node = t.1.get(&key as &dyn Keyed)?.0;
             // SAFETY: a node in the table is alive (a node gone takes itself out first).
             unsafe { &*(node as *const Node) }.holders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Some(node)
@@ -680,14 +768,14 @@ impl Kid {
         match found {
             Ok(Some(node)) => {
                 drop(e);
-                Kid(node)
+                Kid::word(node)
             }
             Ok(None) => {
                 let kid = Self::node(e);
                 let _ = SHARED.try_with(|t| {
                     let mut t = t.borrow_mut();
                     if t.0 > 0 {
-                        t.1.insert(key, kid.0);
+                        t.1.insert(SharedNode::new(kid.0.get(), &key));
                     }
                 });
                 kid
@@ -696,20 +784,25 @@ impl Kid {
         }
     }
 
+    /// A leaf's bits (never 0: its tag is not) or a node's address.
+    fn word(w: usize) -> Kid {
+        Kid(std::num::NonZeroUsize::new(w).expect("a leaf's tag or a node's address"))
+    }
+
     fn node(e: Expr) -> Kid {
-        Kid(Box::into_raw(Box::new(Node { holders: std::sync::atomic::AtomicUsize::new(1), expr: e })) as usize)
+        Kid::word(Box::into_raw(Box::new(Node { holders: std::sync::atomic::AtomicUsize::new(1), expr: e })) as usize)
     }
 
     fn tag(&self) -> usize {
-        self.0 & Self::TAG
+        self.0.get() & Self::TAG
     }
 
     /// What it holds.
     pub fn get(&self) -> KidRef<'_> {
-        let value = (self.0 >> 8) as u32;
+        let value = (self.0.get() >> 8) as u32;
         match self.tag() {
             // SAFETY: tag 0 is a node, alive while `self` holds it.
-            0 => KidRef::Tree(unsafe { &(*(self.0 as *const Node)).expr }),
+            0 => KidRef::Tree(unsafe { &(*(self.0.get() as *const Node)).expr }),
             Self::K => KidRef::Leaf(Expr::K(f32::from_bits(value))),
             Self::P => KidRef::Leaf(Expr::P(PropId(value))),
             Self::H => KidRef::Leaf(Expr::H(FactId(value))),
@@ -726,14 +819,14 @@ impl Kid {
             KidRef::Leaf(e) => e,
             KidRef::Tree(e) => {
                 // SAFETY: as in `get`.
-                let node = unsafe { &*(self.0 as *const Node) };
+                let node = unsafe { &*(self.0.get() as *const Node) };
                 if node.holders.load(std::sync::atomic::Ordering::Acquire) != 1 {
                     // `self` is let go below, as one holder less.
                     return e.clone();
                 }
-                forget_shared(self.0);
+                forget_shared(self.0.get());
                 // SAFETY: the only holder: the node is freed once, here (`self` is forgotten below).
-                let node = unsafe { Box::from_raw(self.0 as *mut Node) };
+                let node = unsafe { Box::from_raw(self.0.get() as *mut Node) };
                 std::mem::forget(self);
                 return node.expr;
             }
@@ -772,12 +865,12 @@ impl Drop for Kid {
     fn drop(&mut self) {
         if self.tag() == 0 {
             // SAFETY: a node, alive while `self` holds it.
-            let node = unsafe { &*(self.0 as *const Node) };
+            let node = unsafe { &*(self.0.get() as *const Node) };
             if node.holders.fetch_sub(1, std::sync::atomic::Ordering::Release) == 1 {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-                forget_shared(self.0);
+                forget_shared(self.0.get());
                 // SAFETY: the last holder: freed once, here.
-                drop(unsafe { Box::from_raw(self.0 as *mut Node) });
+                drop(unsafe { Box::from_raw(self.0.get() as *mut Node) });
             }
         }
     }
@@ -787,7 +880,7 @@ impl Clone for Kid {
     fn clone(&self) -> Kid {
         if self.tag() == 0 {
             // SAFETY: a node, alive while `self` holds it.
-            unsafe { &*(self.0 as *const Node) }.holders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            unsafe { &*(self.0.get() as *const Node) }.holders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Kid(self.0)
     }
@@ -890,6 +983,31 @@ pub fn run_sort(keys: &[Vec<Expr>], ord: &[PropId], pos: &[PropId], props: &mut 
 }
 
 impl Expr {
+    /// Words that only the same expression gives: its kind, its leaves' bits and its children's
+    /// words (a shared node's is its address, alive while this holds it). Two expressions with the
+    /// same words are the same; the same expression made twice may give other words (two nodes
+    /// alike). `false` for a `pick`, which is not said so.
+    pub fn identity(&self, out: &mut Vec<u64>) -> bool {
+        use Expr::*;
+        let w = |k: &Kid| k.0.get() as u64;
+        match self {
+            K(v) => out.extend([0, v.to_bits() as u64]),
+            P(p) => out.extend([1, p.0 as u64]),
+            H(h) => out.extend([2, h.0 as u64]),
+            Vel(p) => out.extend([3, p.0 as u64]),
+            Letter(k) => out.extend([4, *k as u64]),
+            Payload => out.push(5),
+            Pick(..) => return false,
+            Smoothstep(a, b, x) => out.extend([6, a.to_bits() as u64, b.to_bits() as u64, w(x)]),
+            Mix(a, b, t) => out.extend([7, w(a), w(b), w(t)]),
+            e => {
+                let key = NodeKey::of(e).expect("a node with a key");
+                out.extend([8 + key.kind as u64 * 256 + key.op as u64, key.kids[0] as u64, key.kids[1] as u64, key.kids[2] as u64]);
+            }
+        }
+        true
+    }
+
     /// What it reads: the properties (their value or their speed) and the
     /// facts. Nothing else goes into it —no clock, no chance—, so with those the
     /// same, it is worth the same.
@@ -1785,26 +1903,63 @@ impl From<Color> for Box<Paint> {
 /// can rotate on its own.
 #[derive(Clone, Debug)]
 pub struct Transform {
-    pub pivot: Point,
-    pub rotate: Expr,
-    pub scale: Point,
-    pub translate: Point,
+    // Kids, not expressions: eight bytes each, and a number or a property kept in them (most
+    // of a slot's transform: no turn, no scale) takes no node. A transform was 224 bytes, in every
+    // `Instr::Transform` and in every zone's `under`; now 56. They print as the expressions they hold.
+    pub pivot: KidPoint,
+    pub rotate: Kid,
+    pub scale: KidPoint,
+    pub translate: KidPoint,
+}
+
+/// A point of two `Kid`s: `Transform`'s.
+pub type KidPoint = (Kid, Kid);
+
+/// A point as `Kid`s.
+pub fn kid_point(p: Point) -> KidPoint {
+    (p.0.into(), p.1.into())
+}
+
+impl From<f32> for Kid {
+    fn from(v: f32) -> Kid {
+        Kid::new(Expr::K(v))
+    }
+}
+
+impl Kid {
+    /// As `Expr::same`.
+    pub fn same(&self, o: &Kid) -> bool {
+        self.get().same(&o.get())
+    }
+    /// As `Expr::eval_shown`.
+    pub fn eval_shown(&self, c: Ctx) -> f32 {
+        self.get().eval_shown(c)
+    }
+    /// The word it is: the same word, the same leaf or the same node (`Expr::identity`).
+    pub fn identity(&self) -> u64 {
+        self.0.get() as u64
+    }
 }
 
 impl Transform {
+    /// Words that only the same transform gives (`Expr::identity`).
+    pub fn identity(&self, out: &mut Vec<u64>) -> bool {
+        out.extend([&self.pivot.0, &self.pivot.1, &self.rotate, &self.scale.0, &self.scale.1, &self.translate.0, &self.translate.1].map(Kid::identity));
+        true
+    }
     pub fn at(pivot: Point) -> Self {
-        Transform { pivot, rotate: 0.0.into(), scale: (1.0.into(), 1.0.into()), translate: (0.0.into(), 0.0.into()) }
+        Transform { pivot: kid_point(pivot), rotate: Expr::K(0.0).into(), scale: (Expr::K(1.0).into(), Expr::K(1.0).into()), translate: (Expr::K(0.0).into(), Expr::K(0.0).into()) }
     }
     pub fn rotate(mut self, radians: impl Into<Expr>) -> Self {
-        self.rotate = radians.into();
+        self.rotate = radians.into().into();
         self
     }
     pub fn scale(mut self, x: impl Into<Expr>, y: impl Into<Expr>) -> Self {
-        self.scale = (x.into(), y.into());
+        self.scale = (x.into().into(), y.into().into());
         self
     }
     pub fn translate(mut self, x: impl Into<Expr>, y: impl Into<Expr>) -> Self {
-        self.translate = (x.into(), y.into());
+        self.translate = (x.into().into(), y.into().into());
         self
     }
     pub fn affine(&self, c: Ctx) -> Affine {
@@ -2043,7 +2198,7 @@ pub fn color(r: f32, g: f32, b: f32) -> Color {
 
 /// The draw list. The render turns it into elements —one quad each—
 /// and paints them in order.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 // Every instruction takes as much room as the biggest kind of one: a text's style
 // (872 bytes) and a glass (480) made each 1440, a plain box too, and a settings page
 // of 10 000 instructions held 15 MB for them (pleamar#153). They are boxed: a few
@@ -2054,16 +2209,16 @@ pub fn color(r: f32, g: f32, b: f32) -> Color {
 // so the scene's `{:?}` (`examples/scene-fingerprint.rs`) did not change.
 pub enum Instr {
     /// Starts a body: from here on, shapes accumulate.
-    Group { shadow: Option<Shadow> },
+    Group { shadow: Option<Box<Shadow>> },
     /// Adds a shape to the body, merged with what it already has (`fusion` is the
     /// radius of the smooth minimum; 0 is a hard union).
-    Shape { shape: Shape, fusion: Expr },
+    Shape { shape: Box<Shape>, fusion: Expr },
     /// Paints the accumulated body: shadow, fill, light and rim. With `glass_spec`, from
     /// 0 to 1, the fill turns into glass: translucent, and with the light on the edges.
-    Fill { paint: Box<Paint>, alpha: Expr, rim: Expr, light: Option<Box<Light>>, border: Option<Box<(Expr, Color, Expr)>>, glass_spec: Option<Box<Glass>> },
+    Fill { paint: Box<Paint>, alpha: Kid, rim: Kid, light: Option<Box<Light>>, border: Option<Box<(Expr, Color, Expr)>>, glass_spec: Option<Box<Glass>> },
     /// Everything that comes after is clipped to this shape, as well as to the ones
     /// that were already there (up to four). `None` removes the last one.
-    Clip(Option<(Shape, f32)>),
+    Clip(Option<Box<(Shape, f32)>>),
     /// Everything that comes after is transformed with this, as well as with whatever
     /// was already there. `None` removes the last one.
     Transform(Option<Transform>),
@@ -2077,7 +2232,7 @@ pub enum Instr {
     TextFx(Box<TextFx>),
     /// The next `Text` can be selected with the mouse and copied
     /// (`selectable: true`); what is selected is painted behind it in this colour.
-    Selectable(Color),
+    Selectable(Box<Color>),
     /// Like `Opacity(Some(..))`, but what is inside is painted apart WITH
     /// effects applied when it is blended: blur, glow, colour, mask, how it
     /// blends. It always wants a layer of its own. `Opacity(None)` closes it.
@@ -2087,19 +2242,19 @@ pub enum Instr {
     /// effects inside it, so that the effects, which need the layer, get it.
     Fade(Expr),
     /// A loose shape, of a solid color.
-    Solid { shape: Shape, color: Box<Color>, alpha: Expr, glass_spec: Option<Box<Glass>> },
+    Solid { shape: Box<Shape>, color: Box<Color>, alpha: Expr, glass_spec: Option<Box<Glass>> },
     /// A box painted by one of the scene's own shaders: `target` is where
     /// (x, y, width, height), with `corner` rounding it. `values` are up to eight
     /// numbers and `colors` up to two, which the shader reads as `s.a`, `s.b`,
     /// `s.color` and `s.color2`. `time` and `pointer` only if the shader reads
     /// them: otherwise nothing changes and it is not painted again.
-    Shader { shader: u32, target: Box<(Expr, Expr, Expr, Expr)>, corner: Expr, alpha: Expr, values: Vec<Expr>, colors: Vec<Color>, time: Option<Expr>, pointer: Option<Box<(Expr, Expr)>>, behind: bool },
+    Shader(Box<ShaderInstr>),
     /// Text. `at` is the reference point and `anchor` which part of the text falls
     /// on it: (0, 0) the top left corner, (0.5, 0.5) the
     /// center. With `width` it is broken into lines; without it, it is a single one.
     /// `measure`, if given, are two properties where the render leaves how much space
     /// the text takes: with them a box can grow with its label.
-    Text { content: Content, at: Point, anchor: (f32, f32), width: Option<Expr>, style: Box<Style>, alpha: Expr, measure: Option<(PropId, PropId)> },
+    Text { content: Box<Content>, at: Box<Point>, anchor: (f32, f32), width: Option<Kid>, style: Box<Style>, alpha: Kid, measure: Option<(PropId, PropId)> },
     /// A field to type into. It edits a live text; the cursor, the selection and the
     /// echo of each key are handled by the render, without waiting for the logic. `zone` is
     /// the name of the zone that focuses it when pressed.
@@ -2111,7 +2266,7 @@ pub enum Instr {
     /// for a file's, `@brief.md`), and it is written and erased whole.
     /// `send:` on several lines: whether Enter sends (Shift+Enter writes the line
     /// break) or writes it (Ctrl+Enter sends); worked out every frame, not 0 is Enter.
-    Field { text: TextId, zone: &'static str, at: Box<Point>, width: Expr, style: Box<Style>, alpha: Expr, placeholder: Box<Content>, selection: Box<Color>, secret: bool, passive: bool, lines: u8, height: Option<Expr>, send: Expr, mentions: Option<Box<(Color, Option<Color>)>>, paste_to_logic: bool },
+    Field(Box<FieldInstr>),
     /// An image or an icon. With `tint`, its shape is painted in that color: what
     /// a symbolic icon wants.
     /// `cell`: the image is a sheet of pictures in a grid, and only one is
@@ -2125,13 +2280,108 @@ pub enum Instr {
     /// its springs, the window keeps its size and is only stretched.
     /// `maximized`: whether the scene has it maximized (`maximized: tile.$i == 1`), told to its
     /// compositor and by it to the program (language 0.12); `None`, the scene does not say.
-    Window { slot: usize, target: Box<(Expr, Expr, Expr, Expr)>, alpha: Expr, ask: (Expr, Expr), maximized: Option<Expr> },
+    Window { slot: usize, target: Box<(Expr, Expr, Expr, Expr)>, alpha: Kid, ask: KidPoint, maximized: Option<Kid> },
     /// A terminal (`terminal NAME`): a shell on a pty of its own, its screen
     /// drawn over `target` in cells of the font `family` at `px` (see
     /// `crate::terminal`). `run`: while it holds the shell lives, drawn or not;
     /// when it stops, the shell is ended. `colors`: ink, paper and the sixteen
     /// ANSI ones (fewer: the rest are the default ones). `zone` focuses it when pressed.
     Terminal(Box<TerminalSpec>),
+}
+
+// Then a transform (224 bytes), a text's content and place, a loose shape's shape and a field
+// made each 232 bytes, and ola's desktop held 340 000 of them (75 MB): a transform holds `Kid`s,
+// the rest is boxed or `Kid`s, and an instruction is 72 bytes. It prints as it did, field by
+// field (`impl Debug for Instr`): the fingerprint of a scene did not change.
+impl std::fmt::Debug for Instr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Instr::Group { shadow } => f.debug_struct("Group").field("shadow", shadow).finish(),
+            Instr::Shape { shape, fusion } => f.debug_struct("Shape").field("shape", shape).field("fusion", fusion).finish(),
+            Instr::Fill { paint, alpha, rim, light, border, glass_spec } => {
+                f.debug_struct("Fill").field("paint", paint).field("alpha", alpha).field("rim", rim).field("light", light).field("border", border).field("glass_spec", glass_spec).finish()
+            }
+            Instr::Clip(c) => f.debug_tuple("Clip").field(c).finish(),
+            Instr::Transform(t) => f.debug_tuple("Transform").field(t).finish(),
+            Instr::Opacity(o) => f.debug_tuple("Opacity").field(o).finish(),
+            Instr::Particles(p) => f.debug_tuple("Particles").field(p).finish(),
+            Instr::TextFx(t) => f.debug_tuple("TextFx").field(t).finish(),
+            Instr::Selectable(c) => f.debug_tuple("Selectable").field(c).finish(),
+            Instr::Effect(e) => f.debug_tuple("Effect").field(e).finish(),
+            Instr::Fade(e) => f.debug_tuple("Fade").field(e).finish(),
+            Instr::Solid { shape, color, alpha, glass_spec } => f.debug_struct("Solid").field("shape", shape).field("color", color).field("alpha", alpha).field("glass_spec", glass_spec).finish(),
+            Instr::Shader(s) => f
+                .debug_struct("Shader")
+                .field("shader", &s.shader)
+                .field("target", &s.target)
+                .field("corner", &s.corner)
+                .field("alpha", &s.alpha)
+                .field("values", &s.values)
+                .field("colors", &s.colors)
+                .field("time", &s.time)
+                .field("pointer", &s.pointer)
+                .field("behind", &s.behind)
+                .finish(),
+            Instr::Text { content, at, anchor, width, style, alpha, measure } => {
+                f.debug_struct("Text").field("content", content).field("at", at).field("anchor", anchor).field("width", width).field("style", style).field("alpha", alpha).field("measure", measure).finish()
+            }
+            Instr::Field(x) => f
+                .debug_struct("Field")
+                .field("text", &x.text)
+                .field("zone", &x.zone)
+                .field("at", &x.at)
+                .field("width", &x.width)
+                .field("style", &x.style)
+                .field("alpha", &x.alpha)
+                .field("placeholder", &x.placeholder)
+                .field("selection", &x.selection)
+                .field("secret", &x.secret)
+                .field("passive", &x.passive)
+                .field("lines", &x.lines)
+                .field("height", &x.height)
+                .field("send", &x.send)
+                .field("mentions", &x.mentions)
+                .field("paste_to_logic", &x.paste_to_logic)
+                .finish(),
+            Instr::Image { image, target, alpha, tint, cell, fit } => f.debug_struct("Image").field("image", image).field("target", target).field("alpha", alpha).field("tint", tint).field("cell", cell).field("fit", fit).finish(),
+            Instr::Window { slot, target, alpha, ask, maximized } => f.debug_struct("Window").field("slot", slot).field("target", target).field("alpha", alpha).field("ask", ask).field("maximized", maximized).finish(),
+            Instr::Terminal(t) => f.debug_tuple("Terminal").field(t).finish(),
+        }
+    }
+}
+
+/// `Instr::Shader`'s, boxed: see there.
+#[derive(Clone, Debug)]
+pub struct ShaderInstr {
+    pub shader: u32,
+    pub target: (Expr, Expr, Expr, Expr),
+    pub corner: Expr,
+    pub alpha: Expr,
+    pub values: Vec<Expr>,
+    pub colors: Vec<Color>,
+    pub time: Option<Expr>,
+    pub pointer: Option<Box<(Expr, Expr)>>,
+    pub behind: bool,
+}
+
+/// `Instr::Field`'s, boxed: see there.
+#[derive(Clone, Debug)]
+pub struct FieldInstr {
+    pub text: TextId,
+    pub zone: &'static str,
+    pub at: Point,
+    pub width: Expr,
+    pub style: Box<Style>,
+    pub alpha: Expr,
+    pub placeholder: Box<Content>,
+    pub selection: Box<Color>,
+    pub secret: bool,
+    pub passive: bool,
+    pub lines: u8,
+    pub height: Option<Expr>,
+    pub send: Expr,
+    pub mentions: Option<Box<(Color, Option<Color>)>>,
+    pub paste_to_logic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2306,8 +2556,9 @@ pub struct Zone {
     /// the hand can close for as long as it holds something.
     pub cursor_when: Option<Expr>,
     /// The transforms it lives under, from outside in: what is seen
-    /// rotated is pressed rotated.
-    pub under: Vec<Transform>,
+    /// rotated is pressed rotated. Shared by the zones under the same ones (a row's
+    /// buttons): a list of a dozen transforms each took 3 KB of every zone (`Transform::identity`).
+    pub under: std::sync::Arc<Vec<Transform>>,
     /// Where it was declared among the instructions, and the group with `z:`
     /// it is inside, if any: a zone is on top where what holds it is drawn.
     pub at: usize,
@@ -2492,18 +2743,23 @@ impl Scene {
     /// for growing while it was read (a list that doubles holds up to twice what it
     /// has; for a scene's instructions, megabytes, pleamar#153).
     pub fn shrink(&mut self) {
-        self.instrs.shrink_to_fit();
-        self.zones.shrink_to_fit();
-        self.rules.shrink_to_fit();
-        self.props.shrink_to_fit();
-        self.facts.shrink_to_fit();
-        self.texts.shrink_to_fit();
-        self.zone_springs.shrink_to_fit();
-        self.behaviors.shrink_to_fit();
-        self.spans.shrink_to_fit();
-        self.copy_rules.shrink_to_fit();
-        self.pages.shrink_to_fit();
-        self.prop_aliases.shrink_to_fit();
+        exact(&mut self.instrs);
+        exact(&mut self.zones);
+        exact(&mut self.rules);
+        // Each rule's effects: most have one or two, in buffers grown for four (ola: 19561
+        // effects in 6.8 MB of buffers, 2 MB of them used).
+        for r in &mut self.rules {
+            exact(&mut r.effects);
+        }
+        exact(&mut self.props);
+        exact(&mut self.facts);
+        exact(&mut self.texts);
+        exact(&mut self.zone_springs);
+        exact(&mut self.behaviors);
+        exact(&mut self.spans);
+        exact(&mut self.copy_rules);
+        exact(&mut self.pages);
+        exact(&mut self.prop_aliases);
     }
 
     /// The rules that do not hear the keys while the keyboard is on `key_surface`: with
@@ -3112,6 +3368,17 @@ pub fn live_literals_end() -> std::collections::HashSet<(usize, usize)> {
     LIVE_LITERALS.with(|l| l.borrow_mut().take().map(|x| x.2).unwrap_or_default())
 }
 
+/// A vector moved into a buffer of exactly its length. `shrink_to_fit` is not enough: the
+/// heap (mimalloc) keeps a block shrunk to no less than half where it is, the rest of it
+/// still taken, and ola's scene kept some 19 MB so.
+pub fn exact<T>(v: &mut Vec<T>) {
+    if v.capacity() > v.len() {
+        let mut n = Vec::with_capacity(v.len());
+        n.append(v);
+        *v = n;
+    }
+}
+
 #[derive(Default)]
 pub struct Scene {
     /// The scenes brought into this one (`import scene "bar.plm" as Bar`, G22): the name it
@@ -3492,9 +3759,9 @@ impl Scene {
         SignalId(last_id(self.signals.len()))
     }
     pub fn zone(&mut self, id: &'static str, shape: Shape, active: impl Into<Expr>) -> ZoneId {
-        self.zone_under(id, shape, active, vec![])
+        self.zone_under(id, shape, active, Default::default())
     }
-    pub fn zone_under(&mut self, id: &'static str, shape: Shape, active: impl Into<Expr>, under: Vec<Transform>) -> ZoneId {
+    pub fn zone_under(&mut self, id: &'static str, shape: Shape, active: impl Into<Expr>, under: std::sync::Arc<Vec<Transform>>) -> ZoneId {
         self.zones.push(Zone { id, shape, active: active.into(), cursor: Cursor::Normal, cursor_when: None, under, at: self.instrs.len(), zblock: None, carries: None, carry_icon: None, label: None, reach: Reach::Any, scrolls: None, sideways: false, within: None, told: None, handle: None, yields: None, line: 0 });
         ZoneId(last_id(self.zones.len()))
     }
