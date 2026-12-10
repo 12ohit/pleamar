@@ -71,7 +71,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn branch_proto(&mut self, child: &'a Node, show: &Expr) -> Option<(u32, Expr)> {
         let row_idx = self.scopes.iter().rposition(|s| s.row_of.is_some())?;
         let row = self.scopes[row_idx].row_of.clone()?;
-        let telling = row.k == 0 && std::env::var_os("PLEAMAR_BRANCH_LOG").is_some();
+        let telling = row.k == 0 && (std::env::var_os("PLEAMAR_BRANCH_LOG").is_some() || std::env::var_os("PLEAMAR_LAZY_ROWS_LOG").is_some());
         let files = self.files;
         let refused = |why: &str| {
             if telling {
@@ -191,6 +191,8 @@ impl<'a> Compiler<'a> {
             row_texts: Vec::new(),
             row_props: Vec::new(),
             row_images: Vec::new(),
+            row: false,
+            present: None,
         });
         self.lazy.slot_rule_nodes.push((slot_idx, at_rule_node));
         self.last_size = Some((size_w.e(), size_h.e()));
@@ -742,6 +744,60 @@ impl<'a> Compiler<'a> {
         self.e.lazy.base_facts = self.e.facts.len();
         self.e.lazy.base_zone_springs = self.e.zone_springs.len();
         self.e.lazy.next_zparent = self.next_zparent;
+    }
+}
+
+impl<'a> Compiler<'a> {
+    /// Rows as instances (§14 of `docs/design-deferred-include.md`): a row's rules are compiled with its
+    /// prototype, when the row is read, so an event declared further down (in a group drawn later, as
+    /// ola's `chat/memmenus.plm` declares what its chat's rows emit) is not known yet. Before the drawing
+    /// pass, the events written in plain groups (not in a component, a `for`/`repeat` or a page) are
+    /// declared: the same signal, with what it carries, that their own declaration finds later.
+    pub(super) fn declare_events_early(&mut self, entries: &'a [Entry]) {
+        let mut pages: Vec<bool> = Vec::new();
+        for e in entries {
+            let Entry::Node(n) = e else { continue };
+            let Some(TokenKind::Id(w)) = n.head.first().map(|t| &t.kind) else { continue };
+            match w.as_str() {
+                "include" if n.head.len() == 1 => {
+                    pages.pop();
+                }
+                "include" => pages.push(matches!(n.head.get(2).map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "while")),
+                _ if pages.iter().any(|p| *p) => {}
+                "event" => {
+                    let Some(TokenKind::Id(name)) = n.head.get(1).map(|t| &t.kind) else { continue };
+                    if name.contains(['$', '.']) || self.signals.contains_key(name.as_str()) {
+                        continue;
+                    }
+                    let mut fields: Vec<&'static str> = Vec::new();
+                    let mut k = 2;
+                    if matches!(n.head.get(k).map(|t| &t.kind), Some(TokenKind::Sym("("))) {
+                        k += 1;
+                        while let Some(t) = n.head.get(k) {
+                            k += 1;
+                            match &t.kind {
+                                TokenKind::Id(f) => fields.push(interned(f)),
+                                TokenKind::Sym(")") => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                    let outgoing = matches!(n.head.get(k).map(|t| &t.kind), Some(TokenKind::Sym("->")));
+                    if !fields.is_empty() {
+                        self.event_fields.insert(name.clone(), fields);
+                    }
+                    let s = if outgoing { self.e.outgoing_signal(interned(name)) } else { self.e.signal(interned(name)) };
+                    self.signals.insert(name.clone(), s);
+                }
+                "for" | "repeat" | "component" | "scene" => {}
+                _ if is_definition(n) => {}
+                _ => {
+                    if let Some(body) = n.body.as_deref() {
+                        self.declare_events_early(body);
+                    }
+                }
+            }
+        }
     }
 }
 

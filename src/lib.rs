@@ -619,6 +619,11 @@ fn args(given: Vec<String>) -> Args {
                             let proto_instrs: usize = e.lazy.protos.iter().map(|p| p.instrs.len()).sum();
                             let proto_props: usize = e.lazy.protos.iter().map(|p| p.props.len()).sum();
                             println!("lazy   · {} prototype(s) ({proto_instrs} instructions, {proto_props} properties), {} slots", e.lazy.protos.len(), e.lazy.slots.len());
+                            let rows = e.lazy.slots.iter().filter(|s| s.row).count();
+                            if rows > 0 {
+                                let protos: std::collections::BTreeSet<u32> = e.lazy.slots.iter().filter(|s| s.row).map(|s| s.proto).collect();
+                                println!("lazy   · rows as instances (PLEAMAR_LAZY_ROWS): {rows} rows of {} list(s)", protos.len());
+                            }
                         }
                         // The rows' branches made only where their record shows them (`language::rows`, §13).
                         let (left, all) = (e.rows.branches.iter().filter(|b| !b.made).count(), e.rows.branches.len());

@@ -1,0 +1,105 @@
+//! Rows as instances (`PLEAMAR_LAZY_ROWS=1`, §14 of `docs/design-deferred-include.md`):
+//! `tests/row_instances.plm` has 300 keyed records in a column that scrolls, each row a group
+//! (a zone with hover, a box and a text) whose height depends on its record. Filmed with the
+//! switch on and off, the frames must be the same:
+//! - the mouse over the list, then the wheel down through it (rows attached as they come near,
+//!   detached when far: `PLEAMAR_LAZY_ROWS_SECS=0.3`);
+//! - 5 records added at the top, one record made taller while its row is detached;
+//! - the wheel back up past that record.
+//!
+//! Run with: `cargo test --test row_instances -- --ignored`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn has_card() -> bool {
+    let instance = wgpu::Instance::default();
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).is_ok()
+}
+
+const FPS: u32 = 20;
+
+fn script() -> String {
+    let mut s = String::from("200,200@100");
+    // Down: 60 notches, 40 ms apart.
+    for k in 0..60 {
+        s += &format!(" wheel-@{}", 300 + k * 40);
+    }
+    s += " emit:add_rows@3000 emit:grow_one@3300";
+    // Back up: 70 notches.
+    for k in 0..70 {
+        s += &format!(" wheel+@{}", 3600 + k * 30);
+    }
+    s
+}
+
+fn film(on: bool) -> (String, Vec<image::RgbaImage>) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("row-instances-film-{}-{on}", std::process::id()));
+    let home = dir.join("home");
+    for d in [".config", ".cache", ".local/share", ".local/state", "run"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    let frames = dir.join("frames");
+    std::fs::create_dir_all(&frames).unwrap();
+    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/row_instances.plm");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_pleamar"));
+    c.env_clear();
+    for keep in ["PATH", "LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "LIBGL_ALWAYS_SOFTWARE", "WGPU_BACKEND", "WGPU_ADAPTER_NAME"] {
+        if let Some(v) = std::env::var_os(keep) {
+            c.env(keep, v);
+        }
+    }
+    c.env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("PLEAMAR_SOCKETS", home.join("run"))
+        .env("PLEAMAR_NO_SKILL_REFRESH", "1")
+        .env("PLEAMAR_SCENE_CACHE", "off")
+        .env("PLEAMAR_LIVE_VALUES", "1")
+        .env("PLEAMAR_LET_GO", "rows")
+        .env("PLEAMAR_SCENES_THREAD", "off")
+        .env("PLEAMAR_ROWS", "all")
+        .env("PLEAMAR_LAZY_ROWS", if on { "1" } else { "0" })
+        .env("PLEAMAR_LAZY_ROWS_SECS", "0.3");
+    c.arg("--scene").arg(&scene).arg("--film").arg(&frames).args(["--no-hud", "--seconds", "6.5", "--fps", &FPS.to_string(), "--mouse", &script()]);
+    let done = c.output().expect("pleamar film runs");
+    let out = String::from_utf8_lossy(&done.stdout).into_owned();
+    let err = String::from_utf8_lossy(&done.stderr).into_owned();
+    let mut names: Vec<PathBuf> = std::fs::read_dir(&frames).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+    names.sort();
+    let imgs = names.iter().map(|p| image::open(p).unwrap().to_rgba8()).collect();
+    if std::env::var_os("ROW_INSTANCES_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(done.status.success(), "the film failed (on={on}):\nstdout: {out}\nstderr: {err}");
+    (out, imgs)
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn rows_as_instances_film_the_same_frames() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    let (said_on, frames_on) = film(true);
+    let (said_off, frames_off) = film(false);
+    let count = |s: &str, w: &str| s.lines().filter(|l| l.contains(w)).count();
+    eprintln!(
+        "on: {} attaches, {} detaches, {} reused",
+        count(&said_on, "lazy   · attach"),
+        count(&said_on, "lazy   · detach"),
+        count(&said_on, "reused)")
+    );
+    assert!(!said_off.contains("lazy   ·"), "switch off attaches nothing: {said_off}");
+    assert!(said_on.contains("lazy   · attach") && said_on.contains("lazy   · detach"), "rows attached and detached: {said_on}");
+    assert!(!said_on.contains("reload ·"), "no scene read again: {said_on}");
+    assert_eq!(frames_on.len(), frames_off.len());
+    // The list did move (not two still films).
+    assert!(frames_on[5] != frames_on[50], "the list scrolled");
+    let differ: Vec<usize> = (0..frames_on.len()).filter(|&k| frames_on[k] != frames_off[k]).collect();
+    assert!(differ.is_empty(), "frames that differ with PLEAMAR_LAZY_ROWS=1 vs 0: {differ:?} (of {})", frames_on.len());
+}

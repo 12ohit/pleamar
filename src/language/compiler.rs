@@ -1065,6 +1065,10 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         if pass == 0 {
             o.declare_pages_early(body);
         }
+        // Rows as instances (§14): what their rules emit, known before the rows are read.
+        if pass == 2 && crate::lazy::rows_enabled() && !o.symbols {
+            o.declare_events_early(body);
+        }
         // The surfaces are already known: if any is repeated per monitor, its named
         // stacks have one measure per copy (`desks#screen1.width`).
         if pass == 1 {
@@ -8597,6 +8601,8 @@ impl<'a> Compiler<'a> {
             keyed_by: Option<(usize, usize)>,
             /// A copy of a window the layout works out: where the window starts.
             windowed: Option<Expr>,
+            /// A row as an instance (§14): its slot, told where it is once the layout is known.
+            row_slot: Option<usize>,
         }
         // What is seen is a window onto what there is: it is clipped, and what is inside goes shifted.
         let mut scroll_transform = 0usize;
@@ -8818,6 +8824,53 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+            // A `for`'s row, the row's own child in a list that scrolls: an instance of a prototype compiled
+            // once, attached while it is near what the list shows (`PLEAMAR_LAZY_ROWS=1`, §14 of
+            // `docs/design-deferred-include.md`). What cannot be is read as before.
+            let mut row_slot: Option<usize> = None;
+            if std::env::var_os("PLEAMAR_LAZY_ROWS_LOG").is_some()
+                && extra > 0
+                && self.pass == 2
+                && crate::lazy::rows_enabled()
+                && self.scopes.last().and_then(|s| s.row_of.as_ref()).is_some_and(|r| r.k == 0)
+            {
+                let why = if lazy_slot.is_some() {
+                    "a branch of its own"
+                } else if shown_by.is_some() {
+                    "the row has its own show:"
+                } else if scroller.is_none() {
+                    "its list does not scroll itself (no view:)"
+                } else if forced.is_some() {
+                    "a separator"
+                } else if inside.is_some() {
+                    "written from outside a component (slot)"
+                } else if self.hoisting.is_some() {
+                    "hoisting"
+                } else if self.lazy.in_proto {
+                    "inside a prototype"
+                } else {
+                    "candidate"
+                };
+                eprintln!("rowinst · {}: {why}", super::location(self.files, child.line));
+            }
+            if lazy_slot.is_none()
+                && shown_by.is_none()
+                && scroller.is_some()
+                && extra > 0
+                && forced.is_none()
+                && inside.is_none()
+                && self.pass == 2
+                && self.hoisting.is_none()
+                && !self.lazy.in_proto
+                && self.scopes.last().is_some_and(|s| s.row_of.is_some())
+                && crate::lazy::rows_enabled()
+            {
+                lazy_slot = self.branch_proto(child, &Expr::K(1.0));
+                if lazy_slot.is_some() {
+                    stamp::refuse("its rows are instances");
+                    row_slot = Some(self.e.lazy.slots.len());
+                }
+            }
             // What decides whether it is there, without springs: it is what switches off its zones.
             // Constant does not mean "always": `show: k < 3` inside a
             // `repeat` is known when reading it, and for k = 5 it is a zero.
@@ -8890,6 +8943,7 @@ impl<'a> Compiler<'a> {
                 keyed,
                 keyed_by,
                 windowed,
+                row_slot,
             };
             match forced {
                 // A separator is painted after its child, but its place is just before.
@@ -9012,6 +9066,8 @@ impl<'a> Compiler<'a> {
         // Where each child starts along and how long it is (0 when not there), for `keep: visible`.
         let mut kept_starts: Vec<Expr> = Vec::new();
         let mut kept_lengths: Vec<Expr> = Vec::new();
+        // The rows as instances in it (§14): their slot, where each starts along and how long it is.
+        let mut row_places: Vec<(usize, Expr, Expr)> = Vec::new();
         // How many of the earlier ones are there: what is not seen takes no cell.
         let mut placed_so_far = Expr::K(0.0);
         for (k, p) in placed_items.iter().enumerate() {
@@ -9055,6 +9111,9 @@ impl<'a> Compiler<'a> {
                 None if align_factor == 0.0 => padding.clone(),
                 None => padding.clone() + (max_across.clone() - breadth_of(p)) * align_factor,
             });
+            if let Some(slot) = p.row_slot {
+                row_places.push((slot, along.clone(), length_of(p)));
+            }
             if keep_visible {
                 kept_starts.push(along.clone());
                 kept_lengths.push(length_of(p) * p.visible.clone());
@@ -9126,7 +9185,19 @@ impl<'a> Compiler<'a> {
             let (vw, vh) = given_size.clone().unwrap_or_else(|| (vw.clone(), vh.clone()));
             let seen = if is_row { vw } else { vh };
             let along = if is_row { content.0.clone() } else { content.1.clone() };
-            let until = self.shared("scroll_until", (along - seen).max(Expr::K(0.0)));
+            let until = self.shared("scroll_until", (along - seen.clone()).max(Expr::K(0.0)));
+            // A row as an instance is attached while it is within a screen of what is seen (§14).
+            if !row_places.is_empty() {
+                let s = prop.e().max(Expr::K(0.0)).min(until.clone());
+                for (slot, at, len) in std::mem::take(&mut row_places) {
+                    let near = (at.clone() + len).gt(s.clone() - seen.clone()) * (s.clone() + seen.clone() * 2.0).gt(at);
+                    let sl = &mut self.e.lazy.slots[slot];
+                    let present = sl.when.clone();
+                    sl.when = present.clone() * near;
+                    sl.present = Some(present);
+                    sl.row = true;
+                }
+            }
             let shift = Expr::K(0.0) - prop.e().max(Expr::K(0.0)).min(until);
             let translate = if is_row { (shift, Expr::K(0.0)) } else { (Expr::K(0.0), shift) };
             if let Instr::Transform(Some(t)) = &mut self.e.instrs[scroll_transform] {
