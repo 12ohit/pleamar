@@ -69,14 +69,14 @@ impl Script for Marea {
         let visible: Expr = 1.0.into();
         e.paint(Instr::Solid {
             shape: Box::new(box_at(110.0, 151.0, 84.0.into(), 23.0.into())),
-            color: Box::new(color(0.18, 0.184, 0.184)),
-            alpha: visible.clone(), glass_spec: None,
+            color: color(0.18, 0.184, 0.184),
+            alpha: Kid::from(visible.clone()), glass_spec: None,
         });
         let view = box_at(296.0, 151.0, 84.0 + button * 2.0, 23.0 + button * 1.5);
         e.paint(Instr::Solid {
             shape: Box::new(view.clone()),
-            color: Box::new([mix(0.62, 0.74, button), mix(0.84, 0.93, button), mix(0.74, 0.84, button)]),
-            alpha: visible.clone(), glass_spec: None,
+            color: kid_color([mix(0.62, 0.74, button), mix(0.84, 0.93, button), mix(0.74, 0.84, button)]),
+            alpha: Kid::from(visible.clone()), glass_spec: None,
         });
         // The text is text: the logic changes it when another notification arrives, and it
         // is painted sharp at each monitor's scale.
@@ -103,7 +103,7 @@ impl Script for Marea {
         e.paint(Instr::Clip(None));
         e.paint(Instr::Clip(Some(Box::new((orb.clone(), 3.0)))));
         for side in [-8.6, 8.6] {
-            e.paint(Instr::Solid { shape: Box::new(eye(side)), color: Box::new(color(0.96, 0.97, 0.96)), alpha: 1.0.into(), glass_spec: None });
+            e.paint(Instr::Solid { shape: Box::new(eye(side)), color: color(0.96, 0.97, 0.96), alpha: 1.0.into(), glass_spec: None });
         }
         e.paint(Instr::Clip(None));
 

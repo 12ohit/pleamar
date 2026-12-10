@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 type Body = (Scene, Option<Prepared>);
 
 /// The format's version: a change in how scenes are written makes every kept one another key.
-const FORMAT: u32 = 6;
+const FORMAT: u32 = 7;
 const MAGIC: &[u8; 8] = b"PLMSCENE";
 
 /// The variables a compilation reads (the language's, the libraries' search path, the system's

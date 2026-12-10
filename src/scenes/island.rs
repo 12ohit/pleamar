@@ -38,8 +38,8 @@ impl Script for Island {
         // The drop's pilot light, which pulses by itself.
         e.paint(Instr::Solid {
             shape: Box::new(Shape::circle((drop_x, drop_y.into()), 4.5 + pulse)),
-            color: Box::new(color(0.95, 0.36, 0.32)),
-            alpha: drop.e().smoothstep(0.6, 1.0), glass_spec: None,
+            color: color(0.95, 0.36, 0.32),
+            alpha: Kid::from(drop.e().smoothstep(0.6, 1.0)), glass_spec: None,
         });
 
         e.paint(Instr::Clip(Some(Box::new((island.clone(), 1.0)))));
@@ -64,8 +64,8 @@ impl Script for Island {
         e.paint(Instr::Text { content: Box::new(Content::Live(elapsed)), at: Box::new(((left + OPEN.0 - 26.0).into(), (TOP + 76.0).into())), anchor: (1.0, 0.5), width: None, style: (Style::new(12.5, white)).into(), alpha: Kid::from(t.clone() * 0.6), measure: None });
         e.paint(Instr::Solid {
             shape: Box::new(Shape::rect(((CX - 60.0).into(), (TOP + 76.0).into()), (130.0.into(), 1.5.into()), 1.5.into())),
-            color: Box::new(color(0.62, 0.84, 0.74)),
-            alpha: t, glass_spec: None,
+            color: color(0.62, 0.84, 0.74),
+            alpha: Kid::from(t), glass_spec: None,
         });
         e.paint(Instr::Clip(None));
 

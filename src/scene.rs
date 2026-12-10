@@ -1904,7 +1904,19 @@ pub struct Light {
     pub height: f32,
 }
 
-pub type Color = [Expr; 3];
+// `Kid`s (as `Transform`'s and `Shape`'s): eight bytes each, a number or a property kept in
+// them, a tree shared. A colour was 96 bytes, boxed in every loose shape; now 24.
+pub type Color = [Kid; 3];
+
+/// A colour from its three channels' expressions.
+pub fn kid_color(c: [Expr; 3]) -> Color {
+    c.map(Kid::new)
+}
+
+/// A colour's channels as expressions (a tree's children stay shared).
+pub fn expr_color(c: &Color) -> [Expr; 3] {
+    c.each_ref().map(|k| (*k.get()).clone())
+}
 
 /// A text's effects: a gradient across its letters, an outline, a shadow,
 /// and each letter moved, faded or scaled on its own (`letter` is which one,
@@ -2409,7 +2421,7 @@ pub enum Instr {
     /// effects inside it, so that the effects, which need the layer, get it.
     Fade(Expr),
     /// A loose shape, of a solid color.
-    Solid { shape: Box<Shape>, color: Box<Color>, alpha: Expr, glass_spec: Option<Box<Glass>> },
+    Solid { shape: Box<Shape>, color: Color, alpha: Kid, glass_spec: Option<Box<Glass>> },
     /// A box painted by one of the scene's own shaders: `target` is where
     /// (x, y, width, height), with `corner` rounding it. `values` are up to eight
     /// numbers and `colors` up to two, which the shader reads as `s.a`, `s.b`,

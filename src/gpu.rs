@@ -1884,7 +1884,7 @@ impl DrawList {
         let snap = |v: f32| (v * s).round() / s;
         let (x0, y0, w, h) = (snap(t.target.0.eval(c)), snap(t.target.1.eval(c)), t.target.2.eval(c), t.target.3.eval(c));
         let px = t.px.eval(c).clamp(4.0, 96.0);
-        let mut style = crate::scene::Style::new(px, [Expr::K(1.0), Expr::K(1.0), Expr::K(1.0)]);
+        let mut style = crate::scene::Style::new(px, crate::scene::color(1.0, 1.0, 1.0));
         style.family = t.family;
         style.line_height = t.line_height;
         // The cell: the font's advance (ten letters measured, for the fraction) and its line, in whole device pixels.

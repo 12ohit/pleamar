@@ -3281,6 +3281,11 @@ impl<'a> Compiler<'a> {
     /// A colour: `#9ed6bd`, or `mix(#9ed6bd, #bdeed6, highlight)`.
     /// A colour; how much of it shows, if it says (`#ffffff1f`), is left in `last_alpha`.
     fn color(&self, c: &mut Cur) -> R<Color> {
+        self.ecolor(c).map(kid_color)
+    }
+
+    /// The same, its channels as expressions still (to be mixed, chosen among, shared).
+    fn ecolor(&self, c: &mut Cur) -> R<[Expr; 3]> {
         let alpha = match c.peek() {
             Some(TokenKind::Color(k)) => Some(match self.live_at(c) {
                 // Live, how much of it shows is a fact only when it says (`#ffffff1f`): one that says
@@ -3322,12 +3327,12 @@ impl<'a> Compiler<'a> {
     }
 
     /// The same, after reading one of the colours a `mix`, an `if` or a `pick` is made of.
-    fn color_and_alpha(&self, c: &mut Cur) -> R<(Color, Expr)> {
-        let k = self.color(c)?;
+    fn color_and_alpha(&self, c: &mut Cur) -> R<([Expr; 3], Expr)> {
+        let k = self.ecolor(c)?;
         Ok((k, self.take_alpha()))
     }
 
-    fn color_inner(&self, c: &mut Cur) -> R<Color> {
+    fn color_inner(&self, c: &mut Cur) -> R<[Expr; 3]> {
         match c.peek() {
             Some(TokenKind::Color(k)) => {
                 if let Some(ids) = self.live_at(c) {
@@ -3336,7 +3341,7 @@ impl<'a> Compiler<'a> {
                     return Ok([Expr::H(ids[0]), Expr::H(ids[1]), Expr::H(ids[2])]);
                 }
                 c.i += 1;
-                Ok(color(k[0], k[1], k[2]))
+                Ok([Expr::K(k[0]), Expr::K(k[1]), Expr::K(k[2])])
             }
             Some(TokenKind::Id(n)) if self.scopes.iter().any(|e| e.colors.contains_key(n)) || self.colors.contains_key(&self.colored(n)) => {
                 c.i += 1;
@@ -3345,7 +3350,7 @@ impl<'a> Compiler<'a> {
                 if !self.scopes.iter().any(|e| e.colors.contains_key(n)) {
                     self.watch(&m);
                 }
-                Ok(self.scopes.iter().rev().find_map(|e| e.colors.get(n)).unwrap_or_else(|| &self.colors[&m]).clone())
+                Ok(expr_color(self.scopes.iter().rev().find_map(|e| e.colors.get(n)).unwrap_or_else(|| &self.colors[&m])))
             }
             Some(TokenKind::Id(m)) if m == "mix" => {
                 c.i += 1;
@@ -3393,7 +3398,7 @@ impl<'a> Compiler<'a> {
                     return c.error("`pick` needs a place and colours to choose from: `pick(i, #a, #b)`");
                 }
                 *self.last_alpha.borrow_mut() = if alphas.iter().all(|a| a.constant() == Some(1.0)) { Expr::K(1.0) } else { Expr::Pick(crate::scene::Kid::new(i.clone()), alphas).folded_pub() };
-                let channel = |k: usize| Expr::Pick(crate::scene::Kid::new(i.clone()), options.iter().map(|o: &Color| o[k].clone()).collect()).folded_pub();
+                let channel = |k: usize| Expr::Pick(crate::scene::Kid::new(i.clone()), options.iter().map(|o: &[Expr; 3]| o[k].clone()).collect()).folded_pub();
                 Ok([channel(0), channel(1), channel(2)])
             }
             // `if(cond, #a, #b)`: choosing a colour is mixing with 0 or 1, as with numbers.
@@ -4613,7 +4618,7 @@ impl<'a> Compiler<'a> {
                         }
                     };
                     if is_color {
-                        let k = match self.color(&mut c) {
+                        let k = match self.ecolor(&mut c) {
                             Ok(k) => k,
                             Err(_) if lenient => return Ok(()),
                             Err(e) => return Err(e),
@@ -4632,7 +4637,7 @@ impl<'a> Compiler<'a> {
                         // computed once per frame, like any other `let`. (Not one that is
                         // each monitor's copy's own: that one stays as it is written.)
                         let own_per_copy = self.scopes.is_empty() && k.iter().any(|e| self.is_per_copy(e));
-                        let k = if own_per_copy { k } else { k.map(|e| self.shared(&name, e)) };
+                        let k = kid_color(if own_per_copy { k } else { k.map(|e| self.shared(&name, e)) });
                         match self.last_scope_mut() {
                             Some(e) => e.colors.insert(name, k),
                             None => self.colors.insert(name, k),
@@ -4729,7 +4734,7 @@ impl<'a> Compiler<'a> {
                 "ellipse" | "box" | "arc" | "line" | "path" => {
                     let f = self.shape(n, 0)?;
                     self.last_size = f.size;
-                    self.e.paint(Instr::Solid { shape: Box::new(f.shape), color: Box::new(f.color.unwrap_or_else(|| color(1.0, 1.0, 1.0))), alpha: f.opacity.unwrap_or(Expr::K(1.0)), glass_spec: f.glass_spec.map(Box::new) });
+                    self.e.paint(Instr::Solid { shape: Box::new(f.shape), color: f.color.unwrap_or_else(|| color(1.0, 1.0, 1.0)), alpha: Kid::from(f.opacity.unwrap_or(Expr::K(1.0))), glass_spec: f.glass_spec.map(Box::new) });
                 }
                 "text" => self.text(n)?,
                 "image" => self.image(n)?,
@@ -6413,7 +6418,7 @@ impl<'a> Compiler<'a> {
         let (affine, strokes, _) = self.placed_figure(n)?;
         self.e.paint(Instr::Transform(Some(affine)));
         for (shape, color, alpha) in strokes {
-            self.e.paint(Instr::Solid { shape: Box::new(shape), color: Box::new(color), alpha, glass_spec: None });
+            self.e.paint(Instr::Solid { shape: Box::new(shape), color, alpha: alpha.into(), glass_spec: None });
         }
         self.e.paint(Instr::Transform(None));
         Ok(())
@@ -9153,13 +9158,13 @@ impl<'a> Compiler<'a> {
                 Expr::K(_) => Expr::K(0.0),
                 _ => alpha * w.clone().gt(0.0),
             };
-            self.e.instrs[k] = Instr::Solid { shape: Box::new(rect.stroke(w)), color: Box::new(color), alpha, glass_spec: None };
+            self.e.instrs[k] = Instr::Solid { shape: Box::new(rect.stroke(w)), color, alpha: alpha.into(), glass_spec: None };
         }
         if let (Some(k), Some(color)) = (background_slot, fill) {
             self.e.instrs[k] = Instr::Solid {
                 shape: Box::new(Shape::rect((size.0.clone() * 0.5, size.1.clone() * 0.5), (size.0.clone() * 0.5, size.1.clone() * 0.5), corner)),
-                color: Box::new(color),
-                alpha: fill_alpha,
+                color: color,
+                alpha: Kid::from(fill_alpha),
                 glass_spec: fill_glass.map(Box::new),
             };
         }

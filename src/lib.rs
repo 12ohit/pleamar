@@ -186,12 +186,12 @@ pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
                 Instr::Solid { shape, color, .. } => {
                     shape_exprs(shape, &mut v);
                     v.iter().for_each(|e| count(0, &e.get()));
-                    color.iter().for_each(|e| count(1, e));
+                    color.iter().for_each(|e| count(1, &e.get()));
                 }
                 Instr::Text { at, style, .. } => {
                     count(2, &at.0);
                     count(2, &at.1);
-                    style.color.iter().for_each(|e| count(1, e));
+                    style.color.iter().for_each(|e| count(1, &e.get()));
                 }
                 _ => {}
             }

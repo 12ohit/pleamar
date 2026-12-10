@@ -103,22 +103,22 @@ impl Script for Face {
 
         // eyes · the usual two pills. While recording, the left one stays.
         let pill = |side: f32| Shape::rect((eye_x(side), eye_y(side)), (width * (0.5 * S), (eyes * (0.5 * S) * eyelid).max(1.6)), width * (0.5 * S));
-        e.paint(Instr::Solid { shape: Box::new(pill(-1.0)), color: Box::new(white.clone()), alpha: shows(p_eyes + p_rec), glass_spec: None });
-        e.paint(Instr::Solid { shape: Box::new(pill(1.0)), color: Box::new(white.clone()), alpha: shows(p_eyes.e()), glass_spec: None });
+        e.paint(Instr::Solid { shape: Box::new(pill(-1.0)), color: white.clone(), alpha: Kid::from(shows(p_eyes + p_rec)), glass_spec: None });
+        e.paint(Instr::Solid { shape: Box::new(pill(1.0)), color: white.clone(), alpha: Kid::from(shows(p_eyes.e())), glass_spec: None });
 
         // rec · the right eye is the red disc, which grows as it comes in.
         e.paint(Instr::Solid {
             shape: Box::new(Shape::circle((eye_x(1.0), eye_y(1.0)), p_rec * (6.5 * S))),
-            color: Box::new(color(0.93, 0.23, 0.2)),
-            alpha: shows(p_rec.e()), glass_spec: None,
+            color: color(0.93, 0.23, 0.2),
+            alpha: Kid::from(shows(p_rec.e())), glass_spec: None,
         });
 
         // happy · two real arcs.
         for side in [-1.0, 1.0] {
             e.paint(Instr::Solid {
                 shape: Box::new(Shape::arc((eye_x(side), eye_y(side) + 2.5 * S), (4.6 * S).into(), 1.2.into(), (2.7 * S).into())),
-                color: Box::new(white.clone()),
-                alpha: shows(p_happy.e()), glass_spec: None,
+                color: white.clone(),
+                alpha: Kid::from(shows(p_happy.e())), glass_spec: None,
             });
         }
 
@@ -126,19 +126,19 @@ impl Script for Face {
         let amber = color(0.98, 0.76, 0.32);
         e.paint(Instr::Solid {
             shape: Box::new(Shape::rect((CX.into(), cy.clone() - 4.0 * S), ((2.3 * S).into(), (7.0 * S).into()), (2.3 * S).into())),
-            color: Box::new(amber.clone()),
-            alpha: shows(p_alert.e()), glass_spec: None,
+            color: amber.clone(),
+            alpha: Kid::from(shows(p_alert.e())), glass_spec: None,
         });
-        e.paint(Instr::Solid { shape: Box::new(Shape::circle((CX.into(), cy.clone() + 9.0 * S), 2.7 * S)), color: Box::new(amber), alpha: shows(p_alert.e()), glass_spec: None });
+        e.paint(Instr::Solid { shape: Box::new(Shape::circle((CX.into(), cy.clone() + 9.0 * S), 2.7 * S)), color: amber, alpha: Kid::from(shows(p_alert.e())), glass_spec: None });
 
         // lens · a ring and its handle.
         let lx = CX + look.0.clone() - 2.5 * S;
         let ly = cy.clone() + look.1.clone() - 2.0 * S;
-        e.paint(Instr::Solid { shape: Box::new(Shape::ring((lx.clone(), ly.clone()), 6.2 * S, 2.6 * S)), color: Box::new(white.clone()), alpha: shows(p_lens.e()), glass_spec: None });
+        e.paint(Instr::Solid { shape: Box::new(Shape::ring((lx.clone(), ly.clone()), 6.2 * S, 2.6 * S)), color: white.clone(), alpha: Kid::from(shows(p_lens.e())), glass_spec: None });
         e.paint(Instr::Solid {
             shape: Box::new(Shape::segment((lx.clone() + 5.4 * S, ly.clone() + 5.4 * S), (lx + 9.6 * S, ly + 9.6 * S), (2.9 * S).into())),
-            color: Box::new(white.clone()),
-            alpha: shows(p_lens.e()), glass_spec: None,
+            color: white.clone(),
+            alpha: Kid::from(shows(p_lens.e())), glass_spec: None,
         });
         e.paint(Instr::Transform(None));
         e.paint(Instr::Clip(None));

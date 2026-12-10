@@ -359,7 +359,7 @@ impl<'a> ProtoReloc<'a> {
         (self.kid(&p.0), self.kid(&p.1))
     }
     fn color(&mut self, c: &Color) -> Color {
-        [self.expr(&c[0]), self.expr(&c[1]), self.expr(&c[2])]
+        [self.kid(&c[0]), self.kid(&c[1]), self.kid(&c[2])]
     }
     fn opt(&mut self, e: &Option<Expr>) -> Option<Expr> {
         e.as_ref().map(|e| self.expr(e))
@@ -549,8 +549,8 @@ impl<'a> ProtoReloc<'a> {
             Instr::Fade(e) => Instr::Fade(self.expr(e)),
             Instr::Solid { shape, color, alpha, glass_spec } => Instr::Solid {
                 shape: Box::new(self.shape(shape)),
-                color: Box::new(self.color(color)),
-                alpha: self.expr(alpha),
+                color: self.color(color),
+                alpha: self.kid(alpha),
                 glass_spec: glass_spec.as_ref().map(|g| Box::new(self.glass(g))),
             },
             Instr::Shader(s) => Instr::Shader(Box::new(ShaderInstr {
@@ -832,7 +832,7 @@ impl IdCollector {
     }
     pub fn color(&mut self, c: &Color) {
         for x in c {
-            self.expr(x);
+            self.kid(x);
         }
     }
     pub fn opt_color(&mut self, c: &Option<Color>) {
@@ -1097,7 +1097,7 @@ impl IdCollector {
             Instr::Solid { shape, color, alpha, glass_spec } => {
                 self.shape(shape);
                 self.color(color);
-                self.expr(alpha);
+                self.kid(alpha);
                 if let Some(g) = glass_spec {
                     self.glass(g);
                 }
