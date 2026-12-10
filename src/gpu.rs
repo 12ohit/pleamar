@@ -824,9 +824,12 @@ struct CopyKey {
 #[derive(Default)]
 struct Plan {
     made_for: Option<((usize, usize), Option<std::sync::Arc<Vec<usize>>>, Vec<std::ops::Range<usize>>)>,
-    sequence: Vec<usize>,
+    // `u32`: one for every instruction, in the order they are painted.
+    sequence: Vec<u32>,
     asleep: Vec<bool>,
-    closes: Vec<usize>,
+    // `u32`, not `usize`: one for every instruction (an opening's close, or none).
+    closes: Vec<u32>,
+    // Empty when the scene has no emitter (most): every place then has none before it.
     emitters_before: Vec<u32>,
 }
 
@@ -1737,13 +1740,13 @@ impl DrawList {
     /// those side by side —nothing opening or closing between them— joined, up
     /// to `RUN`: a window manager's drawing is a few big groups and, inside,
     /// hundreds of little ones, and a stretch copied costs a little however small.
-    fn find_stretches(instrs: &[Instr], sequence: &[usize]) -> Vec<Stretch> {
+    fn find_stretches(instrs: &[Instr], sequence: &[u32]) -> Vec<Stretch> {
         const MOST: usize = 2500;
         const LEAST: usize = 3;
         let mut open: Vec<usize> = Vec::new();
         let mut groups: Vec<Stretch> = Vec::new();
         for (p, idx) in sequence.iter().enumerate() {
-            match &instrs[*idx] {
+            match &instrs[*idx as usize] {
                 // A body, from its first shape to its fill, is one too: a shell
                 // drawn out of loose bodies —a bar's pieces, each workspace
                 // dot— had thousands of instructions in none, put together
@@ -1770,7 +1773,7 @@ impl DrawList {
         const RUN: usize = 400;
         let opens_or_closes = |p: usize| {
             matches!(
-                &instrs[sequence[p]],
+                &instrs[sequence[p] as usize],
                 Instr::Opacity(_) | Instr::Fade(_) | Instr::Effect(_) | Instr::Transform(_) | Instr::Clip(_) | Instr::Group { .. } | Instr::Fill { .. }
             )
         };
@@ -1791,9 +1794,9 @@ impl DrawList {
     /// A stretch just closed: what it made and read is kept, to copy it in the
     /// frames where nothing it read has changed.
     #[allow(clippy::too_many_arguments)]
-    fn keep(&mut self, o: Open, c: Ctx, tip: &mut Texts, stops: usize, depth: (usize, usize, usize), closed: bool, sequence: &[usize]) {
+    fn keep(&mut self, o: Open, c: Ctx, tip: &mut Texts, stops: usize, depth: (usize, usize, usize), closed: bool, sequence: &[u32]) {
         let ends = self.lens(stops);
-        let any_hidden = sequence.get(o.from..o.to).is_some_and(|s| s.iter().any(|i| self.hidden.get(*i).copied().unwrap_or(false)));
+        let any_hidden = sequence.get(o.from..o.to).is_some_and(|s| s.iter().any(|i| self.hidden.get(*i as usize).copied().unwrap_or(false)));
         let (timed, particles, wake) = (self.timed, self.particles_alive, self.wake_at);
         let copyable = closed
             && depth == o.depth
@@ -2788,8 +2791,8 @@ impl DrawList {
                 }
             }
             plan.sequence = match &self.order {
-                Some(o) => o.to_vec(),
-                None => (0..instrs.len()).collect(),
+                Some(o) => o.iter().map(|&i| i as u32).collect(),
+                None => (0..instrs.len() as u32).collect(),
             };
             // Where each group that opens in the sequence closes, and how many
             // emitters come before each place: a group that is hidden is jumped
@@ -2797,16 +2800,19 @@ impl DrawList {
             // (a window manager's sixteen slots, most of them empty, are most of
             // its drawing). Not one with an emitter inside: an emitter keeps
             // count of its own while hidden, so it does not burst late on appearing.
-            plan.closes = vec![usize::MAX; plan.sequence.len()];
-            plan.emitters_before = vec![0u32; plan.sequence.len() + 1];
+            plan.closes = vec![u32::MAX; plan.sequence.len()];
+            let emitters = instrs.iter().any(|i| matches!(i, Instr::Particles(_)));
+            plan.emitters_before = if emitters { vec![0u32; plan.sequence.len() + 1] } else { Vec::new() };
             let mut open: Vec<usize> = Vec::new();
             for (p, idx) in plan.sequence.iter().enumerate() {
-                plan.emitters_before[p + 1] = plan.emitters_before[p] + matches!(instrs[*idx], Instr::Particles(_)) as u32;
-                match &instrs[*idx] {
+                if emitters {
+                    plan.emitters_before[p + 1] = plan.emitters_before[p] + matches!(instrs[*idx as usize], Instr::Particles(_)) as u32;
+                }
+                match &instrs[*idx as usize] {
                     Instr::Opacity(Some(_)) | Instr::Fade(_) | Instr::Effect(_) => open.push(p),
                     Instr::Opacity(None) => {
                         if let Some(o) = open.pop() {
-                            plan.closes[o] = p;
+                            plan.closes[o] = p as u32;
                         }
                     }
                     _ => {}
@@ -2832,7 +2838,7 @@ impl DrawList {
                 let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
                 for (p, idx) in sequence.iter().enumerate() {
                     if !inside[p] {
-                        let kind = match &instrs[*idx] {
+                        let kind = match &instrs[*idx as usize] {
                             Instr::Opacity(_) | Instr::Fade(_) | Instr::Effect(_) => "opacity",
                             Instr::Transform(_) => "move",
                             Instr::Clip(_) => "clip",
@@ -2855,7 +2861,7 @@ impl DrawList {
             for (k, s) in self.stretch_list.iter().enumerate() {
                 named.clear();
                 for &idx in &sequence[s.from..s.to] {
-                    texts_named(&instrs[idx], tip, &mut named);
+                    texts_named(&instrs[idx as usize], tip, &mut named);
                 }
                 named.sort_unstable();
                 named.dedup();
@@ -2940,16 +2946,17 @@ impl DrawList {
         // Jumped over from `p` (an opening that turned out hidden): past its close.
         let jump = |p: usize| -> Option<usize> {
             let close = *closes.get(p)?;
-            (close != usize::MAX && emitters_before[close] == emitters_before[p]).then_some(close + 1)
+            let close = (close != u32::MAX).then_some(close as usize)?;
+            (emitters_before.get(close) == emitters_before.get(p)).then_some(close + 1)
         };
         // A hidden group's instructions, from its opening to its close: they
         // are one stretch of the scene, wherever `z:` puts it.
         self.hidden.clear();
         self.hidden.resize(instrs.len(), false);
         // (From just after its opening in walking order: works both for flat and spliced sequences.)
-        fn hide(hidden: &mut [bool], seq: &[usize]) {
+        fn hide(hidden: &mut [bool], seq: &[u32]) {
             for &i in seq {
-                if let Some(h) = hidden.get_mut(i) {
+                if let Some(h) = hidden.get_mut(i as usize) {
                     *h = true;
                 }
             }
@@ -3015,7 +3022,7 @@ impl DrawList {
                         }
                         let now = [a.m[0], a.m[1], a.m[2], a.m[3], a.t[0], a.t[1]];
                         if was[0] != parts[0] && self.why_moves.len() < 12 && self.why_rounds % 300 > 250 {
-                            self.why_moves.push((which, sequence[here], self.why_aff[which], now));
+                            self.why_moves.push((which, sequence[here] as usize, self.why_aff[which], now));
                         }
                         self.why_aff[which] = now;
                         self.why_parts[which] = parts;
@@ -3111,7 +3118,7 @@ impl DrawList {
                         self.links.extend_from_slice(&last.links[a.links..b.links]);
                         self.measurements.extend_from_slice(&last.measurements[a.measurements..b.measurements]);
                         if k.any_hidden {
-                            for &i in &sequence[here..to] {
+                            for i in sequence[here..to].iter().map(|&i| i as usize) {
                                 if let Some(h) = self.hidden.get_mut(i) {
                                     *h = last.hidden.get(i).copied().unwrap_or(false);
                                 }
@@ -3178,7 +3185,7 @@ impl DrawList {
                     made += 1;
                 }
             }
-            let idx = sequence[here];
+            let idx = sequence[here] as usize;
             next += 1;
             if clock_debug {
                 if let Some(s) = c.seen {
