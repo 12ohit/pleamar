@@ -394,7 +394,7 @@ impl<'a> Compiler<'a> {
             brought, scenes, libraries, props, instrs, behaviors, prop_aliases, zones, sources, zblocks, hints, zone_springs, nest: _, texts, images, fonts, facts,
             signals, layers, gestures, pose, postures, rules, surfaces, attachments, shaders, blur: _, blur_values, lens_image: _, lens_image_while: _, lens_every: _,
             lens_hold_while: _, keyboard_while: _, permissions: _, popups, models, types, locale: _, translations, text_versions, plugins, services, spans, copy_rules,
-            pages, twin_of, wants_cursor: _, shader_clock: _, clock: _, rows: _, origin: _,
+            pages, twin_of, wants_cursor: _, shader_clock: _, clock: _, rows: _, origin: _, live: _,
         } = &self.e;
         let others = vec![
             brought.len(), scenes.len(), libraries.len(), zones.len(), sources.len(), hints.len(), zone_springs.len(), fonts.len(), signals.len(), layers.len(),
@@ -430,7 +430,7 @@ impl<'a> Compiler<'a> {
 
     fn inputs(&self, row: usize) -> Inputs {
         let Compiler {
-            e: _, auto_window, group_depth, hint_names: _, hint_at: _, type_index: _, generated: _, scrolls: _, row_scrolls: _, pending_surfaces: _,
+            e: _, live: _, live_used: _, auto_window, group_depth, hint_names: _, hint_at: _, type_index: _, generated: _, scrolls: _, row_scrolls: _, pending_surfaces: _,
             hover_mentions: _, declaring_zone, last_alpha: _, color_alpha: _, zone_springs: _, zone_springs_named: _, pending_levels: _, pending_reserves: _,
             pending_zooms: _, pending_margins: _, pending_keyboards: _, pending_rates: _, pending_anchors: _, pending_screens: _, files: _, strict_files: _,
             libraries: _, brought_scenes: _, event_fields: _, dirs: _, boundary_of: _, permissions_of: _, pass, next_origin, values: _, ambiguous: _,
