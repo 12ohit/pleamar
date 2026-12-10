@@ -118,13 +118,51 @@ pub fn prepare(e: &mut Scene) {
 /// The scenes the render let go, newest first (`keep`): a theme swapped and swapped back, a
 /// file saved and put back as it was, is given back (`kept`) instead of compiled again —seconds
 /// for a big scene—. The render lets go of a scene exactly as it arrived (it never changes it).
-static KEPT: std::sync::Mutex<Vec<Scene>> = std::sync::Mutex::new(Vec::new());
+/// Each with when it was let go: one not asked for in `PLEAMAR_SCENES_KEPT_FOR` is let go too.
+static KEPT: std::sync::Mutex<Vec<(Scene, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
 /// How many scenes are kept besides the one shown: `PLEAMAR_SCENES_KEPT` (2; 0 keeps none).
 /// Each is as big as the scene in memory.
 fn scenes_kept() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("PLEAMAR_SCENES_KEPT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+}
+
+/// How long a kept scene waits to be given back before it is let go: `PLEAMAR_SCENES_KEPT_FOR`,
+/// in seconds (600). ola's scene is some 250 MB: a theme swapped once and never back held it
+/// for as long as the window lived.
+fn kept_for() -> Duration {
+    static S: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *S.get_or_init(|| Duration::from_secs_f64(std::env::var("PLEAMAR_SCENES_KEPT_FOR").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s >= 0.0).unwrap_or(600.0)))
+}
+
+/// The thread that lets go of the kept scenes past `kept_for`: it sleeps until the oldest is due,
+/// and parks while none is kept.
+fn expire_kept() -> &'static std::thread::Thread {
+    static T: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("kept scenes".into()).spawn(|| loop {
+            let (gone, next) = {
+                let mut k = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = std::time::Instant::now();
+                let (stay, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *k).into_iter().partition(|(_, at)| now.saturating_duration_since(*at) < kept_for());
+                *k = stay;
+                (gone, k.iter().map(|(_, at)| *at + kept_for()).min())
+            };
+            if !gone.is_empty() {
+                println!("reload · {} kept scene(s) let go: not asked for in {:.0} s", gone.len(), kept_for().as_secs_f64());
+            }
+            drop(gone);
+            match next {
+                Some(due) => std::thread::park_timeout(due.saturating_duration_since(std::time::Instant::now())),
+                None => std::thread::park(),
+            }
+        });
+        match spawned {
+            Ok(h) => h.thread().clone(),
+            Err(_) => std::thread::current(),
+        }
+    })
 }
 
 /// A scene the render has let go: kept, if it was read from a file, with the newest; the
@@ -138,11 +176,12 @@ pub fn keep(scene: Scene) {
     }
     let gone = {
         let mut k = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        k.insert(0, scene);
+        k.insert(0, (scene, std::time::Instant::now()));
         let past = k.len().min(n);
         k.split_off(past)
     };
     drop(gone);
+    expire_kept().unpark();
 }
 
 /// A kept scene of `path` whose files say now what they said when it was read, with the rows
@@ -151,8 +190,8 @@ pub fn keep(scene: Scene) {
 fn kept(path: &str) -> Option<(Scene, Vec<std::path::PathBuf>)> {
     let rows = crate::language::rows::asked(path);
     let mut k = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let at = k.iter().position(|e| e.origin.as_ref().is_some_and(|o| o.path == path && o.rows == rows && o.noted.same_now()))?;
-    let mut e = k.remove(at);
+    let at = k.iter().position(|(e, _)| e.origin.as_ref().is_some_and(|o| o.path == path && o.rows == rows && o.noted.same_now()))?;
+    let (mut e, _) = k.remove(at);
     drop(k);
     // Read again with more rows once, it is not that now: it is a scene saved.
     e.rows.grown = false;
