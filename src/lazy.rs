@@ -51,6 +51,8 @@ pub struct LazyBranches {
     pub base_zblocks: usize,
     pub base_props: usize,
     pub base_facts: usize,
+    #[serde(default)]
+    pub base_zone_springs: usize,
     pub next_zparent: u32,
 }
 
@@ -58,6 +60,24 @@ impl LazyBranches {
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
+}
+
+/// The scene as it was read: every instance attached at run time (all at the tail of its lists)
+/// taken away. The render lets go of a scene so (`from_file::let_go`), to be given back as read.
+pub fn back_to_base(scene: &mut Scene) {
+    if scene.lazy.is_empty() {
+        return;
+    }
+    let l = &scene.lazy;
+    let (i, p, b, z, r, zb, zs, f) = (l.base_instrs, l.base_props, l.base_behaviors, l.base_zones, l.base_rules, l.base_zblocks, l.base_zone_springs, l.base_facts);
+    scene.instrs.truncate(i);
+    scene.props.truncate(p);
+    scene.behaviors.truncate(b);
+    scene.zones.truncate(z);
+    scene.rules.truncate(r);
+    scene.zblocks.truncate(zb);
+    scene.zone_springs.truncate(zs);
+    scene.facts.truncate(f);
 }
 
 /// A conditional branch compiled once for one template row (`row_k`), ready to be stamped

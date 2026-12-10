@@ -735,6 +735,7 @@ impl<'a> Compiler<'a> {
         self.e.lazy.base_zblocks = self.e.zblocks.len();
         self.e.lazy.base_props = self.e.props.len();
         self.e.lazy.base_facts = self.e.facts.len();
+        self.e.lazy.base_zone_springs = self.e.zone_springs.len();
         self.e.lazy.next_zparent = self.next_zparent;
     }
 }

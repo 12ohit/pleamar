@@ -1384,6 +1384,9 @@ pub fn run(
                     }
                     // Or kept, to be given back if its files say the same again (`from_file::keep`).
                     // On the scenes thread, where it was read: what it held goes back to the system.
+                    // (As it was read: without the branches stamped at run time.)
+                    let mut gone = gone;
+                    crate::lazy::back_to_base(&mut gone);
                     crate::scenes::from_file::let_go(gone);
                     if !grown {
                         scenes_placed += 1;
@@ -11884,7 +11887,6 @@ fn sync_lazy_branches(
             props.attach_range(block.props.clone(), &stamped.props, reused);
             for &(p, spring) in &stamped.springs {
                 props.set_spring(p.0 as usize, spring);
-                scene.props[p.0 as usize].2 = spring;
             }
             if !block.facts.is_empty() {
                 if reused {
@@ -12028,8 +12030,7 @@ fn sync_lazy_branches(
     }
 
     if changed {
-        // Never return a runtime-mutated scene to `from_file::KEPT`.
-        scene.origin = None;
+        // (Let go as it was read: `lazy::back_to_base`.)
         rt.rebuild_orders(scene);
         // Force Pass 0 binds and `Behavior::Places` to run this round with the updated spliced order.
         facts_at_binds.clear();
