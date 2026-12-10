@@ -1592,19 +1592,19 @@ mod tests {
             ("Option<Kid>", size_of::<Option<super::scene::Kid>>(), 8),
             ("Transform", size_of::<super::scene::Transform>(), 56),
             ("Content", size_of::<super::scene::Content>(), 64),
-            ("Zone", size_of::<super::scene::Zone>(), 544),
+            ("Zone", size_of::<super::scene::Zone>(), 424),
             ("Rule", size_of::<super::scene::Rule>(), 112),
             ("Effect", size_of::<super::scene::Effect>(), 104),
             ("Trigger", size_of::<super::scene::Trigger>(), 56),
             ("Behavior", size_of::<super::scene::Behavior>(), 152),
-            ("Style", size_of::<super::scene::Style>(), 312),
+            ("Style", size_of::<super::scene::Style>(), 240),
             ("Shape", size_of::<super::shapes::Shape>(), 48),
             ("Paint", size_of::<super::scene::Paint>(), 160),
             ("Glass", size_of::<super::scene::Glass>(), 480),
             ("Point", size_of::<super::scene::Point>(), 64),
-            ("Color", size_of::<super::scene::Color>(), 96),
+            ("Color", size_of::<super::scene::Color>(), 24),
             ("Light", size_of::<super::scene::Light>(), 40),
-            ("Shadow", size_of::<super::scene::Shadow>(), 224),
+            ("Shadow", size_of::<super::scene::Shadow>(), 152),
         ];
         let grown: Vec<String> = locks.iter().filter(|(_, now, lock)| now > lock).map(|(n, now, lock)| format!("{n}: {now} bytes, locked at {lock}")).collect();
         assert!(grown.is_empty(), "a scene's type grew: {}", grown.join(" · "));

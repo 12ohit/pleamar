@@ -1343,7 +1343,7 @@ scene W {
             let c = Ctx { props: &props, facts: &facts, seen: None };
             let of = |a: &Expr| (a.eval(c) * 255.0).round();
             let bodies = scene.instrs.iter().filter_map(|i| match i { Instr::Fill { border: Some(b), .. } => Some(of(&b.2)), _ => None }).collect();
-            let solids = scene.instrs.iter().filter_map(|i| match i { Instr::Solid { alpha, .. } => Some(of(alpha)), _ => None }).collect();
+            let solids = scene.instrs.iter().filter_map(|i| match i { Instr::Solid { alpha, .. } => Some(of(&alpha.get())), _ => None }).collect();
             (bodies, solids)
         };
         // #…14 · #…00 · opaque · 12 % of white · if(on, #…40, #…80) at 50 %: 64 off, 32 on.
@@ -1453,7 +1453,7 @@ scene W {
             assert!(nodes < 60, "{} carries {nodes} nodes of where it is", z.id);
         }
         // Nor does what it is painted with: the colour is three properties.
-        let painted: Vec<usize> = scene.instrs.iter().filter_map(|i| if let crate::scene::Instr::Solid { color, .. } = i { Some(color.iter().map(Expr::node_count).sum()) } else { None }).collect();
+        let painted: Vec<usize> = scene.instrs.iter().filter_map(|i| if let crate::scene::Instr::Solid { color, .. } = i { Some(color.iter().map(|k| k.node_count()).sum()) } else { None }).collect();
         assert_eq!(painted.len(), 200);
         assert!(painted.iter().all(|n| *n == 3), "each box reads its colour from three properties");
         // And each row is where it was: under the ones before it, centred on the fattest one that is there.
@@ -1607,7 +1607,7 @@ scene W {
         let (scene, _) = super::read_file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/chained-lets-per-screen.plm")).unwrap();
         // Each link names the previous one twice: substituted, the last one was
         // hundreds of nodes, and here nothing is more than its own line.
-        let widths: Vec<(&str, &Kid)> = scene
+        let widths: Vec<(&str, &crate::scene::Kid)> = scene
             .zones
             .iter()
             .map(|z| match &z.shape {
