@@ -9699,58 +9699,81 @@ impl Onlookers {
             // with tens of thousands of rules would be hundreds of megabytes. Gathered first and
             // read on several threads (each item alone, so the marks are the same in any order):
             // a scene of 15 000 zones and 17 000 rules took a second on one.
-            let mut all: Vec<&(dyn std::fmt::Debug + Sync)> = Vec::new();
+            let mut all: Vec<(&(dyn std::fmt::Debug + Sync), bool)> = Vec::new();
             for x in &scene.zones {
-                all.push(x);
+                all.push((x, false));
             }
             for x in &scene.zblocks {
-                all.push(x);
+                all.push((x, false));
             }
             for x in &scene.hints {
-                all.push(x);
+                all.push((x, false));
             }
-            all.push(&scene.zone_springs);
-            all.push(&scene.nest);
+            all.push((&scene.zone_springs, false));
+            all.push((&scene.nest, false));
             for x in &scene.layers {
-                all.push(x);
+                all.push((x, false));
             }
             for x in &scene.gestures {
-                all.push(x);
+                all.push((x, false));
             }
-            all.push(&scene.pose);
+            all.push((&scene.pose, false));
             for x in &scene.postures {
-                all.push(x);
+                all.push((x, false));
             }
+            // A rule's guard and effects are read when it fires, with whatever the properties are
+            // worth then: they see the scene's `time` no more than a press does, and a piece that
+            // notes `hit_at = time` on a press does not keep its window going round. (Its trigger
+            // —`on change`, `while`— is read all the time, and a fling's `until` while it glides.)
             for x in &scene.rules {
-                all.push(x);
+                all.push((&x.when, false));
+                if let Some(g) = &x.guard {
+                    all.push((g, true));
+                }
+                for e in &x.effects {
+                    if matches!(e, Effect::Fling { .. } | Effect::Halt { .. }) {
+                        all.push((e, false));
+                    } else {
+                        all.push((e, true));
+                    }
+                }
             }
             for x in &scene.surfaces {
-                all.push(x);
+                all.push((x, false));
             }
-            all.push(&scene.blur);
-            all.push(&scene.blur_values);
-            all.push(&scene.lens_image_while);
-            all.push(&scene.lens_every);
-            all.push(&scene.lens_hold_while);
-            all.push(&scene.keyboard_while);
-            all.push(&scene.permissions);
+            all.push((&scene.blur, false));
+            all.push((&scene.blur_values, false));
+            all.push((&scene.lens_image_while, false));
+            all.push((&scene.lens_every, false));
+            all.push((&scene.lens_hold_while, false));
+            all.push((&scene.keyboard_while, false));
+            all.push((&scene.permissions, false));
             for x in &scene.popups {
-                all.push(x);
+                all.push((x, false));
             }
-            all.push(&scene.models);
-            all.push(&scene.plugins);
-            all.push(&scene.services);
+            all.push((&scene.models, false));
+            all.push((&scene.plugins, false));
+            all.push((&scene.services, false));
             for x in &scene.pages {
-                all.push(x);
+                all.push((x, false));
             }
-            all.push(&scene.prop_aliases);
+            all.push((&scene.prop_aliases, false));
+            let clock = scene.clock.map(|p| p.0 as usize);
+            // Each item's names marked; one read at firing leaves the clock as it found it.
+            fn name_all(named: &mut Vec<bool>, items: &[(&(dyn std::fmt::Debug + Sync), bool)], clock: Option<usize>) {
+                for (x, at_firing) in items {
+                    let was = clock.and_then(|k| named.get(k).copied());
+                    let mut w = NamesProps { named: &mut *named, matched: 0, number: None };
+                    let _ = write!(w, "{x:?} ");
+                    if let (true, Some(k), Some(was)) = (*at_firing, clock, was) {
+                        named[k] = was;
+                    }
+                }
+            }
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
             let chunk = all.len().div_ceil(threads).max(512);
             if all.len() <= chunk {
-                let mut w = NamesProps { named: &mut outside, matched: 0, number: None };
-                for x in &all {
-                    let _ = write!(w, "{x:?} ");
-                }
+                name_all(&mut outside, &all, clock);
             } else {
                 let parts: Vec<Vec<bool>> = std::thread::scope(|s| {
                     let running: Vec<_> = all
@@ -9758,10 +9781,7 @@ impl Onlookers {
                         .map(|part| {
                             s.spawn(move || {
                                 let mut named = vec![false; n];
-                                let mut w = NamesProps { named: &mut named, matched: 0, number: None };
-                                for x in part {
-                                    let _ = write!(w, "{x:?} ");
-                                }
+                                name_all(&mut named, part, clock);
                                 named
                             })
                         })
