@@ -114,7 +114,15 @@ pub(crate) fn rows_for(model: &str, capacity: usize) -> usize {
     if capacity <= CUT_ABOVE {
         return capacity;
     }
-    let made = LIMITS.with(|l| l.borrow().as_ref().map(|l| capacity.min(l.first.max(l.wanted.get(model).copied().unwrap_or(0)))));
+    let mut made = LIMITS.with(|l| l.borrow().as_ref().map(|l| capacity.min(l.first.max(l.wanted.get(model).copied().unwrap_or(0)))));
+    // `PLEAMAR_ROWS_OF=said:1`: that model alone makes that many at first (to weigh one list's rows).
+    if let Ok(v) = std::env::var("PLEAMAR_ROWS_OF") {
+        if let Some((m, n)) = v.split_once(':') {
+            if m.trim() == model {
+                made = n.trim().parse::<usize>().ok().map(|n| n.min(capacity));
+            }
+        }
+    }
     match made {
         Some(n) if n < capacity => {
             CUT.with(|c| c.set(true));

@@ -222,6 +222,9 @@ pub struct DrawList {
     why_moves: Vec<(usize, usize, [f32; 6], [f32; 6])>,
     why_not: std::collections::HashMap<&'static str, u64>,
     why_parts: Vec<[u64; 3]>,
+    /// PLEAMAR_DEBUG_CLOCK: the instructions that read the scene's `time` as it is (not in
+    /// steps) in the last composing: what keeps the frames coming while it is on screen.
+    pub clock_readers: Vec<usize>,
     why_entry: [u64; 3],
     why_time: [std::time::Duration; 3],
     /// This frame: stretches copied, and stretches put together.
@@ -2933,6 +2936,10 @@ impl DrawList {
             }
         }
         let mut next = 0usize;
+        static CLOCK_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let clock_debug = *CLOCK_DEBUG.get_or_init(|| std::env::var_os("PLEAMAR_DEBUG_CLOCK").is_some());
+        let mut last_idx = usize::MAX;
+        self.clock_readers.clear();
         while next < sequence.len() {
             let here = next;
             // A stretch that has just closed is kept.
@@ -3154,6 +3161,15 @@ impl DrawList {
             }
             let idx = sequence[here];
             next += 1;
+            if clock_debug {
+                if let Some(s) = c.seen {
+                    if s.clock_reads().0 {
+                        self.clock_readers.push(last_idx);
+                        s.set_clock_steady(false);
+                    }
+                }
+                last_idx = idx;
+            }
             if asleep[idx] {
                 continue;
             }
@@ -4274,6 +4290,14 @@ impl DrawList {
         if let Some(o) = open_stretch.take() {
             let closed = body.is_none() && text_fx.is_none() && text_select.is_none();
             self.keep(o, c, tip, placed_stops.len(), (transforms.len(), clips.len(), opacity_groups.len()), closed, sequence);
+        }
+        if clock_debug {
+            if let Some(s) = c.seen {
+                if s.clock_reads().0 {
+                    self.clock_readers.push(last_idx);
+                }
+                s.set_clock_steady(!self.clock_readers.is_empty());
+            }
         }
         // What the whole drawing read: each stretch's, the copied ones', and what is between them.
         if let Some(seen) = c.seen {

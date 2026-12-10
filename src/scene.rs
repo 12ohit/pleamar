@@ -356,6 +356,10 @@ impl Seen {
     pub fn clock_reads(&self) -> (bool, f32) {
         (self.clock_steady.get(), self.clock_next.get())
     }
+    /// `PLEAMAR_DEBUG_CLOCK` only: who reads it as it is, one instruction at a time.
+    pub fn set_clock_steady(&self, v: bool) {
+        self.clock_steady.set(v);
+    }
     /// The clock read through a `floor`: it is read, as any property, and what was read
     /// changes when the clock gets to `next`.
     #[inline]

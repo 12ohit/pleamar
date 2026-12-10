@@ -5896,6 +5896,9 @@ pub fn run(
             draw.screen_edges = sheets.iter().any(|s| s.open) && sheets.iter().filter(|s| s.open).all(|s| covers(&s.view));
             draw.track_written = true;
             draw.compose(to_paint, Ctx { seen: Some(&compose_seen), ..c }, &texts, &mut letters, view.clone(), size, op.hud);
+            if !draw.clock_readers.is_empty() {
+                clock_debug_said(&scene, to_paint, &draw.clock_readers);
+            }
             // A text's box is never a frame behind its text (T12). A text that changed shows its
             // new layout in the composing that measures it, and the boxes around it were worked
             // out with the old measure: they are worked out again now and the drawing put together
@@ -10189,6 +10192,36 @@ fn note_shown(sheets: &mut [crate::gpu::Sheet], shown: &mut Option<(Instant, Dur
         *shown = Some((at, refresh));
     }
     changed
+}
+
+/// `PLEAMAR_DEBUG_CLOCK=1`: each instruction that reads the scene's `time` as it is, said once
+/// (with the names of the properties it reads), the first time it does.
+fn clock_debug_said(scene: &Scene, instrs: &[Instr], readers: &[usize]) {
+    static SAID: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+    let mut said = SAID.lock().unwrap();
+    let said = said.get_or_insert_with(Default::default);
+    for &k in readers {
+        if k == usize::MAX || !said.insert(k) {
+            continue;
+        }
+        let Some(i) = instrs.get(k) else { continue };
+        let text = format!("{i:?}");
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("PropId(") {
+            out.push_str(&rest[..at]);
+            let after = &rest[at + 7..];
+            let end = after.find(')').unwrap_or(0);
+            match after[..end].parse::<usize>().ok().and_then(|n| scene.props.get(n)) {
+                Some(p) => out.push_str(&format!("«{}»", p.0)),
+                None => out.push_str(&rest[at..at + 8 + end]),
+            }
+            rest = &after[(end + 1).min(after.len())..];
+        }
+        out.push_str(rest);
+        let cut: String = out.chars().take(700).collect();
+        eprintln!("clock  · instruction {k} reads `time` as it is: {cut}");
+    }
 }
 
 /// `PLEAMAR_DEBUG_SEEN=1`: when each frame is made, the moment it is worked
