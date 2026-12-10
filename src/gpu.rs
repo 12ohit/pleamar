@@ -7671,7 +7671,7 @@ mod tests {
             let shape = Shape::Rect { center: ((x + 30.0).into(), 40.0.into()), half_size: (30.0.into(), 30.0.into()), radius: 12.0.into() };
             [
                 Instr::Group { shadow: None },
-                Instr::Shape { shape, fusion: 0.0.into() },
+                Instr::Shape { shape: Box::new(shape), fusion: 0.0.into() },
                 Instr::Fill { paint: crate::scene::color(0.125, 0.125, 0.125).into(), alpha: 1.0.into(), rim: 0.0.into(), light: None, border: border.map(Box::new), glass_spec: None },
             ]
         };
