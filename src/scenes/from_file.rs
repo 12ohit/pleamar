@@ -217,6 +217,43 @@ fn compile(path: &str) -> Result<Scene, String> {
     Ok(e)
 }
 
+/// For `--film-server` (film_server.rs): a scene compiled, and what the render works out of it
+/// when it arrives, worked out too, to hand to each film of it.
+#[cfg(unix)]
+pub fn server_compile(path: &str) -> Result<Scene, String> {
+    let mut e = compile(path)?;
+    prepare(&mut e);
+    Ok(e)
+}
+
+/// Whether a scene compiled for `--film-server` says what its files (and what its reading looked
+/// at) say now, with the rows asked for now: if not, it is compiled again.
+#[cfg(unix)]
+pub fn server_fresh(e: &Scene, path: &str) -> bool {
+    e.origin.as_ref().is_some_and(|o| o.path == path && o.rows == crate::language::rows::asked(path) && o.noted.same_now())
+}
+
+/// A compiled scene handed to the next film (a copy of the process is made right after): what
+/// `read` gives instead of compiling, with what its compile left said outside it, as `kept` does.
+#[cfg(unix)]
+pub fn server_hand(path: &str, e: Scene) {
+    if let Some(o) = e.origin.as_ref() {
+        o.noted.say_again();
+        *FILES.lock().unwrap() = Some((path.to_owned(), o.files.clone()));
+    }
+    note_plugins(path, &e);
+    *READY.lock().unwrap() = Some((path.to_owned(), e));
+}
+
+/// And taken back by the process that keeps it, once the copy is made.
+#[cfg(unix)]
+pub fn server_take_back(path: &str) -> Option<Scene> {
+    match READY.lock().unwrap().take() {
+        Some((p, e)) if p == path => Some(e),
+        _ => None,
+    }
+}
+
 pub struct FromFile {
     path: String,
     /// What it takes to become a Luau script, and the one it became: a scene
