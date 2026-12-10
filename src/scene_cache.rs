@@ -5,7 +5,7 @@
 //!
 //! Where: `$XDG_CACHE_HOME/pleamar/scenes` (`~/.cache/pleamar/scenes`), or the folder
 //! `PLEAMAR_SCENE_CACHE` names; `PLEAMAR_SCENE_CACHE=off` (or `0`) keeps none. At most
-//! `PLEAMAR_SCENE_CACHE_MB` megabytes (512): past that, the ones read longest ago go.
+//! `PLEAMAR_SCENE_CACHE_MB` megabytes (1024): past that, the ones read longest ago go.
 //!
 //! When a kept one is used: its file is found by a key made of everything a compilation reads
 //! that is not a file —this program (a hash of its own bytes), the scene's path and the folder it
@@ -81,7 +81,7 @@ pub fn dir() -> Option<&'static Path> {
 }
 
 fn cap_bytes() -> u64 {
-    std::env::var("PLEAMAR_SCENE_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512) * 1024 * 1024
+    std::env::var("PLEAMAR_SCENE_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) * 1024 * 1024
 }
 
 /// This program, by a hash of its own bytes: another build (or another version) never reads what

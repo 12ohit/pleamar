@@ -624,6 +624,8 @@ pub fn run(
     // Whether a surface's `rate:` slows down while nobody touches the scene (see `IdlePaced`).
     let mut idle_paced = IdlePaced::default();
     let mut atlas_stale = false;
+    // The pictures' and fonts' files of the scene shown, by their length and date (`text::picture_stats`).
+    let mut picture_stats_were: Vec<Option<(u64, std::time::SystemTime)>> = Vec::new();
     let mut first_frame = true;
     // The scenes put in place (not a reading with more rows), and the last one while it is
     // not yet on screen: its number, and when it was put in place (the render's clock, and the
@@ -1304,8 +1306,23 @@ pub fn run(
                     shown_locale = None;
                     // Read again with more rows, its pictures and fonts are the ones it had: what the
                     // workshop laid out and made stays (made again, every text was blank for a frame).
-                    let same_pictures = fresh.rows.grown && fresh.fonts == scene.fonts && format!("{:?}", fresh.images) == format!("{:?}", scene.images);
+                    // So does a scene put in place with the same pictures and fonts, whose files were not
+                    // written since (a theme of the same pictures swapped, a scene given back): laid out
+                    // again, every text in sight was made again before it was shown (a quarter of a second
+                    // for ola's).
+                    let stats_now = crate::text::picture_stats(&fresh);
+                    let same_pictures = hot
+                        && fresh.fonts == scene.fonts
+                        && format!("{:?}", fresh.images) == format!("{:?}", scene.images)
+                        && (fresh.rows.grown
+                            || (stats_now == picture_stats_were
+                                && crate::text::sheet_images(&fresh) == crate::text::sheet_images(&scene)
+                                && crate::text::boxed_images(&fresh) == crate::text::boxed_images(&scene)));
+                    picture_stats_were = stats_now;
                     atlas_stale = !same_pictures;
+                    if same_pictures && !fresh.rows.grown {
+                        letters.forget_places();
+                    }
                     // A surface saved at another size, edge, margin, room or level
                     // changes in place: it kept its first ones until the scene
                     // started again, and what grew past them was cut off. One that

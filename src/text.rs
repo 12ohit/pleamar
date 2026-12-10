@@ -1578,6 +1578,22 @@ pub fn boxed_px(own: (u32, u32), want: (f32, f32), cover: bool) -> (u32, u32) {
 /// its drawings covers its box: declared `0, 0`, from a file of pixels (not pixel art, an icon or a live
 /// text), JPEG, or PNG or WebP that do not move, and drawn only with `fit: contain` or `fit: cover` and
 /// no `cell:`. One drawn with `fit: fill` (or none) somewhere keeps the file's own pixels, as before.
+/// The scene's fonts and picture files, each by its length and when it was written: the same
+/// again, what the workshop made of them still holds (`render`, a scene put in place).
+pub fn picture_stats(scene: &crate::scene::Scene) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    use crate::scene::ImageSource;
+    let stat = |p: &std::path::Path| std::fs::metadata(p).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    scene
+        .fonts
+        .iter()
+        .map(|f| stat(f))
+        .chain(scene.images.iter().filter_map(|(s, _)| match s {
+            ImageSource::File(p) | ImageSource::Pixels(p) => Some(stat(p)),
+            _ => None,
+        }))
+        .collect()
+}
+
 pub fn boxed_images(scene: &crate::scene::Scene) -> Vec<(usize, bool)> {
     use crate::scene::Instr;
     // For each image: drawn at all, only into a box, and covering one.
@@ -1760,6 +1776,14 @@ impl Texts {
 
     /// `reset`, with the images (by number, and whether they cover their box) that are read the size of
     /// the box they are drawn in, not whole (#161: see `Boxed`).
+    /// Another scene put in place with the same pictures and fonts: what each place of the one
+    /// before showed is not this one's (its places are other instructions). What was laid out and
+    /// made, by what it is, stays.
+    pub fn forget_places(&mut self) {
+        self.last.clear();
+        self.last_live.clear();
+    }
+
     pub fn reset_boxed(&mut self, scale: f32, images: &[(ImageSource, (u32, u32))], fonts: &[std::path::PathBuf], boxed: &[(usize, bool)]) {
         self.boxed = boxed
             .iter()
