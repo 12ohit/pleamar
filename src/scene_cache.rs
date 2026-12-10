@@ -343,29 +343,37 @@ pub fn store(path: &str, rows_before: &str, scene: &Scene, prepared: Option<&Pre
     let dir = dir.to_owned();
     let path = path.to_owned();
     let spawned = std::thread::Builder::new().name("scene cache".into()).spawn(move || {
-        let mut out = Vec::with_capacity(HEADER + meta.len() + body.len());
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&FORMAT.to_le_bytes());
-        out.extend_from_slice(&build_id().unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(&key[0].to_le_bytes());
-        out.extend_from_slice(&key[1].to_le_bytes());
-        out.extend_from_slice(&(meta.len() as u64).to_le_bytes());
-        out.extend_from_slice(&(body.len() as u64).to_le_bytes());
-        out.extend_from_slice(&quick_hash(key[0], &meta).to_le_bytes());
-        out.extend_from_slice(&quick_hash(key[0], &body).to_le_bytes());
-        out.extend_from_slice(&meta);
-        out.extend_from_slice(&body);
+        // The header, then the two parts as they are: copied into one buffer first, the scene's
+        // bytes were in memory twice while it was written (a reload's highest moment).
+        let mut head = Vec::with_capacity(HEADER);
+        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(&FORMAT.to_le_bytes());
+        head.extend_from_slice(&build_id().unwrap_or(0).to_le_bytes());
+        head.extend_from_slice(&key[0].to_le_bytes());
+        head.extend_from_slice(&key[1].to_le_bytes());
+        head.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        head.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        head.extend_from_slice(&quick_hash(key[0], &meta).to_le_bytes());
+        head.extend_from_slice(&quick_hash(key[0], &body).to_le_bytes());
+        let size = head.len() + meta.len() + body.len();
         let version = quick_hash(key[1], &meta);
-        drop((meta, body));
         let file = file_for(&dir, key, version);
         let part = dir.join(format!(".{}-{version:016x}.{}.{:?}.part", key_name(key), std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
-        let written = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&part, &out)).and_then(|_| std::fs::rename(&part, &file));
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|_| {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&part)?;
+                f.write_all(&head)?;
+                f.write_all(&meta)?;
+                f.write_all(&body)
+            })
+            .and_then(|_| std::fs::rename(&part, &file));
+        drop((meta, body));
         match written {
             Ok(()) => {
                 if log() {
-                    println!("cache  · {path}: kept in {} ({:.1} MB; made in {:.0} ms, written in {:.0} ms)", file.display(), out.len() as f64 / 1048576.0, t_bytes.as_secs_f64() * 1e3, (t0.elapsed() - t_bytes).as_secs_f64() * 1e3);
+                    println!("cache  · {path}: kept in {} ({:.1} MB; made in {:.0} ms, written in {:.0} ms)", file.display(), size as f64 / 1048576.0, t_bytes.as_secs_f64() * 1e3, (t0.elapsed() - t_bytes).as_secs_f64() * 1e3);
                 }
-                drop(out);
                 for (_, old) in versions(&dir, key).into_iter().skip(VERSIONS) {
                     let _ = std::fs::remove_file(old);
                 }
