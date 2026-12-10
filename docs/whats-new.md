@@ -2,6 +2,18 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
+- **What a scene no longer needs is let go.** A big list that grew (a chat of
+  160 messages) and has stayed under a third of its rows for a minute is read
+  again with what it needs, by the same road it grew: nothing on screen
+  changes, and on a big desktop scene it gives back most of what the long chat
+  made (ola's: 2.7 → 0.96 million instructions). A page included with
+  `while` is made only while it is open, plus its `keep`: when it opens the scene
+  is read again with it (from the disk cache, where pages are read ahead while
+  nobody is doing anything) and it appears when that reading comes, a fraction
+  of a second to a second and a half on big scenes; closed, it is let go after
+  its `keep`. `PLEAMAR_LET_GO=off` keeps everything made, as before (`rows` or
+  `pages` lets go of only one of the two).
+
 - **A big scene compiled once is read back from the disk.** A compiled scene is
   kept in `~/.cache/pleamar/scenes` (`PLEAMAR_SCENE_CACHE`: another folder, or
   `off`), keyed by this program, the scene's path, its rows and the variables the
