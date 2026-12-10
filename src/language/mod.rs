@@ -600,12 +600,17 @@ pub use compiler::LIVE_PREFIX;
 /// compared with its text as it was compiled, token by token; everything has to be the same but
 /// colours, and each colour that changed has to be one the scene reads as its facts (`Scene::live`).
 /// Says the facts to set and the files' new texts (by their number), or None: it has to be compiled.
-pub fn live_changes(live: &crate::scene::LiveValues, changed: &[PathBuf]) -> Option<(Vec<(crate::scene::FactId, f32)>, Vec<(usize, String)>)> {
+pub fn live_changes(live: &crate::scene::LiveValues, changed: &[PathBuf]) -> Option<(Vec<(crate::scene::FactId, f32)>, Vec<(usize, String)>, bool)> {
     use tokens::TokenKind;
     let mut set = Vec::new();
     let mut texts = Vec::new();
+    let mut fonts = false;
     for file in changed {
         let whole = std::fs::canonicalize(file).ok()?;
+        if live.fonts.contains(&whole) {
+            fonts = true;
+            continue;
+        }
         let k = live.files.iter().position(|(p, _)| *p == whole)?;
         let now = std::fs::read_to_string(&whole).ok()?;
         let was = &live.files[k].1;
@@ -630,13 +635,23 @@ pub fn live_changes(live: &crate::scene::LiveValues, changed: &[PathBuf]) -> Opt
                         set.push((ids[c], new[c]));
                     }
                 }
+                (TokenKind::Num(old), TokenKind::Num(new)) | (TokenKind::Angle(old), TokenKind::Angle(new)) | (TokenKind::Dur(old), TokenKind::Dur(new)) => {
+                    if old.to_bits() == new.to_bits() {
+                        continue;
+                    }
+                    let (ids, _) = live.colors.get(&(x.line + k * PER_FILE, x.col))?;
+                    if ids[0] != ids[1] {
+                        return None;
+                    }
+                    set.push((ids[0], *new));
+                }
                 (p, q) if p == q => {}
                 _ => return None,
             }
         }
         texts.push((k, now));
     }
-    Some((set, texts))
+    Some((set, texts, fonts))
 }
 
 /// What is wrong and what there is: both in one pass, which is how the editor wants them.
@@ -725,7 +740,9 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
                 whole.strip_prefix(&home).map(Path::to_owned).unwrap_or(whole).display().to_string().replace('\\', "/")
             }).collect();
             if let Some(live) = e.live.as_mut() {
-                std::sync::Arc::make_mut(live).files = l.files.iter().map(|(r, t)| (std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()), t.clone())).collect();
+                let live = std::sync::Arc::make_mut(live);
+                live.files = l.files.iter().map(|(r, t)| (std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()), t.clone())).collect();
+                live.fonts = e.fonts.iter().map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())).collect();
             }
             Ok((e, l.files.into_iter().map(|(r, _)| r).collect()))
         }

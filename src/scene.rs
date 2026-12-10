@@ -1319,6 +1319,30 @@ impl Expr {
             _ => None,
         }
     }
+    /// Its value when the scene is read, for what needs it then (a `repeat`'s bounds, a place in a
+    /// list): `constant`, or, in a scene with `live values`, one made only of numbers written there,
+    /// which are then fixed (a change to them is a reload, not a value set live).
+    pub fn literal_value(&self) -> Option<f32> {
+        if let Some(v) = self.constant() {
+            return Some(v);
+        }
+        LIVE_LITERALS.with(|l| {
+            let mut l = l.borrow_mut();
+            let (values, at, fixed) = l.as_mut()?;
+            if !self.only_inputs() {
+                return None;
+            }
+            let (mut props, mut facts) = (Vec::new(), Vec::new());
+            self.inputs(&mut props, &mut facts);
+            if !props.is_empty() || facts.is_empty() || !facts.iter().all(|f| at.contains_key(f)) {
+                return None;
+            }
+            for f in &facts {
+                fixed.insert(at[f]);
+            }
+            Some(self.eval(Ctx { props: &[], facts: values, seen: None }))
+        })
+    }
     /// Whatever can be known when reading the scene is known once, not every frame:
     /// `2 * 3` is `6`, `-4` is `-4` (and not `0 - 4`), `x * 1` is `x`. The children
     /// come already folded, because it is built bottom up.
@@ -3027,6 +3051,24 @@ pub static SCENES_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub struct LiveValues {
     pub colors: std::collections::HashMap<(usize, usize), ([FactId; 4], bool)>,
     pub files: Vec<(std::path::PathBuf, String)>,
+    /// Its font files (`font file`), whole: one replaced at the same path is read again, not compiled.
+    pub fonts: Vec<std::path::PathBuf>,
+}
+
+type LiveLiterals = (Vec<f32>, std::collections::HashMap<u32, (usize, usize)>, std::collections::HashSet<(usize, usize)>);
+thread_local! {
+    /// While a scene with `live values` is compiled: each fact's first value, the numbers written
+    /// that are facts (by fact, where they were written), and those read when loading (`literal_value`).
+    static LIVE_LITERALS: std::cell::RefCell<Option<LiveLiterals>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn live_literals_begin(given: Option<(Vec<f32>, std::collections::HashMap<u32, (usize, usize)>)>) {
+    LIVE_LITERALS.with(|l| *l.borrow_mut() = given.map(|(v, a)| (v, a, Default::default())));
+}
+
+/// The numbers written that were read when loading: fixed. And the compiling of live literals ends.
+pub fn live_literals_end() -> std::collections::HashSet<(usize, usize)> {
+    LIVE_LITERALS.with(|l| l.borrow_mut().take().map(|x| x.2).unwrap_or_default())
 }
 
 #[derive(Default)]
@@ -3527,7 +3569,7 @@ pub enum ToRender {
     ExternalFactTold(&'static str, f32),
     /// A file of a scene with `live values` changed only in its colours: their facts, set
     /// (`scenes::from_file`). The scene is on screen with them in the next frame (`shown` again).
-    LiveValues(Vec<(FactId, f32)>),
+    LiveValues(Vec<(FactId, f32)>, bool),
     /// The boundary: the logic tells what happens, and nothing more.
     Fact(&'static str, f32),
     Text(&'static str, String),

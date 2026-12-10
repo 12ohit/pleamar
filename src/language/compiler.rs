@@ -875,12 +875,16 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     // A signal that always exists: `--demo` fires it, for scenes without a mouse.
     let demo = o.e.signal("demo");
     o.signals.insert("demo".into(), demo);
-    // `live values` (or PLEAMAR_LIVE_VALUES=1): every colour written gets facts of its own.
+    crate::scene::live_literals_begin(None);
+    // `live values` (or PLEAMAR_LIVE_VALUES=1): every colour and number written gets facts of its own.
     if scene.body.as_deref().is_some_and(|b| b.iter().any(is_live_values)) || std::env::var_os("PLEAMAR_LIVE_VALUES").is_some_and(|v| v != "0" && !v.is_empty()) {
         fn walk(entries: &[Entry], found: &mut Vec<(usize, usize, [f32; 4])>) {
             fn take(t: &Token, found: &mut Vec<(usize, usize, [f32; 4])>) {
-                if let TokenKind::Color(k) = &t.kind {
-                    found.push((t.line, t.col, *k));
+                match &t.kind {
+                    TokenKind::Color(k) => found.push((t.line, t.col, *k)),
+                    // A number: one fact (its value in the first place, NaN in the others).
+                    TokenKind::Num(n) | TokenKind::Angle(n) | TokenKind::Dur(n) => found.push((t.line, t.col, [*n, f32::NAN, f32::NAN, f32::NAN])),
+                    _ => {}
                 }
             }
             for e in entries {
@@ -901,9 +905,17 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
             if o.live.contains_key(&(line, col)) {
                 continue;
             }
-            let ids = [0, 1, 2, 3].map(|c| o.e.fact(interned(&format!("{LIVE_PREFIX}{line}:{col}.{c}")), k[c]));
+            let ids = if k[1].is_nan() {
+                let h = o.e.fact(interned(&format!("{LIVE_PREFIX}{line}:{col}")), k[0]);
+                [h; 4]
+            } else {
+                [0, 1, 2, 3].map(|c| o.e.fact(interned(&format!("{LIVE_PREFIX}{line}:{col}.{c}")), k[c]))
+            };
             o.live.insert((line, col), ids);
         }
+        let values: Vec<f32> = o.e.facts.iter().map(|f| f.1).collect();
+        let at = o.live.iter().filter(|(_, ids)| ids[0] == ids[1]).map(|(k, ids)| (ids[0].0, *k)).collect();
+        crate::scene::live_literals_begin(Some((values, at)));
     }
     let Some(body) = scene.body.as_ref() else {
         return (Err(vec![CompileError::at(scene.line, scene.col, "this scene is missing its `{ … }` block")]), Vec::new());
@@ -1179,7 +1191,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
         let mut c = Cur::new(tokens, l, col);
         match o.expr(&mut c) {
             Ok(e) => {
-                if let Some(z) = e.constant().filter(|z| !(z.is_finite() && *z > 0.0)) {
+                if let Some(z) = e.literal_value().filter(|z| !(z.is_finite() && *z > 0.0)) {
                     o.errors.push(CompileError::at(l, col, format!("a zoom is how much bigger it is drawn, above 0 (1 is as it is): not {z}")));
                     continue;
                 }
@@ -1399,8 +1411,10 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     }
     if !o.live.is_empty() {
         let used = o.live_used.take();
-        let colors = used.into_iter().filter_map(|(at, alpha)| Some((at, (*o.live.get(&at)?, alpha)))).collect();
-        o.e.live = Some(std::sync::Arc::new(LiveValues { colors, files: Vec::new() }));
+        // What was read when loading (a `repeat`'s bounds, a model's place, a `span`) is not live.
+        let fixed = crate::scene::live_literals_end();
+        let colors = used.into_iter().filter(|(at, _)| !fixed.contains(at)).filter_map(|(at, alpha)| Some((at, (*o.live.get(&at)?, alpha)))).collect();
+        o.e.live = Some(std::sync::Arc::new(LiveValues { colors, files: Vec::new(), fonts: Vec::new() }));
     }
     (if o.errors.is_empty() { Ok(o.e) } else { Err(o.errors) }, symbols)
 }
@@ -2526,9 +2540,9 @@ impl<'a> Compiler<'a> {
         let at = c.pos();
         let e = self.expr(c)?;
         c.expect_end()?;
-        match e {
-            Expr::K(v) => Ok(v),
-            _ => Err(CompileError::at(at.0, at.1, format!("{what} is read once, when the scene loads: a number, or one worked out from numbers and `let`s of numbers, not from something that changes while it runs"))),
+        match e.literal_value() {
+            Some(v) => Ok(v),
+            None => Err(CompileError::at(at.0, at.1, format!("{what} is read once, when the scene loads: a number, or one worked out from numbers and `let`s of numbers, not from something that changes while it runs"))),
         }
     }
 
@@ -2674,13 +2688,16 @@ impl<'a> Compiler<'a> {
             return Ok(e);
         }
         match c.peek() {
-            Some(TokenKind::Num(n) | TokenKind::Angle(n)) => {
+            Some(TokenKind::Num(n) | TokenKind::Angle(n) | TokenKind::Dur(n)) => {
+                // Live (`live values`): a fact of its own, unless what reads it needs its value
+                // when loading (`literal_value`: then it is fixed, and a change to it is a reload).
+                if let Some(ids) = self.live_at(c) {
+                    self.live_used.borrow_mut().entry(Self::live_key(c)).or_insert(false);
+                    c.i += 1;
+                    return Ok(Expr::H(ids[0]));
+                }
                 c.i += 1;
                 Ok(Expr::K(*n))
-            }
-            Some(TokenKind::Dur(s)) => {
-                c.i += 1;
-                Ok(Expr::K(*s))
             }
             Some(TokenKind::Id(n)) => {
                 c.mark_name();
@@ -2742,7 +2759,7 @@ impl<'a> Compiler<'a> {
         };
         let element = |k: i64| format!("{base}.{k}{rest}");
         let length = self.arrays.get(&self.global_quiet(base)).map(|a| a.0);
-        if let Expr::K(v) = i {
+        if let Some(v) = i.literal_value() {
             let k = v.round() as i64;
             return match length {
                 Some(n) if k < 0 || k >= n as i64 => Ok(Expr::K(-1.0)),
@@ -2770,9 +2787,9 @@ impl<'a> Compiler<'a> {
     /// follows it is looked for at its first place (`win.3.reserved.0.top`).
     fn present(&self, base: &str, parts: &[(Expr, String)]) -> bool {
         if let Some(((i, rest), more)) = parts.split_first() {
-            let k = match i {
-                Expr::K(v) => v.round() as i64,
-                _ => 0,
+            let k = match i.literal_value() {
+                Some(v) => v.round() as i64,
+                None => 0,
             };
             return k >= 0 && self.present(&format!("{base}.{k}{rest}"), more);
         }
@@ -2913,9 +2930,9 @@ impl<'a> Compiler<'a> {
                 return Err(CompileError::at(t.line, t.col, format!("`{name}` takes the angle in degrees as a plain number: `{name}(30)`, not `{name}(30deg)` —`deg` turns it into radians, which is what `rotate` wants—")));
             }
         }
-        let constant = |e: &Expr| match e {
-            Expr::K(v) => Ok(*v),
-            _ => Err(CompileError::at(l, col, format!("in '{name}', the first two have to be numbers"))),
+        let constant = |e: &Expr| match e.literal_value() {
+            Some(v) => Ok(v),
+            None => Err(CompileError::at(l, col, format!("in '{name}', the first two have to be numbers"))),
         };
         // More than it takes are not read: said, not refused, so a scene that
         // has them still loads. `min(a, b, c)` was the smaller of `a` and `b`.
@@ -4035,6 +4052,10 @@ impl<'a> Compiler<'a> {
                         return Err(CompileError::at(n.line, n.col, "that is not a font: a TrueType or OpenType file (.ttf, .otf, .ttc)".to_string()));
                     }
                     if !self.e.fonts.contains(&path) {
+                        // Watched too: a font replaced at the same path is read again (`text`'s `fonts_read`).
+                        if !self.e.attachments.contains(&path) {
+                            self.e.attachments.push(path.clone());
+                        }
                         self.e.fonts.push(path);
                     }
                 }
@@ -4165,7 +4186,7 @@ impl<'a> Compiler<'a> {
                         let at = c.i;
                         let every = self.expr(&mut c)?;
                         c.expect_end()?;
-                        if let Expr::K(s) = &every {
+                        if let Some(s) = &every.literal_value() {
                             let (least, most) = crate::lens::INTERVAL_RANGE;
                             if !(least..=most).contains(s) {
                                 c.i = at;
@@ -5428,7 +5449,7 @@ impl<'a> Compiler<'a> {
             _ => String::new(),
         };
         let text = |k: usize| self.texts.get(&self.global_quiet(&format!("{base}.{k}{rest}"))).copied();
-        if let Expr::K(k) = i {
+        if let Some(k) = i.literal_value() {
             let found = (k >= 0.0).then(|| text(k.round() as usize)).flatten().map(|t| Piece::Live(t, case));
             // Past the end of a list that is there, an empty text, as a number past it is
             // -1: `TableRow` reads six cells of a row that has three (`list cells max 3`).
@@ -7992,9 +8013,9 @@ impl<'a> Compiler<'a> {
         }
         while c.sym("[") {
             let at = c.pos();
-            let k = match self.expr(&mut c)? {
-                Expr::K(v) => v.round() as i64,
-                _ => return Err(CompileError::at(at.0, at.1, "which element is defined is known when loading: a number, or a `repeat`'s counter")),
+            let k = match self.expr(&mut c)?.literal_value() {
+                Some(v) => v.round() as i64,
+                None => return Err(CompileError::at(at.0, at.1, "which element is defined is known when loading: a number, or a `repeat`'s counter")),
             };
             c.expect_sym("]")?;
             let Some(&(length, _)) = self.arrays.get(&g) else {
@@ -8040,9 +8061,9 @@ impl<'a> Compiler<'a> {
         let var = c.id("a name for the counter")?;
         c.expect_word("in")?;
         let constant = |o: &Self, c: &mut Cur| -> R<i64> {
-            match o.expr(c)? {
-                Expr::K(v) => Ok(v as i64),
-                _ => c.error("the bounds of a `repeat` have to be numbers: it unfolds when loading"),
+            match o.expr(c)?.literal_value() {
+                Some(v) => Ok(v as i64),
+                None => c.error("the bounds of a `repeat` have to be numbers: it unfolds when loading"),
             }
         };
         let from = constant(self, c)?;
@@ -8749,7 +8770,7 @@ impl<'a> Compiler<'a> {
             None => {
                 let mut along = running + padding.clone();
                 if let Some(last) = placed_items.last()
-                    && !matches!(gap, Expr::K(g) if g == 0.0)
+                    && gap.literal_value() != Some(0.0)
                     && !matches!(last.visible, Expr::K(v) if v == 1.0)
                 {
                     let before = placed_items[..placed_items.len() - 1].iter().filter(|p| !p.separator).fold(Expr::K(0.0), |a, p| a + p.visible.clone());
@@ -8968,7 +8989,7 @@ impl<'a> Compiler<'a> {
                 self.scopes.truncate(self.scopes.len() - scope.len());
                 let (var, model, capacity, from, keyed) = head?;
                 // In a window the layout works out (see `stack`): from its first, and marked so.
-                let auto = match (&mut self.auto_window, keyed, matches!(from, Expr::K(k) if k == 0.0)) {
+                let auto = match (&mut self.auto_window, keyed, from.literal_value() == Some(0.0)) {
                     (Some((f, _, m)), false, true) if m.as_ref().is_none_or(|m| *m == model) => {
                         *m = Some(model.clone());
                         Some(f.e())
@@ -9252,9 +9273,9 @@ impl<'a> Compiler<'a> {
                 if let Entry::Prop { name, value, line, col: pc } = e {
                     if name == "span" {
                         let mut c = Cur::new(value, *line, *pc);
-                        span = match self.expr(&mut c)? {
-                            Expr::K(k) => (k.round().max(1.0) as usize).min(columns),
-                            _ => return Err(CompileError::at(*line, *pc, "`span` is a number known when reading the scene: how many columns the child takes")),
+                        span = match self.expr(&mut c)?.literal_value() {
+                            Some(k) => (k.round().max(1.0) as usize).min(columns),
+                            None => return Err(CompileError::at(*line, *pc, "`span` is a number known when reading the scene: how many columns the child takes")),
                         };
                     }
                 }
@@ -9800,7 +9821,7 @@ impl<'a> Compiler<'a> {
         // Its zone: where it is drawn, and only while it can be seen. Not for a
         // picture of it (`ask: -1, -1`, a preview): the mouse over the picture
         // is not over the window.
-        let picture = matches!((&ask.0, &ask.1), (Expr::K(a), Expr::K(b)) if *a < 0.0 && *b < 0.0);
+        let picture = matches!((ask.0.literal_value(), ask.1.literal_value()), (Some(a), Some(b)) if a < 0.0 && b < 0.0);
         if picture {
             self.e.paint(Instr::Window { slot, target: Box::new((x, y, w, h)), alpha, ask, maximized: None });
             return Ok(());
@@ -10078,7 +10099,7 @@ impl<'a> Compiler<'a> {
     /// `for` makes the ones its list has reached so far (`rows`), and the scene says so.
     /// One that starts further on (`from`) is a window over its list: all of them.
     fn rows_made(&mut self, model: &str, capacity: usize, from: &Expr) -> usize {
-        if !matches!(from, Expr::K(z) if *z == 0.0) {
+        if from.literal_value() != Some(0.0) {
             return capacity;
         }
         if !self.e.models.iter().any(|m| m.name == model) {
@@ -10336,7 +10357,7 @@ impl<'a> Compiler<'a> {
         c.expect_sym("=")?;
         let v = self.expr(c)?;
         let fact = |k: usize| self.facts.get(&self.global_quiet(&format!("{base}.{k}{rest}"))).copied();
-        if let Expr::K(k) = i {
+        if let Some(k) = i.literal_value() {
             return match (k >= 0.0).then(|| fact(k.round() as usize)).flatten() {
                 Some(h) => Ok(Effect::Fact(h, v)),
                 None => c.error(format!("there is no fact '{base}.{}{rest}' to write", k.round())),
@@ -11054,7 +11075,7 @@ impl Compiler<'_> {
         self.in_cursor.set(false);
         let e = e?;
         c.expect_end()?;
-        Ok(match e {
+        Ok(match e.literal_value().map(Expr::K).unwrap_or(e) {
             Expr::K(v) => (Cursor::from_code(v.round().clamp(0.0, Cursor::LAST_CODE as f32) as u8), None),
             e => (Cursor::Normal, Some(e)),
         })

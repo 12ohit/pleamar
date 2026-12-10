@@ -1641,7 +1641,9 @@ pub fn run(
                     }
                     None => eprintln!("render · I don't know the text '{name}'"),
                 },
-                ToRender::LiveValues(set) => {
+                ToRender::LiveValues(set, fonts) => {
+                    // A font file replaced at its path: what is written is laid out again with it.
+                    atlas_stale |= fonts;
                     for (h, v) in set {
                         if let Some(f) = facts.get_mut(h.0 as usize) {
                             *f = v;

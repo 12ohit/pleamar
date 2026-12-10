@@ -38,18 +38,18 @@ fn note_live(path: &str, e: &Scene) {
 
 /// Files of `path` changed: when only in the colours of a scene with `live values`, their
 /// facts and the texts it knows them by now (None: it is compiled again, as always).
-fn live_now(path: &str, changed: &[std::path::PathBuf]) -> Option<Vec<(FactId, f32)>> {
+fn live_now(path: &str, changed: &[std::path::PathBuf]) -> Option<(Vec<(FactId, f32)>, bool)> {
     let mut held = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (p, live) = held.as_mut()?;
     if p != path {
         return None;
     }
-    let (set, texts) = crate::language::live_changes(live, changed)?;
+    let (set, texts, fonts) = crate::language::live_changes(live, changed)?;
     let live = std::sync::Arc::make_mut(live);
     for (k, t) in texts {
         live.files[k].1 = t;
     }
-    Some(set)
+    Some((set, fonts))
 }
 
 fn note_plugins(path: &str, e: &Scene) {
@@ -609,11 +609,11 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                 // Only colours changed, in a scene with `live values`: set, not compiled again.
                 let changed: Vec<std::path::PathBuf> = watched.iter().zip(read_as.iter().zip(&last)).filter(|(_, (n, l))| n != l).map(|(f, _)| f.clone()).collect();
                 let t_live = std::time::Instant::now();
-                if let Some(set) = live_now(&path, &changed) {
-                    println!("reload · {path}: only its colours changed ({} values in {} file(s)): set live in {:.1} ms, not compiled again", set.len(), changed.len(), t_live.elapsed().as_secs_f32() * 1000.0);
+                if let Some((set, fonts)) = live_now(&path, &changed) {
+                    println!("reload · {path}: only its values changed ({} values{} in {} file(s)): set live in {:.1} ms, not compiled again", set.len(), if fonts { ", and a font" } else { "" }, changed.len(), t_live.elapsed().as_secs_f32() * 1000.0);
                     *RELOAD_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(seen_at);
                     crate::scene::SCENES_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if to_render.send(ToRender::LiveValues(set)).is_err() {
+                    if to_render.send(ToRender::LiveValues(set, fonts)).is_err() {
                         return;
                     }
                     last = read_as;
