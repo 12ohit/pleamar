@@ -9268,7 +9268,11 @@ impl<'a> Compiler<'a> {
         }
         let record = format!("{}.{}.", row.model, row.k);
         let telling = row.k == 0 && std::env::var_os("PLEAMAR_BRANCH_LOG").is_some();
-        if !props.is_empty() || facts.is_empty() || !facts.iter().all(|f| self.e.facts.get(*f as usize).is_some_and(|x| x.0.starts_with(&record) && !x.0.ends_with(".__there") && !x.0.ends_with(".__place"))) {
+        if !props.is_empty() || facts.is_empty() || !facts.iter().all(|f| self.e.facts.get(*f as usize).is_some_and(|x| {
+            // (A number written, in a scene with `live values`, is a fact of its own: a constant here,
+            // and the branch's `when` follows it if a theme changes it.)
+            x.0.starts_with(LIVE_PREFIX) || (x.0.starts_with(&record) && !x.0.ends_with(".__there") && !x.0.ends_with(".__place"))
+        })) || !facts.iter().any(|f| self.e.facts.get(*f as usize).is_some_and(|x| x.0.starts_with(&record))) {
             if telling {
                 let names: Vec<&str> = facts.iter().filter_map(|f| self.e.facts.get(*f as usize).map(|x| x.0)).collect();
                 eprintln!("branch · {}: its `show:` reads more than its record ({} properties, facts {names:?})", super::location(self.files, child.line), props.len());
