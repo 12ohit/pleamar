@@ -44,6 +44,13 @@ pub fn rows_enabled() -> bool {
     std::env::var("PLEAMAR_LAZY_ROWS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "yes")) && enabled()
 }
 
+/// What the branches inside a row that would be made only where shown may weigh together (`Compiler::weight`)
+/// for the row to be an instance (`PLEAMAR_LAZY_ROWS_INNER`, 4000): an instance carries them all, while
+/// nested slots are not done (ola's pieces, 32–34 k instructions each, would be in every instance).
+pub fn row_inner_max() -> usize {
+    std::env::var("PLEAMAR_LAZY_ROWS_INNER").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4000)
+}
+
 /// How long a row instance far from the view is kept before it is detached (`PLEAMAR_LAZY_ROWS_SECS`, 1 s).
 pub fn row_keep_secs() -> f32 {
     std::env::var("PLEAMAR_LAZY_ROWS_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v >= 0.0).unwrap_or(1.0)

@@ -8778,6 +8778,20 @@ impl<'a> Compiler<'a> {
                 eprintln!("branch · {}: not a row's own child here (from outside {}, pass {}, hoisting {})", super::location(self.files, child.line), inside.is_some(), self.pass, self.hoisting.is_some());
             }
             let mut lazy_slot: Option<(u32, Expr)> = None;
+            // Inside a row compiled as an instance's prototype (§14): a branch that would be made only where
+            // shown is noted, and the row is not an instance (it would carry the branch in every instance).
+            if self.lazy.in_proto
+                && self.lazy.row_proto
+                && forced.is_none()
+                && inside.is_none()
+                && self.pass == 2
+                && self.hoisting.is_none()
+                && let Some(s) = shown_by.as_ref()
+                && self.row_branch(child, s, extra).is_some()
+            {
+                let w = self.weight(child.body.as_deref().unwrap_or(&[]), &mut Vec::new(), 0);
+                self.lazy.heavy_inside += w;
+            }
             // (Inside a branch being compiled to be stamped, a branch of it is made with it: the instance is one.)
             if forced.is_none() && inside.is_none() && self.pass == 2 && self.hoisting.is_none() && !self.lazy.in_proto && crate::language::rows::branches_can_go() {
                 let key = shown_by.as_ref().and_then(|s| self.row_branch(child, s, extra));
@@ -8865,7 +8879,9 @@ impl<'a> Compiler<'a> {
                 && self.scopes.last().is_some_and(|s| s.row_of.is_some())
                 && crate::lazy::rows_enabled()
             {
+                self.lazy.row_proto = true;
                 lazy_slot = self.branch_proto(child, &Expr::K(1.0));
+                self.lazy.row_proto = false;
                 if lazy_slot.is_some() {
                     stamp::refuse("its rows are instances");
                     row_slot = Some(self.e.lazy.slots.len());

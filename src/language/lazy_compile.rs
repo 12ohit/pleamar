@@ -32,6 +32,10 @@ pub(super) struct LazyCompile<'a> {
     /// By place (its node): the name something outside it reads, and what it is known by.
     pub named_outside: HashMap<usize, Option<(String, usize)>>,
     pub site_ids: HashMap<usize, String>,
+    /// While a whole row is compiled as an instance's prototype (§14), and the heaviest branch inside it
+    /// that would be made only where shown: such a row is not an instance yet (nested slots are not done).
+    pub row_proto: bool,
+    pub heavy_inside: usize,
 }
 
 impl<'a> Compiler<'a> {
@@ -261,7 +265,10 @@ impl<'a> Compiler<'a> {
 
         // Check restrictions before materializing.
         let mut fail: Option<String> = None;
-        if let Err(e) = &body_res {
+        let heavy = std::mem::take(&mut self.lazy.heavy_inside);
+        if self.lazy.row_proto && heavy > 0 && heavy >= crate::lazy::row_inner_max() {
+            fail = Some(format!("holds branches made only where shown (weighing {heavy} together): a row instance would carry them (nested slots not done)"));
+        } else if let Err(e) = &body_res {
             fail = Some(format!("compile error: {}", e.message));
         } else if self.errors.len() > at_errors {
             fail = Some(format!("compile error inside branch: {}", self.errors[at_errors].message.lines().next().unwrap_or("")));
