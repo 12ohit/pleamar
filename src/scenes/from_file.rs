@@ -474,11 +474,17 @@ fn note_round(scene: &Scene, quiet: bool) {
     }
     let mut out: Vec<usize> = scene.pages.iter().filter(|p| p.leavable && p.out).map(|p| p.def as usize).collect();
     out.dedup();
+    // Only from the scene with every page closed: with one open, the next is most often opened
+    // after it is closed (and each of its combinations would be another whole scene on disk).
+    if scene.pages.iter().any(|p| p.leavable && !p.out) {
+        out.clear();
+    }
+    let wanted = crate::language::rows::asked_now(&scene.rows.path);
     let mut a = AHEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if a.as_ref().is_some_and(|(p, _, o)| *p == scene.rows.path && *o == out) {
+    if a.as_ref().is_some_and(|(p, w, o)| *p == scene.rows.path && *o == out && *w == wanted) || (a.is_none() && out.is_empty()) {
         return;
     }
-    *a = (!out.is_empty()).then(|| (scene.rows.path.clone(), crate::language::rows::asked_now(&scene.rows.path), out));
+    *a = (!out.is_empty()).then(|| (scene.rows.path.clone(), wanted, out));
     drop(a);
     read_ahead();
 }
