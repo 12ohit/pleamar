@@ -1,0 +1,17 @@
+// expect: ok
+language 0.14
+// A page (`include … while`) left out of the reading while it is closed, made when it opens and
+// let go after its `keep` (`tests/page_let_go.rs`): opened, closed, opened again.
+scene PageLetGo {
+    surface { size: 300, 200 }
+    fact panel = 0
+    event open
+    event close
+    on open { panel = 1 }
+    on close { panel = 0 }
+    box { from: 0, 0; size: 300, 200; color: #000000 }
+    box { from: 10, 10; size: 30, 30; color: if(panel == 1, #00ff00, #404040) }
+    group { move: 60, 10
+        include "parts/let-go-panel.plm" while panel == 1 keep 1s
+    }
+}

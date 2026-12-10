@@ -3752,7 +3752,7 @@ pub struct Span {
 }
 
 /// A part included with `while`: what of the scene's lists is its own, and when it is there.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct Page {
     /// The file, as the `include` writes it: for what is said about it.
@@ -3764,6 +3764,22 @@ pub struct Page {
     pub instrs: std::ops::Range<usize>,
     pub behaviors: std::ops::Range<usize>,
     pub rules: std::ops::Range<usize>,
+    /// Which `include … while` it is, by its order in the scene's files (a page inside a copy per
+    /// monitor is one `def` for every copy): what a reading is asked to make (`language::rows`).
+    pub def: u32,
+    /// It can be left out of a reading: not inside another page, its boundary at its own level.
+    pub leavable: bool,
+    /// Left out of this reading: only its boundary was read, and its spans are empty. When its
+    /// condition holds the scene is read again with it (`from_file::let_go_and_grow`).
+    pub out: bool,
+}
+
+// What a page was before it could be left out, for what prints a scene to compare it
+// (`examples/scene-fingerprint.rs`): `def`, `leavable` and `out` are not the scene's drawing.
+impl std::fmt::Debug for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Page").field("file", &self.file).field("when", &self.when).field("keep", &self.keep).field("instrs", &self.instrs).field("behaviors", &self.behaviors).field("rules", &self.rules).finish()
+    }
 }
 
 /// A library with logic of its own. Its boundary —facts, texts, models, signals—

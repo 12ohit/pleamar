@@ -600,6 +600,20 @@ fn args(given: Vec<String>) -> Args {
                             }
                             println!("rows   · made at first, more as the list grows (PLEAMAR_ROWS=all makes them all): {}", said.join(", "));
                         }
+                        // The pages (`include … while`) left out of the reading until they open, and those
+                        // always made (inside another page, or with something of their boundary deeper in).
+                        if !e.pages.is_empty() {
+                            let mut out: Vec<&str> = e.pages.iter().filter(|p| p.out).map(|p| p.file.as_str()).collect();
+                            let mut made: Vec<&str> = e.pages.iter().filter(|p| !p.leavable).map(|p| p.file.as_str()).collect();
+                            out.dedup();
+                            made.dedup();
+                            if !out.is_empty() {
+                                println!("pages  · made when they open, let go after their `keep` (PLEAMAR_LET_GO=rows makes them all): {}", out.join(", "));
+                            }
+                            if !made.is_empty() && language::rows::let_go_pages() {
+                                println!("pages  · always made (inside another page, or declaring a fact, model, event or live text below its own level): {}", made.join(", "));
+                            }
+                        }
                         if errors.is_empty() {
                             println!("{path}: ok · {} properties, {} instructions, {} layers, {} rules, {} zones, {} gestures{}", e.props.len(), e.instrs.len(), e.layers.len(), e.rules.len(), e.zones.len(), e.gestures.len(), if warnings.is_empty() { String::new() } else { format!(" · {} warnings", warnings.len()) });
                             0

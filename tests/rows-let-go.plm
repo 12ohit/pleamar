@@ -1,0 +1,35 @@
+// expect: ok
+language 0.14
+// A list that grew past its first rows and went back to a few is read again with fewer once it
+// has stayed so (`language::rows::shrunk`), and nothing on screen changes (`tests/rows_let_go.rs`).
+// Left, a keyed chat stuck to its end, with options in each record (a list inside a record);
+// right, a list without key. 30 records, then 160 (one with 9 options), then a new chat of 20.
+scene RowsLetGo {
+    surface { size: 320, 300 }
+    model said max 200 { id: number; n: number; list opts max 12 { t: text } }
+    model plain max 200 { n: number }
+    event g1 ->
+    event g2 ->
+    box { from: 0, 0; size: 320, 300; color: #000000 }
+    column chat { at: 10, 10; view: 140, 280; gap: 2; stick: end
+        for m in said key m.id {
+            group { size: 140, 16
+                box { from: 0, 0; size: 140, 16; color: rgb(0.2, 0.3 + mod(m.n, 5) * 0.12, 0.7) }
+                text "{m.n, 0}" { at: 20, 8; anchor: center; size: 11; color: #ffffff }
+                row { at: 40, 3; gap: 2
+                    for o in m.opts {
+                        box { size: 8, 10; color: #ff0000 }
+                    }
+                }
+            }
+        }
+    }
+    column flat { at: 170, 10; view: 140, 280; gap: 2
+        for p in plain {
+            group { size: 140, 16
+                box { from: 0, 0; size: 140, 16; color: rgb(0.7, 0.3 + mod(p.n, 5) * 0.12, 0.2) }
+                text "{p.n, 0}" { at: 70, 8; anchor: center; size: 11; color: #ffffff }
+            }
+        }
+    }
+}

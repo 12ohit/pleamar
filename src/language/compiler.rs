@@ -794,6 +794,11 @@ struct Compiler<'a> {
     page_reach: std::cell::RefCell<Vec<CompileError>>,
     /// The pages being read (pass 2): which one in `e.pages`, and where its lists stood.
     open_pages: Vec<OpenPage>,
+    /// Each page's `include` mark by where it is in the tree: its number in `page_defs`.
+    page_def_of: HashMap<*const Node, usize>,
+    /// The page whose mark is read next (`group`): its number, whether it can be left out of a
+    /// reading, and whether this reading leaves it out (`rows::page_left_out`).
+    next_page: Option<(usize, bool, bool)>,
     /// What each child of a `for`'s rows learned, to stamp the rest (`stamp`).
     stamps: stamp::Stamps<'a>,
 }
@@ -928,7 +933,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         })).collect(),
         under: Vec::new(), candidates: Vec::new(), zparents: vec![0], next_zparent: 1, zblock: None, rules: Vec::new(), errors: Vec::new(), declared: Vec::new(), symbols, noting: Default::default(), scratch: Default::default(), resolved_name: Default::default(), used: Default::default(), current_class: String::new(),
         scrolls: Vec::new(), row_scrolls: Default::default(), pending_surfaces: Vec::new(), pending_levels: Vec::new(), pending_reserves: Vec::new(), pending_zooms: Vec::new(), pending_margins: Vec::new(), pending_keyboards: Vec::new(), pending_rates: Vec::new(), hover_mentions: Default::default(), declaring_zone: false, zone_springs: Vec::new(), zone_springs_named: Default::default(), pending_anchors: Vec::new(), pending_screens: Vec::new(), files, dirs, strict_files, libraries, brought_scenes, event_fields: Default::default(), boundary_of: Default::default(), permissions_of: Default::default(), pass: 0, next_origin: 0.0, values: Default::default(), ambiguous: Default::default(), instance_children: Vec::new(), from_library: Default::default(), unrequested: Default::default(), unwatched: Default::default(), hiding_noted: Default::default(), extra_noted: Default::default(), in_letters: Default::default(), in_cursor: Default::default(), scopes: Vec::new(), components: Default::default(), copies: 0, let_props: Default::default(), copy_props: Default::default(), later_copy: false, twins: Default::default(), bound: Vec::new(), bound_by_read: Default::default(), bound_twins: Default::default(), effects_depth: 0, in_slot: false, last_size: None, imposed_measure: None, pending_keyboard: None, prop_sites: Default::default(), arrays: Default::default(), elements: Default::default(), hoisted: Default::default(), in_hoisted: 0, hoisting: None, top: &[], rows: Default::default(), inner_cut: Vec::new(), fold_scope: None, turns: Default::default(), folds: Default::default(), image_sites: Default::default(), type_index: Default::default(),
-        page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), stamps: Default::default(),
+        page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_def_of: Default::default(), next_page: None, stamps: Default::default(),
     };
     // Two facts that always exist: what the surface really measures. The
     // render sets them when the compositor configures it.
@@ -1719,6 +1724,55 @@ fn hoists(e: &Entry) -> bool {
         && n.body.as_deref().unwrap_or(&[]).iter().any(|e| matches!(e, Entry::Node(s) if is_definition(s) || is_fold(s)) || hoists(e))
 }
 
+/// An `include` mark of a page: `Some(true)` where it starts (`include "…" while …`), `Some(false)`
+/// where it ends (a bare `include`, which no one can write).
+fn is_include_mark(n: &Node) -> Option<bool> {
+    matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "include").then_some(n.head.len() > 1)
+}
+
+/// What a page declares that is the scene's and stays when the page is left out of a reading
+/// (`docs/design-deferred-include.md` §3): facts, models, events, signals, live texts, images,
+/// fonts, shaders and services.
+fn is_boundary(n: &Node) -> bool {
+    let assignment = matches!(n.head.get(2).map(|x| &x.kind), Some(TokenKind::Sym("=")));
+    match n.head.first().map(|f| &f.kind) {
+        Some(TokenKind::Id(w)) => match w.as_str() {
+            "fact" | "model" | "event" | "signal" | "font" | "service" => true,
+            "text" | "image" | "shader" => assignment,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether, of the page that starts just before `rest` (up to its end mark), something inside
+/// what it draws declares part of the boundary: that page is not left out of a reading.
+fn deep_boundary(rest: &[&Entry]) -> bool {
+    fn inside(entries: &[Entry]) -> bool {
+        entries.iter().any(|e| matches!(e, Entry::Node(n) if is_boundary(n) || n.body.as_deref().is_some_and(inside)))
+    }
+    let mut depth = 1usize;
+    for e in rest {
+        let Entry::Node(n) = e else { continue };
+        match is_include_mark(n) {
+            Some(true) => depth += 1,
+            Some(false) => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            None if is_boundary(n) => {}
+            None => {
+                if n.body.as_deref().is_some_and(inside) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn pass_of(e: &Entry) -> u8 {
     let Entry::Node(n) = e else { return 2 };
     if is_definition(n) || is_fold(n) || hoists(e) {
@@ -1849,6 +1903,7 @@ impl<'a> Compiler<'a> {
                         _ => String::new(),
                     };
                     self.page_defs.push((which, inside));
+                    self.page_def_of.insert(n as *const Node, self.page_defs.len() - 1);
                     stack.push(inside);
                     inside = Some(self.page_defs.len() - 1);
                 }
@@ -1914,7 +1969,8 @@ impl<'a> Compiler<'a> {
             }
         };
         self.page_edge();
-        self.e.pages.push(crate::scene::Page { file, when, keep, instrs: 0..0, behaviors: 0..0, rules: 0..0 });
+        let (def, leavable, out) = self.next_page.take().unwrap_or_else(|| (self.page_def_of.get(&(n as *const Node)).copied().unwrap_or(usize::MAX), false, false));
+        self.e.pages.push(crate::scene::Page { file, when, keep, instrs: 0..0, behaviors: 0..0, rules: 0..0, def: def as u32, leavable, out });
         self.open_pages.push(OpenPage { k: self.e.pages.len() - 1, instrs: self.e.instrs.len(), behaviors: self.e.behaviors.len(), rules: self.rules.len(), clips: *clips });
     }
 
@@ -3736,8 +3792,44 @@ impl<'a> Compiler<'a> {
             self.zone_springs_prescan(n);
         }
         let mut clips = 0;
-        for e in entries {
+        // A page left out of this reading (`rows::page_left_out`): how deep in its marks, while
+        // only its boundary is read.
+        let mut left_out = 0usize;
+        for (at, &e) in entries.iter().enumerate() {
             let Entry::Node(n) = e else { continue };
+            let mark = is_include_mark(n);
+            if left_out > 0 {
+                match mark {
+                    Some(true) => left_out += 1,
+                    Some(false) => {
+                        left_out -= 1;
+                        if left_out == 0 {
+                            self.page_mark(n, &mut clips);
+                        }
+                    }
+                    None if is_boundary(n) => {
+                        if let Err(f) = self.statement(n, &mut clips) {
+                            self.push_error(f);
+                        }
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            if mark == Some(true) && self.pass == 2 && self.hoisting.is_none() {
+                let def = self.page_def_of.get(&(n as *const Node)).copied().unwrap_or(usize::MAX);
+                // Only a page not inside another one, written where a group reads it, whose boundary
+                // is all at its own level (a `fact` deeper inside is the page's copy's or its
+                // component's, and would go with it).
+                let leavable = def != usize::MAX && self.open_pages.is_empty() && crate::language::rows::pages_can_go() && !deep_boundary(&entries[at + 1..]);
+                let out = leavable && crate::language::rows::page_left_out(def);
+                self.next_page = Some((def, leavable, out));
+                if out {
+                    self.page_mark(n, &mut clips);
+                    left_out = 1;
+                    continue;
+                }
+            }
             // An error does not stop the reading: it is noted and reading goes on, to report them all.
             let r = self.statement(n, &mut clips);
             let mut left = LEFTOVER.with(|l| std::mem::take(&mut *l.borrow_mut()));
@@ -10212,7 +10304,8 @@ impl<'a> Compiler<'a> {
             return self.inner_rows_made(model, capacity);
         }
         let made = super::rows::rows_for(model, capacity);
-        if made < capacity {
+        // Grown to all its rows, it is still noted: so that they can be let go (`rows::shrunk`).
+        if made < capacity || super::rows::grown_whole(model, capacity) {
             let Some(count) = self.facts.get(&format!("{model}.count")).copied() else { return capacity };
             if !self.e.rows.cut.iter().any(|r| r.model == model) {
                 self.e.rows.cut.push(crate::scene::RowsMade { model: model.to_owned(), asked: model.to_owned(), count, made, capacity });
@@ -10236,7 +10329,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let made = super::rows::inner_rows_for(&shape, capacity, across);
-        if made < capacity && !self.inner_cut.iter().any(|(s, _, _)| *s == shape) {
+        if (made < capacity || (across > super::rows::CUT_ABOVE && super::rows::grown_whole(&shape, capacity))) && !self.inner_cut.iter().any(|(s, _, _)| *s == shape) {
             self.inner_cut.push((shape, made, capacity));
         }
         made

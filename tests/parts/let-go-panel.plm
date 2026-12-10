@@ -1,0 +1,13 @@
+part Panel {
+    fact pl_dark = false
+    model pl_rows max 6 { name: text }
+    column { at: 0, 0; gap: 4
+        for r in pl_rows {
+            group { size: 200, 20
+                box { from: 0, 0; size: 200, 20; color: #3050a0 }
+                text r.name { at: 8, 10; anchor: left center; size: 11; color: #ffffff }
+            }
+        }
+    }
+    box { from: 0, 150; size: 200, 20; color: if(pl_dark, #ff0000, #a0a030) }
+}

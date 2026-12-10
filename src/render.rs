@@ -540,6 +540,9 @@ pub fn run(
     // name: the scene in place is given the rows it has (`rows_count`), and this, what was said,
     // when the scene with more rows comes.
     let mut rows_over: std::collections::HashMap<&'static str, f32> = std::collections::HashMap::new();
+    // Since when each list has stayed well under its rows, and when to look again.
+    let mut let_go = crate::scenes::from_file::LetGo::default();
+    let mut let_go_wake: Option<Instant>;
     let mut rule_index = RuleIndex::default();
     // Facts and texts by their name, for what the logic and the outside say.
     let mut names = NameIndex::default();
@@ -1349,6 +1352,13 @@ pub fn run(
                     // instructions with their sums) took a quarter of a second here, on the thread that paints.
                     let grown = fresh.rows.grown;
                     let gone = std::mem::replace(&mut scene, fresh);
+                    // A page asked for (`include … while`): how long it took to come.
+                    if let Some((at, def)) = let_go.asked_at
+                        && let Some(p) = scene.pages.iter().find(|p| p.def == def && !p.out)
+                    {
+                        println!("pages  · {} on screen {:.0} ms after its condition held", p.file, at.elapsed().as_secs_f64() * 1000.0);
+                        let_go.asked_at = None;
+                    }
                     // A list's `count` or `total` said past the rows of the scene that was: this one may have them.
                     for (name, v) in std::mem::take(&mut rows_over) {
                         if let Some(i) = names.fact(&scene, name) {
@@ -2503,13 +2513,19 @@ pub fn run(
         capturing_now[2] = crate::microphone::listening();
         // A list went past the rows its `for`s made (`language::rows`): the scene is read
         // again with more, and comes back as a `ToRender::Scene`.
-        if !scene.rows.cut.is_empty() {
+        // And one that has stayed well under them for a while is read again with fewer.
+        let_go_wake = None;
+        if !scene.rows.path.is_empty() {
             // What was said of its `count`, not the rows made the scene is given (`rows_over`).
             let count_of = |r: &crate::scene::RowsMade| {
                 let said = scene.facts.get(r.count.0 as usize).and_then(|f| rows_over.get(f.0)).copied();
                 said.or_else(|| facts.get(r.count.0 as usize).copied()).unwrap_or(0.0).max(0.0) as usize
             };
-            crate::scenes::from_file::grow_rows(&scene, &count_of, &op.to_self, &to_logic);
+            // Nothing held, dragged or scrolled: a reading again is not put in place under a hand.
+            let quiet = drag.is_none() && handle_held.is_none() && wheel_latch.is_none() && mouse_buttons == 0 && !finger_down;
+            // A page holds while its condition does (in any copy per monitor).
+            let holds = |p: &crate::scene::Page| p.when.is_true(Ctx { props: &props, facts: &facts, seen: None });
+            let_go_wake = crate::scenes::from_file::let_go_and_grow(&scene, &count_of, &holds, quiet, &mut let_go, &op.to_self, &to_logic);
         }
         // ── an agent's hand ─────────────────────────────────────
         // What a `hints` pick answered is written where the log is, as a press by
@@ -3322,6 +3338,8 @@ pub fn run(
         let mut ripple_target = None;
         let mut keyboard_changed = false;
         let mut appointments: Vec<Instant> = Vec::new();
+        // A list waiting to have its rows let go (`from_file::let_go_and_grow`).
+        appointments.extend(let_go_wake);
         // The walking's own moments: the keyboard away from it long enough to end it, and a
         // half-typed chord to be forgotten.
         if walking.on()

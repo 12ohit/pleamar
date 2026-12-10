@@ -48,13 +48,59 @@ struct Limits {
 
 thread_local! {
     static LIMITS: RefCell<Option<Limits>> = const { RefCell::new(None) };
-    /// Whether a `for` of this reading made fewer rows than its model holds.
+    /// Whether a `for` of this reading made fewer rows than its model holds, or a page was left out.
     static CUT: Cell<bool> = const { Cell::new(false) };
+    /// Whether a page was left out of this reading.
+    static PAGES_OUT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The rows asked for so far, by the scene's path: a scene read again (saved, or grown) makes
 /// as many as the last one, so a list does not lose its rows with a save.
 static WANTED: Mutex<Option<HashMap<String, HashMap<String, usize>>>> = Mutex::new(None);
+
+thread_local! {
+    /// What a reading on this thread is asked to make instead of `WANTED` (`as_if`): the scene's
+    /// path and its rows and pages.
+    static AS_IF: RefCell<Option<(String, HashMap<String, usize>)>> = const { RefCell::new(None) };
+}
+
+/// What the readings of the scene at `path` are asked to make (`WANTED`, or `as_if` on this thread),
+/// looked at or changed by `f`.
+fn asked_for<R>(path: &str, f: impl FnOnce(&mut HashMap<String, usize>) -> R) -> R {
+    let mut f = Some(f);
+    let r = AS_IF.with(|a| match a.borrow_mut().as_mut() {
+        Some((p, m)) if p == path => Some((f.take().unwrap())(m)),
+        _ => None,
+    });
+    match r {
+        Some(r) => r,
+        None => {
+            let mut w = WANTED.lock().unwrap();
+            (f.take().unwrap())(w.get_or_insert_with(HashMap::new).entry(path.to_owned()).or_default())
+        }
+    }
+}
+
+/// What the scene at `path` is asked to make now (its rows and pages), to read it as if asked for
+/// something else (`as_if`).
+pub fn asked_now(path: &str) -> HashMap<String, usize> {
+    asked_for(path, |w| w.clone())
+}
+
+/// `read`, on this thread, as if the scene at `path` were asked to make `wanted` (a reading ahead,
+/// `from_file::read_ahead`): what it asks for meanwhile does not change what the window's are.
+pub fn as_if<T>(path: &str, wanted: HashMap<String, usize>, read: impl FnOnce() -> T) -> T {
+    AS_IF.with(|a| *a.borrow_mut() = Some((path.to_owned(), wanted)));
+    let r = read();
+    AS_IF.with(|a| *a.borrow_mut() = None);
+    r
+}
+
+/// The same with page `def` made too.
+pub fn with_page(mut wanted: HashMap<String, usize>, def: usize) -> HashMap<String, usize> {
+    wanted.insert(page_key(def), 1);
+    wanted
+}
 
 /// `PLEAMAR_ROWS`: `all`, every row (None); a number, as many at first; otherwise `FIRST`.
 fn first() -> Option<usize> {
@@ -69,26 +115,32 @@ fn first() -> Option<usize> {
 /// The second value says whether some `for` made fewer rows than its model holds.
 pub fn reading<T>(path: &str, read: impl FnOnce() -> T) -> (T, bool) {
     let Some(first) = first() else { return (read(), false) };
-    let wanted = WANTED.lock().unwrap().as_ref().and_then(|w| w.get(path)).cloned().unwrap_or_default();
+    let wanted = asked_for(path, |w| w.clone());
     if wanted.contains_key(ALL) {
         return (read(), false);
     }
     LIMITS.with(|l| *l.borrow_mut() = Some(Limits { first, wanted }));
     CUT.with(|c| c.set(false));
+    PAGES_OUT.with(|c| c.set(false));
     let r = read();
     LIMITS.with(|l| *l.borrow_mut() = None);
     (r, CUT.with(Cell::get))
 }
 
+/// Whether the last reading on this thread left a page out.
+pub fn left_pages_out() -> bool {
+    PAGES_OUT.with(Cell::get)
+}
+
 /// The rows asked for so far of model `model` of the scene at `path` (0: none).
 pub fn wanted(path: &str, model: &str) -> usize {
-    WANTED.lock().unwrap().as_ref().and_then(|w| w.get(path)).and_then(|w| w.get(model).or_else(|| w.get(ALL))).copied().unwrap_or(0)
+    asked_for(path, |w| w.get(model).or_else(|| w.get(ALL)).copied().unwrap_or(0))
 }
 
 /// What the readings of the scene at `path` are asked to make now, in words: two readings
 /// with the same words, of the same files, make the same rows.
 pub fn asked(path: &str) -> String {
-    let mut w: Vec<(String, usize)> = WANTED.lock().unwrap().as_ref().and_then(|w| w.get(path)).map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default();
+    let mut w: Vec<(String, usize)> = asked_for(path, |m| m.iter().map(|(k, v)| (k.clone(), *v)).collect());
     w.sort();
     format!("{:?} {w:?}", first())
 }
@@ -104,9 +156,127 @@ const ALL: &str = "*";
 
 /// Asks for at least `rows` of model `model` in the next readings of the scene at `path`.
 pub fn want(path: &str, model: &str, rows: usize) {
-    let mut w = WANTED.lock().unwrap();
-    let e = w.get_or_insert_with(HashMap::new).entry(path.to_owned()).or_default().entry(model.to_owned()).or_insert(0);
-    *e = (*e).max(rows);
+    asked_for(path, |w| {
+        let e = w.entry(model.to_owned()).or_insert(0);
+        *e = (*e).max(rows);
+    });
+}
+
+/// `PLEAMAR_LET_GO`: `off` keeps every row made and every page once made (as before); `rows` lets
+/// go of rows only, `pages` of pages only. Unset: both.
+fn let_go(what: &str) -> bool {
+    match std::env::var("PLEAMAR_LET_GO") {
+        Ok(v) => {
+            let v = v.trim();
+            !(v == "off" || v == "0" || v == "no") && (v.is_empty() || v == "on" || v == "all" || v.split(',').any(|w| w.trim() == what))
+        }
+        Err(_) => true,
+    }
+}
+
+/// Whether rows made are let go when a list has stayed well under them (`shrunk`).
+pub fn let_go_rows() -> bool {
+    let_go("rows")
+}
+
+/// Whether a page (`include … while`) whose condition does not hold is left out of the reading.
+pub fn let_go_pages() -> bool {
+    let_go("pages")
+}
+
+/// How long a list stays well under its rows before they are let go: `PLEAMAR_LET_GO_ROWS_SECS` (60).
+pub fn rows_wait() -> f32 {
+    std::env::var("PLEAMAR_LET_GO_ROWS_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| *s >= 0.0).unwrap_or(60.0)
+}
+
+/// Asks for exactly `rows` of `model` (fewer than before: rows let go). At `floor` or under, what
+/// is asked for is forgotten: a reading makes its first ones.
+pub fn unwant(path: &str, model: &str, rows: usize, floor: usize) {
+    asked_for(path, |m| {
+        if rows <= floor {
+            m.remove(model);
+        } else {
+            m.insert(model.to_owned(), rows);
+        }
+    });
+}
+
+/// The rows a model's own list needs when it has stayed with `count` records, far under its `made`
+/// (under a third of them): the first ones, doubled while the count is near their end —what growing
+/// would have made for it—. None: keep them. Under a third, and to where the count is not near their
+/// end, so that a list let go does not grow again at once (made 160, at most 53 → 48 or 96).
+pub fn shrunk(made: usize, count: usize, capacity: usize) -> Option<usize> {
+    if made <= FIRST || count * 3 >= made {
+        return None;
+    }
+    let mut rows = FIRST;
+    while near_its_end(rows, count) {
+        rows *= 2;
+    }
+    let rows = rows.min(capacity);
+    (rows < made).then_some(rows)
+}
+
+/// The same for a list inside a record, by the longest of them: when none fills half its rows,
+/// back to what the longest has (never under `INNER_FIRST`).
+pub fn shrunk_inner(made: usize, longest: usize) -> Option<usize> {
+    if made <= INNER_FIRST || longest * 2 > made {
+        return None;
+    }
+    let rows = INNER_FIRST.max(longest);
+    (rows < made).then_some(rows)
+}
+
+/// What a page made is asked for by, among the rows (`page:3`: the fourth `include … while` of
+/// the scene's files). `page:*`: every page is made (the scene does not read with one left out).
+fn page_key(def: usize) -> String {
+    format!("{PAGE}{def}")
+}
+const PAGE: &str = "page:";
+const EVERY_PAGE: &str = "page:*";
+
+/// Whether this reading may leave pages out (`page_left_out`): read from a file, asked to, and not
+/// a scene that reads only with all of them.
+pub(crate) fn pages_can_go() -> bool {
+    let_go_pages() && LIMITS.with(|l| l.borrow().as_ref().is_some_and(|l| !l.wanted.contains_key(EVERY_PAGE)))
+}
+
+/// Whether this reading leaves out page `def` (its condition did not hold when it was asked):
+/// only its boundary is read (`docs/design-deferred-include.md` §3).
+pub(crate) fn page_left_out(def: usize) -> bool {
+    let out = pages_can_go() && LIMITS.with(|l| l.borrow().as_ref().is_some_and(|l| !l.wanted.contains_key(&page_key(def))));
+    if out {
+        CUT.with(|c| c.set(true));
+        PAGES_OUT.with(|c| c.set(true));
+    }
+    out
+}
+
+/// Whether the next readings of the scene at `path` make page `def`.
+pub fn page_wanted(path: &str, def: usize) -> bool {
+    asked_for(path, |w| w.contains_key(&page_key(def)) || w.contains_key(EVERY_PAGE))
+}
+
+/// The next readings of the scene at `path` make page `def` (`made`), or leave it out.
+pub fn want_page(path: &str, def: usize, made: bool) {
+    asked_for(path, |m| {
+        if made {
+            m.insert(page_key(def), 1);
+        } else {
+            m.remove(&page_key(def));
+        }
+    });
+}
+
+/// The scene at `path` does not read with its pages left out: from now on, it makes them all.
+pub fn every_page(path: &str) {
+    want(path, EVERY_PAGE, 1);
+}
+
+/// Whether a list of `capacity` records was grown to all of them in this reading (asked for, as
+/// they were reached): it is still noted in `Scene::rows`, so that its rows can be let go.
+pub(crate) fn grown_whole(asked: &str, capacity: usize) -> bool {
+    let_go_rows() && LIMITS.with(|l| l.borrow().as_ref().is_some_and(|l| l.wanted.get(asked).is_some_and(|w| *w >= capacity)))
 }
 
 /// How many rows a `for` over `model`, of `capacity` records, makes in this reading.
@@ -193,6 +363,26 @@ mod tests {
         assert_eq!(super::grown(48, 120, 600), 192);
         assert_eq!(super::grown(192, 150, 600), 384);
         assert_eq!(super::grown(384, 300, 600), 600);
+    }
+
+    #[test]
+    fn rows_let_go_only_far_under_them_and_not_to_grow_again() {
+        // Not under a third, or already the first ones: kept.
+        assert_eq!(super::shrunk(48, 2, 160), None);
+        assert_eq!(super::shrunk(160, 54, 160), None);
+        assert_eq!(super::shrunk(160, 40, 160), Some(48));
+        assert_eq!(super::shrunk(160, 50, 160), Some(96));
+        assert_eq!(super::shrunk(96, 31, 160), Some(48));
+        assert_eq!(super::shrunk(96, 33, 160), None);
+        // What is let go does not grow again at once.
+        for (made, count) in [(160, 40), (160, 53), (96, 31), (384, 100)] {
+            let to = super::shrunk(made, count, 600).unwrap();
+            assert!(!super::near_its_end(to, count), "{made} {count} -> {to}");
+        }
+        assert_eq!(super::shrunk_inner(12, 2), Some(4));
+        assert_eq!(super::shrunk_inner(12, 5), Some(5));
+        assert_eq!(super::shrunk_inner(12, 7), None);
+        assert_eq!(super::shrunk_inner(4, 0), None);
     }
 
     #[test]

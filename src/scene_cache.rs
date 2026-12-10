@@ -32,6 +32,7 @@ const ENV: &[&str] = &[
     "PLEAMAR_LIVE_VALUES",
     "PLEAMAR_STAMP",
     "PLEAMAR_ROWS",
+    "PLEAMAR_LET_GO",
     "PLEAMAR_LIB_PATH",
     "XDG_DATA_HOME",
     "XDG_DATA_DIRS",
@@ -283,6 +284,13 @@ pub fn load(path: &str) -> Option<(Scene, Vec<PathBuf>)> {
         }
     }
     None
+}
+
+/// Whether a reading of `path` asked to make what `rows::asked` says now is kept on disk (some
+/// version of it: whether its files still say the same is seen when it is read).
+pub fn kept_on_disk(path: &str) -> bool {
+    let Some(dir) = dir() else { return false };
+    key(path, &crate::language::rows::asked(path)).is_some_and(|k| !versions(dir, k).is_empty())
 }
 
 /// Keeps a scene just compiled of `path`, asked to make `rows` (what `rows::asked` said before it

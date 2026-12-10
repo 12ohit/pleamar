@@ -67,10 +67,23 @@ pub fn files_read(path: &str) -> Vec<std::path::PathBuf> {
 /// If it does not read so —something names a row not made yet— it is read with all of them,
 /// from then on.
 fn read_file(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
-    let (r, cut) = crate::language::rows::reading(path, || crate::language::read_file(path));
+    let (mut r, mut cut) = crate::language::rows::reading(path, || crate::language::read_file(path));
+    // A page left out (`include … while`) that something outside names past its boundary: read with
+    // every page made, and so from now on (section 4 of `docs/design-deferred-include.md`).
+    if r.is_err() && crate::language::rows::left_pages_out() {
+        crate::language::rows::every_page(path);
+        let again = crate::language::rows::reading(path, || crate::language::read_file(path));
+        if again.0.is_ok() {
+            println!("pages  · {path} does not read with its closed pages left out: they are all made");
+            (r, cut) = again;
+        } else {
+            crate::language::rows::unwant(path, "page:*", 0, 0);
+        }
+    }
     match r {
         Ok((mut e, files)) => {
-            if cut {
+            // Read again later with more rows or fewer, or with a page in or out.
+            if cut || !e.rows.cut.is_empty() || e.pages.iter().any(|p| p.leavable) {
                 e.rows.path = path.to_owned();
             }
             Ok((e, files))
@@ -243,17 +256,53 @@ static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// A reading with more rows is on its way.
 static GROWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What the render remembers between rounds to let go of what a scene made and no longer needs
+/// (`let_go_and_grow`): since when each list has stayed well under its rows.
+#[derive(Default)]
+pub struct LetGo {
+    /// By what a list's rows are asked for (`RowsMade::asked`): since when it could make fewer.
+    low: std::collections::HashMap<String, std::time::Instant>,
+    /// By page (`Page::def`), made: since when it is there, and since when its condition has not held.
+    page_made: std::collections::HashMap<u32, (std::time::Instant, Option<std::time::Instant>)>,
+    /// When the last page was asked for, and the scene it was asked from: how long until it came.
+    pub asked_at: Option<(std::time::Instant, u32)>,
+}
+
 /// After the render takes in what arrived: if a list nears the end of the rows its `for`s made
 /// (`Scene::rows`; a list inside a record, if it went past them), the scene is read again with
 /// more on a thread of its own and sent as a saved one is. What has a name carries on
 /// (`render`'s `ToRender::Scene`); rows made are kept. Nothing waits for it meanwhile.
 /// `count_of` says how many records each list has now (its `count`, or what is held of it).
+#[cfg(test)]
 pub fn grow_rows(scene: &Scene, count_of: &dyn Fn(&RowsMade) -> usize, to_render: &Sender<ToRender>, to_logic: &Sender<Event>) {
+    let _ = let_go_and_grow(scene, count_of, &|_| false, false, &mut LetGo::default(), to_render, to_logic);
+}
+
+/// `grow_rows`, and the other way: a list that has stayed well under its rows (`rows::shrunk`) for
+/// `rows::rows_wait` seconds —while `quiet`: nothing pressed, dragged or scrolled— is read again
+/// with fewer, by the same road. And the pages (`include … while`): one left out whose condition
+/// holds (`holds`) is asked for at once, and one made whose condition has not held for its `keep`
+/// (and that is there for a second at least) is let go. Says when to look again.
+pub fn let_go_and_grow(
+    scene: &Scene,
+    count_of: &dyn Fn(&RowsMade) -> usize,
+    holds: &dyn Fn(&crate::scene::Page) -> bool,
+    quiet: bool,
+    st: &mut LetGo,
+    to_render: &Sender<ToRender>,
+    to_logic: &Sender<Event>,
+) -> Option<std::time::Instant> {
+    use crate::language::rows;
     if scene.rows.path.is_empty() {
-        return;
+        return None;
     }
     let path = &scene.rows.path;
+    let now = crate::clock::now();
+    note_round(scene);
+    let mut wake: Option<std::time::Instant> = None;
     let mut more: Vec<(String, usize)> = Vec::new();
+    // By what each list's rows are asked for: the rows made, the longest count, its `max`.
+    let mut lists: Vec<(&str, usize, usize, usize)> = Vec::new();
     for r in &scene.rows.cut {
         let count = count_of(r);
         // A model's own list asks for more when it nears the end of its rows (seven eighths), so
@@ -261,25 +310,224 @@ pub fn grow_rows(scene: &Scene, count_of: &dyn Fn(&RowsMade) -> usize, to_render
         // in every record (`said.*.opts`): growing every record's ahead would cost too much for
         // what is mostly empty, so only one that goes past them asks.
         let own = r.asked == r.model;
-        if if own { crate::language::rows::near_its_end(r.made, count) } else { count > r.made } {
-            let rows = if own { crate::language::rows::grown(r.made, count, r.capacity) } else { crate::language::rows::grown_inner(r.made, count, r.capacity) };
+        if if own { rows::near_its_end(r.made, count) } else { count > r.made } {
+            let n = if own { rows::grown(r.made, count, r.capacity) } else { rows::grown_inner(r.made, count, r.capacity) };
             // Asked for already (its reading is on its way, or failed): not again.
-            if crate::language::rows::wanted(path, &r.asked) < rows {
+            if rows::wanted(path, &r.asked) < n {
                 match more.iter_mut().find(|(m, _)| *m == r.asked) {
-                    Some((_, n)) => *n = (*n).max(rows),
-                    None => more.push((r.asked.clone(), rows)),
+                    Some((_, k)) => *k = (*k).max(n),
+                    None => more.push((r.asked.clone(), n)),
                 }
             }
         }
+        // A record past its model's count is not shown: what its list said last does not count.
+        let shown = own
+            || r.model.split_once('.').and_then(|(m, rest)| Some((m, rest.split('.').next()?.parse::<usize>().ok()?))).is_none_or(|(m, k)| {
+                scene.rows.lists.get(m).and_then(|&i| scene.rows.cut.get(i)).is_none_or(|parent| k < count_of(parent))
+            });
+        let count = if shown { count } else { 0 };
+        match lists.iter_mut().find(|l| l.0 == r.asked) {
+            Some(l) => l.2 = l.2.max(count),
+            None => lists.push((&r.asked, r.made, count, r.capacity)),
+        }
     }
-    if more.is_empty() || GROWING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    // Rows let go: a list well under them for a while.
+    let mut fewer: Vec<(String, usize, usize)> = Vec::new();
+    if rows::let_go_rows() && more.is_empty() {
+        let wait = Duration::from_secs_f32(rows::rows_wait());
+        st.low.retain(|k, _| lists.iter().any(|l| l.0 == k.as_str()));
+        for &(asked, made, count, capacity) in &lists {
+            let own = !asked.contains('*');
+            let to = if own { rows::shrunk(made, count, capacity) } else { rows::shrunk_inner(made, count) };
+            let Some(to) = to else {
+                st.low.remove(asked);
+                continue;
+            };
+            let floor = if own { rows::FIRST } else { rows::INNER_FIRST };
+            // Asked for already (on its way): not again.
+            if rows::wanted(path, asked).max(floor) <= to {
+                continue;
+            }
+            let due = *st.low.entry(asked.to_owned()).or_insert(now) + wait;
+            if now >= due && quiet {
+                fewer.push((asked.to_owned(), to, floor));
+            } else {
+                let at = if now >= due { now + Duration::from_secs(1) } else { due };
+                wake = Some(wake.map_or(at, |w| w.min(at)));
+            }
+        }
+    }
+    // Pages: by `def` (a page in a copy per monitor is one for every copy), whether it holds in any.
+    let mut page_in: Vec<u32> = Vec::new();
+    let mut page_out: Vec<u32> = Vec::new();
+    if scene.pages.iter().any(|p| p.leavable) {
+        let mut by_def: Vec<(u32, bool, bool, Option<f32>)> = Vec::new();
+        for p in scene.pages.iter().filter(|p| p.leavable) {
+            let h = holds(p);
+            match by_def.iter_mut().find(|d| d.0 == p.def) {
+                Some(d) => d.1 |= h,
+                None => by_def.push((p.def, h, p.out, p.keep)),
+            }
+        }
+        st.page_made.retain(|def, _| by_def.iter().any(|d| d.0 == *def && !d.2));
+        for &(def, h, out, keep) in &by_def {
+            if out {
+                // Asked for already (its reading is on its way): not again.
+                if h && !rows::page_wanted(path, def as usize) {
+                    page_in.push(def);
+                }
+                continue;
+            }
+            let made = st.page_made.entry(def).or_insert((now, None));
+            if h {
+                made.1 = None;
+                continue;
+            }
+            let Some(keep) = keep else { continue };
+            let since = *made.1.get_or_insert(now);
+            let due = (since + Duration::from_secs_f32(keep)).max(made.0 + Duration::from_secs(1));
+            if now >= due && quiet {
+                if rows::page_wanted(path, def as usize) {
+                    page_out.push(def);
+                }
+            } else {
+                let at = if now >= due { now + Duration::from_secs(1) } else { due };
+                wake = Some(wake.map_or(at, |w| w.min(at)));
+            }
+        }
+    }
+    if more.is_empty() && fewer.is_empty() && page_in.is_empty() && page_out.is_empty() {
+        return wake;
+    }
+    if GROWING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        // One reading at a time: looked at again when it comes (or in a second).
+        let at = now + Duration::from_secs(1);
+        return Some(wake.map_or(at, |w| w.min(at)));
+    }
+    for (model, n) in &more {
+        rows::want(path, model, *n);
+    }
+    for (model, n, floor) in &fewer {
+        rows::unwant(path, model, *n, *floor);
+        st.low.remove(model);
+    }
+    for def in &page_in {
+        rows::want_page(path, *def as usize, true);
+    }
+    for def in &page_out {
+        rows::want_page(path, *def as usize, false);
+        st.page_made.remove(def);
+    }
+    if let Some(def) = page_in.first() {
+        st.asked_at = Some((std::time::Instant::now(), *def));
+    }
+    let file = |def: &u32| scene.pages.iter().find(|p| p.def == *def).map_or(String::new(), |p| p.file.clone());
+    let said: Vec<String> = more
+        .iter()
+        .map(|(m, n)| format!("{m} {n}"))
+        .chain(fewer.iter().map(|(m, n, _)| format!("{m} back to {n}")))
+        .chain(page_in.iter().map(|d| format!("page {} in", file(d))))
+        .chain(page_out.iter().map(|d| format!("page {} out", file(d))))
+        .collect();
+    let what = match (more.is_empty() && fewer.is_empty(), page_in.is_empty() && page_out.is_empty()) {
+        (true, _) if !page_in.is_empty() => "a page opened",
+        (true, _) => "a page let go",
+        (false, false) => "rows and pages",
+        _ if fewer.is_empty() => "more rows made",
+        _ if more.is_empty() => "rows let go",
+        _ => "rows made and let go",
+    };
+    read_again(path.clone(), what, said, to_render.clone(), to_logic.clone());
+    wake
+}
+
+/// What to read ahead (`read_ahead`): the scene's path, what it is asked for now, and its pages
+/// left out (`Page::def`).
+static AHEAD: std::sync::Mutex<Option<(String, std::collections::HashMap<String, usize>, Vec<usize>)>> = std::sync::Mutex::new(None);
+/// When the render last went round with a scene that leaves pages out (the system's clock).
+static LAST_ROUND: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// `PLEAMAR_READ_AHEAD`: `off` reads no page ahead. `PLEAMAR_READ_AHEAD_SECS`: how long the render
+/// rests before (5).
+fn read_ahead_rest() -> Option<Duration> {
+    if std::env::var("PLEAMAR_READ_AHEAD").is_ok_and(|v| ["off", "0", "no"].contains(&v.trim())) || crate::scene_cache::dir().is_none() {
+        return None;
+    }
+    Some(Duration::from_secs_f32(std::env::var("PLEAMAR_READ_AHEAD_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| *s >= 0.0).unwrap_or(5.0)))
+}
+
+/// A round of the render: noted, and what to read ahead with it.
+fn note_round(scene: &Scene) {
+    if read_ahead_rest().is_none() {
         return;
     }
-    for (model, rows) in &more {
-        crate::language::rows::want(path, model, *rows);
+    *LAST_ROUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+    let mut out: Vec<usize> = scene.pages.iter().filter(|p| p.leavable && p.out).map(|p| p.def as usize).collect();
+    out.dedup();
+    let mut a = AHEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if a.as_ref().is_some_and(|(p, _, o)| *p == scene.rows.path && *o == out) {
+        return;
     }
-    let (path, to_render, to_logic) = (path.clone(), to_render.clone(), to_logic.clone());
-    let said: Vec<String> = more.iter().map(|(m, n)| format!("{m} {n}")).collect();
+    *a = (!out.is_empty()).then(|| (scene.rows.path.clone(), crate::language::rows::asked_now(&scene.rows.path), out));
+    drop(a);
+    read_ahead();
+}
+
+/// Reading ahead: once the render has rested a few seconds (`read_ahead_rest`), each page left out
+/// whose reading with it is not kept on disk yet is read so —the scene with it, compiled and kept
+/// in the disk cache, then let go—, one at a time, on a thread at the lowest priority. Opening it
+/// later reads it back from the disk (a fraction of compiling it). A reading the window asks for
+/// meanwhile is not held up by it.
+fn read_ahead() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("read ahead".into()).spawn(|| {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                // The lowest priority there is: only when nothing else wants the processor.
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                let p = libc::sched_param { sched_priority: 0 };
+                libc::sched_setscheduler(0, libc::SCHED_IDLE, &p);
+            }
+            let mut tried: std::collections::HashSet<String> = Default::default();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let Some(rest) = read_ahead_rest() else { return };
+                let rested = LAST_ROUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some_and(|t| t.elapsed() >= rest);
+                if !rested || GROWING.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let Some((path, wanted, out)) = AHEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else { continue };
+                let next = out.iter().map(|&def| (def, crate::language::rows::with_page(wanted.clone(), def))).find(|(_, w)| {
+                    crate::language::rows::as_if(&path, w.clone(), || {
+                        let asked = crate::language::rows::asked(&path);
+                        !tried.contains(&asked) && !crate::scene_cache::kept_on_disk(&path)
+                    })
+                });
+                let Some((def, w)) = next else { continue };
+                let t0 = std::time::Instant::now();
+                let done = crate::language::rows::as_if(&path, w, || {
+                    tried.insert(crate::language::rows::asked(&path));
+                    let rows_before = crate::language::rows::asked(&path);
+                    let (r, noted) = crate::language::inputs::noting(|| read_file(&path));
+                    r.map(|(e, mut files)| {
+                        files.extend(e.attachments.iter().cloned());
+                        crate::scene_cache::store(&path, &rows_before, &e, &noted, &files);
+                    })
+                });
+                crate::alloc_report::collect();
+                match done {
+                    Ok(()) => println!("pages  · page {def} read ahead in {:.0} ms: opening it reads it from the disk", t0.elapsed().as_secs_f64() * 1000.0),
+                    Err(_) => println!("pages  · page {def} could not be read ahead"),
+                }
+            }
+        });
+    });
+}
+
+/// The scene at `path` read again on a thread of its own, with the rows (and pages) asked for now,
+/// and sent as a saved one is (`GROWING` is held until it is sent).
+fn read_again(path: String, what: &'static str, said: Vec<String>, to_render: Sender<ToRender>, to_logic: Sender<Event>) {
     let spawned = std::thread::Builder::new().name("rows".into()).spawn(move || {
         {
             let _turn = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -294,12 +542,12 @@ pub fn grow_rows(scene: &Scene, count_of: &dyn Fn(&RowsMade) -> usize, to_render
                     e.shrink();
                     crate::alloc_report::collect();
                     e.rows.grown = true;
-                    println!("rows   · more rows made ({}): read again in {:.0} ms", said.join(", "), t0.elapsed().as_secs_f32() * 1000.0);
+                    println!("rows   · {what} ({}): read again in {:.0} ms", said.join(", "), t0.elapsed().as_secs_f32() * 1000.0);
                     let _ = to_logic.send(new_scene(&e));
                     prepare(&mut e);
                     let _ = to_render.send(ToRender::Scene(e));
                 }
-                Err(m) => eprintln!("rows   · the scene could not be read again with more rows ({}):\n{m}", said.join(", ")),
+                Err(m) => eprintln!("rows   · the scene could not be read again ({what}: {}):\n{m}", said.join(", ")),
             }
         }
         GROWING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1728,7 +1976,8 @@ scene Headed {
         crate::language::rows::want(&path, "said", 100);
         crate::language::rows::want(&path, "dots", 80);
         let (grown, _) = super::read_file(&path).unwrap();
-        assert!(grown.rows.cut.is_empty() && grown.rows.path.is_empty());
+        // (Still noted, all of them made: so that they can be let go.)
+        assert!(grown.rows.cut.iter().all(|r| r.made == r.capacity));
         assert!(compiled(&grown) == compiled(&all), "read with all its rows, the scene is not the one read as before");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1820,7 +2069,8 @@ scene Headed {
             crate::language::rows::want(&path, model, rows);
         }
         let (grown, _) = super::read_file(&path).unwrap();
-        assert!(grown.rows.cut.is_empty() && grown.rows.path.is_empty());
+        // (Still noted, all of them made: so that they can be let go.)
+        assert!(grown.rows.cut.iter().all(|r| r.made == r.capacity));
         assert!(compiled(&grown) == compiled(&all), "read with all its rows, the scene is not the one read as before");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1859,8 +2109,8 @@ scene Headed {
         assert_eq!(made("said"), Some(crate::language::rows::FIRST));
         assert_eq!(made("said.*.opts"), Some(crate::language::rows::grown_inner(inner, 7, 12)));
         assert_eq!(made("said.*.qr"), Some(inner));
-        // The tree's level has all six now: it is no longer cut.
-        assert_eq!(made("menu.*.children.*.children"), None);
+        // The tree's level has all six now (still noted, so that they can be let go).
+        assert_eq!(made("menu.*.children.*.children"), Some(6));
         assert_eq!(grown.zones.iter().filter(|z| z.id.starts_with("leaf#")).count(), 8 * 6 * 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1897,11 +2147,159 @@ scene Headed {
         let made: Vec<(&str, usize)> = grown.rows.cut.iter().map(|r| (r.model.as_str(), r.made)).collect();
         // `said` (100 records) grew by a step that is most of it: all of it, so it is no longer cut.
         assert_eq!(crate::language::rows::grown(first, near, 100), 100);
-        assert_eq!(made, vec![("dots", first)]);
+        assert_eq!(made, vec![("said", 100), ("dots", first)]);
         assert_eq!(grown.zones.iter().filter(|z| z.id.starts_with("hit#")).count(), 100);
         // Asked once: the same facts again ask for nothing more.
         super::grow_rows(&lazy, &|r| facts[r.count.0 as usize] as usize, &to_render, &to_logic);
         assert!(from_rows.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A list that has stayed well under its rows for `PLEAMAR_LET_GO_ROWS_SECS` is read again with
+    /// fewer (`rows::shrunk`), and what is asked for of it goes back: a save makes as few.
+    #[test]
+    fn a_list_well_under_its_rows_for_a_while_is_read_again_with_fewer() {
+        let _turn = GROWING_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("pleamar-rows-shrink-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shrink.plm");
+        std::fs::write(&path, WINDOWED.replace("max 200", "max 400")).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        crate::language::rows::want(&path, "feed", 192);
+        let (big, _) = super::read_file(&path).unwrap();
+        assert_eq!(big.rows.cut[0].made, 192);
+        let mut facts: Vec<f32> = big.facts.iter().map(|f| f.1).collect();
+        facts[big.rows.cut[0].count.0 as usize] = 30.0;
+        let (to_render, from_rows) = std::sync::mpsc::channel();
+        let (to_logic, _logic) = std::sync::mpsc::channel();
+        let mut st = super::LetGo::default();
+        let wait = crate::language::rows::rows_wait();
+        // The first time it is seen so: only a time to look again, `rows_wait` on.
+        let wake = super::let_go_and_grow(&big, &|r| facts[r.count.0 as usize] as usize, &|_| false, true, &mut st, &to_render, &to_logic);
+        assert!(wake.is_some_and(|w| w > crate::clock::now() + std::time::Duration::from_secs_f32(wait * 0.9)));
+        assert!(from_rows.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+        // Past it (the time it was first seen moved back), but something held: not yet.
+        for v in st.low.values_mut() {
+            *v -= std::time::Duration::from_secs_f32(wait + 1.0);
+        }
+        let _ = super::let_go_and_grow(&big, &|r| facts[r.count.0 as usize] as usize, &|_| false, false, &mut st, &to_render, &to_logic);
+        assert!(from_rows.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+        // Nothing held: read again with the first rows, and asked for no more than them.
+        let _ = super::let_go_and_grow(&big, &|r| facts[r.count.0 as usize] as usize, &|_| false, true, &mut st, &to_render, &to_logic);
+        let fewer = match from_rows.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(crate::scene::ToRender::Scene(e)) => e,
+            _ => panic!("no scene with fewer rows came"),
+        };
+        assert!(fewer.rows.grown);
+        assert_eq!(fewer.rows.cut[0].made, crate::language::rows::FIRST);
+        assert_eq!(crate::language::rows::wanted(&path, "feed"), 0);
+        assert!(fewer.instrs.len() < big.instrs.len() && fewer.zones.len() < big.zones.len());
+        assert_eq!(format!("{:?}{:?}", fewer.facts, fewer.texts), format!("{:?}{:?}", big.facts, big.texts));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const PAGED: &str = "scene Paged {
+    surface { size: 320, 320 }
+    fact panel = 0
+    fact deep_on = false
+    box { from: 0, 0; size: 320, 320; color: #000000 }
+    zone box open { from: 0, 0; size: 40, 40 }
+    on press open { panel = 1 }
+    group { move: 10, 50
+        include \"settings.plm\" while panel == 1 keep 2s
+    }
+    include \"top.plm\" while panel == 2
+    group { include \"deep.plm\" while deep_on }
+}
+";
+    const SETTINGS: &str = "part Settings {
+    fact st_dark = false
+    model st_rows max 8 { name: text; on: bool }
+    text st_title = \"Ajustes\"
+    event st_save ->
+    prop st_slide = 0 ~200ms
+    let st_w = 200
+    column st { at: 0, 0; gap: 4
+        for r in st_rows {
+            group { size: st_w, 20
+                zone box st_row { from: 0, 0; size: st_w, 20; color: if(r.on, #ff0000, #3050a0) }
+                on press st_row { st_dark = true; emit st_save }
+            }
+        }
+    }
+    text st_title { at: 0, 200; size: 12; color: #ffffff }
+}
+";
+    const TOP: &str = "part Top {
+    measure top_m
+    prop top_x = 0 ~300ms
+    box top_m { at: top_x, 0; size: 50, 50; color: #00ff00 }
+}
+";
+    const DEEP: &str = "part Deep {
+    group {
+        fact deep_inner = false
+        box { from: 0, 0; size: 10, 10; color: if(deep_inner, #ffffff, #000000) }
+    }
+}
+";
+
+    /// A page (`include … while`) whose condition does not hold is left out of a reading from a
+    /// file: only its boundary is read (facts, models, live texts, events), and the scene with it
+    /// asked for is the scene read as before. One that declares a fact below its own level is made.
+    #[test]
+    fn a_closed_page_is_left_out_and_made_when_asked() {
+        let dir = std::env::temp_dir().join(format!("pleamar-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (f, t) in [("paged.plm", PAGED), ("settings.plm", SETTINGS), ("top.plm", TOP), ("deep.plm", DEEP)] {
+            std::fs::write(dir.join(f), t).unwrap();
+        }
+        let path = dir.join("paged.plm").to_str().unwrap().to_owned();
+        let (all, _) = crate::language::read_file(&path).unwrap();
+        let (lazy, _) = super::read_file(&path).unwrap();
+        assert_eq!(lazy.rows.path, path);
+        let pages: Vec<(&str, bool, bool)> = lazy.pages.iter().map(|p| (p.file.as_str(), p.leavable, p.out)).collect();
+        assert_eq!(pages, vec![("settings.plm", true, true), ("top.plm", true, true), ("deep.plm", false, false)]);
+        assert!(lazy.instrs.len() < all.instrs.len() && lazy.zones.len() < all.zones.len() && lazy.rules.len() < all.rules.len());
+        // Its boundary is the scene's, as before: the logic and `--say` see no change.
+        assert_eq!(format!("{:?}{:?}{:?}", lazy.facts, lazy.texts, lazy.models), format!("{:?}{:?}{:?}", all.facts, all.texts, all.models));
+        assert!(!lazy.zones.iter().any(|z| z.id.starts_with("st_row")) && all.zones.iter().any(|z| z.id.starts_with("st_row")));
+        // Asked for, each page is made; both, the scene read as before.
+        crate::language::rows::want_page(&path, 0, true);
+        let (one, _) = super::read_file(&path).unwrap();
+        assert!(!one.pages[0].out && one.pages[1].out && one.zones.iter().any(|z| z.id.starts_with("st_row")));
+        crate::language::rows::want_page(&path, 1, true);
+        let (both, _) = super::read_file(&path).unwrap();
+        assert!(compiled(&both) == compiled(&all), "read with its pages made, the scene is not the one read as before");
+        // The window: page 0 not holding, made, past its `keep` and a second: let go (read again without).
+        let (to_render, from_rows) = std::sync::mpsc::channel();
+        let (to_logic, _logic) = std::sync::mpsc::channel();
+        let facts: Vec<f32> = both.facts.iter().map(|f| f.1).collect();
+        let mut st = super::LetGo::default();
+        let holds = |p: &crate::scene::Page| p.def == 1;
+        let wake = super::let_go_and_grow(&both, &|_| 0, &holds, true, &mut st, &to_render, &to_logic);
+        assert!(wake.is_some());
+        assert!(from_rows.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+        for v in st.page_made.values_mut() {
+            v.0 -= std::time::Duration::from_secs(5);
+            if let Some(c) = v.1.as_mut() {
+                *c -= std::time::Duration::from_secs(5);
+            }
+        }
+        let _ = super::let_go_and_grow(&both, &|_| 0, &holds, true, &mut st, &to_render, &to_logic);
+        let back = match from_rows.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(crate::scene::ToRender::Scene(e)) => e,
+            _ => panic!("the page was not let go"),
+        };
+        assert!(back.pages[0].out && !back.pages[1].out);
+        let _ = facts;
+        // And it opens again: its condition holds, it is asked for at once.
+        let opens = |p: &crate::scene::Page| p.def == 0 || p.def == 1;
+        let _ = super::let_go_and_grow(&back, &|_| 0, &opens, false, &mut st, &to_render, &to_logic);
+        match from_rows.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(crate::scene::ToRender::Scene(e)) => assert!(!e.pages[0].out),
+            _ => panic!("the page was not made again"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1956,7 +2354,7 @@ scene Headed {
         // Asked for all of them: the same scene as read with no limit.
         crate::language::rows::want(&path, "feed", 200);
         let (whole, _) = super::read_file(&path).unwrap();
-        assert!(whole.rows.cut.is_empty());
+        assert!(whole.rows.cut.iter().all(|r| r.made == r.capacity));
         assert!(compiled(&whole) == compiled(&all), "read with all its rows, the scene is not the one read as before");
         let _ = std::fs::remove_dir_all(&dir);
     }
