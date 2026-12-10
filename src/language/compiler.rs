@@ -812,7 +812,7 @@ struct Compiler<'a> {
     next_page: Option<(usize, bool, bool)>,
     /// What each child of a `for`'s rows learned, to stamp the rest (`stamp`).
     stamps: stamp::Stamps<'a>,
-    /// Lazy conditional branch prototypes and slots (`PLEAMAR_LAZY_BRANCH=1`).
+    /// Lazy conditional branch prototypes and slots (`crate::lazy`).
     lazy: lazy_compile::LazyCompile,
 }
 
@@ -4776,14 +4776,8 @@ impl<'a> Compiler<'a> {
 
     /// `n` brings the properties; `body`, the children: those of the group itself, or those
     /// of a component when `n` is one of its copies.
-    fn group_with_properties(&mut self, n: &'a Node, body: &'a [Entry]) -> R<()> {
+    fn group_with_properties(&mut self, n: &Node, body: &'a [Entry]) -> R<()> {
         let mut p = self.properties(n, vocab::properties("group"))?;
-        if matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "group") {
-            if let Some(r) = self.try_lazy_group(n, body, &p) {
-                self.in_slot = false;
-                return r;
-            }
-        }
         self.in_slot = false;
         // `z:` draws it over the groups with `z:` beside it that have less, and
         // its zones catch the mouse over theirs.
@@ -8763,10 +8757,28 @@ impl<'a> Compiler<'a> {
             {
                 eprintln!("branch · {}: not a row's own child here (from outside {}, pass {}, hoisting {})", super::location(self.files, child.line), inside.is_some(), self.pass, self.hoisting.is_some());
             }
+            let mut lazy_slot: Option<(u32, Expr)> = None;
             if forced.is_none() && inside.is_none() && self.pass == 2 && self.hoisting.is_none() && crate::language::rows::branches_can_go() {
-                if let Some(key) = shown_by.as_ref().and_then(|s| self.row_branch(child, s, extra)) {
+                let key = shown_by.as_ref().and_then(|s| self.row_branch(child, s, extra));
+                if key.is_some() {
                     // (A row around this one being read to be stamped could not carry what this notes.)
                     stamp::refuse("it holds a branch made per row");
+                    let site = format!("{}:{}", child.line, child.col);
+                    // Stamped at run time from a prototype compiled once, in the rows whose record shows
+                    // it (`crate::lazy`); what cannot be stamped yet is read again with it, below.
+                    lazy_slot = shown_by.as_ref().and_then(|s| self.branch_proto(child, s));
+                    if lazy_slot.is_some() {
+                        // (Something outside naming what is inside it does not read: it is made always.)
+                        crate::language::rows::note_stamped_site(&site, || {
+                            let mut names = Vec::new();
+                            names_written(child, &mut names);
+                            names
+                        });
+                    }
+                }
+                if lazy_slot.is_none()
+                    && let Some(key) = key
+                {
                     let site = format!("{}:{}", child.line, child.col);
                     let out = crate::language::rows::branch_left_out(&key, &site);
                     if out {
@@ -8814,7 +8826,14 @@ impl<'a> Compiler<'a> {
             self.last_size = None;
             let mut no_clips = 0;
             // A child of a `for`'s row: read once or twice, and the other rows stamped (`stamp`).
-            let r = if inside.is_none() { self.row_statement(child, &mut no_clips) } else { self.statement(child, &mut no_clips) };
+            let r = if let Some((proto, when)) = lazy_slot.take() {
+                self.emit_lazy_slot(child, proto, when);
+                Ok(())
+            } else if inside.is_none() {
+                self.row_statement(child, &mut no_clips)
+            } else {
+                self.statement(child, &mut no_clips)
+            };
             self.in_slot = false;
             self.imposed_measure = None;
             self.under.pop();
@@ -9298,7 +9317,11 @@ impl<'a> Compiler<'a> {
                     Some(TokenKind::Id(m)) => self.models.get(m.as_str()).or_else(|| self.models.iter().find(|(k, _)| k.ends_with(&format!(".{m}"))).map(|(_, v)| v)).copied().unwrap_or(8).min(48),
                     _ => 8,
                 },
-                "repeat" => 8,
+                // `repeat k in 0..60`: as many times as it says (it is unrolled so), 8 if it is not a number.
+                "repeat" => match (n.head.get(3).map(|t| &t.kind), n.head.get(4).map(|t| &t.kind), n.head.get(5).map(|t| &t.kind)) {
+                    (Some(TokenKind::Num(a)), Some(TokenKind::Sym("..")), Some(TokenKind::Num(b))) if b > a => ((b - a) as usize).min(1000),
+                    _ => 8,
+                },
                 _ => 1,
             };
             let inner = self.weight(n.body.as_deref().unwrap_or(&[]), seen, depth + 1);

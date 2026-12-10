@@ -45,7 +45,9 @@ fn run_check(lazy: bool) -> String {
         .env("PLEAMAR_SOCKETS", home.join("run"))
         .env("PLEAMAR_NO_SKILL_REFRESH", "1")
         .env("PLEAMAR_SCENE_CACHE", "off")
-        .env("PLEAMAR_LAZY_BRANCH", if lazy { "1" } else { "0" });
+        .env("PLEAMAR_LET_GO", "rows")
+        .env("PLEAMAR_BRANCH_MIN", "100")
+        .env("PLEAMAR_BRANCHES", if lazy { "on" } else { "off" });
     c.arg("--check").arg(&scene);
     let done = c.output().expect("pleamar --check runs");
     let out = String::from_utf8_lossy(&done.stdout).into_owned();
@@ -80,8 +82,10 @@ fn film(lazy: bool) -> (String, Vec<image::RgbaImage>) {
         .env("PLEAMAR_SOCKETS", home.join("run"))
         .env("PLEAMAR_NO_SKILL_REFRESH", "1")
         .env("PLEAMAR_SCENE_CACHE", "off")
-        .env("PLEAMAR_LAZY_BRANCH", if lazy { "1" } else { "0" })
-        .env("PLEAMAR_LAZY_BRANCH_KEEP_SECS", "0.5");
+        .env("PLEAMAR_LET_GO", "rows")
+        .env("PLEAMAR_BRANCH_MIN", "100")
+        .env("PLEAMAR_BRANCHES", if lazy { "on" } else { "off" })
+        .env("PLEAMAR_LET_GO_BRANCH_SECS", "0.5");
     // Script:
     //  500 ms: open row 2
     // 1000 ms: move over row 2's button and click it (row 1 is ~142 px tall + 6 gap + row 2 title + detail)

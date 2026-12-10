@@ -3706,7 +3706,7 @@ pub struct Scene {
     /// The `for`s over a big model that made only the rows their list has reached
     /// (`language::rows`): when one goes past them, the scene is read again with more.
     pub rows: Rows,
-    /// Lazy conditional branches compiled once into prototypes (`PLEAMAR_LAZY_BRANCH=1`).
+    /// Lazy conditional branches compiled once into prototypes (`crate::lazy`): the rows' branches stamped at run time.
     pub lazy: crate::lazy::LazyBranches,
     /// Where it was read from, and what that reading took from the disk: a scene let go by
     /// the render is kept with it, and given back when its files say the same again

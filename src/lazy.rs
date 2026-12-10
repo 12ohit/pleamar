@@ -1,7 +1,7 @@
 //! Lazy conditional branches inside `for` rows (prototype).
 //!
-//! Behind `PLEAMAR_LAZY_BRANCH=1`, a `group { show: COND … }` inside a `for` row whose
-//! `COND` reads only the row's record facts is compiled ONCE into a relocatable `LazyProto`
+//! A branch of a `for`'s row chosen to be made only where its record shows it (`Compiler::row_branch`,
+//! `docs/design-deferred-include.md` §13) is, when it can be, compiled ONCE into a relocatable `LazyProto`
 //! instead of being unrolled per row. Each row keeps only a tiny `LazySlot` (two bound size
 //! properties `slot_w`/`slot_h`, two no-op edge instructions marking the splice point, and its
 //! finalized enclosing transforms/visibility/scroll container).
@@ -24,19 +24,21 @@ use std::time::{Duration, Instant};
 pub const SIZE_W_PLACEHOLDER: PropId = PropId(u32::MAX - 1);
 pub const SIZE_H_PLACEHOLDER: PropId = PropId(u32::MAX - 2);
 
-/// Whether `PLEAMAR_LAZY_BRANCH=1` is active (off by default).
+/// Whether a row's branch chosen to be made only where shown (`Compiler::row_branch`) is stamped from a
+/// prototype when it can be (the default): `PLEAMAR_BRANCHES=reread` reads the scene again for each,
+/// `PLEAMAR_BRANCHES=off` makes them all in every row.
 pub fn enabled() -> bool {
-    std::env::var("PLEAMAR_LAZY_BRANCH").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    crate::language::rows::stamp_branches()
 }
 
-/// Grace time (seconds) before a hidden instance is detached and returned to the free list.
-/// Override with `PLEAMAR_LAZY_BRANCH_KEEP_SECS` (default 10 s).
+/// Grace time (seconds) before a hidden instance is detached and its block given to the next one:
+/// the same as a branch read again is let go after, `PLEAMAR_LET_GO_BRANCH_SECS` (30 s).
 pub fn keep_secs() -> f32 {
-    std::env::var("PLEAMAR_LAZY_BRANCH_KEEP_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| *s >= 0.0).unwrap_or(10.0)
+    crate::language::rows::branch_keep()
 }
 
 /// All lazy branch prototypes and per-row slots attached to a compiled `Scene`.
-/// Empty when `PLEAMAR_LAZY_BRANCH` is off.
+/// Empty when no branch is stamped (`PLEAMAR_BRANCHES=reread` or `off`).
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct LazyBranches {

@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 type Body = (Scene, Option<Prepared>);
 
 /// The format's version: a change in how scenes are written makes every kept one another key.
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
 const MAGIC: &[u8; 8] = b"PLMSCENE";
 
 /// The variables a compilation reads (the language's, the libraries' search path, the system's
@@ -36,7 +36,6 @@ const MAGIC: &[u8; 8] = b"PLMSCENE";
 const ENV: &[&str] = &[
     "PLEAMAR_LIVE_VALUES",
     "PLEAMAR_STAMP",
-    "PLEAMAR_LAZY_BRANCH",
     "PLEAMAR_ROWS",
     "PLEAMAR_LET_GO",
     "PLEAMAR_LIB_PATH",

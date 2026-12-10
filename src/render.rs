@@ -547,7 +547,7 @@ pub fn run(
     // Since when each list has stayed well under its rows, and when to look again.
     let mut let_go = crate::scenes::from_file::LetGo::default();
     let mut let_go_wake: Option<Instant>;
-    // Lazy conditional branches (`PLEAMAR_LAZY_BRANCH=1`): per-slot runtime state & free lists.
+    // Lazy conditional branches (`crate::lazy`, §13 of design-deferred-include.md): per-slot runtime state & free lists.
     let mut lazy_rt = crate::lazy::LazyRuntime::default();
     let mut lazy_wake: Option<Instant>;
     let mut rule_index = RuleIndex::default();
@@ -2545,7 +2545,7 @@ pub fn run(
             let true_now = |e: &crate::scene::Expr| e.is_true(Ctx { props: &props, facts: &facts, seen: None });
             let_go_wake = crate::scenes::from_file::let_go_and_grow(&scene, &count_of, &holds, &true_now, quiet, &mut let_go, &op.to_self, &to_logic);
         }
-        // Lazy conditional branches (`PLEAMAR_LAZY_BRANCH=1`): attach newly visible instances from
+        // Lazy conditional branches (`crate::lazy`, §13 of design-deferred-include.md): attach newly visible instances from
         // their compiled prototype in place, and detach hidden ones after their grace time.
         lazy_wake = None;
         if lazy_rt.active() {
@@ -11818,7 +11818,7 @@ fn rows_count(scene: &Scene, name: &'static str, v: f32, over: &mut std::collect
 /// is computed, and what the compiler made (`made`) is put where its follow or its list's places
 /// send it, a few times over for what reads what. Otherwise those start at 0: the list's sums and
 /// its rows' places, and the list was drawn empty for a frame and its rows came in from the top.
-/// Synchronizes lazy conditional branch instances (`PLEAMAR_LAZY_BRANCH=1`): attaches newly
+/// Synchronizes lazy conditional branch instances (`crate::lazy`, §13 of design-deferred-include.md): attaches newly
 /// visible instances from their compiled prototype in place (reusing freed blocks from the
 /// per-prototype free list when available), and detaches hidden instances after their grace
 /// time while `quiet`. Never re-reads or re-prepares the whole scene.

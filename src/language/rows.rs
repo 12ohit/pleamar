@@ -162,7 +162,7 @@ pub fn asked(path: &str) -> String {
     let mut w: Vec<(String, usize)> = asked_for(path, |m| m.iter().map(|(k, v)| (k.clone(), *v)).collect());
     w.sort();
     // With the switch and the weight that decide which branches of a row are left out (§13).
-    let branches = if let_go_branches() { format!(" branches from {}", branch_min()) } else { String::new() };
+    let branches = if let_go_branches() { format!(" branches from {}{}", branch_min(), if stamp_branches() { " stamped" } else { "" }) } else { String::new() };
     format!("{:?}{branches} {w:?}", first())
 }
 
@@ -366,6 +366,20 @@ pub(crate) fn note_left_site(site: &str, names: impl FnOnce() -> Vec<String>) {
             o.insert(site.to_owned(), names());
         }
     });
+}
+
+/// A branch written at `site` stamped at run time (`crate::lazy`): not in the scene as read either, so
+/// a name of it read from outside does not read, and is made in every row as one left out is.
+pub(crate) fn note_stamped_site(site: &str, names: impl FnOnce() -> Vec<String>) {
+    BRANCHES_OUT.with(|c| c.set(true));
+    note_left_site(site, names);
+}
+
+/// Whether the branches of a row chosen to be made only where shown are stamped at run time from a
+/// prototype compiled once (`crate::lazy`, the default), or every one of them is made by reading the
+/// scene again (`PLEAMAR_BRANCHES=reread`, the road before it, kept to compare).
+pub fn stamp_branches() -> bool {
+    let_go_branches() && !std::env::var("PLEAMAR_BRANCHES").is_ok_and(|v| v.trim() == "reread")
 }
 
 /// The places of the branches the last reading on this thread left out whose names `name` is

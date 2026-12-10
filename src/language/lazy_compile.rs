@@ -1,7 +1,7 @@
-//! Compiler support for lazy conditional branches inside `for` rows (`PLEAMAR_LAZY_BRANCH=1`).
+//! Compiler support for the branches of `for` rows stamped at run time (`crate::lazy`).
 //!
-//! When `PLEAMAR_LAZY_BRANCH=1`, an eligible `group { show: COND … }` directly inside a `for`
-//! row whose `COND` reads only the row's record facts is compiled ONCE into `Scene::lazy.protos`
+//! A branch chosen by `Compiler::row_branch` (its `show:` reads only its record, …, §13 of
+//! `docs/design-deferred-include.md`) is compiled ONCE into `Scene::lazy.protos`
 //! and replaced in each row by a lightweight `LazySlot` (two bound size properties, two no-op
 //! edge instructions, and one sentinel `Candidate` that harvests the row's finalized enclosing
 //! transforms, visibility, and scroll container). Anything outside the prototype's supported
@@ -55,55 +55,44 @@ impl<'a> Compiler<'a> {
         self.lazy.outer_rule_words.iter().any(|s| s.contains(bare_name))
     }
 
-    /// Attempts to handle `group { show: COND … }` as a lazy branch slot.
-    /// Returns `None` to fall back cleanly to normal compilation.
-    pub(super) fn try_lazy_group(&mut self, n: &'a Node, body: &'a [Entry], p: &HashMap<&str, Cur>) -> Option<R<()>> {
-        if !crate::lazy::enabled()
-            || self.pass != 2
-            || self.symbols
-            || self.hoisting.is_some()
-            || self.lazy.in_proto
-            || !self.open_pages.is_empty()
-            || self.zblock.is_some()
-            || self.effects_depth > 0
-        {
-            return None;
-        }
-        // Must have `show:` and at least one child node, and no `z:`/`grow:`/effects on the outer group.
-        let show_cur = p.get("show")?;
-        for forbidden in ["z", "grow", "blur", "glow", "saturation", "brightness", "contrast", "hue", "mask", "mode", "shader"] {
-            if p.contains_key(forbidden) {
-                return None;
+    /// A row's branch chosen by `row_branch` (`docs/design-deferred-include.md` §13): compiled once
+    /// into a relocatable prototype (`crate::lazy`), for every row of its `for`, and what the slot of
+    /// a row is attached by (its `show:` times its row's presence). `None`: it cannot be stamped yet,
+    /// and it stays on the road of reading the scene again (`rows::branch_left_out`).
+    pub(super) fn branch_proto(&mut self, child: &'a Node, show: &Expr) -> Option<(u32, Expr)> {
+        let row_idx = self.scopes.iter().rposition(|s| s.row_of.is_some())?;
+        let row = self.scopes[row_idx].row_of.clone()?;
+        let telling = row.k == 0 && std::env::var_os("PLEAMAR_BRANCH_LOG").is_some();
+        let files = self.files;
+        let refused = |why: &str| {
+            if telling {
+                eprintln!("stamp  · {}: read again ({why})", crate::language::location(files, child.line));
             }
-        }
-        if !body.iter().any(|e| matches!(e, Entry::Node(_))) {
+        };
+        if !crate::lazy::enabled() {
             return None;
         }
-        // Directly inside a single `for` row (no nested `for` outside).
-        let mut row_scopes = self.scopes.iter().enumerate().filter_map(|(i, s)| s.row_of.as_ref().map(|r| (i, r)));
-        let (row_idx, row_ref) = row_scopes.next()?;
-        if row_scopes.next().is_some() {
+        let why = if self.symbols {
+            Some("reading symbols")
+        } else if self.lazy.in_proto {
+            Some("inside another stamped branch")
+        } else if !self.open_pages.is_empty() {
+            Some("inside a page")
+        } else if self.zblock.is_some() {
+            Some("inside a group with z:")
+        } else if self.effects_depth > 0 {
+            Some("inside effects")
+        } else if self.scopes.iter().filter(|s| s.row_of.is_some()).count() > 1 {
+            Some("its row is a row of a list inside another list's row")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            refused(why);
             return None;
         }
-        let row = row_ref.clone();
-        // Condition must be non-constant and read ONLY facts of this row's record.
-        let mut c = Cur { tokens: show_cur.tokens, i: show_cur.i, end: show_cur.end, slot: false };
-        let show_expr = self.expr(&mut c).ok()?;
-        if c.expect_end().is_err() || show_expr.constant().is_some() || !show_expr.only_inputs() {
-            return None;
-        }
-        let (mut ps, mut fs) = (Vec::new(), Vec::new());
-        show_expr.inputs(&mut ps, &mut fs);
-        if !ps.is_empty() || fs.is_empty() {
-            return None;
-        }
-        let rec_prefix = format!("{}.{}.", row.model, row.k);
-        if !fs.iter().all(|&f| self.e.facts.get(f as usize).is_some_and(|(name, _)| name.starts_with(&rec_prefix))) {
-            return None;
-        }
-        // Combine with enclosing scopes' `visible` (e.g. `said.k.__there > 0.5`) so absent rows
-        // never attach a branch.
-        let mut when = show_expr.clone().clamp(0.0, 1.0);
+        // Attached while its `show:` and its row's presence hold: what reads only facts.
+        let mut when = show.clone().clamp(0.0, 1.0);
         for s in &self.scopes[..=row_idx] {
             if let Some(v) = &s.visible {
                 when = v.clone() * when;
@@ -112,33 +101,37 @@ impl<'a> Compiler<'a> {
         let (mut w_ps, mut w_fs) = (Vec::new(), Vec::new());
         when.inputs(&mut w_ps, &mut w_fs);
         if !w_ps.is_empty() || !when.only_inputs() {
+            refused("its row's presence reads properties");
             return None;
         }
-
-        let key = (n as *const Node as usize, row.site);
-        let proto_idx = match self.lazy.protos_by_key.get(&key).copied() {
-            Some(u32::MAX) => return None,
-            Some(idx) => idx,
-            None => match self.compile_lazy_proto(n, body, &row, row_idx) {
+        let key = (child as *const Node as usize, row.site);
+        match self.lazy.protos_by_key.get(&key).copied() {
+            Some(u32::MAX) => None,
+            Some(idx) => Some((idx, when)),
+            None => match self.compile_lazy_proto(child, &row, row_idx) {
                 Ok(idx) => {
+                    if telling {
+                        let p = &self.e.lazy.protos[idx as usize];
+                        eprintln!("stamp  · {}: stamped ({} instructions, {} properties, {} zones, {} rules)", crate::language::location(files, child.line), p.instrs.len(), p.props.len(), p.zones.len(), p.rules.len());
+                    }
                     self.lazy.protos_by_key.insert(key, idx);
-                    idx
+                    Some((idx, when))
                 }
                 Err(why) => {
-                    if std::env::var_os("PLEAMAR_LAZY_BRANCH_LOG").is_some() {
-                        eprintln!("lazy   · {}:{}: fell back to always-made ({why})", n.line, n.col);
-                    }
+                    refused(&why);
                     self.lazy.protos_by_key.insert(key, u32::MAX);
-                    return None;
+                    None
                 }
             },
-        };
+        }
+    }
 
-        // Prevent outer row stamping from trying to stamp across a lazy slot (rows without the
-        // heavy branch are tiny and read directly in < 1 ms).
-        stamp::refuse("lazy branch");
-
-        // Emit the lightweight per-row slot.
+    /// The slot of a row for the branch stamped from `proto_idx`: two properties its layout reads for
+    /// its size (0 until an instance is attached), two instructions that mark where it goes in the
+    /// walking order, and a zone-less candidate that learns what is around it (transforms, presence,
+    /// the list it scrolls in) when the zones are made.
+    pub(super) fn emit_lazy_slot(&mut self, child: &'a Node, proto_idx: u32, when: Expr) {
+        let row_k = self.scopes.iter().rev().find_map(|s| s.row_of.as_ref()).map_or(0, |r| r.k);
         self.copies += 1;
         let size_w = self.e.prop_with(interned(&self.counted("·lbw")), 0.0, Spring::INSTANT);
         self.copies += 1;
@@ -152,7 +145,7 @@ impl<'a> Compiler<'a> {
 
         let slot_idx = self.e.lazy.slots.len();
         self.candidates.push(Candidate {
-            line: n.line,
+            line: child.line,
             name: format!("·lbslot{slot_idx}"),
             at: edge_open,
             zblock: self.zblock,
@@ -174,7 +167,7 @@ impl<'a> Compiler<'a> {
         });
         self.e.lazy.slots.push(LazySlot {
             proto: proto_idx,
-            row_k: row.k,
+            row_k,
             when,
             at_instr,
             at_behavior,
@@ -192,12 +185,12 @@ impl<'a> Compiler<'a> {
         });
         self.lazy.slot_rule_nodes.push((slot_idx, at_rule_node));
         self.last_size = Some((size_w.e(), size_h.e()));
-        Some(Ok(()))
     }
 
-    /// Compiles `group` once in isolation, materializes its own zones/scrolls/rules, validates
-    /// prototype restrictions, extracts a `LazyProto`, and rolls back all compiler state.
-    fn compile_lazy_proto(&mut self, n: &'a Node, body: &'a [Entry], row: &stamp::RowOf, row_idx: usize) -> Result<u32, String> {
+    /// Compiles the branch `n` once in isolation, as the layout around it reads a child (any
+    /// statement: a `column`, a `group`, a component), materializes its own zones/scrolls/rules,
+    /// validates prototype restrictions, extracts a `LazyProto`, and rolls back all compiler state.
+    fn compile_lazy_proto(&mut self, n: &'a Node, row: &stamp::RowOf, row_idx: usize) -> Result<u32, String> {
         // Only scopes strictly outside the row are forbidden to write; the row's own scope is
         // snapshotted and restored in rollback so declarations inside the prototype inherit the
         // row's exact suffix (`#m0`) without leaking into the rest of the row.
@@ -232,17 +225,12 @@ impl<'a> Compiler<'a> {
         let saved_in_slot = self.in_slot;
 
         self.lazy.in_proto = true;
-        self.in_slot = false;
+        // As the layout reads its child (`stack`): in a slot of it, its size what it says.
+        self.in_slot = true;
         self.last_size = None;
-        self.zparents.push(self.next_zparent);
-        self.next_zparent += 1;
-        self.groups.push(self.scopes.len());
-        let body_res = match self.properties(n, vocab::properties("group")) {
-            Ok(p_fresh) => self.group_body(n, body, p_fresh),
-            Err(e) => Err(e),
-        };
-        self.groups.pop();
-        self.zparents.pop();
+        let mut no_clips = 0;
+        let body_res = self.statement(n, &mut no_clips);
+        self.in_slot = false;
         self.lazy.in_proto = false;
 
         let cap = cap_guard.finish();
