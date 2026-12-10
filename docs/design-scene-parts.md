@@ -376,3 +376,25 @@ The 255 MB the heap holds over what is live is the biggest single item after the
 6. `Style` shared (`Arc`, 61 k × 312 B: ~15 MB), `Paint` shared (54 k × 160 B: ~8 MB), `Instr` 64 → 48 (`Solid.alpha`, `Opacity`/`Fade`, `Image.alpha` as `Kid`; Text's anchor/measure boxed): ~17 MB.
 
 Together 1–6 are ~200 MB live (+ up to ~250 MB Rss from 1). The design's own size is the larger lever: 254–393 B an instruction means 4.4 M instructions cost 1.1 GB whatever is shrunk here, so shared row templates (step 5) or rows made for the window (§3.5) decide the big design.
+
+### 8.6 Compacted (2026-12-10, branch `compact`, from `instances` ad9a258)
+
+Measured with ola's switches (`PLEAMAR_LIVE_VALUES=1 PLEAMAR_LET_GO=rows PLEAMAR_SCENES_THREAD=off`), the owner's design copy as it is today (637 900 instructions checked; in the long-chat rig it reads 519 k → 627 k → 843 308 instructions as the chat's rows grow 16 → 64 → 160), window at rest after 300 messages (`rep.sh`, Rss / anonymous):
+
+| Step | Commit | Rss / anon at rest | Notes |
+| --- | --- | --- | --- |
+| before | ad9a258 | 1489 / 1324 MB | |
+| A. `Shape`'s expressions → `Kid` | 6c30d7b | 1327 / 1164 | `Shape` 168 → 48 B; `Zone` 544 → 424 |
+| B. `Color` → `[Kid; 3]`, inline in `Solid` (alpha a `Kid`) | 77c5b87 | 1316 / 1153 | `Color` 96 → 24, `Style` 312 → 240, `Shadow` 224 → 152; `Instr` stays 64 |
+| D. draw list's plan: `u32` places, no emitter counts without emitters | 2c48ae3 | 1318 / 1153 | 20 → 8 B an instruction (~10 MB live at 843 k); not seen in Rss |
+| all, size locks updated | aa7f65e | 1290 / 1125 | a second run of the same code: ±30 MB is the rig's noise |
+
+Frames identical to ad9a258 (films of `branch_stamp`, `lazy_branch`, `stamp-chat`, ola's factory design and the owner's design, byte for byte); `--check` counts identical on both designs. `--check` peak, warm cache: 416 → 376 MB (owner's), 275 → 272 MB (factory); cold, 561–575 → 473–544 MB; CPU time the same (6.3 s vs 6.1 s, three runs each). Cache `FORMAT` 7.
+
+The window at rest after the last step (843 308 instructions), `PLEAMAR_MEMORY=owners` taken at rest after the last reading: **888 MB live, 1105 MB anonymous (217 MB held over live)**. The scene 365 MB (435 B an instruction), **the scenes kept to give back 283–290 MB**, readers 53, draw list 43, render props 18, follows 12, `z:` memo 7.5, zone memo 5.8, rule index 5.5, other threads and statics 67.
+
+What did not pay, or was not done:
+- **The kept scene is the largest thing after the scene itself.** `PLEAMAR_SCENES_KEPT=0` takes the window at rest from 1153 to 942 MB anonymous (−211). The one kept is the 627 k-instruction scene from before a reload, kept under `PLEAMAR_SCENES_KEPT_MB` (300) because `scene_bytes` reckons 420 B an instruction (263 MB) where it measures ~460. Whether ola keeps one is a choice for ola (the switch), not changed here.
+- **C, the heap held over live (217 MB at rest; 346 MB right after a reload, 486 live / 832 anon):** a heap per reading also with the scenes thread off did not help at rest (1169 vs 1153 MB anon); the scenes thread on settles the same (1142). Packing the scene after compiling (§8.3) is still the road; not done.
+- **Readers (53 MB):** exact-capacity lists changed nothing (53.33 MB): it is the transitive closure itself (who reads each fact and property, through the binds), not slack; CSR would save only the list headers (~7 MB) and the lists grow in place when a prototype is attached (`attach_range`). Not done.
+- E (the scenes thread growing as rows grow) not looked at.
