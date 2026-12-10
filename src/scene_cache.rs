@@ -36,6 +36,7 @@ const MAGIC: &[u8; 8] = b"PLMSCENE";
 const ENV: &[&str] = &[
     "PLEAMAR_LIVE_VALUES",
     "PLEAMAR_STAMP",
+    "PLEAMAR_LAZY_BRANCH",
     "PLEAMAR_ROWS",
     "PLEAMAR_LET_GO",
     "PLEAMAR_LIB_PATH",

@@ -1,0 +1,1681 @@
+//! Lazy conditional branches inside `for` rows (prototype).
+//!
+//! Behind `PLEAMAR_LAZY_BRANCH=1`, a `group { show: COND … }` inside a `for` row whose
+//! `COND` reads only the row's record facts is compiled ONCE into a relocatable `LazyProto`
+//! instead of being unrolled per row. Each row keeps only a tiny `LazySlot` (two bound size
+//! properties `slot_w`/`slot_h`, two no-op edge instructions marking the splice point, and its
+//! finalized enclosing transforms/visibility/scroll container).
+//!
+//! At run time, when a slot's condition becomes true, an instance is stamped from its
+//! prototype into tail storage (or a freed block from the per-prototype free list — every
+//! instance of a prototype has identical sizes, so no compaction is needed) and spliced into
+//! the instruction, behavior, rule, and zone walking orders without re-reading or
+//! re-preparing the whole scene. When the condition stops holding for the grace time, the
+//! instance is detached and its storage block returned to the prototype's free list.
+
+use crate::scene::*;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Placeholder `PropId`s written by a prototype's final two `Behavior::Bind`s; relocated to
+/// `slot.size_w` and `slot.size_h` when an instance is stamped.
+pub const SIZE_W_PLACEHOLDER: PropId = PropId(u32::MAX - 1);
+pub const SIZE_H_PLACEHOLDER: PropId = PropId(u32::MAX - 2);
+
+/// Whether `PLEAMAR_LAZY_BRANCH=1` is active (off by default).
+pub fn enabled() -> bool {
+    std::env::var("PLEAMAR_LAZY_BRANCH").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+/// Grace time (seconds) before a hidden instance is detached and returned to the free list.
+/// Override with `PLEAMAR_LAZY_BRANCH_KEEP_SECS` (default 10 s).
+pub fn keep_secs() -> f32 {
+    std::env::var("PLEAMAR_LAZY_BRANCH_KEEP_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| *s >= 0.0).unwrap_or(10.0)
+}
+
+/// All lazy branch prototypes and per-row slots attached to a compiled `Scene`.
+/// Empty when `PLEAMAR_LAZY_BRANCH` is off.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct LazyBranches {
+    pub protos: Vec<LazyProto>,
+    pub slots: Vec<LazySlot>,
+    pub base_instrs: usize,
+    pub base_behaviors: usize,
+    pub base_rules: usize,
+    pub base_zones: usize,
+    pub base_zblocks: usize,
+    pub base_props: usize,
+    pub base_facts: usize,
+    pub next_zparent: u32,
+}
+
+impl LazyBranches {
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+}
+
+/// A conditional branch compiled once for one template row (`row_k`), ready to be stamped
+/// into any row's slot at run time.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct LazyProto {
+    pub row_var: String,
+    pub row_model: String,
+    pub row_k: usize,
+    pub row_keyed: bool,
+    pub row_count: Option<FactId>,
+    pub src_props: usize,
+    pub src_instrs: usize,
+    pub src_behaviors: usize,
+    pub src_zblocks: usize,
+    pub src_facts: usize,
+    pub src_zparent: u32,
+    pub src_copies: usize,
+    pub copies_span: usize,
+    pub zparent_span: u32,
+    pub instrs: Vec<Instr>,
+    pub props: Vec<(&'static str, f32, Spring)>,
+    pub behaviors: Vec<Behavior>,
+    /// Local zones: `at` is `0..instrs.len()`, `under` holds only transforms inside the
+    /// prototype (enclosing transforms come from `LazySlot::under`), `within` is either a
+    /// local `ZoneId` (`0..zones.len()`) or `None` (inherits `LazySlot::within`), `zblock`
+    /// is local `0..zblocks.len()` or `None` (inherits `LazySlot::zblock`).
+    pub zones: Vec<Zone>,
+    /// Local rules: every `ZoneId` is local `0..zones.len()`.
+    pub rules: Vec<Rule>,
+    /// Local `z:` blocks: `range` is `0..instrs.len()`.
+    pub zblocks: Vec<ZBlock>,
+    /// Local zone hover/press springs: `ZoneId` is local `0..zones.len()`.
+    pub zone_springs: Vec<(ZoneId, PropId, PropId)>,
+    /// Local facts created inside the prototype (e.g. a scrolling stack's `.grab`/`.pinned`).
+    pub facts: Vec<(&'static str, f32)>,
+    pub prop_aliases: Vec<(&'static str, PropId)>,
+    /// Counter-generated names created inside the prototype (for `carry_name`).
+    pub counters: Vec<(String, usize)>,
+    /// Row-dependent external (base) IDs referenced by this prototype, as `(id_in_row_k, name)`.
+    pub ext_facts: Vec<(FactId, String)>,
+    pub ext_texts: Vec<(TextId, String)>,
+    pub ext_props: Vec<(PropId, String)>,
+    pub ext_images: Vec<(ImageId, String)>,
+}
+
+/// Per-row lightweight slot in the base scene for one lazy branch.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct LazySlot {
+    pub proto: u32,
+    pub row_k: usize,
+    /// Condition (row presence && branch `show:`), reading only base facts.
+    pub when: Expr,
+    /// Base instruction index to splice BEFORE (the slot's closing no-op `Transform(None)`).
+    pub at_instr: usize,
+    /// Base behavior index to splice BEFORE.
+    pub at_behavior: usize,
+    /// Base rule index to splice BEFORE.
+    pub at_rule: usize,
+    /// Base properties bound to the branch's measured width and height.
+    pub size_w: PropId,
+    pub size_h: PropId,
+    /// Finalized enclosing transforms from the outer stacks/groups (harvested from the sentinel candidate).
+    pub under: Vec<Transform>,
+    /// Finalized enclosing visibility expression from the outer stacks/groups.
+    pub visible: Option<Expr>,
+    /// Finalized enclosing scrolling container zone, for wheel/drag nesting and `in_sight` clipping.
+    pub within: Option<ZoneId>,
+    /// Finalized enclosing `z:` block, if any.
+    pub zblock: Option<u32>,
+    /// Pre-resolved row-dependent external ID maps: `(proto_row_id, this_row_id)`, sorted by first element.
+    pub row_facts: Vec<(u32, u32)>,
+    pub row_texts: Vec<(u32, u32)>,
+    pub row_props: Vec<(u32, u32)>,
+    pub row_images: Vec<(u32, u32)>,
+}
+
+/// Fixed-size storage slice inside `Scene`'s flat `Vec`s assigned to one instance of a prototype.
+/// All instances of a given prototype have identical lengths in every range, enabling O(1)
+/// free-list reuse with zero compaction.
+#[derive(Clone, Debug)]
+pub struct SlotBlock {
+    pub instrs: Range<usize>,
+    pub props: Range<usize>,
+    pub behaviors: Range<usize>,
+    pub zones: Range<usize>,
+    pub rules: Range<usize>,
+    pub zblocks: Range<usize>,
+    pub zone_springs: Range<usize>,
+    pub facts: Range<usize>,
+    pub zparent_base: u32,
+    pub copies_base: usize,
+}
+
+/// A freshly stamped (relocated) instance of a prototype, ready to write into a `SlotBlock`.
+pub struct Stamped {
+    pub instrs: Vec<Instr>,
+    pub props: Vec<(&'static str, f32, Spring)>,
+    pub behaviors: Vec<Behavior>,
+    pub zones: Vec<Zone>,
+    pub rules: Vec<Rule>,
+    pub zblocks: Vec<ZBlock>,
+    pub zone_springs: Vec<(ZoneId, PropId, PropId)>,
+    pub facts: Vec<(&'static str, f32)>,
+}
+
+// ── Runtime relocation (reusing `stamp::carry_name` and `stamp::Reloc`'s logic) ──
+
+struct ProtoReloc<'a> {
+    proto: &'a LazyProto,
+    slot: &'a LazySlot,
+    block: &'a SlotBlock,
+    marks: [String; 4],
+    counters: HashMap<String, (String, usize)>,
+    kids: HashMap<usize, Kid>,
+    named: HashMap<String, String>,
+}
+
+impl<'a> ProtoReloc<'a> {
+    fn new(proto: &'a LazyProto, slot: &'a LazySlot, block: &'a SlotBlock) -> Self {
+        let marks = [
+            format!("#{}{}", proto.row_var, proto.row_k),
+            format!("{}.{}", proto.row_model, proto.row_k),
+            format!("#{}{}", proto.row_var, slot.row_k),
+            format!("{}.{}", proto.row_model, slot.row_k),
+        ];
+        let counters = proto.counters.iter().map(|(p, n)| (format!("{p}{n}"), (p.clone(), *n))).collect();
+        ProtoReloc { proto, slot, block, marks, counters, kids: HashMap::new(), named: HashMap::new() }
+    }
+
+    fn name(&mut self, s: &str) -> String {
+        if !s.contains(['#', '\u{b7}']) && !s.contains(self.marks[1].as_str()) {
+            return s.to_owned();
+        }
+        if let Some(n) = self.named.get(s) {
+            return n.clone();
+        }
+        let n = crate::language::carry_name(s, &self.marks, &self.counters, self.proto.src_copies, self.block.copies_base);
+        self.named.insert(s.to_owned(), n.clone());
+        n
+    }
+
+    fn sname(&mut self, s: &'static str) -> &'static str {
+        let n = self.name(s);
+        if n == s { s } else { intern(&n) }
+    }
+
+    fn prop(&self, p: PropId) -> PropId {
+        if p == SIZE_W_PLACEHOLDER {
+            return self.slot.size_w;
+        }
+        if p == SIZE_H_PLACEHOLDER {
+            return self.slot.size_h;
+        }
+        let x = p.0 as usize;
+        if x >= self.proto.src_props && x < self.proto.src_props + self.proto.props.len() {
+            return PropId((x - self.proto.src_props + self.block.props.start) as u32);
+        }
+        if let Ok(i) = self.slot.row_props.binary_search_by_key(&p.0, |&(a, _)| a) {
+            return PropId(self.slot.row_props[i].1);
+        }
+        p
+    }
+
+    fn fact(&self, f: FactId) -> FactId {
+        let x = f.0 as usize;
+        if x >= self.proto.src_facts && x < self.proto.src_facts + self.proto.facts.len() {
+            return FactId((x - self.proto.src_facts + self.block.facts.start) as u32);
+        }
+        if let Ok(i) = self.slot.row_facts.binary_search_by_key(&f.0, |&(a, _)| a) {
+            return FactId(self.slot.row_facts[i].1);
+        }
+        f
+    }
+
+    fn text(&self, t: TextId) -> TextId {
+        if let Ok(i) = self.slot.row_texts.binary_search_by_key(&t.0, |&(a, _)| a) {
+            return TextId(self.slot.row_texts[i].1);
+        }
+        t
+    }
+
+    fn image(&self, i: ImageId) -> ImageId {
+        if let Ok(k) = self.slot.row_images.binary_search_by_key(&i.0, |&(a, _)| a) {
+            return ImageId(self.slot.row_images[k].1);
+        }
+        i
+    }
+
+    fn local_zone(&self, z: ZoneId) -> ZoneId {
+        ZoneId(self.block.zones.start as u32 + z.0)
+    }
+
+    fn local_instr(&self, k: usize) -> usize {
+        self.block.instrs.start + k
+    }
+
+    fn local_zblock(&self, z: u32) -> u32 {
+        self.block.zblocks.start as u32 + z
+    }
+
+    fn zparent(&self, z: u32) -> u32 {
+        if z >= self.proto.src_zparent {
+            self.block.zparent_base + (z - self.proto.src_zparent)
+        } else {
+            z
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) -> Expr {
+        use Expr::*;
+        if let (Some(count), Gt(a, b)) = (self.proto.row_count, e) {
+            let reads_count = matches!(&*a.get(), H(h) if *h == count);
+            if reads_count && b.constant() == Some(self.proto.row_k as f32 + 0.5) {
+                return H(count).gt(K(self.slot.row_k as f32 + 0.5));
+            }
+        }
+        match e {
+            K(_) | Letter(_) | Payload => e.clone(),
+            P(p) => P(self.prop(*p)),
+            Vel(p) => Vel(self.prop(*p)),
+            H(h) => H(self.fact(*h)),
+            Add(a, b) => Add(self.kid(a), self.kid(b)),
+            Sub(a, b) => Sub(self.kid(a), self.kid(b)),
+            Mul(a, b) => Mul(self.kid(a), self.kid(b)),
+            Div(a, b) => Div(self.kid(a), self.kid(b)),
+            Min(a, b) => Min(self.kid(a), self.kid(b)),
+            Max(a, b) => Max(self.kid(a), self.kid(b)),
+            Abs(a) => Abs(self.kid(a)),
+            Floor(a) => Floor(self.kid(a)),
+            Sin(a) => Sin(self.kid(a)),
+            Cos(a) => Cos(self.kid(a)),
+            Ceil(a) => Ceil(self.kid(a)),
+            Smoothstep(x, y, a) => Smoothstep(*x, *y, self.kid(a)),
+            Mix(a, b, t) => Mix(self.kid(a), self.kid(b), self.kid(t)),
+            Gt(a, b) => Gt(self.kid(a), self.kid(b)),
+            And(a, b) => And(self.kid(a), self.kid(b)),
+            Or(a, b) => Or(self.kid(a), self.kid(b)),
+            Not(a) => Not(self.kid(a)),
+            Un(f, a) => Un(*f, self.kid(a)),
+            Bin(f, a, b) => Bin(*f, self.kid(a), self.kid(b)),
+            Pick(i, o) => Pick(self.kid(i), o.iter().map(|x| self.expr(x)).collect()),
+        }
+    }
+
+    fn kid(&mut self, k: &Kid) -> Kid {
+        match k.get() {
+            KidRef::Leaf(e) => match e {
+                Expr::K(_) | Expr::Letter(_) | Expr::Payload => k.clone(),
+                other => Kid::new(self.expr(&other)),
+            },
+            KidRef::Tree(e) => {
+                let at = e as *const Expr as usize;
+                if let Some(done) = self.kids.get(&at) {
+                    return done.clone();
+                }
+                let new = Kid::new(self.expr(e));
+                self.kids.insert(at, new.clone());
+                new
+            }
+        }
+    }
+
+    fn exprs(&mut self, v: &[Expr]) -> Vec<Expr> {
+        v.iter().map(|e| self.expr(e)).collect()
+    }
+    fn point(&mut self, p: &Point) -> Point {
+        (self.expr(&p.0), self.expr(&p.1))
+    }
+    fn kid_point(&mut self, p: &KidPoint) -> KidPoint {
+        (self.kid(&p.0), self.kid(&p.1))
+    }
+    fn color(&mut self, c: &Color) -> Color {
+        [self.expr(&c[0]), self.expr(&c[1]), self.expr(&c[2])]
+    }
+    fn opt(&mut self, e: &Option<Expr>) -> Option<Expr> {
+        e.as_ref().map(|e| self.expr(e))
+    }
+    fn opt_kid(&mut self, e: &Option<Kid>) -> Option<Kid> {
+        e.as_ref().map(|e| self.kid(e))
+    }
+    fn opt_color(&mut self, c: &Option<Color>) -> Option<Color> {
+        c.as_ref().map(|c| self.color(c))
+    }
+
+    fn shape(&mut self, s: &Shape) -> Shape {
+        match s {
+            Shape::Ellipse { center, radius, scale } => Shape::Ellipse { center: self.point(center), radius: self.expr(radius), scale: self.point(scale) },
+            Shape::Rect { center, half_size, radius } => Shape::Rect { center: self.point(center), half_size: self.point(half_size), radius: self.expr(radius) },
+            Shape::Arc { center, radius, opening, thickness } => Shape::Arc { center: self.point(center), radius: self.expr(radius), opening: self.expr(opening), thickness: self.expr(thickness) },
+            Shape::Segment { from, to, thickness } => Shape::Segment { from: self.point(from), to: self.point(to), thickness: self.expr(thickness) },
+            Shape::Rotated(s, a) => Shape::Rotated(Box::new(self.shape(s)), self.expr(a)),
+            Shape::Stroke(s, w) => Shape::Stroke(Box::new(self.shape(s)), self.expr(w)),
+            Shape::Path { origin, steps, closed, starts_on_first } => Shape::Path { origin: self.point(origin), steps: steps.iter().map(|x| self.step(x)).collect(), closed: *closed, starts_on_first: *starts_on_first },
+        }
+    }
+
+    fn step(&mut self, s: &PathStep) -> PathStep {
+        match s {
+            PathStep::Line(p) => PathStep::Line(self.point(p)),
+            PathStep::Curve { via, to } => PathStep::Curve { via: self.point(via), to: self.point(to) },
+            PathStep::Only { when, step } => PathStep::Only { when: self.expr(when), step: Box::new(self.step(step)) },
+        }
+    }
+
+    fn transform(&mut self, t: &Transform) -> Transform {
+        Transform { pivot: self.kid_point(&t.pivot), rotate: self.kid(&t.rotate), scale: self.kid_point(&t.scale), translate: self.kid_point(&t.translate) }
+    }
+
+    fn shadow(&mut self, s: &Shadow) -> Shadow {
+        Shadow { offset: self.point(&s.offset), blur: self.expr(&s.blur), alpha: self.expr(&s.alpha), color: self.opt_color(&s.color) }
+    }
+
+    fn glass(&mut self, g: &Glass) -> Glass {
+        Glass {
+            amount: self.expr(&g.amount),
+            lens: self.expr(&g.lens),
+            shine: g.shine.as_ref().map(|(a, b)| (self.expr(a), self.expr(b))),
+            refraction: self.expr(&g.refraction),
+            dispersion: self.expr(&g.dispersion),
+            dome: self.expr(&g.dome),
+            ripple: self.expr(&g.ripple),
+            frost: self.expr(&g.frost),
+            smoke: self.expr(&g.smoke),
+            milk: self.expr(&g.milk),
+            tint: self.expr(&g.tint),
+            vivid: self.expr(&g.vivid),
+            mirror: self.expr(&g.mirror),
+            highlight: self.expr(&g.highlight),
+        }
+    }
+
+    fn paint(&mut self, p: &Paint) -> Paint {
+        match p {
+            Paint::Color(c) => Paint::Color(self.color(c)),
+            Paint::Gradient { radial, from, to, stops } => Paint::Gradient {
+                radial: *radial,
+                from: self.point(from),
+                to: self.point(to),
+                stops: stops.iter().map(|(e, c)| (self.expr(e), self.color(c))).collect(),
+            },
+        }
+    }
+
+    fn content(&mut self, c: &Content) -> Content {
+        match c {
+            Content::Literal(s) => Content::Literal(s.clone()),
+            Content::Number(e, d, s) => Content::Number(self.expr(e), *d, s.clone()),
+            Content::Live(t) => Content::Live(self.text(*t)),
+            Content::Template(p) => Content::Template(self.pieces(p)),
+            Content::Translated { locale, versions } => Content::Translated { locale: self.fact(*locale), versions: versions.iter().map(|v| self.content(v)).collect() },
+            Content::Pick(e, v) => Content::Pick(self.expr(e), v.iter().map(|x| self.content(x)).collect()),
+        }
+    }
+
+    fn pieces(&mut self, p: &[Piece]) -> Vec<Piece> {
+        p.iter()
+            .map(|x| match x {
+                Piece::Literal(s) => Piece::Literal(s.clone()),
+                Piece::Live(t, c) => Piece::Live(self.text(*t), *c),
+                Piece::Number(e, d) => Piece::Number(self.expr(e), *d),
+                Piece::TimeSpan(e) => Piece::TimeSpan(self.expr(e)),
+                Piece::Name(e, n) => Piece::Name(self.expr(e), n.clone()),
+                Piece::Optional(i) => Piece::Optional(self.pieces(i)),
+                Piece::Span(i) => Piece::Span(self.pieces(i)),
+                Piece::Empty => Piece::Empty,
+                Piece::Pick(e, ids, c) => Piece::Pick(self.expr(e), ids.iter().map(|t| self.text(*t)).collect(), *c),
+            })
+            .collect()
+    }
+
+    fn style(&mut self, s: &Style) -> Style {
+        Style {
+            family: s.family,
+            px: s.px,
+            weight: s.weight,
+            color: self.color(&s.color),
+            line_height: s.line_height,
+            align: s.align,
+            max_lines: s.max_lines,
+            markdown: s.markdown,
+            tight: s.tight,
+            size: self.opt(&s.size),
+            size_exact: s.size_exact,
+            weight_exact: s.weight_exact,
+            weight_of: self.opt(&s.weight_of),
+            lines_of: self.opt(&s.lines_of),
+            family_from: s.family_from.map(|t| self.text(t)),
+            marks: s.marks.iter().map(|m| TextMark { from: self.expr(&m.from), to: self.expr(&m.to), color: self.opt_color(&m.color), look: m.look }).collect(),
+            markdown_colors: s.markdown_colors.as_ref().map(|c| {
+                let mut out: [Option<Color>; 5] = Default::default();
+                for (k, x) in c.iter().enumerate() {
+                    out[k] = self.opt_color(x);
+                }
+                Box::new(out)
+            }),
+            images: s.images,
+            code_block: s.code_block.as_ref().map(|c| Box::new(self.color(c))),
+            paragraph: s.paragraph,
+            list_indent: s.list_indent,
+        }
+    }
+
+    fn instr(&mut self, i: &Instr) -> Instr {
+        match i {
+            Instr::Group { shadow } => Instr::Group { shadow: shadow.as_ref().map(|s| Box::new(self.shadow(s))) },
+            Instr::Shape { shape, fusion } => Instr::Shape { shape: Box::new(self.shape(shape)), fusion: self.expr(fusion) },
+            Instr::Fill { paint, alpha, rim, light, border, glass_spec } => Instr::Fill {
+                paint: Box::new(self.paint(paint)),
+                alpha: self.kid(alpha),
+                rim: self.kid(rim),
+                light: light.as_ref().map(|l| Box::new(Light { amount: l.amount, from_y: self.expr(&l.from_y), height: l.height })),
+                border: border.as_ref().map(|b| Box::new((self.expr(&b.0), self.color(&b.1), self.expr(&b.2)))),
+                glass_spec: glass_spec.as_ref().map(|g| Box::new(self.glass(g))),
+            },
+            Instr::Clip(c) => Instr::Clip(c.as_ref().map(|c| Box::new((self.shape(&c.0), c.1)))),
+            Instr::Transform(t) => Instr::Transform(t.as_ref().map(|t| self.transform(t))),
+            Instr::Opacity(o) => Instr::Opacity(self.opt(o)),
+            Instr::Particles(p) => Instr::Particles(Box::new(Particles {
+                at: self.point(&p.at),
+                area: self.point(&p.area),
+                count: p.count,
+                life: (self.expr(&p.life.0), self.expr(&p.life.1)),
+                speed: (self.expr(&p.speed.0), self.expr(&p.speed.1)),
+                direction: self.expr(&p.direction),
+                spread: self.expr(&p.spread),
+                gravity: self.point(&p.gravity),
+                drag: self.expr(&p.drag),
+                size: (self.expr(&p.size.0), self.expr(&p.size.1)),
+                colors: (self.color(&p.colors.0), self.color(&p.colors.1)),
+                opacity: (self.expr(&p.opacity.0), self.expr(&p.opacity.1)),
+                shape: p.shape,
+                emit: self.expr(&p.emit),
+                burst: p.burst,
+                alpha: self.expr(&p.alpha),
+            })),
+            Instr::TextFx(f) => Instr::TextFx(Box::new(TextFx {
+                gradient: f.gradient.as_ref().map(|g| self.paint(g)),
+                outline: f.outline.as_ref().map(|(e, c)| (self.expr(e), self.color(c))),
+                shadow: f.shadow.as_ref().map(|s| self.shadow(s)),
+                letter_move: f.letter_move.as_ref().map(|p| self.point(p)),
+                letter_opacity: self.opt(&f.letter_opacity),
+                letter_scale: self.opt(&f.letter_scale),
+            })),
+            Instr::Selectable(c) => Instr::Selectable(Box::new(self.color(c))),
+            Instr::Effect(x) => Instr::Effect(Box::new(Effects {
+                alpha: self.expr(&x.alpha),
+                blur: self.opt(&x.blur),
+                glow: x.glow.as_ref().map(|(a, b, c)| (self.expr(a), self.expr(b), self.opt_color(c))),
+                saturation: self.opt(&x.saturation),
+                brightness: self.opt(&x.brightness),
+                contrast: self.opt(&x.contrast),
+                hue: self.opt(&x.hue),
+                mask: x.mask.as_ref().map(|m| match m {
+                    Mask::Linear(a, b) => Mask::Linear(self.point(a), self.point(b)),
+                    Mask::Radial(a, b, c) => Mask::Radial(self.point(a), self.expr(b), self.expr(c)),
+                }),
+                mode: x.mode,
+                shader: x.shader.as_ref().map(|s| GroupShader { shader: s.shader, values: self.exprs(&s.values), time: self.opt(&s.time), on: self.opt(&s.on) }),
+            })),
+            Instr::Fade(e) => Instr::Fade(self.expr(e)),
+            Instr::Solid { shape, color, alpha, glass_spec } => Instr::Solid {
+                shape: Box::new(self.shape(shape)),
+                color: Box::new(self.color(color)),
+                alpha: self.expr(alpha),
+                glass_spec: glass_spec.as_ref().map(|g| Box::new(self.glass(g))),
+            },
+            Instr::Shader(s) => Instr::Shader(Box::new(ShaderInstr {
+                shader: s.shader,
+                target: (self.expr(&s.target.0), self.expr(&s.target.1), self.expr(&s.target.2), self.expr(&s.target.3)),
+                corner: self.expr(&s.corner),
+                alpha: self.expr(&s.alpha),
+                values: self.exprs(&s.values),
+                colors: s.colors.iter().map(|c| self.color(c)).collect(),
+                time: self.opt(&s.time),
+                pointer: s.pointer.as_ref().map(|p| Box::new(self.point(p))),
+                behind: s.behind,
+            })),
+            Instr::Text { content, at, anchor, width, style, alpha, measure } => Instr::Text {
+                content: Box::new(self.content(content)),
+                at: Box::new(self.point(at)),
+                anchor: *anchor,
+                width: self.opt_kid(width),
+                style: Box::new(self.style(style)),
+                alpha: self.kid(alpha),
+                measure: measure.map(|(a, b)| (self.prop(a), self.prop(b))),
+            },
+            Instr::Field(f) => Instr::Field(Box::new(FieldInstr {
+                text: self.text(f.text),
+                zone: self.sname(f.zone),
+                at: self.point(&f.at),
+                width: self.expr(&f.width),
+                style: Box::new(self.style(&f.style)),
+                alpha: self.expr(&f.alpha),
+                placeholder: Box::new(self.content(&f.placeholder)),
+                selection: Box::new(self.color(&f.selection)),
+                secret: f.secret,
+                passive: f.passive,
+                lines: f.lines,
+                height: self.opt(&f.height),
+                send: self.expr(&f.send),
+                mentions: f.mentions.as_ref().map(|m| Box::new((self.color(&m.0), self.opt_color(&m.1)))),
+                paste_to_logic: f.paste_to_logic,
+            })),
+            Instr::Image { image, target, alpha, tint, cell, fit } => Instr::Image {
+                image: self.image(*image),
+                target: Box::new((self.expr(&target.0), self.expr(&target.1), self.expr(&target.2), self.expr(&target.3))),
+                alpha: self.expr(alpha),
+                tint: tint.as_ref().map(|c| Box::new(self.color(c))),
+                cell: cell.as_ref().map(|c| Box::new((self.expr(&c.0), self.expr(&c.1), self.expr(&c.2)))),
+                fit: *fit,
+            },
+            Instr::Window { .. } | Instr::Terminal(_) => i.clone(),
+        }
+    }
+
+    fn behavior(&mut self, b: &Behavior) -> Behavior {
+        match b {
+            Behavior::Blink { prop, every, duration } => Behavior::Blink { prop: self.prop(*prop), every: *every, duration: *duration },
+            Behavior::Wave { prop, frequency, amplitude } => Behavior::Wave { prop: self.prop(*prop), frequency: *frequency, amplitude: self.expr(amplitude) },
+            Behavior::Follow { prop, to } => Behavior::Follow { prop: self.prop(*prop), to: self.expr(to) },
+            Behavior::Bind { prop, to } => Behavior::Bind { prop: self.prop(*prop), to: self.expr(to) },
+            Behavior::Sort { keys, ord, pos } => Behavior::Sort {
+                keys: keys.iter().map(|k| self.exprs(k)).collect(),
+                ord: ord.iter().map(|p| self.prop(*p)).collect(),
+                pos: pos.iter().map(|p| self.prop(*p)).collect(),
+            },
+            Behavior::Places { places, lengths, start, at } => Behavior::Places {
+                places: self.exprs(places),
+                lengths: self.exprs(lengths),
+                start: self.expr(start),
+                at: at.iter().map(|p| self.prop(*p)).collect(),
+            },
+            Behavior::Keep { scroll, starts, lengths, until, pinned } => Behavior::Keep {
+                scroll: self.prop(*scroll),
+                starts: self.exprs(starts),
+                lengths: self.exprs(lengths),
+                until: self.expr(until),
+                pinned: pinned.map(|f| self.fact(f)),
+            },
+            Behavior::Stick { scroll, until, pinned, shown } => Behavior::Stick {
+                scroll: self.prop(*scroll),
+                until: self.expr(until),
+                pinned: self.fact(*pinned),
+                shown: self.expr(shown),
+            },
+            Behavior::Advance { prop, per_second } => Behavior::Advance { prop: self.prop(*prop), per_second: self.expr(per_second) },
+            Behavior::Gaze { x, y, center, reach, distance, rest } => Behavior::Gaze {
+                x: self.prop(*x),
+                y: self.prop(*y),
+                center: self.point(center),
+                reach: *reach,
+                distance: *distance,
+                rest: self.point(rest),
+            },
+        }
+    }
+
+    fn told(&mut self, t: &Told) -> Told {
+        Told {
+            role: t.role,
+            value: t.value.as_ref().map(|v| match v {
+                Said::Text(c) => Said::Text(self.content(c)),
+                Said::Number(e) => Said::Number(self.expr(e)),
+            }),
+            checked: self.opt(&t.checked),
+            selected: self.opt(&t.selected),
+        }
+    }
+
+    fn zone(&mut self, z: &Zone) -> Zone {
+        let mut under = self.slot.under.clone();
+        under.extend(z.under.iter().map(|t| self.transform(t)));
+        let local_active = self.expr(&z.active);
+        let active = match &self.slot.visible {
+            Some(v) => v.clone() * local_active,
+            None => local_active,
+        };
+        Zone {
+            id: self.sname(z.id),
+            shape: self.shape(&z.shape),
+            active,
+            cursor: z.cursor,
+            cursor_when: self.opt(&z.cursor_when),
+            under: Arc::new(under),
+            at: self.local_instr(z.at),
+            zblock: z.zblock.map(|b| self.local_zblock(b)).or(self.slot.zblock),
+            carries: z.carries.as_ref().map(|c| self.content(c)),
+            carry_icon: z.carry_icon.as_ref().map(|c| self.content(c)),
+            label: z.label.as_ref().map(|c| self.content(c)),
+            reach: z.reach,
+            scrolls: z.scrolls.map(|p| self.prop(p)),
+            sideways: z.sideways,
+            within: z.within.map(|w| self.local_zone(w)).or(self.slot.within),
+            told: z.told.as_ref().map(|t| Box::new(self.told(t))),
+            handle: z.handle.as_ref().map(|h| Box::new(Handle { window: self.expr(&h.window), edges: h.edges })),
+            yields: self.opt(&z.yields),
+            line: z.line,
+        }
+    }
+
+    fn trigger(&mut self, t: &Trigger) -> Trigger {
+        match t {
+            Trigger::Enter(z) => Trigger::Enter(self.local_zone(*z)),
+            Trigger::Leave(z) => Trigger::Leave(self.local_zone(*z)),
+            Trigger::Press(z) => Trigger::Press(self.local_zone(*z)),
+            Trigger::Double(z) => Trigger::Double(self.local_zone(*z)),
+            Trigger::Grab(z) => Trigger::Grab(self.local_zone(*z)),
+            Trigger::PressWith(z, b) => Trigger::PressWith(self.local_zone(*z), *b),
+            Trigger::Release(z) => Trigger::Release(self.local_zone(*z)),
+            Trigger::Wheel(z) => Trigger::Wheel(self.local_zone(*z)),
+            Trigger::Pinch(z) => Trigger::Pinch(self.local_zone(*z)),
+            Trigger::Drag(z) => Trigger::Drag(self.local_zone(*z)),
+            Trigger::Throw(z) => Trigger::Throw(self.local_zone(*z)),
+            Trigger::Hold { zone, duration } => Trigger::Hold { zone: self.local_zone(*zone), duration: *duration },
+            Trigger::Key(k) => Trigger::Key(k.clone()),
+            Trigger::KeyUp(k) => Trigger::KeyUp(k.clone()),
+            Trigger::Submit(t) => Trigger::Submit(self.text(*t)),
+            Trigger::FocusGained => Trigger::FocusGained,
+            Trigger::FocusLost => Trigger::FocusLost,
+            Trigger::Receive(z) => Trigger::Receive(self.local_zone(*z)),
+            Trigger::Carry(z) => Trigger::Carry(self.local_zone(*z)),
+            Trigger::Above { zone, also, duration } => Trigger::Above { zone: self.local_zone(*zone), also: also.iter().map(|z| self.local_zone(*z)).collect(), duration: *duration },
+            Trigger::Away { zone, also, duration } => Trigger::Away { zone: self.local_zone(*zone), also: also.iter().map(|z| self.local_zone(*z)).collect(), duration: *duration },
+            Trigger::Idle { duration, during } => Trigger::Idle { duration: *duration, during: self.expr(during) },
+            Trigger::Every { between, during } => Trigger::Every { between: *between, during: self.expr(during) },
+            Trigger::Change(e) => Trigger::Change(self.expr(e)),
+            Trigger::Still { value, duration } => Trigger::Still { value: self.expr(value), duration: *duration },
+            Trigger::On(s) => Trigger::On(*s),
+        }
+    }
+
+    fn effect(&mut self, e: &Effect) -> Effect {
+        match e {
+            Effect::Animate(t) => Effect::Animate(Transition { prop: self.prop(t.prop), to: self.expr(&t.to), spring: t.spring, delay: t.delay }),
+            Effect::Fact(f, v) => Effect::Fact(self.fact(*f), self.expr(v)),
+            Effect::FactAt(fs, i, v) => Effect::FactAt(fs.iter().map(|f| self.fact(*f)).collect(), self.expr(i), self.expr(v)),
+            Effect::Toggle(f) => Effect::Toggle(self.fact(*f)),
+            Effect::Signal(s, v) => Effect::Signal(*s, self.opt(v)),
+            Effect::SignalWith(s, vs) => Effect::SignalWith(*s, vs.iter().map(|(n, v)| (*n, self.expr(v))).collect()),
+            Effect::Impulse(p, v) => Effect::Impulse(self.prop(*p), self.expr(v)),
+            Effect::Fling { prop, row, until, pinned } => Effect::Fling { prop: self.prop(*prop), row: *row, until: self.expr(until), pinned: pinned.map(|f| self.fact(f)) },
+            Effect::Halt { prop, until, pinned } => Effect::Halt { prop: self.prop(*prop), until: self.expr(until), pinned: pinned.map(|f| self.fact(f)) },
+            Effect::Ripple(z) => Effect::Ripple(self.local_zone(*z)),
+            Effect::Gesture(g) => Effect::Gesture(*g),
+            Effect::FocusField(t) => Effect::FocusField(t.map(|t| self.text(t))),
+            Effect::FocusTerminal(s) => Effect::FocusTerminal(s),
+            Effect::Quit => Effect::Quit,
+            Effect::OwnWindow(w) => Effect::OwnWindow(*w),
+            Effect::Text(t, v) => Effect::Text(
+                self.text(*t),
+                match v {
+                    TextValue::Words(w) => TextValue::Words(w.clone()),
+                    TextValue::Of(o) => TextValue::Of(self.text(*o)),
+                },
+            ),
+            Effect::Window(a, v) => Effect::Window(*a, self.expr(v)),
+            Effect::Launch(c) => Effect::Launch(self.content(c)),
+            Effect::Dock(a, b, d) => Effect::Dock(self.expr(a), self.opt(b), *d),
+            Effect::WindowTo(a, b) => Effect::WindowTo(self.expr(a), self.expr(b)),
+            Effect::WindowSwap(a, b) => Effect::WindowSwap(self.expr(a), self.expr(b)),
+            Effect::Accept(a) => Effect::Accept(self.expr(a)),
+            Effect::Workspace(a, b) => Effect::Workspace(self.expr(a), self.opt(b)),
+            Effect::WindowToWorkspace(a, b, c) => Effect::WindowToWorkspace(self.expr(a), self.expr(b), self.opt(c)),
+            Effect::WindowAside(a) => Effect::WindowAside(self.expr(a)),
+            Effect::WorkspaceTo(a, b, c) => Effect::WorkspaceTo(self.expr(a), self.opt(b), self.expr(c)),
+            Effect::WorkspaceClose(a, b) => Effect::WorkspaceClose(self.expr(a), self.opt(b)),
+            Effect::Pick(p) => Effect::Pick(p.as_ref().map(|(w, e)| (*w, self.expr(e)))),
+        }
+    }
+
+    fn rule(&mut self, r: &Rule) -> Rule {
+        Rule {
+            when: self.trigger(&r.when),
+            guard: self.opt(&r.guard),
+            effects: r.effects.iter().map(|e| self.effect(e)).collect(),
+        }
+    }
+
+    fn stamp(mut self) -> Stamped {
+        let instrs = self.proto.instrs.iter().map(|i| self.instr(i)).collect();
+        let props = self.proto.props.iter().map(|(n, v, s)| (self.sname(n), *v, *s)).collect();
+        let behaviors = self.proto.behaviors.iter().map(|b| self.behavior(b)).collect();
+        let zones = self.proto.zones.iter().map(|z| self.zone(z)).collect();
+        let rules = self.proto.rules.iter().map(|r| self.rule(r)).collect();
+        let zblocks = self
+            .proto
+            .zblocks
+            .iter()
+            .map(|z| ZBlock { range: self.local_instr(z.range.start)..self.local_instr(z.range.end), z: self.expr(&z.z), parent: self.zparent(z.parent) })
+            .collect();
+        let zone_springs = self.proto.zone_springs.iter().map(|(z, h, p)| (self.local_zone(*z), self.prop(*h), self.prop(*p))).collect();
+        let facts = self.proto.facts.iter().map(|(n, v)| (self.sname(n), *v)).collect();
+        Stamped { instrs, props, behaviors, zones, rules, zblocks, zone_springs, facts }
+    }
+}
+
+/// Stamp `proto` for `slot` into the storage slice `block`.
+pub fn stamp_instance(proto: &LazyProto, slot: &LazySlot, block: &SlotBlock) -> Stamped {
+    ProtoReloc::new(proto, slot, block).stamp()
+}
+
+// ── Static ID collector (used once at compile time to build `ext_*` tables) ──
+
+#[derive(Default)]
+pub struct IdCollector {
+    pub props: HashSet<u32>,
+    pub facts: HashSet<u32>,
+    pub texts: HashSet<u32>,
+    pub images: HashSet<u32>,
+}
+
+impl IdCollector {
+    pub fn expr(&mut self, e: &Expr) {
+        let (mut ps, mut fs) = (Vec::new(), Vec::new());
+        e.inputs(&mut ps, &mut fs);
+        self.props.extend(ps);
+        self.facts.extend(fs);
+    }
+    pub fn kid(&mut self, k: &Kid) {
+        match k.get() {
+            KidRef::Leaf(e) => self.expr(&e),
+            KidRef::Tree(e) => self.expr(e),
+        }
+    }
+    pub fn opt(&mut self, e: &Option<Expr>) {
+        if let Some(e) = e {
+            self.expr(e);
+        }
+    }
+    pub fn opt_kid(&mut self, k: &Option<Kid>) {
+        if let Some(k) = k {
+            self.kid(k);
+        }
+    }
+    pub fn point(&mut self, p: &Point) {
+        self.expr(&p.0);
+        self.expr(&p.1);
+    }
+    pub fn kid_point(&mut self, p: &KidPoint) {
+        self.kid(&p.0);
+        self.kid(&p.1);
+    }
+    pub fn color(&mut self, c: &Color) {
+        for x in c {
+            self.expr(x);
+        }
+    }
+    pub fn opt_color(&mut self, c: &Option<Color>) {
+        if let Some(c) = c {
+            self.color(c);
+        }
+    }
+    pub fn shape(&mut self, s: &Shape) {
+        match s {
+            Shape::Ellipse { center, radius, scale } => {
+                self.point(center);
+                self.expr(radius);
+                self.point(scale);
+            }
+            Shape::Rect { center, half_size, radius } => {
+                self.point(center);
+                self.point(half_size);
+                self.expr(radius);
+            }
+            Shape::Arc { center, radius, opening, thickness } => {
+                self.point(center);
+                self.expr(radius);
+                self.expr(opening);
+                self.expr(thickness);
+            }
+            Shape::Segment { from, to, thickness } => {
+                self.point(from);
+                self.point(to);
+                self.expr(thickness);
+            }
+            Shape::Rotated(s, a) | Shape::Stroke(s, a) => {
+                self.shape(s);
+                self.expr(a);
+            }
+            Shape::Path { origin, steps, .. } => {
+                self.point(origin);
+                for st in steps {
+                    self.step(st);
+                }
+            }
+        }
+    }
+    fn step(&mut self, s: &PathStep) {
+        match s {
+            PathStep::Line(p) => self.point(p),
+            PathStep::Curve { via, to } => {
+                self.point(via);
+                self.point(to);
+            }
+            PathStep::Only { when, step } => {
+                self.expr(when);
+                self.step(step);
+            }
+        }
+    }
+    pub fn transform(&mut self, t: &Transform) {
+        self.kid_point(&t.pivot);
+        self.kid(&t.rotate);
+        self.kid_point(&t.scale);
+        self.kid_point(&t.translate);
+    }
+    fn shadow(&mut self, s: &Shadow) {
+        self.point(&s.offset);
+        self.expr(&s.blur);
+        self.expr(&s.alpha);
+        self.opt_color(&s.color);
+    }
+    fn glass(&mut self, g: &Glass) {
+        for e in [&g.amount, &g.lens, &g.refraction, &g.dispersion, &g.dome, &g.ripple, &g.frost, &g.smoke, &g.milk, &g.tint, &g.vivid, &g.mirror, &g.highlight] {
+            self.expr(e);
+        }
+        if let Some((a, b)) = &g.shine {
+            self.expr(a);
+            self.expr(b);
+        }
+    }
+    fn paint(&mut self, p: &Paint) {
+        match p {
+            Paint::Color(c) => self.color(c),
+            Paint::Gradient { from, to, stops, .. } => {
+                self.point(from);
+                self.point(to);
+                for (e, c) in stops {
+                    self.expr(e);
+                    self.color(c);
+                }
+            }
+        }
+    }
+    fn content(&mut self, c: &Content) {
+        match c {
+            Content::Literal(_) => {}
+            Content::Number(e, _, _) => self.expr(e),
+            Content::Live(t) => {
+                self.texts.insert(t.0);
+            }
+            Content::Template(ps) => self.pieces(ps),
+            Content::Translated { locale, versions } => {
+                self.facts.insert(locale.0);
+                for v in versions {
+                    self.content(v);
+                }
+            }
+            Content::Pick(e, vs) => {
+                self.expr(e);
+                for v in vs {
+                    self.content(v);
+                }
+            }
+        }
+    }
+    fn pieces(&mut self, ps: &[Piece]) {
+        for x in ps {
+            match x {
+                Piece::Literal(_) | Piece::Empty => {}
+                Piece::Live(t, _) => {
+                    self.texts.insert(t.0);
+                }
+                Piece::Number(e, _) | Piece::TimeSpan(e) | Piece::Name(e, _) => self.expr(e),
+                Piece::Optional(i) | Piece::Span(i) => self.pieces(i),
+                Piece::Pick(e, ids, _) => {
+                    self.expr(e);
+                    for t in ids {
+                        self.texts.insert(t.0);
+                    }
+                }
+            }
+        }
+    }
+    fn style(&mut self, s: &Style) {
+        self.color(&s.color);
+        self.opt(&s.size);
+        self.opt(&s.weight_of);
+        self.opt(&s.lines_of);
+        if let Some(t) = s.family_from {
+            self.texts.insert(t.0);
+        }
+        for m in &s.marks {
+            self.expr(&m.from);
+            self.expr(&m.to);
+            self.opt_color(&m.color);
+        }
+        if let Some(mc) = &s.markdown_colors {
+            for c in mc.iter() {
+                self.opt_color(c);
+            }
+        }
+        if let Some(cb) = &s.code_block {
+            self.color(cb);
+        }
+    }
+    pub fn instr(&mut self, i: &Instr) {
+        match i {
+            Instr::Group { shadow } => {
+                if let Some(s) = shadow {
+                    self.shadow(s);
+                }
+            }
+            Instr::Shape { shape, fusion } => {
+                self.shape(shape);
+                self.expr(fusion);
+            }
+            Instr::Fill { paint, alpha, rim, light, border, glass_spec } => {
+                self.paint(paint);
+                self.kid(alpha);
+                self.kid(rim);
+                if let Some(l) = light {
+                    self.expr(&l.from_y);
+                }
+                if let Some(b) = border {
+                    self.expr(&b.0);
+                    self.color(&b.1);
+                    self.expr(&b.2);
+                }
+                if let Some(g) = glass_spec {
+                    self.glass(g);
+                }
+            }
+            Instr::Clip(c) => {
+                if let Some(c) = c {
+                    self.shape(&c.0);
+                }
+            }
+            Instr::Transform(t) => {
+                if let Some(t) = t {
+                    self.transform(t);
+                }
+            }
+            Instr::Opacity(o) => self.opt(o),
+            Instr::Particles(p) => {
+                self.point(&p.at);
+                self.point(&p.area);
+                self.expr(&p.life.0);
+                self.expr(&p.life.1);
+                self.expr(&p.speed.0);
+                self.expr(&p.speed.1);
+                self.expr(&p.direction);
+                self.expr(&p.spread);
+                self.point(&p.gravity);
+                self.expr(&p.drag);
+                self.expr(&p.size.0);
+                self.expr(&p.size.1);
+                self.color(&p.colors.0);
+                self.color(&p.colors.1);
+                self.expr(&p.opacity.0);
+                self.expr(&p.opacity.1);
+                self.expr(&p.emit);
+                self.expr(&p.alpha);
+            }
+            Instr::TextFx(f) => {
+                if let Some(g) = &f.gradient {
+                    self.paint(g);
+                }
+                if let Some((e, c)) = &f.outline {
+                    self.expr(e);
+                    self.color(c);
+                }
+                if let Some(s) = &f.shadow {
+                    self.shadow(s);
+                }
+                if let Some(p) = &f.letter_move {
+                    self.point(p);
+                }
+                self.opt(&f.letter_opacity);
+                self.opt(&f.letter_scale);
+            }
+            Instr::Selectable(c) => self.color(c),
+            Instr::Effect(x) => {
+                self.expr(&x.alpha);
+                self.opt(&x.blur);
+                if let Some((a, b, c)) = &x.glow {
+                    self.expr(a);
+                    self.expr(b);
+                    self.opt_color(c);
+                }
+                self.opt(&x.saturation);
+                self.opt(&x.brightness);
+                self.opt(&x.contrast);
+                self.opt(&x.hue);
+                if let Some(m) = &x.mask {
+                    match m {
+                        Mask::Linear(a, b) => {
+                            self.point(a);
+                            self.point(b);
+                        }
+                        Mask::Radial(a, b, c) => {
+                            self.point(a);
+                            self.expr(b);
+                            self.expr(c);
+                        }
+                    }
+                }
+                if let Some(s) = &x.shader {
+                    for e in &s.values {
+                        self.expr(e);
+                    }
+                    self.opt(&s.time);
+                    self.opt(&s.on);
+                }
+            }
+            Instr::Fade(e) => self.expr(e),
+            Instr::Solid { shape, color, alpha, glass_spec } => {
+                self.shape(shape);
+                self.color(color);
+                self.expr(alpha);
+                if let Some(g) = glass_spec {
+                    self.glass(g);
+                }
+            }
+            Instr::Shader(s) => {
+                self.expr(&s.target.0);
+                self.expr(&s.target.1);
+                self.expr(&s.target.2);
+                self.expr(&s.target.3);
+                self.expr(&s.corner);
+                self.expr(&s.alpha);
+                for e in &s.values {
+                    self.expr(e);
+                }
+                for c in &s.colors {
+                    self.color(c);
+                }
+                self.opt(&s.time);
+                if let Some(p) = &s.pointer {
+                    self.point(p);
+                }
+            }
+            Instr::Text { content, at, width, style, alpha, measure, .. } => {
+                self.content(content);
+                self.point(at);
+                self.opt_kid(width);
+                self.style(style);
+                self.kid(alpha);
+                if let Some((a, b)) = measure {
+                    self.props.insert(a.0);
+                    self.props.insert(b.0);
+                }
+            }
+            Instr::Field(f) => {
+                self.texts.insert(f.text.0);
+                self.point(&f.at);
+                self.expr(&f.width);
+                self.style(&f.style);
+                self.expr(&f.alpha);
+                self.content(&f.placeholder);
+                self.color(&f.selection);
+                self.opt(&f.height);
+                self.expr(&f.send);
+                if let Some(m) = &f.mentions {
+                    self.color(&m.0);
+                    self.opt_color(&m.1);
+                }
+            }
+            Instr::Image { image, target, alpha, tint, cell, .. } => {
+                self.images.insert(image.0);
+                self.expr(&target.0);
+                self.expr(&target.1);
+                self.expr(&target.2);
+                self.expr(&target.3);
+                self.expr(alpha);
+                if let Some(c) = tint {
+                    self.color(c);
+                }
+                if let Some(c) = cell {
+                    self.expr(&c.0);
+                    self.expr(&c.1);
+                    self.expr(&c.2);
+                }
+            }
+            Instr::Window { .. } | Instr::Terminal(_) => {}
+        }
+    }
+    pub fn behavior(&mut self, b: &Behavior) {
+        match b {
+            Behavior::Blink { prop, .. } => {
+                self.props.insert(prop.0);
+            }
+            Behavior::Wave { prop, amplitude, .. } => {
+                self.props.insert(prop.0);
+                self.expr(amplitude);
+            }
+            Behavior::Follow { prop, to } | Behavior::Bind { prop, to } => {
+                self.props.insert(prop.0);
+                self.expr(to);
+            }
+            Behavior::Sort { keys, ord, pos } => {
+                for e in keys.iter().flatten() {
+                    self.expr(e);
+                }
+                for p in ord.iter().chain(pos) {
+                    self.props.insert(p.0);
+                }
+            }
+            Behavior::Places { places, lengths, start, at } => {
+                for e in places.iter().chain(lengths).chain([start]) {
+                    self.expr(e);
+                }
+                for p in at {
+                    self.props.insert(p.0);
+                }
+            }
+            Behavior::Keep { scroll, starts, lengths, until, pinned } => {
+                self.props.insert(scroll.0);
+                for e in starts.iter().chain(lengths).chain([until]) {
+                    self.expr(e);
+                }
+                if let Some(f) = pinned {
+                    self.facts.insert(f.0);
+                }
+            }
+            Behavior::Stick { scroll, until, pinned, shown } => {
+                self.props.insert(scroll.0);
+                self.expr(until);
+                self.facts.insert(pinned.0);
+                self.expr(shown);
+            }
+            Behavior::Advance { prop, per_second } => {
+                self.props.insert(prop.0);
+                self.expr(per_second);
+            }
+            Behavior::Gaze { x, y, center, rest, .. } => {
+                self.props.insert(x.0);
+                self.props.insert(y.0);
+                self.point(center);
+                self.point(rest);
+            }
+        }
+    }
+    pub fn zone(&mut self, z: &Zone) {
+        self.shape(&z.shape);
+        self.expr(&z.active);
+        self.opt(&z.cursor_when);
+        for t in z.under.iter() {
+            self.transform(t);
+        }
+        if let Some(c) = &z.carries {
+            self.content(c);
+        }
+        if let Some(c) = &z.carry_icon {
+            self.content(c);
+        }
+        if let Some(c) = &z.label {
+            self.content(c);
+        }
+        if let Some(p) = z.scrolls {
+            self.props.insert(p.0);
+        }
+        if let Some(t) = &z.told {
+            if let Some(v) = &t.value {
+                match v {
+                    Said::Text(c) => self.content(c),
+                    Said::Number(e) => self.expr(e),
+                }
+            }
+            self.opt(&t.checked);
+            self.opt(&t.selected);
+        }
+        if let Some(h) = &z.handle {
+            self.expr(&h.window);
+        }
+        self.opt(&z.yields);
+    }
+    pub fn rule(&mut self, r: &Rule) {
+        match &r.when {
+            Trigger::Submit(t) => {
+                self.texts.insert(t.0);
+            }
+            Trigger::Idle { during, .. } | Trigger::Every { during, .. } | Trigger::Change(during) => self.expr(during),
+            Trigger::Still { value, .. } => self.expr(value),
+            _ => {}
+        }
+        self.opt(&r.guard);
+        for e in &r.effects {
+            match e {
+                Effect::Animate(t) => {
+                    self.props.insert(t.prop.0);
+                    self.expr(&t.to);
+                }
+                Effect::Fact(f, v) => {
+                    self.facts.insert(f.0);
+                    self.expr(v);
+                }
+                Effect::FactAt(fs, i, v) => {
+                    for f in fs {
+                        self.facts.insert(f.0);
+                    }
+                    self.expr(i);
+                    self.expr(v);
+                }
+                Effect::Toggle(f) => {
+                    self.facts.insert(f.0);
+                }
+                Effect::Signal(_, v) => self.opt(v),
+                Effect::SignalWith(_, vs) => {
+                    for (_, v) in vs {
+                        self.expr(v);
+                    }
+                }
+                Effect::Impulse(p, v) => {
+                    self.props.insert(p.0);
+                    self.expr(v);
+                }
+                Effect::Fling { prop, until, pinned, .. } | Effect::Halt { prop, until, pinned } => {
+                    self.props.insert(prop.0);
+                    self.expr(until);
+                    if let Some(f) = pinned {
+                        self.facts.insert(f.0);
+                    }
+                }
+                Effect::FocusField(Some(t)) => {
+                    self.texts.insert(t.0);
+                }
+                Effect::Text(t, v) => {
+                    self.texts.insert(t.0);
+                    if let TextValue::Of(o) = v {
+                        self.texts.insert(o.0);
+                    }
+                }
+                Effect::Window(_, v) | Effect::Accept(v) | Effect::WindowAside(v) => self.expr(v),
+                Effect::Launch(c) => self.content(c),
+                Effect::Dock(a, b, _) | Effect::Workspace(a, b) => {
+                    self.expr(a);
+                    self.opt(b);
+                }
+                Effect::WindowTo(a, b) | Effect::WindowSwap(a, b) => {
+                    self.expr(a);
+                    self.expr(b);
+                }
+                Effect::WindowToWorkspace(a, b, c) => {
+                    self.expr(a);
+                    self.expr(b);
+                    self.opt(c);
+                }
+                Effect::WorkspaceClose(a, c) => {
+                    self.expr(a);
+                    self.opt(c);
+                }
+                Effect::WorkspaceTo(a, b, c) => {
+                    self.expr(a);
+                    self.opt(b);
+                    self.expr(c);
+                }
+                Effect::Pick(Some((_, v))) => self.expr(v),
+                _ => {}
+            }
+        }
+    }
+}
+
+// ── Runtime state (owned by the render thread) ───────────────────
+
+#[derive(Default)]
+pub struct SlotState {
+    pub block: Option<SlotBlock>,
+    pub hidden_since: Option<Instant>,
+    pub attached_at: Option<Instant>,
+    /// Facts and properties whose `Readers` lists we appended this slot's behaviors to (for O(part) detach).
+    pub reader_facts: Vec<u32>,
+    pub reader_props: Vec<u32>,
+    /// Edges added to `Onlookers::extra_feeds` for this slot (for O(part) detach).
+    pub onlooker_edges: Vec<(u32, u32)>,
+}
+
+#[derive(Default)]
+pub struct LazyRuntime {
+    pub slots: Vec<SlotState>,
+    /// Per-prototype free list of identically sized `SlotBlock`s (no compaction needed).
+    pub free_lists: Vec<Vec<SlotBlock>>,
+    pub next_zparent: u32,
+    pub next_copies: usize,
+    /// Ranges currently sitting in `free_lists` (detached holes): excluded from zones, behaviors, rules.
+    pub detached_instrs: Vec<Range<usize>>,
+    pub detached_behaviors: Vec<Range<usize>>,
+    pub detached_rules: Vec<Range<usize>>,
+    /// Spliced behavior order (`Some` whenever any lazy branch has ever been attached).
+    pub behavior_order: Option<Vec<u32>>,
+    /// Spliced rule order (`Some` whenever any lazy branch has ever been attached).
+    pub rule_order: Option<Vec<u32>>,
+    /// Increments on every attach or detach so `z_memo` / `compose_memo` / `awake` refresh.
+    pub generation: u64,
+    pub total_attaches: usize,
+    pub total_reuses: usize,
+    pub total_detaches: usize,
+}
+
+impl LazyRuntime {
+    pub fn reset(&mut self, scene: &Scene) {
+        self.slots = (0..scene.lazy.slots.len()).map(|_| SlotState::default()).collect();
+        self.free_lists = (0..scene.lazy.protos.len()).map(|_| Vec::new()).collect();
+        self.next_zparent = scene.lazy.next_zparent;
+        self.next_copies = 1_000_000;
+        self.detached_instrs.clear();
+        self.detached_behaviors.clear();
+        self.detached_rules.clear();
+        self.behavior_order = None;
+        self.rule_order = None;
+        self.generation += 1;
+        self.total_attaches = 0;
+        self.total_reuses = 0;
+        self.total_detaches = 0;
+    }
+
+    pub fn active(&self) -> bool {
+        !self.slots.is_empty()
+    }
+
+    pub fn has_tail_parts(&self, scene: &Scene) -> bool {
+        !scene.lazy.is_empty() && (scene.instrs.len() > scene.lazy.base_instrs || self.slots.iter().any(|s| s.block.is_some()))
+    }
+
+    /// Rebuilds detached hole ranges and spliced behavior/rule orders after an attach or detach.
+    pub fn rebuild_orders(&mut self, scene: &Scene) {
+        self.detached_instrs.clear();
+        self.detached_behaviors.clear();
+        self.detached_rules.clear();
+        for fl in &self.free_lists {
+            for b in fl {
+                if !b.instrs.is_empty() {
+                    self.detached_instrs.push(b.instrs.clone());
+                }
+                if !b.behaviors.is_empty() {
+                    self.detached_behaviors.push(b.behaviors.clone());
+                }
+                if !b.rules.is_empty() {
+                    self.detached_rules.push(b.rules.clone());
+                }
+            }
+        }
+        // Spliced behavior order: base behaviors `0..base_behaviors` with each attached slot's
+        // behaviors spliced BEFORE `slot.at_behavior`.
+        let mut att_beh: Vec<(usize, Range<usize>)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, st)| st.block.as_ref().map(|b| (scene.lazy.slots[i].at_behavior, b.behaviors.clone())))
+            .collect();
+        att_beh.sort_by_key(|(at, _)| *at);
+        let mut b_ord = Vec::with_capacity(scene.behaviors.len());
+        let mut ai = 0;
+        for i in 0..=scene.lazy.base_behaviors {
+            while ai < att_beh.len() && att_beh[ai].0 == i {
+                for k in att_beh[ai].1.clone() {
+                    b_ord.push(k as u32);
+                }
+                ai += 1;
+            }
+            if i < scene.lazy.base_behaviors {
+                b_ord.push(i as u32);
+            }
+        }
+        self.behavior_order = Some(b_ord);
+
+        // Spliced rule order: base rules `0..base_rules` with each attached slot's rules spliced
+        // BEFORE `slot.at_rule`.
+        let mut att_rul: Vec<(usize, Range<usize>)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, st)| st.block.as_ref().map(|b| (scene.lazy.slots[i].at_rule, b.rules.clone())))
+            .collect();
+        att_rul.sort_by_key(|(at, _)| *at);
+        let mut r_ord = Vec::with_capacity(scene.rules.len());
+        let mut ri = 0;
+        for i in 0..=scene.lazy.base_rules {
+            while ri < att_rul.len() && att_rul[ri].0 == i {
+                for k in att_rul[ri].1.clone() {
+                    r_ord.push(k as u32);
+                }
+                ri += 1;
+            }
+            if i < scene.lazy.base_rules {
+                r_ord.push(i as u32);
+            }
+        }
+        self.rule_order = Some(r_ord);
+        self.generation += 1;
+    }
+
+    /// Computes the spliced instruction walking order and `zone_rank` (with `z:` applied over
+    /// the spliced order). Detached holes are omitted from `order` so `compose` never visits them.
+    pub fn arrange(&self, scene: &Scene, c: Ctx) -> Option<ZArrangement> {
+        if !self.has_tail_parts(scene) {
+            return scene.z_arrange(c);
+        }
+        let base_n = scene.lazy.base_instrs;
+        let mut attached: Vec<(usize, Range<usize>)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, st)| st.block.as_ref().map(|b| (scene.lazy.slots[i].at_instr, b.instrs.clone())))
+            .collect();
+        attached.sort_by_key(|(at, _)| *at);
+        let total: usize = base_n + attached.iter().map(|(_, r)| r.len()).sum::<usize>();
+        let mut raw_order = Vec::with_capacity(total);
+        let mut ai = 0;
+        for i in 0..=base_n {
+            while ai < attached.len() && attached[ai].0 == i {
+                raw_order.extend(attached[ai].1.clone());
+                ai += 1;
+            }
+            if i < base_n {
+                raw_order.push(i);
+            }
+        }
+
+        // Map each instruction index to its position in `raw_order` (usize::MAX if detached).
+        let mut raw_pos = vec![usize::MAX; scene.instrs.len()];
+        for (p, &idx) in raw_order.iter().enumerate() {
+            raw_pos[idx] = p;
+        }
+
+        // Active `z:` blocks (non-empty and not in a detached hole), mapped to `raw_order` spans.
+        let active_zblocks: Vec<(usize, Range<usize>, u32)> = scene
+            .zblocks
+            .iter()
+            .enumerate()
+            .filter_map(|(k, b)| {
+                if b.range.is_empty() {
+                    return None;
+                }
+                let s = *raw_pos.get(b.range.start)?;
+                let e_last = *raw_pos.get(b.range.end.checked_sub(1)?)?;
+                if s == usize::MAX || e_last == usize::MAX || e_last < s {
+                    return None;
+                }
+                Some((k, s..e_last + 1, b.parent))
+            })
+            .collect();
+
+        if active_zblocks.is_empty() {
+            let zone_rank = scene
+                .zones
+                .iter()
+                .enumerate()
+                .map(|(k, z)| {
+                    let p = raw_pos.get(z.at).copied().unwrap_or(usize::MAX);
+                    (p, 0u8, k)
+                })
+                .collect();
+            return Some(ZArrangement { order: raw_order.into(), zone_rank: Arc::new(zone_rank) });
+        }
+
+        // Apply `z_arrange` in `raw_order` position space, then translate back through `raw_order`.
+        let m = raw_order.len();
+        let mut rank = vec![0usize; scene.zblocks.len()];
+        let mut set_start = vec![0usize; scene.zblocks.len()];
+        let mut parents: Vec<u32> = active_zblocks.iter().map(|(_, _, p)| *p).collect();
+        parents.sort_unstable();
+        parents.dedup();
+        let mut drawn_at: HashMap<usize, Vec<(usize, Range<usize>)>> = HashMap::new();
+        let mut starts: HashMap<usize, usize> = HashMap::new();
+        for &(_, ref r, _) in &active_zblocks {
+            starts.insert(r.start, r.end);
+        }
+        for p in parents {
+            let mut set: Vec<(usize, Range<usize>)> = active_zblocks.iter().filter(|(_, _, par)| *par == p).map(|(k, r, _)| (*k, r.clone())).collect();
+            set.sort_by(|(a, _), (b, _)| scene.zblocks[*a].z.eval(c).total_cmp(&scene.zblocks[*b].z.eval(c)).then(a.cmp(b)));
+            let mut at = 0usize;
+            for (r, (k, span)) in set.iter().enumerate() {
+                rank[*k] = r;
+                at = at.max(span.start);
+                set_start[*k] = at;
+                drawn_at.entry(at).or_default().push((*k, span.clone()));
+            }
+        }
+        let mut order = Vec::with_capacity(m);
+        let mut i = 0;
+        while i < m {
+            if let Some(here) = drawn_at.get(&i) {
+                for (_, span) in here {
+                    for p in span.clone() {
+                        order.push(raw_order[p]);
+                    }
+                }
+            }
+            match starts.get(&i) {
+                Some(&end) => i = end.max(i + 1),
+                None => {
+                    order.push(raw_order[i]);
+                    i += 1;
+                }
+            }
+        }
+        if let Some(here) = drawn_at.get(&m) {
+            for (_, span) in here {
+                for p in span.clone() {
+                    order.push(raw_order[p]);
+                }
+            }
+        }
+        let mut span_start_of: HashMap<usize, usize> = HashMap::new();
+        for (k, r, _) in &active_zblocks {
+            span_start_of.insert(*k, r.start);
+        }
+        let zone_rank = scene
+            .zones
+            .iter()
+            .enumerate()
+            .map(|(k, z)| {
+                let p = raw_pos.get(z.at).copied().unwrap_or(usize::MAX);
+                if p == usize::MAX {
+                    return (usize::MAX, 0, k);
+                }
+                match z.zblock.and_then(|b| span_start_of.get(&(b as usize)).map(|&s| (b as usize, s))) {
+                    Some((b, s)) => (set_start[b], 1, rank[b] * 1_000_000 + p.saturating_sub(s)),
+                    None => (p, 0, k),
+                }
+            })
+            .collect();
+        Some(ZArrangement { order: order.into(), zone_rank: Arc::new(zone_rank) })
+    }
+
+    /// Allocates a `SlotBlock` for prototype `proto_idx` (reusing from its free list if non-empty,
+    /// otherwise reserving new tail ranges on `scene`). Returns `(block, reused)`.
+    pub fn alloc_block(&mut self, scene: &mut Scene, proto_idx: usize) -> (SlotBlock, bool) {
+        if let Some(block) = self.free_lists[proto_idx].pop() {
+            self.total_reuses += 1;
+            return (block, true);
+        }
+        let p = &scene.lazy.protos[proto_idx];
+        let block = SlotBlock {
+            instrs: scene.instrs.len()..scene.instrs.len() + p.instrs.len(),
+            props: scene.props.len()..scene.props.len() + p.props.len(),
+            behaviors: scene.behaviors.len()..scene.behaviors.len() + p.behaviors.len(),
+            zones: scene.zones.len()..scene.zones.len() + p.zones.len(),
+            rules: scene.rules.len()..scene.rules.len() + p.rules.len(),
+            zblocks: scene.zblocks.len()..scene.zblocks.len() + p.zblocks.len(),
+            zone_springs: scene.zone_springs.len()..scene.zone_springs.len() + p.zone_springs.len(),
+            facts: scene.facts.len()..scene.facts.len() + p.facts.len(),
+            zparent_base: self.next_zparent,
+            copies_base: self.next_copies,
+        };
+        self.next_zparent += p.zparent_span;
+        self.next_copies += p.copies_span.max(1);
+        (block, false)
+    }
+
+    /// Writes `stamped` into `scene` at `block` (either extending at tail or overwriting a reused hole).
+    pub fn write_into_scene(scene: &mut Scene, block: &SlotBlock, reused: bool, stamped: Stamped) {
+        if reused {
+            for (dst, src) in scene.instrs[block.instrs.clone()].iter_mut().zip(stamped.instrs) {
+                *dst = src;
+            }
+            for (dst, src) in scene.props[block.props.clone()].iter_mut().zip(stamped.props) {
+                *dst = src;
+            }
+            for (dst, src) in scene.behaviors[block.behaviors.clone()].iter_mut().zip(stamped.behaviors) {
+                *dst = src;
+            }
+            for (dst, src) in scene.zones[block.zones.clone()].iter_mut().zip(stamped.zones) {
+                *dst = src;
+            }
+            for (dst, src) in scene.rules[block.rules.clone()].iter_mut().zip(stamped.rules) {
+                *dst = src;
+            }
+            for (dst, src) in scene.zblocks[block.zblocks.clone()].iter_mut().zip(stamped.zblocks) {
+                *dst = src;
+            }
+            for (dst, src) in scene.zone_springs[block.zone_springs.clone()].iter_mut().zip(stamped.zone_springs) {
+                *dst = src;
+            }
+            for (dst, src) in scene.facts[block.facts.clone()].iter_mut().zip(stamped.facts) {
+                *dst = src;
+            }
+        } else {
+            scene.instrs.extend(stamped.instrs);
+            scene.props.extend(stamped.props);
+            scene.behaviors.extend(stamped.behaviors);
+            scene.zones.extend(stamped.zones);
+            scene.rules.extend(stamped.rules);
+            scene.zblocks.extend(stamped.zblocks);
+            scene.zone_springs.extend(stamped.zone_springs);
+            scene.facts.extend(stamped.facts);
+        }
+    }
+
+    /// Clears a detached `SlotBlock` in `scene` to lightweight inactive placeholders so its
+    /// payloads are freed immediately while its indices stay reserved in the free list.
+    pub fn clear_in_scene(scene: &mut Scene, block: &SlotBlock) {
+        for i in &mut scene.instrs[block.instrs.clone()] {
+            *i = Instr::Opacity(None);
+        }
+        for z in &mut scene.zones[block.zones.clone()] {
+            z.active = Expr::K(0.0);
+            z.under = Arc::new(Vec::new());
+            z.scrolls = None;
+            z.within = None;
+            z.zblock = None;
+            z.label = None;
+            z.carries = None;
+            z.carry_icon = None;
+            z.told = None;
+        }
+        for b in &mut scene.behaviors[block.behaviors.clone()] {
+            *b = Behavior::Bind { prop: PropId(0), to: Expr::K(0.0) };
+        }
+        for r in &mut scene.rules[block.rules.clone()] {
+            r.when = Trigger::FocusGained;
+            r.guard = Some(Expr::K(0.0));
+            r.effects.clear();
+        }
+        for zb in &mut scene.zblocks[block.zblocks.clone()] {
+            zb.range = 0..0;
+            zb.z = Expr::K(0.0);
+        }
+        for zs in &mut scene.zone_springs[block.zone_springs.clone()] {
+            *zs = (ZoneId(u32::MAX), PropId(0), PropId(0));
+        }
+    }
+
+    /// Grace duration before a hidden instance is detached.
+    pub fn grace() -> Duration {
+        Duration::from_secs_f32(keep_secs())
+    }
+}

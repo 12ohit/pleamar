@@ -1,0 +1,52 @@
+// expect: ok
+language 0.14
+// Lazy conditional branch prototype (`PLEAMAR_LAZY_BRANCH=1`): 40 keyed rows in a scrollable
+// column, each with a text and a heavy conditional branch (measured height, detail text,
+// clickable button zone with hover spring and rule, and an inner scrollable list of 60 items).
+// With `PLEAMAR_LAZY_BRANCH=1`, the branch is compiled ONCE into a prototype and stamped on
+// demand when `m.open` holds, then detached to a per-prototype free list after its grace time.
+scene LazyBranch {
+    surface { size: 400, 480 }
+    model said max 40 {
+        id: number
+        n: number
+        title: text
+        detail: text
+        open: bool
+        hits: number
+    }
+    event flip_open ->
+    event flip_close ->
+    event add_row ->
+    event flip_reopen ->
+    event clicked ->
+
+    box { from: 0, 0; size: 400, 480; color: #11161b }
+
+    column chat { at: 10, 10; view: 380, 460; gap: 6; padding: 4
+        for m in said key m.id {
+            column { gap: 4; padding: 6; corner: 8; fill: #1c242c
+                text m.title { width: 356; size: 12; color: #eef2f5; lines: 1 }
+                group { show: m.open
+                    column { gap: 4; padding: 6; corner: 6; fill: #263340
+                        text m.detail { width: 344; size: 11; color: #b7d5e8; lines: 2 }
+                        group { size: 344, 24
+                            zone box act { from: 0, 0; size: 110, 24; corner: 6; cursor: pointer; label: "Trigger" }
+                            box { from: 0, 0; size: 110, 24; corner: 6; color: if(m.hits > 0, #2ecc71, mix(#3a5268, #507596, act.hover)) }
+                            text "hits: {m.hits, 0}" { at: 55, 12; anchor: center; size: 10; color: #ffffff }
+                            on press act { emit clicked(m.id) }
+                        }
+                        column inner { view: 344, 54; gap: 2; padding: 2; corner: 4; fill: #172028
+                            repeat k in 0..60 {
+                                group { size: 336, 14
+                                    box { from: 0, 0; size: 336, 14; corner: 3; color: rgb(0.18 + mod(k + m.n, 5) * 0.08, 0.28 + mod(k, 4) * 0.09, 0.42) }
+                                    text "item {k, 0} · row {m.n, 0}" { at: 6, 7; anchor: left center; size: 9; color: #e2ecf4; lines: 1 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

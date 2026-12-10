@@ -139,12 +139,18 @@ impl<K: std::hash::Hash + Eq + stamp::Journaled, const M: u8> JSet<K, M> {
     }
 }
 
+#[path = "lazy_compile.rs"]
+mod lazy_compile;
 #[path = "stamp.rs"]
 mod stamp;
 
 /// Whether stamping is forced on this thread (`stamp::forced_here`).
 pub(crate) fn stamp_forced_here() -> bool {
     stamp::forced_here()
+}
+
+pub(crate) fn carry_name<S: std::hash::BuildHasher>(s: &str, marks: &[String; 4], counters: &std::collections::HashMap<String, (String, usize), S>, from: usize, to: usize) -> String {
+    stamp::carry_name(s, marks, counters, from, to)
 }
 
 type R<T> = Result<T, CompileError>;
@@ -806,6 +812,8 @@ struct Compiler<'a> {
     next_page: Option<(usize, bool, bool)>,
     /// What each child of a `for`'s rows learned, to stamp the rest (`stamp`).
     stamps: stamp::Stamps<'a>,
+    /// Lazy conditional branch prototypes and slots (`PLEAMAR_LAZY_BRANCH=1`).
+    lazy: lazy_compile::LazyCompile,
 }
 
 /// A page being read: its place in `Scene::pages`, and how long each list was at its start.
@@ -938,7 +946,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         })).collect(),
         under: Vec::new(), candidates: Vec::new(), zparents: vec![0], next_zparent: 1, zblock: None, rules: Vec::new(), errors: Vec::new(), declared: Vec::new(), symbols, noting: Default::default(), scratch: Default::default(), resolved_name: Default::default(), used: Default::default(), current_class: String::new(),
         scrolls: Vec::new(), row_scrolls: Default::default(), pending_surfaces: Vec::new(), pending_levels: Vec::new(), pending_reserves: Vec::new(), pending_zooms: Vec::new(), pending_margins: Vec::new(), pending_keyboards: Vec::new(), pending_rates: Vec::new(), hover_mentions: Default::default(), declaring_zone: false, zone_springs: Vec::new(), zone_springs_named: Default::default(), pending_anchors: Vec::new(), pending_screens: Vec::new(), files, dirs, strict_files, libraries, brought_scenes, event_fields: Default::default(), boundary_of: Default::default(), permissions_of: Default::default(), pass: 0, next_origin: 0.0, values: Default::default(), ambiguous: Default::default(), instance_children: Vec::new(), from_library: Default::default(), unrequested: Default::default(), unwatched: Default::default(), hiding_noted: Default::default(), extra_noted: Default::default(), in_letters: Default::default(), in_cursor: Default::default(), scopes: Vec::new(), components: Default::default(), copies: 0, let_props: Default::default(), copy_props: Default::default(), later_copy: false, twins: Default::default(), bound: Vec::new(), bound_by_read: Default::default(), bound_twins: Default::default(), effects_depth: 0, in_slot: false, last_size: None, imposed_measure: None, pending_keyboard: None, prop_sites: Default::default(), arrays: Default::default(), elements: Default::default(), hoisted: Default::default(), in_hoisted: 0, hoisting: None, top: &[], rows: Default::default(), inner_cut: Vec::new(), fold_scope: None, turns: Default::default(), folds: Default::default(), image_sites: Default::default(), type_index: Default::default(),
-        page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_def_of: Default::default(), next_page: None, stamps: Default::default(),
+        page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_def_of: Default::default(), next_page: None, stamps: Default::default(), lazy: Default::default(),
     };
     // Two facts that always exist: what the surface really measures. The
     // render sets them when the compositor configures it.
@@ -1170,6 +1178,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         let (a, b) = (t.rules.start.min(starts_at.len() - 1), t.rules.end.min(starts_at.len() - 1));
         t.rules = starts_at[a]..starts_at[b];
     }
+    o.finish_lazy_slots_after_rules(&starts_at);
     // What was named from outside a page, once each place.
     let reached = std::mem::take(&mut *o.page_reach.borrow_mut());
     for f in reached {
@@ -3805,6 +3814,7 @@ impl<'a> Compiler<'a> {
         let opened = self.e.instrs.len();
         let first_hint = self.e.hints.len();
         self.group_depth += 1;
+        let pushed_outer_rules = self.push_outer_rule_words(&entries);
         // The zones of this group that are named with `.hover` or `.pressed`
         // get their springs before anything is read: a zone goes after what it
         // lights —the press belongs to the one declared last—, so its `.hover`
@@ -3871,6 +3881,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        self.pop_outer_rule_words(pushed_outer_rules);
         // Before its clips close: the last zone stays under the clip it was written under.
         if walked {
             self.page_edge();
@@ -4765,8 +4776,14 @@ impl<'a> Compiler<'a> {
 
     /// `n` brings the properties; `body`, the children: those of the group itself, or those
     /// of a component when `n` is one of its copies.
-    fn group_with_properties(&mut self, n: &Node, body: &'a [Entry]) -> R<()> {
+    fn group_with_properties(&mut self, n: &'a Node, body: &'a [Entry]) -> R<()> {
         let mut p = self.properties(n, vocab::properties("group"))?;
+        if matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "group") {
+            if let Some(r) = self.try_lazy_group(n, body, &p) {
+                self.in_slot = false;
+                return r;
+            }
+        }
         self.in_slot = false;
         // `z:` draws it over the groups with `z:` beside it that have less, and
         // its zones catch the mouse over theirs.
@@ -8554,9 +8571,14 @@ impl<'a> Compiler<'a> {
             let (first, total) = (fact_of(self, "first"), fact_of(self, "total"));
             self.auto_window = Some((first, total, None));
         }
-        let unrolled = self.unroll(n.body.as_deref().unwrap_or(&[]).iter().collect(), &mut Vec::new(), &mut children);
+        let body_entries: Vec<&'a Entry> = n.body.as_deref().unwrap_or(&[]).iter().collect();
+        let pushed_outer_rules = self.push_outer_rule_words(&body_entries);
+        let unrolled = self.unroll(body_entries, &mut Vec::new(), &mut children);
         let window = std::mem::replace(&mut self.auto_window, outer_window);
-        unrolled?;
+        if let Err(e) = unrolled {
+            self.pop_outer_rule_words(pushed_outer_rules);
+            return Err(e);
+        }
 
         struct Placed {
             instr: usize,
@@ -8852,6 +8874,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        self.pop_outer_rule_words(pushed_outer_rules);
         // How many children are there right now: `list.count`.
         let how_many = present_so_far.unwrap_or(Expr::K(0.0));
 
@@ -10533,6 +10556,7 @@ impl<'a> Compiler<'a> {
     /// only to read better, and have no reason to stop the click. They are created in the
     /// order in which they were written: the one further down in the file ends up on top.
     fn materialize_zones(&mut self) {
+        self.harvest_lazy_slots_before_zones();
         // Each rule names from its scope: inside a copy of a component,
         // `hit` is that copy's zone and not another's.
         let mut named = std::collections::HashSet::new();
@@ -10669,6 +10693,7 @@ impl<'a> Compiler<'a> {
                 self.e.rules.push(Rule { when: Trigger::Change(until.clone()), guard: Some(f.e().gt(Expr::K(0.5))), effects: vec![Effect::Animate(Transition { prop, to: until.clone(), spring, delay: Duration::ZERO })] });
             }
         }
+        self.finish_lazy_slots_after_zones();
     }
 
     // ── rules ───────────────────────────────────────────────────

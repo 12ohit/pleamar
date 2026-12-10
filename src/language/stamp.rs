@@ -154,6 +154,44 @@ pub(super) fn refuse(why: &str) {
     });
 }
 
+/// Captures map writes, counter names and outer-scope touches while compiling a lazy branch
+/// prototype (`lazy_compile`), pausing any outer row-stamping frames until finished.
+pub(super) struct ProtoCapture {
+    saved: Vec<Frame>,
+    active: bool,
+}
+
+pub(super) struct Captured {
+    pub writes: Vec<(u8, String)>,
+    pub counters: Vec<(String, usize)>,
+    pub refused: Option<String>,
+}
+
+impl ProtoCapture {
+    pub(super) fn begin(outer_scopes: Vec<*const Scope>, of: RowOf) -> Self {
+        let saved = FRAMES.with(|f| std::mem::take(&mut *f.borrow_mut()));
+        FRAMES.with(|f| {
+            f.borrow_mut().push(Frame { base: outer_scopes, row: usize::MAX, of, row_before: None, writes: Vec::new(), let_props: Vec::new(), counters: Vec::new(), refused: None });
+        });
+        ProtoCapture { saved, active: true }
+    }
+
+    pub(super) fn finish(mut self) -> Captured {
+        self.active = false;
+        let frame = FRAMES.with(|f| f.borrow_mut().pop()).expect("proto capture frame");
+        FRAMES.with(|f| *f.borrow_mut() = std::mem::take(&mut self.saved));
+        Captured { writes: frame.writes, counters: frame.counters, refused: frame.refused }
+    }
+}
+
+impl Drop for ProtoCapture {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = FRAMES.try_with(|f| *f.borrow_mut() = std::mem::take(&mut self.saved));
+        }
+    }
+}
+
 /// A scope about to be written (`scope_mut_at`).
 pub(super) fn touch_scope(s: &Rc<Scope>) {
     let p = Rc::as_ptr(s);
@@ -394,12 +432,16 @@ impl<'a> Compiler<'a> {
         self.scopes.last().and_then(|s| s.row_of.clone())
     }
 
+    pub(super) fn starts_others(&self) -> Vec<usize> {
+        self.starts().others
+    }
+
     fn starts(&self) -> Starts {
         let Scene {
             brought, scenes, libraries, props, instrs, behaviors, prop_aliases, zones, sources, zblocks, hints, zone_springs, nest: _, texts, images, fonts, facts,
             signals, layers, gestures, pose, postures, rules, surfaces, attachments, shaders, blur: _, blur_values, lens_image: _, lens_image_while: _, lens_every: _,
             lens_hold_while: _, keyboard_while: _, permissions: _, popups, models, types, locale: _, translations, text_versions, plugins, services, spans, copy_rules,
-            pages, twin_of, wants_cursor: _, shader_clock: _, clock: _, rows: _, origin: _, live: _,
+            pages, twin_of, wants_cursor: _, shader_clock: _, clock: _, rows: _, lazy: _, origin: _, live: _,
         } = &self.e;
         let others = vec![
             brought.len(), scenes.len(), libraries.len(), zones.len(), sources.len(), hints.len(), zone_springs.len(), fonts.len(), signals.len(), layers.len(),
@@ -445,7 +487,7 @@ impl<'a> Compiler<'a> {
             zblock, rules: _, errors: _, declared: _, noting: _, scratch: _, resolved_name: _, symbols, used: _, current_class, scopes, components: _, copies: _,
             let_props: _, copy_props: _, later_copy, twins: _, bound: _, bound_twins: _, effects_depth, in_slot, last_size, imposed_measure, pending_keyboard: _, prop_sites: _, under,
             image_sites: _, arrays: _, elements: _, hoisted: _, in_hoisted, hoisting, top: _, rows: _, inner_cut: _, fold_scope, turns: _, folds: _, page_defs: _,
-            page_of_file: _, page_names: _, page_parts: _, page_reach: _, open_pages: _, page_def_of: _, next_page: _, stamps: _, bound_by_read: _,
+            page_of_file: _, page_names: _, page_parts: _, page_reach: _, open_pages: _, page_def_of: _, next_page: _, stamps: _, lazy: _, bound_by_read: _,
         } = self;
         let flags = format!(
             "{:?}",
@@ -884,7 +926,7 @@ impl<'a> Compiler<'a> {
 /// A name carried to another row: its mark (`marks[0]` → `marks[2]`), its record (`marks[1]` →
 /// `marks[3]`), and the names the counter made while it was read (`counters`, by the whole name),
 /// their number shifted from where the counter started (`from`) to where it is now (`to`).
-fn carry_name<S: std::hash::BuildHasher>(s: &str, marks: &[String; 4], counters: &std::collections::HashMap<String, (String, usize), S>, from: usize, to: usize) -> String {
+pub(crate) fn carry_name<S: std::hash::BuildHasher>(s: &str, marks: &[String; 4], counters: &std::collections::HashMap<String, (String, usize), S>, from: usize, to: usize) -> String {
     let [mark, record, to_mark, to_record] = marks;
     if !s.contains(['#', '\u{b7}']) && !s.contains(record.as_str()) {
         return s.to_owned();

@@ -19,6 +19,11 @@ pub(crate) fn stamp_forced_here() -> bool {
     compiler::stamp_forced_here()
 }
 
+/// Re-exports `stamp::carry_name` for runtime lazy-branch instantiation (`crate::lazy`).
+pub(crate) fn carry_name<S: std::hash::BuildHasher>(s: &str, marks: &[String; 4], counters: &std::collections::HashMap<String, (String, usize), S>, from: usize, to: usize) -> String {
+    compiler::carry_name(s, marks, counters, from, to)
+}
+
 use crate::scene::Scene;
 use std::path::{Path, PathBuf};
 

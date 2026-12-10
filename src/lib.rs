@@ -49,6 +49,7 @@ mod hint;
 pub mod dmabuf;
 mod film_server;
 mod layout;
+pub mod lazy;
 mod lens;
 mod markdown;
 mod language;
@@ -613,6 +614,11 @@ fn args(given: Vec<String>) -> Args {
                             if !made.is_empty() && language::rows::let_go_pages() {
                                 println!("pages  · always made (inside another page, or declaring a fact, model, event or live text below its own level): {}", made.join(", "));
                             }
+                        }
+                        if !e.lazy.is_empty() {
+                            let proto_instrs: usize = e.lazy.protos.iter().map(|p| p.instrs.len()).sum();
+                            let proto_props: usize = e.lazy.protos.iter().map(|p| p.props.len()).sum();
+                            println!("lazy   · {} prototype(s) ({proto_instrs} instructions, {proto_props} properties), {} slots", e.lazy.protos.len(), e.lazy.slots.len());
                         }
                         // The rows' branches made only where their record shows them (`language::rows`, §13).
                         let (left, all) = (e.rows.branches.iter().filter(|b| !b.made).count(), e.rows.branches.len());

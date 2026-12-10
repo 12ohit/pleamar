@@ -1784,6 +1784,13 @@ impl Texts {
         self.last_live.clear();
     }
 
+    /// Forgets cached per-instruction layouts inside `range` (when a lazy branch slot is
+    /// detached or its storage block is reused).
+    pub fn forget_places_in(&mut self, range: std::ops::Range<usize>) {
+        self.last.retain(|k, _| !range.contains(k));
+        self.last_live.retain(|k, _| !range.contains(k));
+    }
+
     pub fn reset_boxed(&mut self, scale: f32, images: &[(ImageSource, (u32, u32))], fonts: &[std::path::PathBuf], boxed: &[(usize, bool)]) {
         self.boxed = boxed
             .iter()

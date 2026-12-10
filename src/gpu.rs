@@ -2637,6 +2637,27 @@ impl DrawList {
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
     }
 
+    /// Invalidates cached shape/markdown memos and stretches for `range` after attaching or
+    /// detaching a lazy branch slot, preserving base memos outside `range`.
+    pub fn invalidate_range(&mut self, range: std::ops::Range<usize>, instrs_ptr: usize, new_len: usize) {
+        if self.shape_memo.len() < new_len {
+            self.shape_memo.resize_with(new_len, || None);
+            self.md_memo.resize_with(new_len, || None);
+        }
+        let end = range.end.min(self.shape_memo.len());
+        for i in range.start.min(end)..end {
+            self.shape_memo[i] = None;
+            self.md_memo[i] = None;
+        }
+        self.shape_memo_for = (instrs_ptr, new_len);
+        for k in &mut self.kept {
+            *k = None;
+        }
+        self.plan.made_for = None;
+        self.stretches_for = None;
+        self.copy_key = None;
+    }
+
     /// Which edges the surface is attached to, which whoever requests it knows.
     pub fn set_attached_edges(&mut self, sides: [bool; 4]) {
         self.attached_edges = sides;
@@ -2925,14 +2946,12 @@ impl DrawList {
         // are one stretch of the scene, wherever `z:` puts it.
         self.hidden.clear();
         self.hidden.resize(instrs.len(), false);
-        // (From just after its opening: a zone is placed by the instruction
-        // that follows it, and one declared right before a hidden group
-        // stands on that group's opening without being in it —Marea's body
-        // was, and she caught no click—.)
-        fn hide(hidden: &mut [bool], from: usize, to: usize) {
-            let (a, b) = (from.min(to) + 1, from.max(to).min(hidden.len().saturating_sub(1)));
-            for h in hidden.iter_mut().take(b + 1).skip(a) {
-                *h = true;
+        // (From just after its opening in walking order: works both for flat and spliced sequences.)
+        fn hide(hidden: &mut [bool], seq: &[usize]) {
+            for &i in seq {
+                if let Some(h) = hidden.get_mut(i) {
+                    *h = true;
+                }
             }
         }
         let mut next = 0usize;
@@ -3189,7 +3208,7 @@ impl DrawList {
                 // not seen and does not keep the scene going round, nor takes a layer of its own.
                 Instr::Opacity(Some(_)) | Instr::Effect(_) | Instr::Fade(_) if hidden => {
                     if let Some(past) = jump(here) {
-                        hide(&mut self.hidden, idx, sequence[past - 1]);
+                        hide(&mut self.hidden, &sequence[here + 1..past]);
                         next = past;
                         continue;
                     }
@@ -3199,7 +3218,7 @@ impl DrawList {
                     let a = a.eval_shown(c).clamp(0.0, 1.0);
                     if a <= 0.001 {
                         if let Some(past) = jump(here) {
-                            hide(&mut self.hidden, idx, sequence[past - 1]);
+                            hide(&mut self.hidden, &sequence[here + 1..past]);
                             next = past;
                             continue;
                         }
@@ -3220,7 +3239,7 @@ impl DrawList {
                     let a = fx.alpha.eval_shown(c).clamp(0.0, 1.0);
                     if a <= 0.001 {
                         if let Some(past) = jump(here) {
-                            hide(&mut self.hidden, idx, sequence[past - 1]);
+                            hide(&mut self.hidden, &sequence[here + 1..past]);
                             next = past;
                             continue;
                         }
@@ -3376,7 +3395,7 @@ impl DrawList {
                     let a = a.eval_shown(c).clamp(0.0, 1.0);
                     if a <= 0.001 {
                         if let Some(past) = jump(here) {
-                            hide(&mut self.hidden, idx, sequence[past - 1]);
+                            hide(&mut self.hidden, &sequence[here + 1..past]);
                             next = past;
                             continue;
                         }
@@ -4958,7 +4977,11 @@ impl Wants {
     pub fn of(scene: &Scene) -> Wants {
         // A body is glass only if the scene says so where it paints it (`glass_spec`): without
         // one anywhere, every body's glass is 0 and nothing reaches the lens's code.
-        let glass = scene.instrs.iter().any(|i| matches!(i, Instr::Fill { glass_spec: Some(_), .. } | Instr::Solid { glass_spec: Some(_), .. }));
+        let glass = scene
+            .instrs
+            .iter()
+            .chain(scene.lazy.protos.iter().flat_map(|p| p.instrs.iter()))
+            .any(|i| matches!(i, Instr::Fill { glass_spec: Some(_), .. } | Instr::Solid { glass_spec: Some(_), .. }));
         Wants { code: crate::shaders::generate(&scene.shaders), picture: scene.lens_image.is_some(), glass, blur: scene.blur.clone() }
     }
 
