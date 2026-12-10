@@ -148,9 +148,12 @@ pub(super) fn read_from(s: &Scope, n: &str) {
 }
 
 /// Something carrying cannot do: the rows being read are read, all of them.
+#[track_caller]
 pub(super) fn refuse(why: &str) {
+    // (Where it was refused: what a branch compiled to be stamped says, `PLEAMAR_BRANCH_LOG`.)
+    let at = std::panic::Location::caller().line();
     each_frame(|f| {
-        f.refused.get_or_insert_with(|| why.to_owned());
+        f.refused.get_or_insert_with(|| if f.row == usize::MAX { format!("{why} (compiler.rs:{at})") } else { why.to_owned() });
     });
 }
 

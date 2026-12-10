@@ -669,7 +669,9 @@ pub fn run(
     // Whether each zone was alive last round: one that only moved under a
     // pointer that did not is not entered or left by it (see the zones, below).
     let mut was_live: Vec<bool> = Vec::new();
-    let mut blinks: Vec<(Instant, Option<Instant>)> = Vec::new();
+    // By behavior: when each blink is next, and since when it is closing (a branch stamped at run
+    // time brings blinks of its own, in the middle of the walking order).
+    let mut blinks: std::collections::HashMap<usize, (Instant, Option<Instant>)> = Default::default();
     // What each `follow` and `bind` last came to, and what it reads.
     let mut follows = Follows::default();
     // The facts as they were when what is bound was last computed (see the rules).
@@ -1274,9 +1276,10 @@ pub fn run(
                     blinks = fresh
                         .behaviors
                         .iter()
-                        .filter_map(|c| match c {
+                        .enumerate()
+                        .filter_map(|(k, c)| match c {
                             Behavior::Blink { every, .. } => {
-                                Some((crate::clock::now() + Duration::from_secs_f32(rng.between(every.0, every.1) * 0.6), None))
+                                Some((k, (crate::clock::now() + Duration::from_secs_f32(rng.between(every.0, every.1) * 0.6), None)))
                             }
                             _ => None,
                         })
@@ -5132,7 +5135,6 @@ pub fn run(
         if timing && plays && !film_only {
             alive_by.push("the logic hears every frame".to_owned());
         }
-        let mut n_blink = 0;
         // What moved on its own this round —a blink, a wave, a spin, a `let` made from
         // one—: it keeps the scene going only if something sees it, which is known once
         // the drawing has been put together (below, see `Onlookers`).
@@ -5217,8 +5219,10 @@ pub fn run(
                     }
                     match behavior {
                         Behavior::Blink { prop, every, duration } => {
-                            let (next, since) = &mut blinks[n_blink];
-                            n_blink += 1;
+                            if !blinks.contains_key(&k) {
+                                blinks.insert(k, (now + Duration::from_secs_f32(rng.between(every.0, every.1) * 0.6), None));
+                            }
+                            let (next, since) = blinks.get_mut(&k).expect("just put");
                             // While a gesture is leading this same pose by the hand, the ambient
                             // keeps quiet: the gesture already says what the eyelids do. And its clock
                             // stops with it, so that when it ends it does not suddenly fire what was
@@ -9883,6 +9887,13 @@ impl Props {
         }
     }
 
+    /// The spring a property moves with from now on (one of a row given by a branch attached to it).
+    pub(crate) fn set_spring(&mut self, k: usize, spring: Spring) {
+        if let Some(a) = self.all.get_mut(k) {
+            a.spring = spring;
+        }
+    }
+
     /// Resets detached properties to still `0.0` so they never keep the render loop awake.
     pub(crate) fn reset_still(&mut self, range: std::ops::Range<usize>) {
         for k in range {
@@ -11871,6 +11882,10 @@ fn sync_lazy_branches(
 
             // Extend or reset runtime parallel vectors before mutating `scene`.
             props.attach_range(block.props.clone(), &stamped.props, reused);
+            for &(p, spring) in &stamped.springs {
+                props.set_spring(p.0 as usize, spring);
+                scene.props[p.0 as usize].2 = spring;
+            }
             if !block.facts.is_empty() {
                 if reused {
                     for (k, &(_, v)) in block.facts.clone().zip(&stamped.facts) {

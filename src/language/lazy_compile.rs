@@ -23,6 +23,10 @@ pub(super) struct LazyCompile {
     /// Identifiers mentioned in sibling `on`/`every` rules of enclosing containers in this row,
     /// so we refuse making a group lazy if an outside rule references a zone/prop inside it.
     outer_rule_words: Vec<HashSet<String>>,
+    /// While a prototype is compiled: where its properties start, and the springs it gives to
+    /// properties of its row declared before it (a named list's `.scroll`, declared early).
+    pub proto_at_props: usize,
+    pub springs: Vec<(PropId, Spring)>,
 }
 
 impl<'a> Compiler<'a> {
@@ -225,6 +229,8 @@ impl<'a> Compiler<'a> {
         let saved_in_slot = self.in_slot;
 
         self.lazy.in_proto = true;
+        self.lazy.proto_at_props = at_props;
+        self.lazy.springs.clear();
         // As the layout reads its child (`stack`): in a slot of it, its size what it says.
         self.in_slot = true;
         self.last_size = None;
@@ -235,25 +241,43 @@ impl<'a> Compiler<'a> {
 
         let cap = cap_guard.finish();
         let proto_size = self.last_size.take();
+        // The rules of the row written in it read the row's scope as it is now, with the names
+        // declared after them (what `close_scope` does for a row's rules when the row ends).
+        let now = self.scopes.clone();
+        let marks = |v: &[Rc<Scope>]| v.iter().map(|e| e.suffix.clone()).collect::<Vec<_>>();
+        let ours = marks(&now);
+        for r in &mut self.rules[at_rules..] {
+            if r.1.len() == now.len() && marks(&r.1) == ours {
+                r.1 = now.clone();
+            }
+        }
 
         // Check restrictions before materializing.
         let mut fail: Option<String> = None;
         if let Err(e) = &body_res {
             fail = Some(format!("compile error: {}", e.message));
         } else if self.errors.len() > at_errors {
-            fail = Some("compile error inside branch".to_owned());
+            fail = Some(format!("compile error inside branch: {}", self.errors[at_errors].message.lines().next().unwrap_or("")));
         } else if let Some(why) = &cap.refused {
             fail = Some(why.clone());
         } else if self.e.texts.len() > at_texts || self.e.images.len() > at_images || self.e.types.len() > at_types {
             fail = Some("declares texts, images or types inside branch".to_owned());
         } else if self.e.rows.cut.len() > at_rows_cut || self.inner_cut.len() > at_inner_cut {
             fail = Some("contains a row-cut inner list".to_owned());
-        } else if self.starts_others() != at_others {
-            fail = Some("uses unsupported construct (layer/gesture/hint/page/surface/popup)".to_owned());
+        } else if self.starts_others().iter().zip(&at_others).enumerate().any(|(k, (a, b))| a != b && !OTHERS_NOTED.contains(&k)) {
+            const NAMES: [&str; 59] = [
+                "brought", "scenes", "libraries", "zones", "sources", "hints", "zone_springs", "fonts", "signals", "layers", "gestures", "pose", "postures", "rules",
+                "surfaces", "attachments", "shaders", "blur_values", "popups", "models", "translations", "text_versions", "plugins", "services", "spans",
+                "copy_rules", "pages", "twin_of", "pending_surfaces", "pending_levels", "pending_reserves", "pending_zooms", "pending_margins",
+                "pending_keyboards", "pending_rates", "pending_anchors", "pending_screens", "hint_at", "errors", "declared", "used", "open_pages",
+                "page_defs", "translations(c)", "instance_children", "groups", "zparents", "under", "scopes", "unrequested", "hiding_noted",
+                "extra_noted", "twice_noted", "untranslated", "scene_let_lines", "page_reach", "leftover", "leftover_said", "generated",
+            ];
+            let now = self.starts_others();
+            let grew: Vec<&str> = now.iter().zip(&at_others).enumerate().filter(|(k, (a, b))| a != b && !OTHERS_NOTED.contains(k)).map(|(k, _)| NAMES.get(k).copied().unwrap_or("?")).collect();
+            fail = Some(format!("makes what a branch cannot carry yet: {}", grew.join(", ")));
         } else if self.e.instrs[at_instrs..].iter().any(|i| matches!(i, Instr::Window { .. } | Instr::Terminal(_))) {
             fail = Some("contains a window or terminal".to_owned());
-        } else if self.e.behaviors[at_behaviors..].iter().any(|b| matches!(b, Behavior::Blink { .. })) {
-            fail = Some("contains a blink behavior".to_owned());
         } else if proto_size.is_none() {
             fail = Some("branch has no known size".to_owned());
         } else if self.under.len() != at_under_len {
@@ -613,6 +637,7 @@ impl<'a> Compiler<'a> {
             facts: proto_facts,
             prop_aliases: proto_prop_aliases,
             counters: cap.counters,
+            springs: std::mem::take(&mut self.lazy.springs),
             ext_facts,
             ext_texts,
             ext_props,
@@ -713,6 +738,10 @@ impl<'a> Compiler<'a> {
         self.e.lazy.next_zparent = self.next_zparent;
     }
 }
+
+/// Of what `starts_others` counts, what only notes something said or seen (a text not translated, a
+/// name used or declared, a note said once): it may grow while a branch is compiled, and stays.
+const OTHERS_NOTED: [usize; 6] = [39, 40, 50, 51, 52, 53];
 
 fn collect_rule_ids(n: &Node, out: &mut HashSet<String>) {
     for t in &n.head {

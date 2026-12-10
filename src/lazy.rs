@@ -98,6 +98,10 @@ pub struct LazyProto {
     pub prop_aliases: Vec<(&'static str, PropId)>,
     /// Counter-generated names created inside the prototype (for `carry_name`).
     pub counters: Vec<(String, usize)>,
+    /// Properties of its row declared before it whose spring it sets (a named list's `.scroll`):
+    /// given to the row's own when an instance is attached.
+    #[serde(default)]
+    pub springs: Vec<(PropId, Spring)>,
     /// Row-dependent external (base) IDs referenced by this prototype, as `(id_in_row_k, name)`.
     pub ext_facts: Vec<(FactId, String)>,
     pub ext_texts: Vec<(TextId, String)>,
@@ -164,6 +168,8 @@ pub struct Stamped {
     pub zblocks: Vec<ZBlock>,
     pub zone_springs: Vec<(ZoneId, PropId, PropId)>,
     pub facts: Vec<(&'static str, f32)>,
+    /// Properties of the row (outside the block) and the spring the instance gives them.
+    pub springs: Vec<(PropId, Spring)>,
 }
 
 // ── Runtime relocation (reusing `stamp::carry_name` and `stamp::Reloc`'s logic) ──
@@ -753,7 +759,8 @@ impl<'a> ProtoReloc<'a> {
             .collect();
         let zone_springs = self.proto.zone_springs.iter().map(|(z, h, p)| (self.local_zone(*z), self.prop(*h), self.prop(*p))).collect();
         let facts = self.proto.facts.iter().map(|(n, v)| (self.sname(n), *v)).collect();
-        Stamped { instrs, props, behaviors, zones, rules, zblocks, zone_springs, facts }
+        let springs = self.proto.springs.iter().map(|(p, s)| (self.prop(*p), *s)).collect();
+        Stamped { instrs, props, behaviors, zones, rules, zblocks, zone_springs, facts, springs }
     }
 }
 

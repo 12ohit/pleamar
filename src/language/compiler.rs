@@ -8610,9 +8610,21 @@ impl<'a> Compiler<'a> {
             self.copies += 1;
             let prop = match early {
                 Some(p) => {
-                    // (A `for`'s row that does this is read, not stamped.)
-                    stamp::refuse("it changes what was made before it");
-                    self.e.props[p.0 as usize].2 = spring.unwrap_or(Spring::QUICK);
+                    let s = spring.unwrap_or(Spring::QUICK);
+                    if self.lazy.in_proto {
+                        // Declared before the branch being compiled to be stamped, in its row: the
+                        // instance gives it its spring when it is attached (`LazyProto::springs`).
+                        // (Declared in the branch: its own.)
+                        if (p.0 as usize) < self.lazy.proto_at_props {
+                            self.lazy.springs.push((p, s));
+                        } else {
+                            self.e.props[p.0 as usize].2 = s;
+                        }
+                    } else {
+                        // (A `for`'s row that does this is read, not stamped.)
+                        stamp::refuse("it changes what was made before it");
+                        self.e.props[p.0 as usize].2 = s;
+                    }
                     p
                 }
                 None => self.e.prop_with(interned(&self.counted("·scroll")), 0.0, spring.unwrap_or(Spring::QUICK)),
@@ -8758,7 +8770,8 @@ impl<'a> Compiler<'a> {
                 eprintln!("branch · {}: not a row's own child here (from outside {}, pass {}, hoisting {})", super::location(self.files, child.line), inside.is_some(), self.pass, self.hoisting.is_some());
             }
             let mut lazy_slot: Option<(u32, Expr)> = None;
-            if forced.is_none() && inside.is_none() && self.pass == 2 && self.hoisting.is_none() && crate::language::rows::branches_can_go() {
+            // (Inside a branch being compiled to be stamped, a branch of it is made with it: the instance is one.)
+            if forced.is_none() && inside.is_none() && self.pass == 2 && self.hoisting.is_none() && !self.lazy.in_proto && crate::language::rows::branches_can_go() {
                 let key = shown_by.as_ref().and_then(|s| self.row_branch(child, s, extra));
                 if key.is_some() {
                     // (A row around this one being read to be stamped could not carry what this notes.)
