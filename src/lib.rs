@@ -80,6 +80,31 @@ pub fn heap_live() -> Option<usize> {
     alloc_report::live()
 }
 
+/// What the live blocks take with the heap's size classes (`alloc-report`, mimalloc).
+pub fn heap_usable() -> Option<usize> {
+    alloc_report::usable()
+}
+
+/// Live blocks by size with what rounding adds (`alloc_report::by_size`).
+pub fn heap_by_size() -> Vec<(usize, usize, usize)> {
+    alloc_report::by_size()
+}
+
+/// Blocks over 1 KB: bytes asked, bytes the heap gave (`alloc-report`).
+pub fn heap_big() -> Option<(usize, usize)> {
+    alloc_report::big()
+}
+
+/// Gives the system back what the heap holds free (`alloc_report::collect`).
+pub fn heap_collect() {
+    alloc_report::collect()
+}
+
+/// The most bytes live at once since the last call (`alloc-report`), and it starts again.
+pub fn heap_peak_take() -> Option<usize> {
+    alloc_report::peak_take()
+}
+
 /// Lets go of each of the scene's parts in turn and says what went with it, in MB, and the
 /// MB of the part's own buffer (its capacity): `examples/scene-bytes.rs`, with `alloc-report`.
 pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
@@ -130,6 +155,53 @@ pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
     drop(s.origin.as_mut().and_then(|o| o.prepared.take()));
     let b = alloc_report::live().unwrap_or(0);
     out.push(("prepared kept".into(), mb(a.saturating_sub(b)), 0.0));
+    // How many of the expressions written inline in shapes, colours and texts' places are leaves
+    // (a number, a property, a fact: a `Kid` holds them in its 8 bytes) and how many are trees
+    // (a `Kid` would need a node of their own).
+    {
+        use scene::{Expr, Instr};
+        use shapes::Shape;
+        let mut n = [[0usize; 2]; 4];
+        let mut count = |k: usize, e: &Expr| n[k][usize::from(!matches!(e, Expr::K(_) | Expr::P(_) | Expr::H(_) | Expr::Vel(_)))] += 1;
+        fn shape_exprs<'a>(s: &'a Shape, out: &mut Vec<&'a Expr>) {
+            match s {
+                Shape::Ellipse { center, radius, scale } => out.extend([&center.0, &center.1, radius, &scale.0, &scale.1]),
+                Shape::Rect { center, half_size, radius } => out.extend([&center.0, &center.1, &half_size.0, &half_size.1, radius]),
+                Shape::Arc { center, radius, opening, thickness } => out.extend([&center.0, &center.1, radius, opening, thickness]),
+                Shape::Segment { from, to, thickness } => out.extend([&from.0, &from.1, &to.0, &to.1, thickness]),
+                Shape::Rotated(s, e) | Shape::Stroke(s, e) => {
+                    out.push(e);
+                    shape_exprs(s, out)
+                }
+                Shape::Path { origin, .. } => out.extend([&origin.0, &origin.1]),
+            }
+        }
+        let mut v = Vec::new();
+        for i in &s.instrs {
+            v.clear();
+            match i {
+                Instr::Solid { shape, color, .. } => {
+                    shape_exprs(shape, &mut v);
+                    v.iter().for_each(|e| count(0, e));
+                    color.iter().for_each(|e| count(1, e));
+                }
+                Instr::Text { at, style, .. } => {
+                    count(2, &at.0);
+                    count(2, &at.1);
+                    style.color.iter().for_each(|e| count(1, e));
+                }
+                _ => {}
+            }
+        }
+        for z in &s.zones {
+            v.clear();
+            shape_exprs(&z.shape, &mut v);
+            v.iter().for_each(|e| count(3, e));
+        }
+        for (k, name) in ["  exprs in solids' shapes", "  exprs in colours (solid, text)", "  exprs in texts' places", "  exprs in zones' shapes"].iter().enumerate() {
+            out.push((format!("{name}: {} leaves, {} trees", n[k][0], n[k][1]), 0.0, 0.0));
+        }
+    }
     // The instructions by kind: how many, and what letting go of each kind's took (a tree shared
     // between kinds goes with the last kind that holds it).
     {

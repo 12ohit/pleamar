@@ -15,11 +15,17 @@ use std::time::Duration;
 
 /// A scene's names live as long as the program, but each one only once:
 /// reloading the same file a hundred times costs no more than the first.
+static INTERNED: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);
+
+/// How many names are interned, their bytes, and the table's (`examples/scene-bytes.rs`).
+pub fn interned_stats() -> (usize, usize, usize) {
+    let t = INTERNED.lock().unwrap();
+    t.as_ref().map_or((0, 0, 0), |t| (t.len(), t.iter().map(|s| s.len()).sum(), t.capacity() * 17))
+}
+
 pub fn intern(s: &str) -> &'static str {
     use std::collections::HashSet;
-    use std::sync::Mutex;
-    static TABLE: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut t = TABLE.lock().unwrap();
+    let mut t = INTERNED.lock().unwrap();
     let table = t.get_or_insert_with(HashSet::new);
     if let Some(existing) = table.get(s) {
         return existing;
@@ -580,7 +586,89 @@ impl std::hash::Hasher for KeyHasher {
     }
 }
 
-type NodeTable = std::collections::HashMap<NodeKey, usize, std::hash::BuildHasherDefault<KeyHasher>>;
+/// The table holds each node's address and its key's hash (16 bytes, not the 48 of its key and
+/// address: ola's scene has half a million nodes, and its table took some 50 MB while it was
+/// read); the key is worked out of the node it points to only to compare two of the same hash.
+/// It is looked for as `dyn Keyed`.
+type NodeTable = std::collections::HashSet<SharedNode, std::hash::BuildHasherDefault<KeyHasher>>;
+
+/// A node in the table, by its address, and its key's hash. Alive while it is there: a node
+/// gone takes itself out first.
+struct SharedNode(usize, u64);
+
+impl SharedNode {
+    fn new(node: usize, key: &NodeKey) -> SharedNode {
+        SharedNode(node, key.hashed())
+    }
+}
+
+impl NodeKey {
+    fn hashed(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = KeyHasher::default();
+        self.hash(&mut h);
+        h.finish()
+    }
+}
+
+/// What can be looked for in the table: a key, or a node there.
+trait Keyed {
+    fn key(&self) -> NodeKey;
+    fn hashed(&self) -> u64;
+}
+
+impl Keyed for NodeKey {
+    fn key(&self) -> NodeKey {
+        *self
+    }
+    fn hashed(&self) -> u64 {
+        NodeKey::hashed(self)
+    }
+}
+
+impl Keyed for SharedNode {
+    fn hashed(&self) -> u64 {
+        self.1
+    }
+    fn key(&self) -> NodeKey {
+        // SAFETY: a node in the table is alive; only shared shapes are put there.
+        NodeKey::of(unsafe { &(*(self.0 as *const Node)).expr }).expect("a node in the table has a key")
+    }
+}
+
+impl std::hash::Hash for dyn Keyed + '_ {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u64(self.hashed())
+    }
+}
+
+impl PartialEq for dyn Keyed + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.hashed() == other.hashed() && self.key() == other.key()
+    }
+}
+
+impl Eq for dyn Keyed + '_ {}
+
+impl std::hash::Hash for SharedNode {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        (self as &dyn Keyed).hash(h)
+    }
+}
+
+impl PartialEq for SharedNode {
+    fn eq(&self, other: &Self) -> bool {
+        (self as &dyn Keyed) == (other as &dyn Keyed)
+    }
+}
+
+impl Eq for SharedNode {}
+
+impl<'a> std::borrow::Borrow<dyn Keyed + 'a> for SharedNode {
+    fn borrow(&self) -> &(dyn Keyed + 'a) {
+        self
+    }
+}
 
 thread_local! {
     /// While a scene is read on this thread: its nodes by what they are, and how many
@@ -617,8 +705,8 @@ fn forget_shared(node: usize) {
     let Some(key) = NodeKey::of(unsafe { &(*(node as *const Node)).expr }) else { return };
     let _ = SHARED.try_with(|t| {
         let mut t = t.borrow_mut();
-        if t.0 > 0 && t.1.get(&key) == Some(&node) {
-            t.1.remove(&key);
+        if t.0 > 0 && t.1.get(&key as &dyn Keyed).is_some_and(|n| n.0 == node) {
+            t.1.remove(&key as &dyn Keyed);
         }
     });
 }
@@ -672,7 +760,7 @@ impl Kid {
             if t.0 == 0 {
                 return None;
             }
-            let node = *t.1.get(&key)?;
+            let node = t.1.get(&key as &dyn Keyed)?.0;
             // SAFETY: a node in the table is alive (a node gone takes itself out first).
             unsafe { &*(node as *const Node) }.holders.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Some(node)
@@ -687,7 +775,7 @@ impl Kid {
                 let _ = SHARED.try_with(|t| {
                     let mut t = t.borrow_mut();
                     if t.0 > 0 {
-                        t.1.insert(key, kid.0.get());
+                        t.1.insert(SharedNode::new(kid.0.get(), &key));
                     }
                 });
                 kid
@@ -2635,18 +2723,18 @@ impl Scene {
     /// for growing while it was read (a list that doubles holds up to twice what it
     /// has; for a scene's instructions, megabytes, pleamar#153).
     pub fn shrink(&mut self) {
-        self.instrs.shrink_to_fit();
-        self.zones.shrink_to_fit();
-        self.rules.shrink_to_fit();
-        self.props.shrink_to_fit();
-        self.facts.shrink_to_fit();
-        self.texts.shrink_to_fit();
-        self.zone_springs.shrink_to_fit();
-        self.behaviors.shrink_to_fit();
-        self.spans.shrink_to_fit();
-        self.copy_rules.shrink_to_fit();
-        self.pages.shrink_to_fit();
-        self.prop_aliases.shrink_to_fit();
+        exact(&mut self.instrs);
+        exact(&mut self.zones);
+        exact(&mut self.rules);
+        exact(&mut self.props);
+        exact(&mut self.facts);
+        exact(&mut self.texts);
+        exact(&mut self.zone_springs);
+        exact(&mut self.behaviors);
+        exact(&mut self.spans);
+        exact(&mut self.copy_rules);
+        exact(&mut self.pages);
+        exact(&mut self.prop_aliases);
     }
 
     /// The rules that do not hear the keys while the keyboard is on `key_surface`: with
@@ -3253,6 +3341,17 @@ pub fn live_literals_begin(given: Option<(Vec<f32>, std::collections::HashMap<u3
 /// The numbers written that were read when loading: fixed. And the compiling of live literals ends.
 pub fn live_literals_end() -> std::collections::HashSet<(usize, usize)> {
     LIVE_LITERALS.with(|l| l.borrow_mut().take().map(|x| x.2).unwrap_or_default())
+}
+
+/// A vector moved into a buffer of exactly its length. `shrink_to_fit` is not enough: the
+/// heap (mimalloc) keeps a block shrunk to no less than half where it is, the rest of it
+/// still taken, and ola's scene kept some 19 MB so.
+pub fn exact<T>(v: &mut Vec<T>) {
+    if v.capacity() > v.len() {
+        let mut n = Vec::with_capacity(v.len());
+        n.append(v);
+        *v = n;
+    }
 }
 
 #[derive(Default)]

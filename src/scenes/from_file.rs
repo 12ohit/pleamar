@@ -152,7 +152,10 @@ fn expire_kept() -> &'static std::thread::Thread {
             if !gone.is_empty() {
                 println!("reload · {} kept scene(s) let go: not asked for in {:.0} s", gone.len(), kept_for().as_secs_f64());
             }
-            drop(gone);
+            if !gone.is_empty() {
+                drop(gone);
+                crate::alloc_report::collect();
+            }
             match next {
                 Some(due) => std::thread::park_timeout(due.saturating_duration_since(std::time::Instant::now())),
                 None => std::thread::park(),
@@ -172,6 +175,8 @@ pub fn keep(scene: Scene) {
     // One read with fewer rows than are asked for now (more rows were made since) will never
     // be given back: it would only take the place of one that may.
     if n == 0 || scene.origin.as_ref().is_none_or(|o| o.rows != crate::language::rows::asked(&o.path)) {
+        drop(scene);
+        crate::alloc_report::collect();
         return;
     }
     let gone = {
@@ -180,7 +185,10 @@ pub fn keep(scene: Scene) {
         let past = k.len().min(n);
         k.split_off(past)
     };
-    drop(gone);
+    if !gone.is_empty() {
+        drop(gone);
+        crate::alloc_report::collect();
+    }
     expire_kept().unpark();
 }
 
@@ -257,6 +265,7 @@ pub fn grow_rows(scene: &Scene, count_of: &dyn Fn(&RowsMade) -> usize, to_render
             match read_noted(&path) {
                 Ok((mut e, _)) => {
                     e.shrink();
+                    crate::alloc_report::collect();
                     e.rows.grown = true;
                     println!("rows   · more rows made ({}): read again in {:.0} ms", said.join(", "), t0.elapsed().as_secs_f32() * 1000.0);
                     let _ = to_logic.send(new_scene(&e));
@@ -276,7 +285,10 @@ pub fn grow_rows(scene: &Scene, count_of: &dyn Fn(&RowsMade) -> usize, to_render
 fn compile(path: &str) -> Result<Scene, String> {
     let (mut e, files) = read_noted(path)?;
     e.shrink();
-    crate::alloc_report::say(&format!("the scene read ({} properties, {} instructions)", e.props.len(), e.instrs.len()), &[]);
+    // What reading it left free goes back to the system (`alloc_report::collect`).
+    crate::alloc_report::collect();
+    let peak = crate::alloc_report::peak_take().map_or(String::new(), |b| format!(", {:.1} MB at most while reading", b as f64 / (1024.0 * 1024.0)));
+    crate::alloc_report::say(&format!("the scene read ({} properties, {} instructions{peak})", e.props.len(), e.instrs.len()), &[]);
     *FILES.lock().unwrap() = Some((path.to_owned(), files));
     note_plugins(path, &e);
     Ok(e)
@@ -717,6 +729,7 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                     Some(k) => Ok(k),
                     None => read_noted(&path).map(|(mut e, files)| {
                         e.shrink();
+                        crate::alloc_report::collect();
                         (e, files)
                     }),
                 };

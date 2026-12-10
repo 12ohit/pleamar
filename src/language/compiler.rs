@@ -953,6 +953,10 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     let mut lap = std::time::Instant::now();
     let mut laps: Vec<(&str, f64)> = Vec::new();
     let mut note = |what: &'static str, laps: &mut Vec<(&str, f64)>| {
+        // With `PLEAMAR_MEMORY` (and `alloc-report`): what is live after each pass, and the most so far.
+        if let (true, Some(live), Some(most)) = (crate::alloc_report::on(), crate::alloc_report::live(), crate::alloc_report::peak()) {
+            println!("memory · compiling, after {what}: {:.1} MB live, {:.1} MB at most", live as f64 / 1048576.0, most as f64 / 1048576.0);
+        }
         if timing {
             let now = std::time::Instant::now();
             laps.push((what, (now - lap).as_secs_f64() * 1000.0));
@@ -1406,6 +1410,21 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     o.inner_rows_cut();
     o.note_loose_clips(body);
     note("the rest", &mut laps);
+    // With `PLEAMAR_MEMORY`: what the compiler's own tables hold at the end, each let go in turn.
+    if let (true, Some(_)) = (crate::alloc_report::on(), crate::alloc_report::live()) {
+        let mut said = Vec::new();
+        macro_rules! gone {
+            ($($f:ident)*) => {$(
+                let a = crate::alloc_report::live().unwrap_or(0);
+                drop(std::mem::take(&mut o.$f));
+                let b = crate::alloc_report::live().unwrap_or(0);
+                said.push((a.saturating_sub(b), stringify!($f)));
+            )*};
+        }
+        gone!(props facts signals texts images figures shaders models measurements gestures zones zones_twice lets let_lines scene_let_lines twice_noted loose_lets colors springs candidates rules declared used scopes components let_props copy_props twins bound bound_by_read bound_twins prop_sites image_sites arrays elements hoisted rows turns folds stamps instance_children values hint_names hint_at type_index scrolls color_alpha zparents translations untranslated event_fields boundary_of permissions_of under inner_cut page_names page_parts);
+        said.sort_by(|x, y| y.0.cmp(&x.0));
+        println!("memory · the compiler's tables at the end: {}", said.iter().filter(|s| s.0 > 256 * 1024).map(|(b, f)| format!("{f} {:.1} MB", *b as f64 / 1048576.0)).collect::<Vec<_>>().join(" · "));
+    }
     if timing {
         eprintln!("timing · compiling: {}", laps.iter().skip(1).map(|(w, ms)| format!("{w} {ms:.0} ms")).collect::<Vec<_>>().join(" · "));
     }
