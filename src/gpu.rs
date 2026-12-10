@@ -144,6 +144,17 @@ pub struct DrawList {
     /// By instruction: inside a group that was hidden the last time it was
     /// put together. Its zones catch nothing, and are not even looked at.
     pub hidden: Vec<bool>,
+    /// Changes whenever `hidden` does: whoever keeps something worked out from it compares this,
+    /// not the whole list (as long as the scene's instructions).
+    pub hidden_version: u64,
+    /// The hidden groups of this frame, as stretches of the walk (`sequence[a..b]`) in the order
+    /// they were met, and the frame before's: `hidden` is changed only where they differ, instead
+    /// of being made again, instruction by instruction, every frame (ola: every face an agent could
+    /// wear is drawn, hidden, in each of its rows).
+    hidden_ranges: Vec<(u32, u32)>,
+    last_hidden_ranges: Vec<(u32, u32)>,
+    /// What those are positions in (the instructions and their order): another, and `hidden` is made again whole.
+    hidden_for: Option<((usize, usize), Option<std::sync::Arc<Vec<usize>>>)>,
     /// And which edges it is attached to: nothing is reported against those.
     attached_edges: [bool; 4],
     /// Where there is glass this frame, in strips of the scene plane: what the
@@ -227,6 +238,11 @@ pub struct DrawList {
     pub clock_readers: Vec<usize>,
     why_entry: [u64; 3],
     why_time: [std::time::Duration; 3],
+    /// (PLEAMAR_DEBUG_STRETCHES) of the stretches copied: facts, properties and texts they read
+    /// (each looked at again); and the instructions walked one by one between stretches.
+    why_reads: [u64; 4],
+    /// (PLEAMAR_DEBUG_STRETCHES) the time of each step of the walk, by the kind of instruction it starts at.
+    why_kinds: std::collections::BTreeMap<&'static str, (std::time::Duration, u64)>,
     /// This frame: stretches copied, and stretches put together.
     pub copied: (u32, u32),
     plan: Plan,
@@ -773,6 +789,8 @@ struct Kept {
     keys: Vec<crate::text::WorkingKey>,
     /// Some instruction in it was inside a hidden group.
     any_hidden: bool,
+    /// Its hidden groups (see `DrawList::hidden_ranges`).
+    hidden_ranges: Vec<(u32, u32)>,
     /// Nothing in it changes by itself (particles, a shader that reads the
     /// time, an image that moves) and it closes what it opens.
     copyable: bool,
@@ -843,6 +861,8 @@ struct Open {
     depth: (usize, usize, usize),
     /// What the frame had of these before it: the stretch's own are told apart.
     before: (bool, bool, Option<f32>, usize, usize),
+    /// Where its hidden groups start in `hidden_ranges`.
+    hidden_from: usize,
 }
 
 /// A hash of numbers, by their bits: each one mixed in whole.
@@ -1796,7 +1816,9 @@ impl DrawList {
     #[allow(clippy::too_many_arguments)]
     fn keep(&mut self, o: Open, c: Ctx, tip: &mut Texts, stops: usize, depth: (usize, usize, usize), closed: bool, sequence: &[u32]) {
         let ends = self.lens(stops);
-        let any_hidden = sequence.get(o.from..o.to).is_some_and(|s| s.iter().any(|i| self.hidden.get(*i as usize).copied().unwrap_or(false)));
+        let _ = sequence;
+        let hidden_ranges = self.hidden_ranges.get(o.hidden_from..).map_or_else(Vec::new, <[(u32, u32)]>::to_vec);
+        let any_hidden = !hidden_ranges.is_empty();
         let (timed, particles, wake) = (self.timed, self.particles_alive, self.wake_at);
         let copyable = closed
             && depth == o.depth
@@ -1831,7 +1853,7 @@ impl DrawList {
             self.by_prop_entries += props.len();
         }
         if let Some(slot) = self.kept.get_mut(o.which) {
-            *slot = Some(Kept { entry: o.entry, starts: o.starts, ends, facts, props, fact_values, prop_values, keys, any_hidden, copyable });
+            *slot = Some(Kept { entry: o.entry, starts: o.starts, ends, facts, props, fact_values, prop_values, keys, any_hidden, hidden_ranges, copyable });
         }
     }
 
@@ -2736,7 +2758,6 @@ impl DrawList {
         std::mem::swap(&mut self.selectable, &mut self.last.selectable);
         std::mem::swap(&mut self.links, &mut self.last.links);
         std::mem::swap(&mut self.measurements, &mut self.last.measurements);
-        std::mem::swap(&mut self.hidden, &mut self.last.hidden);
         self.reads.reset(c.facts.len(), c.props.len());
         let (mut copied, mut made) = (0u32, 0u32);
         self.measurements.clear();
@@ -2951,23 +2972,42 @@ impl DrawList {
         };
         // A hidden group's instructions, from its opening to its close: they
         // are one stretch of the scene, wherever `z:` puts it.
-        self.hidden.clear();
-        self.hidden.resize(instrs.len(), false);
         // (From just after its opening in walking order: works both for flat and spliced sequences.)
-        fn hide(hidden: &mut [bool], seq: &[u32]) {
-            for &i in seq {
-                if let Some(h) = hidden.get_mut(i as usize) {
-                    *h = true;
-                }
-            }
-        }
+        self.hidden_ranges.clear();
         let mut next = 0usize;
         static CLOCK_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let clock_debug = *CLOCK_DEBUG.get_or_init(|| std::env::var_os("PLEAMAR_DEBUG_CLOCK").is_some());
         let mut last_idx = usize::MAX;
         self.clock_readers.clear();
+        let mut why_step: Option<(std::time::Instant, &'static str)> = None;
         while next < sequence.len() {
             let here = next;
+            if self.why_debug {
+                self.why_reads[3] += 1;
+                let now = std::time::Instant::now();
+                if let Some((t, k)) = why_step.take() {
+                    let e = self.why_kinds.entry(k).or_default();
+                    e.0 += now - t;
+                    e.1 += 1;
+                }
+                let kind = if self.stretch_at.get(here).is_some_and(|k| *k != u32::MAX) && open_stretch.is_none() {
+                    "a stretch starts (copied or made)"
+                } else {
+                    match &instrs[sequence[here] as usize] {
+                        Instr::Group { .. } => "group",
+                        Instr::Shape { .. } => "shape",
+                        Instr::Fill { .. } => "fill",
+                        Instr::Clip(_) => "clip",
+                        Instr::Transform(_) => "transform",
+                        Instr::Opacity(_) => "opacity",
+                        Instr::Text { .. } => "text",
+                        Instr::Field(_) => "field",
+                        Instr::Image { .. } => "image",
+                        _ => "other",
+                    }
+                };
+                why_step = Some((now, kind));
+            }
             // A stretch that has just closed is kept.
             if open_stretch.as_ref().is_some_and(|o| here >= o.to) {
                 if let Some(o) = open_stretch.take() {
@@ -3100,6 +3140,11 @@ impl DrawList {
                     if copying && self.kept.get(which).and_then(Option::as_ref).is_some_and(same) {
                         // Taken out while it is copied: the lists are moved along meanwhile.
                         let k = self.kept[which].take().unwrap();
+                        if self.why_debug {
+                            self.why_reads[0] += k.facts.len() as u64;
+                            self.why_reads[1] += k.props.len() as u64;
+                            self.why_reads[2] += k.keys.len() as u64;
+                        }
                         let (a, b) = (k.starts, k.ends);
                         let last = &self.last;
                         self.shapes.extend_from_slice(&last.shapes[a.shapes..b.shapes]);
@@ -3118,11 +3163,7 @@ impl DrawList {
                         self.links.extend_from_slice(&last.links[a.links..b.links]);
                         self.measurements.extend_from_slice(&last.measurements[a.measurements..b.measurements]);
                         if k.any_hidden {
-                            for i in sequence[here..to].iter().map(|&i| i as usize) {
-                                if let Some(h) = self.hidden.get_mut(i) {
-                                    *h = last.hidden.get(i).copied().unwrap_or(false);
-                                }
-                            }
+                            self.hidden_ranges.extend_from_slice(&k.hidden_ranges);
                         }
                         if a != starts {
                             self.moved_along(a, starts);
@@ -3181,7 +3222,7 @@ impl DrawList {
                     tip.record();
                     let before = (self.timed, self.particles_alive, self.wake_at, self.texts_seen.len(), self.terminals.len());
                     (self.timed, self.particles_alive, self.wake_at) = (false, false, None);
-                    open_stretch = Some(Open { which, from: here, to, entry, starts, depth: (transforms.len(), clips.len(), opacity_groups.len()), before });
+                    open_stretch = Some(Open { which, from: here, to, entry, starts, depth: (transforms.len(), clips.len(), opacity_groups.len()), before, hidden_from: self.hidden_ranges.len() });
                     made += 1;
                 }
             }
@@ -3215,7 +3256,7 @@ impl DrawList {
                 // not seen and does not keep the scene going round, nor takes a layer of its own.
                 Instr::Opacity(Some(_)) | Instr::Effect(_) | Instr::Fade(_) if hidden => {
                     if let Some(past) = jump(here) {
-                        hide(&mut self.hidden, &sequence[here + 1..past]);
+                        self.hidden_ranges.push((here as u32 + 1, past as u32));
                         next = past;
                         continue;
                     }
@@ -3225,7 +3266,7 @@ impl DrawList {
                     let a = a.eval_shown(c).clamp(0.0, 1.0);
                     if a <= 0.001 {
                         if let Some(past) = jump(here) {
-                            hide(&mut self.hidden, &sequence[here + 1..past]);
+                            self.hidden_ranges.push((here as u32 + 1, past as u32));
                             next = past;
                             continue;
                         }
@@ -3246,7 +3287,7 @@ impl DrawList {
                     let a = fx.alpha.eval_shown(c).clamp(0.0, 1.0);
                     if a <= 0.001 {
                         if let Some(past) = jump(here) {
-                            hide(&mut self.hidden, &sequence[here + 1..past]);
+                            self.hidden_ranges.push((here as u32 + 1, past as u32));
                             next = past;
                             continue;
                         }
@@ -3402,7 +3443,7 @@ impl DrawList {
                     let a = a.eval_shown(c).clamp(0.0, 1.0);
                     if a <= 0.001 {
                         if let Some(past) = jump(here) {
-                            hide(&mut self.hidden, &sequence[here + 1..past]);
+                            self.hidden_ranges.push((here as u32 + 1, past as u32));
                             next = past;
                             continue;
                         }
@@ -4332,6 +4373,31 @@ impl DrawList {
             let closed = body.is_none() && text_fx.is_none() && text_select.is_none();
             self.keep(o, c, tip, placed_stops.len(), (transforms.len(), clips.len(), opacity_groups.len()), closed, sequence);
         }
+        // What is hidden now: only where this frame's hidden groups differ from the last one's.
+        {
+            let key = (instrs_id, self.order.clone());
+            let mark = |hidden: &mut [bool], ranges: &[(u32, u32)], v: bool| {
+                for &(a, b) in ranges {
+                    for &i in sequence.get(a as usize..b as usize).unwrap_or(&[]) {
+                        if let Some(h) = hidden.get_mut(i as usize) {
+                            *h = v;
+                        }
+                    }
+                }
+            };
+            if self.hidden.len() != instrs.len() || self.hidden_for.as_ref() != Some(&key) {
+                self.hidden.clear();
+                self.hidden.resize(instrs.len(), false);
+                mark(&mut self.hidden, &self.hidden_ranges, true);
+                self.hidden_for = Some(key);
+                self.hidden_version += 1;
+            } else if self.hidden_ranges != self.last_hidden_ranges {
+                mark(&mut self.hidden, &self.last_hidden_ranges, false);
+                mark(&mut self.hidden, &self.hidden_ranges, true);
+                self.hidden_version += 1;
+            }
+            std::mem::swap(&mut self.hidden_ranges, &mut self.last_hidden_ranges);
+        }
         if clock_debug {
             if let Some(s) = c.seen {
                 if s.clock_reads().0 {
@@ -4408,6 +4474,11 @@ impl DrawList {
                     self.why[8] as f64 / n, self.why_len[8] as f64 / n,
                     f, p, self.stretch_list.len(),
                 );
+                eprintln!("why · copied stretches read, per round: {:.0} facts, {:.0} properties, {:.0} texts · walked one by one {:.0} · lists: {} shapes, {} elements, {} points", self.why_reads[0] as f64 / n, self.why_reads[1] as f64 / n, self.why_reads[2] as f64 / n, self.why_reads[3] as f64 / n, self.shapes.len() / PER_SHAPE, self.elements.len() / PER_ELEMENT, self.points.len() / 2);
+                self.why_reads = [0; 4];
+                let mut kinds: Vec<_> = std::mem::take(&mut self.why_kinds).into_iter().collect();
+                kinds.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+                eprintln!("why · the walk by kind, per round: {}", kinds.iter().map(|(k, (t, c))| format!("{k} {:.3} ms/{:.0}", t.as_secs_f64() * 1e3 / n, *c as f64 / n)).collect::<Vec<_>>().join(" · "));
                 eprintln!("why · not copying: {:?} · entry parts changed (move, clip, opacity), all stretches looked at: {:?}", self.why_not, self.why_entry);
                 for m in self.why_moves.drain(..) {
                     eprintln!("why · moved: stretch {} at instr {} from {:?} to {:?}", m.0, m.1, m.2, m.3);

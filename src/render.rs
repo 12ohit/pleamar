@@ -680,6 +680,8 @@ pub fn run(
     let mut readers = Readers::default();
     // Who would see what a blink, a wave or a spin moves (see `Onlookers`).
     let mut onlookers = Onlookers::default();
+    let mut sleepers = Sleepers::default();
+    let mut pending_queries: Vec<(&'static str, std::sync::mpsc::Sender<String>)> = Vec::new();
     let mut pending: Vec<(Instant, Transition)> = Vec::new();
     let mut layers: Vec<LayerState> = Vec::new();
     let mut rules: Vec<RuleState> = Vec::new();
@@ -874,7 +876,11 @@ pub fn run(
     // The same, in the thread's own CPU time: what the wall clock counts includes waiting.
     let mut prof_cpu = [0f64; 8];
     // (`PLEAMAR_TIMING`) the rules and springs, in laps: CPU of each part, since the last report.
-    let mut laps = [0f64; 15];
+    let mut laps = [0f64; 24];
+    // (`PLEAMAR_TIMING`) the behaviors: of their order walked, those visited, and those that act every round.
+    let mut beh_counts = [0u64; 3];
+    // (`PLEAMAR_TIMING`) the behaviors visited, by kind.
+    let mut beh_kinds: std::collections::BTreeMap<&'static str, u64> = Default::default();
     let mut lap_c = 0f64;
     macro_rules! lap {
         ($i:expr) => {
@@ -1402,6 +1408,7 @@ pub fn run(
                     lazy_rt.reset(&scene);
                     z_memo = None;
                     window_instrs = None;
+                    sleepers = Sleepers::default();
                     draw.hidden.clear();
                     draw.new_scene();
                     // The list made from the scene that was is not this one's: a saved part whose
@@ -1867,22 +1874,13 @@ pub fn run(
                     draw.collect_texts = true;
                     compose_memo = None;
                 }
+                // Answered once a round has gone by with nothing asleep (see `Sleepers`): a property
+                // nobody sees may not be what it is now.
+                // Answered at the end of the rules and springs of a round with nothing asleep (see
+                // `Sleepers`): a property nobody sees may not be what it is now.
                 ToRender::Query(name, reply_to) => {
-                    let number = |v: f32| if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") };
-                    let r = if let Some(i) = scene.facts.iter().position(|h| h.0 == name) {
-                        // As it would be written: `true`, `critical`, or the number.
-                        match scene.types.iter().find(|(n, _)| n == name) {
-                            Some((_, t)) => t.to_text(facts[i]),
-                            None => number(facts[i]),
-                        }
-                    } else if let Some(i) = scene.texts.iter().position(|t| t.0 == name) {
-                        texts.get(i).cloned().unwrap_or_default()
-                    } else if let Some(i) = scene.props.iter().position(|p| p.0 == name) {
-                        number(props[i].x)
-                    } else {
-                        format!("? I don't know '{name}'")
-                    };
-                    let _ = reply_to.send(r);
+                    sleepers.hold = 2;
+                    pending_queries.push((name, reply_to));
                 }
                 ToRender::Signal(name) => match scene.signals.iter().position(|s| s.0 == name) {
                     Some(i) => {
@@ -3441,7 +3439,7 @@ pub fn run(
         // Zones: who has the mouse over them.
         let mut edges: Vec<(bool, usize)> = Vec::new(); // (enters, zone)
         {
-            zone_memo.update(&scene, &facts, &mut props, &draw.hidden, &absent, check_shortcuts);
+            zone_memo.update(&scene, &facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
             let c = Ctx { props: &props, facts: &facts, seen: None };
             // Whatever it offered must still be there: a zone that went away —the panel closed,
             // the page changed, a row scrolled out— would be pressed blind, and its badge would
@@ -4304,7 +4302,7 @@ pub fn run(
             for &k in &awake.binds {
                 let k = k as usize;
                 let behavior = &scene.behaviors[k];
-                if !readers.dirty[k] {
+                if !readers.dirty[k] || sleepers.asleep(k) {
                     continue;
                 }
                 if let Behavior::Bind { prop, to } = behavior {
@@ -5160,6 +5158,27 @@ pub fn run(
         let n_words = scene.behaviors.len().div_ceil(64);
         let mut extra = awake.always.clone();
         extra.resize(n_words, 0);
+        // The blinks, waves and binds nobody sees stay asleep (see `Sleepers`).
+        sleepers.hold = sleepers.hold.saturating_sub(1);
+        let sleep_allowed = waits.is_empty() && watchers.is_empty() && op.trace.is_empty() && sleepers.hold == 0 && pending_queries.is_empty();
+        for k in sleepers.fit(&scene.behaviors, lazy_rt.generation, sleep_allowed) {
+            match &scene.behaviors[k] {
+                b @ Behavior::Blink { .. } => {
+                    blink_or_wave(b, k, &mut props, &facts, &mut blinks, &mut rng, now, dt, t_total, reduced_motion, &from_a_gesture, &mut moved_by, &mut blink_wakes, false, true);
+                }
+                Behavior::Bind { .. } => {
+                    if let Some(d) = readers.dirty.get_mut(k) {
+                        *d = true;
+                        readers.bits[k >> 6] |= 1 << (k & 63);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (e, s) in extra.iter_mut().zip(&sleepers.bits) {
+            *e &= !s;
+        }
+        sleepers.take_due(now, &mut extra, &scene.behaviors, &blinks);
         awake.follows_of(&readers.written, &mut extra);
         let mut written_seen = props.listed_for(1).len();
         let mut visited: Option<Vec<u64>> = check_dirty.then(|| vec![0; n_words]);
@@ -5198,12 +5217,41 @@ pub fn run(
                 w * 64 + b
             };
             let (kw, kb) = (k >> 6, k & 63);
+            if timing {
+                let kind = match &scene.behaviors[k] {
+                    Behavior::Bind { .. } if readers.dirty[k] => "bind (read something that changed)",
+                    Behavior::Bind { .. } => "bind (nothing it reads changed)",
+                    Behavior::Follow { .. } if readers.dirty[k] => "follow (read something that changed)",
+                    Behavior::Follow { .. } => "follow (its property written)",
+                    Behavior::Blink { .. } => "blink",
+                    Behavior::Wave { .. } => "wave",
+                    Behavior::Advance { .. } => "spin",
+                    Behavior::Gaze { .. } => "gaze",
+                    _ => "other",
+                };
+                *beh_kinds.entry(kind).or_default() += 1;
+            }
+            if profiling {
+                beh_counts[1] += 1;
+                if matches!(scene.behaviors[k], Behavior::Blink { .. } | Behavior::Wave { .. } | Behavior::Advance { .. }) {
+                    beh_counts[2] += 1;
+                }
+            }
             if let Some(v) = &mut visited {
                 v[kw] |= 1 << kb;
             }
             {
                 'body: {
                     let behavior = &scene.behaviors[k];
+                    if sleepers.asleep(k) {
+                        // A blink asleep keeps its appointments (it starts, it ends): the same
+                        // draws of chance in the same rounds as if it had been seen.
+                        if sleepers.due_now(k) {
+                            let due = blink_or_wave(behavior, k, &mut props, &facts, &mut blinks, &mut rng, now, dt, t_total, reduced_motion, &from_a_gesture, &mut moved_by, &mut blink_wakes, true, false);
+                            sleepers.queue(k, due);
+                        }
+                        break 'body;
+                    }
                     // A `bind` nothing it reads changed for is what it was: its property
                     // (a big `let`'s) is written by nobody else.
                     if matches!(behavior, Behavior::Bind { .. }) && !readers.dirty[k] {
@@ -5221,68 +5269,8 @@ pub fn run(
                         readers.touch(*prop);
                     }
                     match behavior {
-                        Behavior::Blink { prop, every, duration } => {
-                            if !blinks.contains_key(&k) {
-                                blinks.insert(k, (now + Duration::from_secs_f32(rng.between(every.0, every.1) * 0.6), None));
-                            }
-                            let (next, since) = blinks.get_mut(&k).expect("just put");
-                            // While a gesture is leading this same pose by the hand, the ambient
-                            // keeps quiet: the gesture already says what the eyelids do. And its clock
-                            // stops with it, so that when it ends it does not suddenly fire what was
-                            // due halfway through the gesture.
-                            if from_a_gesture.contains(prop) {
-                                *next += Duration::from_secs_f32(dt);
-                                *since = None;
-                                break 'body;
-                            }
-                            // With reduced motion the ambient keeps quiet: a blink
-                            // stays with the eye open. Springs settle and gestures
-                            // show their still face; what goes on its own and in a loop is exactly
-                            // what must not keep going round.
-                            if reduced_motion {
-                                *since = None;
-                                props[prop.0 as usize].set(1.0);
-                                break 'body;
-                            }
-                            if since.is_none() && now >= *next {
-                                *since = Some(now);
-                            }
-                            if let Some(d) = *since {
-                                let t = (now - d).as_secs_f32() / duration;
-                                if t >= 1.0 {
-                                    *since = None;
-                                    // The period is counted from start to start: "every 5.2 s" is
-                                    // that, not 5.2 s **after** closing the eye.
-                                    let following = d + Duration::from_secs_f32(rng.between(every.0, every.1));
-                                    *next = following.max(now);
-                                    props[prop.0 as usize].set(1.0);
-                                } else {
-                                    props[prop.0 as usize].set((2.0 * t - 1.0).abs().powf(1.6));
-                                    moved_by.push((*prop, "blink"));
-                                }
-                            }
-                            // Halfway through, when it ends (seen, the rounds go on anyway; unseen,
-                            // that is when it opens the eye again); otherwise, when the next one starts.
-                            blink_wakes.push((*prop, match *since {
-                                Some(d) => d + Duration::try_from_secs_f32(*duration).unwrap_or_default(),
-                                None => *next,
-                            }));
-                        }
-                        Behavior::Wave { prop, frequency, amplitude } => {
-                            if from_a_gesture.contains(prop) {
-                                break 'body;
-                            }
-                            // And a wave stays at its rest —halfway through the journey—, which
-                            // is where it was when it started.
-                            if reduced_motion {
-                                props[prop.0 as usize].set(0.0);
-                                break 'body;
-                            }
-                            let a = amplitude.eval(Ctx { props: &props, facts: &facts, seen: None });
-                            props[prop.0 as usize].set(a * (t_total * frequency).sin());
-                            if a.abs() > 0.01 {
-                                moved_by.push((*prop, "wave"));
-                            }
+                        Behavior::Blink { .. } | Behavior::Wave { .. } => {
+                            blink_or_wave(behavior, k, &mut props, &facts, &mut blinks, &mut rng, now, dt, t_total, reduced_motion, &from_a_gesture, &mut moved_by, &mut blink_wakes, true, true);
                         }
                         Behavior::Sort { keys, ord, pos } => {
                             if readers.dirty[k] {
@@ -5387,6 +5375,9 @@ pub fn run(
                 }
             }
         }
+        if profiling {
+            beh_counts[0] += if lazy_rt.behavior_order.is_some() { ord_pos } else { w * 64 } as u64;
+        }
         // (`PLEAMAR_CHECK_DIRTY`) those left out are as they would have left everything.
         if let Some(v) = &visited {
             for &k in &awake.all {
@@ -5402,12 +5393,14 @@ pub fn run(
                             eprintln!("check dirty · a follow left out does not hold: {} target {} kept {kept:?} now {now}", scene.props[prop.0 as usize].0, props[prop.0 as usize].target);
                         }
                     }
+                    Behavior::Bind { .. } if sleepers.asleep(k) => {}
                     Behavior::Bind { prop, to } => {
                         let now = to.eval(Ctx { props: &props, facts: &facts, seen: None });
                         if now.to_bits() != props[prop.0 as usize].x.to_bits() {
                             eprintln!("check dirty · a bind left out does not hold: {} {} → {now}", scene.props[prop.0 as usize].0, props[prop.0 as usize].x);
                         }
                     }
+                    Behavior::Blink { .. } | Behavior::Wave { .. } if sleepers.asleep(k) => {}
                     Behavior::Blink { .. } | Behavior::Wave { .. } | Behavior::Advance { .. } | Behavior::Gaze { .. } => {
                         eprintln!("check dirty · a behavior that acts every round was left out: {k}");
                     }
@@ -5508,7 +5501,7 @@ pub fn run(
         for &k in &awake.binds {
             let k = k as usize;
             let behavior = &scene.behaviors[k];
-            if !readers.dirty[k] {
+            if !readers.dirty[k] || sleepers.asleep(k) {
                 continue;
             }
             if let Behavior::Bind { prop, to } = behavior {
@@ -5554,6 +5547,11 @@ pub fn run(
             }
         }
         facts_at_binds.clone_from(&facts);
+        if !sleepers.allowed {
+            for (name, reply_to) in pending_queries.drain(..) {
+                let _ = reply_to.send(query_answer(&scene, &facts, &texts, &props, name));
+            }
+        }
         lap!(8);
         // `stick: end` starts at its end: the first frame it is seen, when it is shown again, or
         // when it goes from nothing to scroll to something, the scroll is put there without travelling,
@@ -5985,6 +5983,7 @@ pub fn run(
             prof_cpu[7] += c - prof_c;
             prof_c = c;
         }
+        lap!(15);
         // Nothing the scene reads has changed —only a window drew something new
         // in its box, which is a texture and not the list—: the list is the one
         // already made, and already on the card. A browser at 165 frames a second
@@ -6063,6 +6062,7 @@ pub fn run(
                     && props_hold(m)
             });
         let mut measured_in_frame = false;
+        lap!(16);
         if !same_scene {
             // Something changed: the reader is told, now if its words are gathered, or soon.
             if reader_on && !draw.collect_texts {
@@ -6108,7 +6108,7 @@ pub fn run(
                 workshop_came = false;
                 if measured {
                     measured_in_frame = true;
-                    rebind(&scene.behaviors, &awake.binds, &mut readers, &mut follows, &mut props, &facts, &absent_behaviors);
+                    rebind(&scene.behaviors, &awake.binds, &mut readers, &mut follows, &mut props, &facts, &absent_behaviors, &sleepers);
                 }
                 compose_seen.watch_clock(scene.clock.map(|p| p.0));
                 compose_seen.reset(facts.len(), props.len());
@@ -6117,10 +6117,62 @@ pub fn run(
                 draw.track_written = true;
                 draw.compose(to_paint, Ctx { props: &props, facts: &facts, seen: Some(&compose_seen) }, &texts, &mut letters, view.clone(), size, op.hud);
             }
+            // The drawing reads other properties than when the blinks and waves asleep were
+            // worked out: worked out again, and one that something has come to see is woken —it
+            // moves what it moves now, what reads that follows—, and the drawing put together
+            // again, so that it is never shown a round behind.
+            if sleepers.seen_for.as_ref().is_none_or(|w| !compose_seen.same_props(w)) {
+                onlookers.begin(&scene);
+                let woken = sleepers.work_out(&scene.behaviors, &awake.always, &mut onlookers, &compose_seen, scene.clock, &blinks, now, &awake.binds);
+                if !woken.is_empty() {
+                    sleepers.woken += woken.len() as u32;
+                    // The binds woken, worked out in their order once the blinks and waves have moved.
+                    let mut woken_binds = vec![0u64; scene.behaviors.len().div_ceil(64)];
+                    for &k in &woken {
+                        let b = &scene.behaviors[k];
+                        if matches!(b, Behavior::Bind { .. }) {
+                            woken_binds[k >> 6] |= 1 << (k & 63);
+                            continue;
+                        }
+                        if let Behavior::Blink { prop, .. } | Behavior::Wave { prop, .. } = b {
+                            readers.touch(*prop);
+                        }
+                        // A blink steps (unless it kept its appointment earlier in this round), and
+                        // then writes what it moves as it stands: asleep, it wrote nothing (an eye
+                        // that fell asleep half closed opened again only in its appointments).
+                        if matches!(b, Behavior::Blink { .. }) && !sleepers.due_now(k) {
+                            blink_or_wave(b, k, &mut props, &facts, &mut blinks, &mut rng, now, dt, t_total, reduced_motion, &from_a_gesture, &mut moved_by, &mut blink_wakes, true, false);
+                        }
+                        let step = matches!(b, Behavior::Wave { .. });
+                        blink_or_wave(b, k, &mut props, &facts, &mut blinks, &mut rng, now, dt, t_total, reduced_motion, &from_a_gesture, &mut moved_by, &mut blink_wakes, step, true);
+                    }
+                    for &k in &awake.binds {
+                        let k = k as usize;
+                        if woken_binds[k >> 6] >> (k & 63) & 1 == 0 {
+                            continue;
+                        }
+                        if let Behavior::Bind { prop, to } = &scene.behaviors[k] {
+                            let v = follows.kept_or_value(true, k, to, &props, &facts);
+                            if props[prop.0 as usize].x.to_bits() != v.to_bits() {
+                                readers.touch(*prop);
+                            }
+                            props.set(prop.0 as usize, v);
+                        }
+                    }
+                    rebind(&scene.behaviors, &awake.binds, &mut readers, &mut follows, &mut props, &facts, &absent_behaviors, &sleepers);
+                    compose_seen.watch_clock(scene.clock.map(|p| p.0));
+                    compose_seen.reset(facts.len(), props.len());
+                    props.take_written(LOOK_DRAW, &mut draw_take);
+                    draw.written.extend_from_slice(&draw_take);
+                    draw.track_written = true;
+                    draw.compose(to_paint, Ctx { props: &props, facts: &facts, seen: Some(&compose_seen) }, &texts, &mut letters, view.clone(), size, op.hud);
+                }
+            }
             let c = Ctx { props: &props, facts: &facts, seen: None };
             if crate::layout::on() {
                 crate::layout::texts(&draw.texts_seen, sheets.iter().filter(|s| s.open).map(|s| (s.view.bounds(), covers(&s.view))).collect());
             }
+            lap!(17);
             stretches_copied += draw.copied.0 as u64;
             stretches_made += draw.copied.1 as u64;
             // The input method is told which field is being written in and where its
@@ -6160,7 +6212,7 @@ pub fn run(
                 // The zones as they are now (only what changed since the round's start is
                 // worked out again), and the scene's lookups: a scene of ten thousand zones
                 // took a quarter of a second here, on the thread that paints, at every look.
-                zone_memo.update(&scene, &facts, &mut props, &draw.hidden, &absent, check_shortcuts);
+                zone_memo.update(&scene, &facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
                 let c = Ctx { props: &props, facts: &facts, seen: None };
                 let index = agent_index.get_or_insert_with(|| crate::agent::Index::new(&scene));
                 let sight = crate::agent::Sight {
@@ -6226,6 +6278,7 @@ pub fn run(
                 }
             }
             // Written over the last one: a round composed is not a round of allocations.
+            lap!(18);
             let m = compose_memo.get_or_insert_with(|| ComposeMemo {
                 size,
                 view: view.clone(),
@@ -6277,6 +6330,7 @@ pub fn run(
             m.order.clone_from(&draw.order);
             m.selected = draw.selected;
             m.signal_times.clone_from(&draw.signal_times);
+            lap!(19);
         }
         // (Again: a measure taken in the composing may have moved what they read.)
         let c = Ctx { props: &props, facts: &facts, seen: None };
@@ -6359,13 +6413,16 @@ pub fn run(
         }
         // Particles carry themselves: while one is alive, the scene does not rest.
         alive |= draw.particles_alive;
+        lap!(20);
         // What moved on its own keeps it going if something sees it: the drawing just put
         // together read it, something outside the drawing names it, or it feeds one of those.
         onlookers.begin(&scene);
         let mut unseen_moving = 0;
         let (clock_steady, clock_next) = compose_seen.clock_reads();
+        // (While `probe` measures: the names of what moved where something sees it.)
+        let mut probe_moving: Vec<(&'static str, usize)> = Vec::new();
         for (p, what) in moved_by.drain(..) {
-            if alive && !timing {
+            if alive && !timing && probe.is_none() {
                 break;
             }
             // The scene's `time`, read by the drawing only in steps (a sticker's `cell:
@@ -6387,6 +6444,9 @@ pub fn run(
                 if timing {
                     alive_by.push(format!("{what} {}", scene.props[p.0 as usize].0));
                 }
+                if probe.is_some() && probe_moving.len() < 32 {
+                    probe_moving.push((what, p.0 as usize));
+                }
             } else {
                 unseen_moving += 1;
             }
@@ -6401,6 +6461,7 @@ pub fn run(
         }
         // A shader that reads the clock has just been drawn: the clock goes
         // on from the next round (see `shader_clock`).
+        lap!(21);
         if draw.timed && scene.shader_clock.is_some() {
             alive = true;
             if timing {
@@ -6496,9 +6557,11 @@ pub fn run(
         g.fit_thumbnails(&mut letters.pending_fit);
         #[cfg(not(target_os = "linux"))]
         letters.pending_fit.clear();
+        lap!(22);
         if !same_scene {
             g.upload(&draw);
         }
+        lap!(23);
         // What has changed, and where. The frame graph always changes.
         // The light of a click changes the glass without changing the list: everything is painted.
         if profiling {
@@ -6639,7 +6702,7 @@ pub fn run(
             .chain(scene.surfaces.iter().filter(|s| s.open.as_ref().is_some_and(|e| !e.is_true(c))).map(|s| [s.origin.0, s.origin.1, s.origin.0 + s.width.max(1) as f32, s.origin.1 + s.height.max(1) as f32]))
             .collect();
         // From the zones as they are now: the rules may have moved some since the mouse looked.
-        zone_memo.update(&scene, &facts, &mut props, &draw.hidden, &absent, check_shortcuts);
+        zone_memo.update(&scene, &facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
         let c = Ctx { props: &props, facts: &facts, seen: None };
         let open = |k: usize| scene.surfaces.get(k).and_then(|s| s.open.as_ref()).is_none_or(|e| e.is_true(c));
         let boxes: Vec<[i32; 4]> = zone_memo
@@ -7808,8 +7871,13 @@ pub fn run(
                 );
                 println!("timing · properties written a round: {:.0}; that may be moving now: {}", props.writes as f64 / f, props.maybe_moving().len());
                 props.writes = 0;
-                println!("timing · rules and springs, CPU in laps (ms a round): {}", laps.iter().map(|l| format!("{:.2}", l / f)).collect::<Vec<_>>().join(" · "));
-                laps = [0.0; 15];
+                println!("timing · compose, CPU in laps (ms a round): {}", laps[16..24].iter().map(|l| format!("{:.2}", l / f)).collect::<Vec<_>>().join(" · "));
+                println!("timing · rules and springs, CPU in laps (ms a round): {}", laps[..15].iter().map(|l| format!("{:.2}", l / f)).collect::<Vec<_>>().join(" · "));
+                laps = [0.0; 24];
+                println!("timing · behaviors a round: {:.0} of their order walked, {:.0} visited, {:.0} that act every round (of {})", beh_counts[0] as f64 / f, beh_counts[1] as f64 / f, beh_counts[2] as f64 / f, scene.behaviors.len());
+                beh_counts = [0; 3];
+                println!("timing · behaviors visited a round, by kind: {}", std::mem::take(&mut beh_kinds).iter().map(|(k, n)| format!("{k} {:.0}", *n as f64 / f)).collect::<Vec<_>>().join(" · "));
+                println!("timing · nobody sees them, asleep: {} blinks and waves, {} binds (worked out again {} times in 300 rounds, {} woken)", sleepers.count, sleepers.binds_count, std::mem::take(&mut sleepers.worked_out), std::mem::take(&mut sleepers.woken));
                 let mut by: Vec<_> = props.writers.drain().collect();
                 by.sort_by(|a, b| b.1.cmp(&a.1));
                 for (w, n) in by.iter().take(6) {
@@ -7870,6 +7938,18 @@ pub fn run(
             }
         }
         if let Some(p) = &mut probe {
+            // What kept this round going, by name: what moved on its own and the springs moving,
+            // where something sees them; and a logic that hears every frame.
+            let mut why: Vec<(&str, &str)> = probe_moving.iter().map(|&(w, k)| (w, &scene.props[k].0[..])).collect();
+            for &k in props.maybe_moving() {
+                if why.len() < 48 && !props[k as usize].at_rest() && onlookers.seen(k, &compose_seen) {
+                    why.push(("spring", &scene.props[k as usize].0[..]));
+                }
+            }
+            if plays && !film_only {
+                why.push(("the logic", "hears every frame"));
+            }
+            p.moving(why);
             // What the screen gives: the monitor that sets the pace, if it says.
             let pace = sheets.iter().find(|l| l.drives_pace && l.open && l.mhz > 0).map_or(period_ms, |l| 1_000_000.0 / l.mhz as f32);
             let mut s = [0f32; crate::probe::SECTIONS];
@@ -7981,11 +8061,319 @@ fn take_measurements(measurements: &[(crate::scene::PropId, f32)], props: &mut P
 /// What is bound (`let`s, a layout's sums, a sort, a keyed list's places), worked out again
 /// for what changed since the pass after the springs: the measures a composing has just
 /// taken, so the drawing put together again places the boxes around them where they go.
-fn rebind(behaviors: &[Behavior], binds: &[u32], readers: &mut Readers, follows: &mut Follows, props: &mut Props, facts: &[f32], absent: &[std::ops::Range<usize>]) {
+
+/// A blink's or a wave's round (they act every round, whatever changed): what it moves, now.
+/// The behaviors' own walk does it, and so does a blink or a wave woken because something
+/// has just come to see what it moves (`Sleepers`).
+#[allow(clippy::too_many_arguments)]
+fn blink_or_wave(
+    behavior: &Behavior,
+    k: usize,
+    props: &mut Props,
+    facts: &[f32],
+    blinks: &mut std::collections::HashMap<usize, (Instant, Option<Instant>)>,
+    rng: &mut Rng,
+    now: Instant,
+    dt: f32,
+    t_total: f32,
+    reduced_motion: bool,
+    from_a_gesture: &[PropId],
+    moved_by: &mut Vec<(PropId, &'static str)>,
+    blink_wakes: &mut Vec<(PropId, Instant)>,
+    step: bool,
+    write: bool,
+) -> Option<Instant> {
+    match behavior {
+        Behavior::Blink { prop, every, duration } => {
+            if !blinks.contains_key(&k) {
+                blinks.insert(k, (now + Duration::from_secs_f32(rng.between(every.0, every.1) * 0.6), None));
+            }
+            let (next, since) = blinks.get_mut(&k).expect("just put");
+            // (`step` false: a blink asleep that kept its appointment earlier in this same round,
+            // and has just been woken: only what it moves is written, as it is.)
+            if !step {
+                let closing = since.filter(|_| !reduced_motion && !from_a_gesture.contains(prop));
+                if write && !from_a_gesture.contains(prop) {
+                    props[prop.0 as usize].set(closing.map_or(1.0, |d| (2.0 * ((now - d).as_secs_f32() / duration) - 1.0).abs().powf(1.6)));
+                    if closing.is_some() {
+                        moved_by.push((*prop, "blink"));
+                    }
+                }
+                let due = blink_due(behavior, &(*next, *since)).unwrap_or(*next);
+                if write {
+                    blink_wakes.push((*prop, due));
+                }
+                return Some(due);
+            }
+            // While a gesture is leading this same pose by the hand, the ambient
+            // keeps quiet: the gesture already says what the eyelids do. And its clock
+            // stops with it, so that when it ends it does not suddenly fire what was
+            // due halfway through the gesture.
+            if from_a_gesture.contains(prop) {
+                *next += Duration::from_secs_f32(dt);
+                *since = None;
+                return Some(*next);
+            }
+            // With reduced motion the ambient keeps quiet: a blink
+            // stays with the eye open. Springs settle and gestures
+            // show their still face; what goes on its own and in a loop is exactly
+            // what must not keep going round.
+            if reduced_motion {
+                *since = None;
+                if write {
+                    props[prop.0 as usize].set(1.0);
+                }
+                return Some(*next);
+            }
+            if since.is_none() && now >= *next {
+                *since = Some(now);
+            }
+            if let Some(d) = *since {
+                let t = (now - d).as_secs_f32() / duration;
+                if t >= 1.0 {
+                    *since = None;
+                    // The period is counted from start to start: "every 5.2 s" is
+                    // that, not 5.2 s **after** closing the eye.
+                    let following = d + Duration::from_secs_f32(rng.between(every.0, every.1));
+                    *next = following.max(now);
+                    if write {
+                        props[prop.0 as usize].set(1.0);
+                    }
+                } else if write {
+                    props[prop.0 as usize].set((2.0 * t - 1.0).abs().powf(1.6));
+                    moved_by.push((*prop, "blink"));
+                }
+            }
+            // Halfway through, when it ends (seen, the rounds go on anyway; unseen,
+            // that is when it opens the eye again); otherwise, when the next one starts.
+            let due = blink_due(behavior, &(*next, *since)).unwrap_or(*next);
+            if write {
+                blink_wakes.push((*prop, due));
+            }
+            Some(due)
+        }
+        Behavior::Wave { prop, frequency, amplitude } => {
+            if from_a_gesture.contains(prop) || !write {
+                return None;
+            }
+            // And a wave stays at its rest —halfway through the journey—, which
+            // is where it was when it started.
+            if reduced_motion {
+                props[prop.0 as usize].set(0.0);
+                return None;
+            }
+            let a = amplitude.eval(Ctx { props: &*props, facts, seen: None });
+            props[prop.0 as usize].set(a * (t_total * frequency).sin());
+            if a.abs() > 0.01 {
+                moved_by.push((*prop, "wave"));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// What a fact, a text or a property is worth now, as `--say NAME get` asks.
+fn query_answer(scene: &Scene, facts: &[f32], texts: &[String], props: &Props, name: &str) -> String {
+    let number = |v: f32| if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") };
+    if let Some(i) = scene.facts.iter().position(|h| h.0 == name) {
+        // As it would be written: `true`, `critical`, or the number.
+        match scene.types.iter().find(|(n, _)| n == name) {
+            Some((_, t)) => t.to_text(facts[i]),
+            None => number(facts[i]),
+        }
+    } else if let Some(i) = scene.texts.iter().position(|t| t.0 == name) {
+        texts.get(i).cloned().unwrap_or_default()
+    } else if let Some(i) = scene.props.iter().position(|p| p.0 == name) {
+        number(props[i].x)
+    } else {
+        format!("? I don't know '{name}'")
+    }
+}
+
+/// A blink's next appointment: when it ends, halfway through; otherwise, when the next one starts.
+fn blink_due(behavior: &Behavior, (next, since): &(Instant, Option<Instant>)) -> Option<Instant> {
+    let Behavior::Blink { duration, .. } = behavior else { return None };
+    Some(match since {
+        Some(d) => *d + Duration::try_from_secs_f32(*duration).unwrap_or_default(),
+        None => *next,
+    })
+}
+
+/// The blinks and waves nobody sees: what each moves is read by nothing drawn, named by nothing
+/// outside the drawing and feeds nothing that is seen. They are left asleep instead of moving
+/// every hidden eyelid a round (ola: a face for each agent in each of its rows, every face it
+/// could wear drawn in each, all but one hidden: thirteen thousand blinks and waves a round, and
+/// as many properties written, for the one face on screen). Worked out again whenever the drawing
+/// reads other properties; one that something comes to see is woken in that round (`render`).
+/// A wave is where its clock says whenever it wakes; a blink goes on from its own appointments.
+#[derive(Default)]
+struct Sleepers {
+    /// The behaviors they were worked out for (where, how many, and the lazy branches' generation).
+    of: (usize, usize, u64),
+    /// A bit for each behavior asleep.
+    bits: Vec<u64>,
+    /// The properties the drawing read when they were worked out (`None`: not yet).
+    seen_for: Option<Vec<u64>>,
+    /// The appointments of the blinks asleep (when one starts or ends), soonest first; one that
+    /// is no longer its blink's next is let go when it comes up.
+    due: std::collections::BinaryHeap<std::cmp::Reverse<(Instant, u32)>>,
+    /// Those whose appointment is this round (a bit for each).
+    due_bits: Vec<u64>,
+    /// (`PLEAMAR_TIMING`) how many are asleep (blinks and waves; binds), how many times they were
+    /// worked out, how many woken.
+    count: usize,
+    binds_count: usize,
+    /// Nothing sleeps while something outside reads values as they are (a wait, a watch, `--record`).
+    allowed: bool,
+    /// Rounds left with nothing asleep: a property asked for is answered then (`pending_queries`).
+    hold: u32,
+    worked_out: u32,
+    woken: u32,
+}
+
+impl Sleepers {
+    /// Lazy branches attached or let go, or something outside reading values (`allowed` false):
+    /// all awake until worked out again. Returns those that were asleep, to be woken (a blink
+    /// writes what it moves as it stands, a bind is worked out again).
+    fn fit(&mut self, behaviors: &[Behavior], generation: u64, allowed: bool) -> Vec<usize> {
+        let of = (behaviors.as_ptr() as usize, behaviors.len(), generation);
+        let mut woken = Vec::new();
+        if self.of != of || (!allowed && self.seen_for.is_some()) {
+            self.of = of;
+            for (w, &word) in self.bits.iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    let k = w * 64 + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    if k < behaviors.len() {
+                        woken.push(k);
+                    }
+                }
+            }
+            self.bits.clear();
+            self.bits.resize(behaviors.len().div_ceil(64), 0);
+            self.seen_for = None;
+            self.count = 0;
+            self.binds_count = 0;
+            self.due.clear();
+        }
+        self.allowed = allowed;
+        self.due_bits.clear();
+        self.due_bits.resize(self.bits.len(), 0);
+        woken
+    }
+
+    /// The blinks asleep whose appointment has come, among those this round goes through.
+    fn take_due(&mut self, now: Instant, extra: &mut [u64], behaviors: &[Behavior], blinks: &std::collections::HashMap<usize, (Instant, Option<Instant>)>) {
+        while let Some(std::cmp::Reverse((at, k))) = self.due.peek().copied() {
+            if at > now {
+                break;
+            }
+            self.due.pop();
+            let k = k as usize;
+            if self.asleep(k) && blinks.get(&k).is_none_or(|b| Some(at) == blink_due(&behaviors[k], b)) {
+                self.due_bits[k >> 6] |= 1 << (k & 63);
+                if let Some(e) = extra.get_mut(k >> 6) {
+                    *e |= 1 << (k & 63);
+                }
+            }
+        }
+    }
+
+    fn due_now(&self, k: usize) -> bool {
+        self.due_bits.get(k >> 6).is_some_and(|w| w >> (k & 63) & 1 == 1)
+    }
+
+    /// A blink asleep's next appointment.
+    fn queue(&mut self, k: usize, at: Option<Instant>) {
+        if let Some(at) = at {
+            self.due.push(std::cmp::Reverse((at, k as u32)));
+        }
+    }
+
+    fn asleep(&self, k: usize) -> bool {
+        self.bits.get(k >> 6).is_some_and(|w| w >> (k & 63) & 1 == 1)
+    }
+
+    /// Which of the blinks and waves (`always`, a bit for each) nobody sees, with the drawing
+    /// that has just been put together; returns those that were asleep and are seen now.
+    #[allow(clippy::too_many_arguments)]
+    fn work_out(
+        &mut self,
+        behaviors: &[Behavior],
+        always: &[u64],
+        onlookers: &mut Onlookers,
+        drawn: &Seen,
+        clock: Option<PropId>,
+        blinks: &std::collections::HashMap<usize, (Instant, Option<Instant>)>,
+        now: Instant,
+        binds: &[u32],
+    ) -> Vec<usize> {
+        let mut woken = Vec::new();
+        if self.bits.len() != behaviors.len().div_ceil(64) || !self.allowed {
+            return woken;
+        }
+        self.worked_out += 1;
+        self.count = 0;
+        for (w, &word) in always.iter().enumerate().take(self.bits.len()) {
+            let mut word = word;
+            while word != 0 {
+                let b = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let k = w * 64 + b;
+                let Some(Behavior::Blink { prop, .. } | Behavior::Wave { prop, .. }) = behaviors.get(k) else { continue };
+                let unseen = clock != Some(*prop) && !onlookers.seen(prop.0, drawn);
+                let was = self.bits[w] >> b & 1 == 1;
+                if unseen {
+                    self.bits[w] |= 1 << b;
+                    self.count += 1;
+                    // Falling asleep, a blink keeps its next appointment (one never run yet, the
+                    // next round: that is when it makes its first).
+                    if !was && matches!(behaviors[k], Behavior::Blink { .. }) {
+                        let at = blinks.get(&k).and_then(|b| blink_due(&behaviors[k], b)).unwrap_or(now);
+                        self.due.push(std::cmp::Reverse((at, k as u32)));
+                    }
+                } else {
+                    self.bits[w] &= !(1 << b);
+                    if was {
+                        woken.push(k);
+                    }
+                }
+            }
+        }
+        // And the `let`s made of what changes (`bind`s) whose property nobody sees: worked out
+        // again, in their order, when something comes to see them.
+        self.binds_count = 0;
+        for &k in binds {
+            let k = k as usize;
+            let Some(Behavior::Bind { prop, .. }) = behaviors.get(k) else { continue };
+            let (w, b) = (k >> 6, k & 63);
+            let unseen = !onlookers.seen(prop.0, drawn);
+            let was = self.bits[w] >> b & 1 == 1;
+            if unseen {
+                self.bits[w] |= 1 << b;
+                self.binds_count += 1;
+            } else {
+                self.bits[w] &= !(1 << b);
+                if was {
+                    woken.push(k);
+                }
+            }
+        }
+        let mut words = self.seen_for.take().unwrap_or_default();
+        drawn.props_into(&mut words);
+        self.seen_for = Some(words);
+        woken
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebind(behaviors: &[Behavior], binds: &[u32], readers: &mut Readers, follows: &mut Follows, props: &mut Props, facts: &[f32], absent: &[std::ops::Range<usize>], sleepers: &Sleepers) {
     readers.look(2, behaviors, facts, props, absent);
     for &k in binds {
         let k = k as usize;
-        if !readers.dirty[k] || absent.iter().any(|r| r.contains(&k)) {
+        if !readers.dirty[k] || sleepers.asleep(k) || absent.iter().any(|r| r.contains(&k)) {
             continue;
         }
         match &behaviors[k] {
@@ -10497,6 +10885,19 @@ impl Onlookers {
 
     fn seen_by(&mut self, prop: u32, drawn: &crate::scene::Seen, own_drawn: bool) -> bool {
         let Onlookers { outside, starts, feeds, extra_feeds, answers, walked, stack, .. } = self;
+        // Read by nothing drawn, named by nothing outside, feeding nothing: unseen, with no walk
+        // (most of what sleeps, see `Sleepers`).
+        let p = prop as usize;
+        if own_drawn
+            && p < outside.len()
+            && starts.len() == outside.len() + 1
+            && !outside[p]
+            && drawn.read_prop(p) == Some(false)
+            && starts[p] == starts[p + 1]
+            && !extra_feeds.contains_key(&prop)
+        {
+            return false;
+        }
         if let Some(a) = answers.get(&prop).filter(|_| own_drawn) {
             return *a;
         }
@@ -10591,7 +10992,8 @@ struct ZoneMemo {
     read_props: Vec<u32>,
     facts: Vec<f32>,
     props: Vec<(f32, f32)>,
-    hidden: Vec<bool>,
+    /// The drawing's hidden instructions it was worked out with: their version and how many (`DrawList::hidden_version`).
+    hidden: (u64, usize),
     absent: Vec<std::ops::Range<usize>>,
     /// The properties written since it last looked (`Props::take_written`); which of all the
     /// properties it read (`read_props`), and what each of those was: only those written are
@@ -10651,9 +11053,9 @@ impl ZoneMemo {
     }
 
     /// Whether what was worked out still holds.
-    fn holds(&self, facts: &[f32], props: &[crate::scene::Animated], hidden: &[bool], absent: &[std::ops::Range<usize>]) -> bool {
+    fn holds(&self, facts: &[f32], props: &[crate::scene::Animated], hidden: (&[bool], u64), absent: &[std::ops::Range<usize>]) -> bool {
         self.valid
-            && self.hidden == hidden
+            && self.hidden == (hidden.1, hidden.0.len())
             && self.absent == absent
             && self.read_mask.len() == props.len()
             && self.read_facts.iter().zip(&self.facts).all(|(k, v)| facts.get(*k as usize).is_some_and(|f| f.to_bits() == v.to_bits()))
@@ -10672,10 +11074,10 @@ impl ZoneMemo {
 
     /// Worked out again, if something it read changed. `check`: when it holds, it
     /// is worked out anyway and a difference is said.
-    fn update(&mut self, scene: &Scene, facts: &[f32], props: &mut Props, hidden: &[bool], absent: &[std::ops::Range<usize>], check: bool) {
+    fn update(&mut self, scene: &Scene, facts: &[f32], props: &mut Props, (hidden, hidden_version): (&[bool], u64), absent: &[std::ops::Range<usize>], check: bool) {
         props.take_written(LOOK_ZONES, &mut self.written);
         let props: &[crate::scene::Animated] = props;
-        if self.holds(facts, props, hidden, absent) {
+        if self.holds(facts, props, (hidden, hidden_version), absent) {
             if check {
                 let (live, bounds) = Self::fresh(scene, Ctx { props, facts, seen: None }, hidden, absent);
                 if live != self.live || bounds != self.bounds {
@@ -10761,7 +11163,7 @@ impl ZoneMemo {
             self.read_mask[k as usize] = true;
             self.read_at[k as usize] = v;
         }
-        self.hidden = hidden.to_vec();
+        self.hidden = (hidden_version, hidden.len());
         self.absent = absent.to_vec();
         self.valid = true;
     }
@@ -11372,7 +11774,7 @@ fn memory_parts(draw: &crate::gpu::DrawList, props: &[Animated], facts: &[f32], 
     ));
     parts.push((
         "zones: boxes, aliveness and what each read",
-        zones.read_facts.capacity() * 4 + zones.read_props.capacity() * 4 + zones.facts.capacity() * 4 + zones.props.capacity() * 8 + zones.hidden.capacity() + zones.live.capacity() + zones.bounds.capacity() * size_of::<Option<[f32; 4]>>() + zones.each.capacity() * size_of::<OneZone>() + zones.each.iter().map(OneZone::heap).sum::<usize>() + zones.seen.heap(),
+        zones.read_facts.capacity() * 4 + zones.read_props.capacity() * 4 + zones.facts.capacity() * 4 + zones.props.capacity() * 8 + zones.live.capacity() + zones.bounds.capacity() * size_of::<Option<[f32; 4]>>() + zones.each.capacity() * size_of::<OneZone>() + zones.each.iter().map(OneZone::heap).sum::<usize>() + zones.seen.heap(),
     ));
     parts
 }
