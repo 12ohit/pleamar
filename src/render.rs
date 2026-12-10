@@ -7455,6 +7455,10 @@ pub fn run(
                         placed_real.elapsed().as_secs_f64() * 1000.0,
                         seen.map_or(String::new(), |s| format!(", {:.0} ms after its files changed", s.elapsed().as_secs_f64() * 1000.0))
                     );
+                    // `PLEAMAR_MEMORY=1`: what is live once the new scene is on screen, and the old one let go.
+                    if crate::alloc_report::on() {
+                        crate::alloc_report::say("a reload", &memory_parts(&draw, &props, &facts, &texts, compose_memo.as_ref(), &zone_memo));
+                    }
                 }
             }
         }
