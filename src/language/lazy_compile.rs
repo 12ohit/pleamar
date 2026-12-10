@@ -158,7 +158,7 @@ impl<'a> Compiler<'a> {
             name: format!("·lbslot{slot_idx}"),
             at: edge_open,
             zblock: self.zblock,
-            shape: Shape::Rect { center: (0.0.into(), 0.0.into()), half_size: (0.0.into(), 0.0.into()), radius: 0.0.into() },
+            shape: Shape::rect((0.0.into(), 0.0.into()), (0.0.into(), 0.0.into()), 0.0.into()),
             active: None,
             visible: None,
             under: self.under.clone(),

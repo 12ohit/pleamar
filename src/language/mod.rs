@@ -1607,7 +1607,7 @@ scene W {
         let (scene, _) = super::read_file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/chained-lets-per-screen.plm")).unwrap();
         // Each link names the previous one twice: substituted, the last one was
         // hundreds of nodes, and here nothing is more than its own line.
-        let widths: Vec<(&str, &Expr)> = scene
+        let widths: Vec<(&str, &Kid)> = scene
             .zones
             .iter()
             .map(|z| match &z.shape {

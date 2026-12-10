@@ -47,9 +47,9 @@ impl Figure {
 /// What it costs to paint a path is its list of points, and the list comes from
 /// splitting its curves. It is counted here to be able to say "that layer has 300
 /// points" on load, and not find out with half a piece drawn.
-fn point_count(origin: &Point, steps: &[PathStep]) -> usize {
+fn point_count(origin: &crate::scene::KidPoint, steps: &[PathStep]) -> usize {
     let val = |e: &crate::scene::Expr| e.written_value().unwrap_or(0.0);
-    let mut d = (val(&origin.0), val(&origin.1));
+    let mut d = (val(&origin.0.get()), val(&origin.1.get()));
     let mut n = 1;
     for p in steps {
         match p {
@@ -98,7 +98,7 @@ fn paths(data: &resvg::tiny_skia::Path, center: (f32, f32)) -> Vec<Shape> {
     let mut here = (0.0f32, 0.0f32);
     let close = |origin: &mut Option<Point>, steps: &mut Vec<PathStep>, closed: &mut bool, out: &mut Vec<Shape>| {
         if let (Some(o), false) = (origin.take(), steps.is_empty()) {
-            out.push(Shape::Path { origin: o, steps: std::mem::take(steps), closed: *closed, starts_on_first: false });
+            out.push(Shape::Path { origin: crate::scene::kid_point(o), steps: std::mem::take(steps), closed: *closed, starts_on_first: false });
         }
         steps.clear();
         *closed = false;

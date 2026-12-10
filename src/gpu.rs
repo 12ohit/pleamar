@@ -2510,7 +2510,7 @@ impl DrawList {
         let Some(pilot) = self.pilot.take() else { return };
         for &(bounds, zoom) in &pilot.places {
             for (b, radius, rgb, a) in pilot.marks(bounds, zoom) {
-                let shape = crate::shapes::Shape::Rect { center: ((b[0] + b[2] * 0.5).into(), (b[1] + b[3] * 0.5).into()), half_size: ((b[2] * 0.5).into(), (b[3] * 0.5).into()), radius: radius.into() };
+                let shape = crate::shapes::Shape::rect(((b[0] + b[2] * 0.5).into(), (b[1] + b[3] * 0.5).into()), ((b[2] * 0.5).into(), (b[3] * 0.5).into()), radius.into());
                 let mut p = shape.flatten_into(c, &mut self.points);
                 p.affine = Affine::IDENTITY;
                 let Some(sb) = p.bounds() else { continue };
@@ -7953,7 +7953,7 @@ mod tests {
         use crate::scene::{Ctx, Instr, Shape};
         let white = crate::scene::color(1.0, 1.0, 1.0);
         let body = |x: f32, border: Option<(Expr, Color, Expr)>| {
-            let shape = Shape::Rect { center: ((x + 30.0).into(), 40.0.into()), half_size: (30.0.into(), 30.0.into()), radius: 12.0.into() };
+            let shape = Shape::rect(((x + 30.0).into(), 40.0.into()), (30.0.into(), 30.0.into()), 12.0.into());
             [
                 Instr::Group { shadow: None },
                 Instr::Shape { shape: Box::new(shape), fusion: 0.0.into() },

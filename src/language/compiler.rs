@@ -3616,7 +3616,7 @@ impl<'a> Compiler<'a> {
                     None if in_slot => (radius.clone() * scale.0.clone(), radius.clone() * scale.1.clone()),
                     None => return Err(missing("at")),
                 };
-                Shape::Ellipse { center, radius, scale }
+                Shape::ellipse(center, radius, scale)
             }
             "box" => {
                 let (w, h) = size.ok_or_else(|| missing("size"))?;
@@ -3627,7 +3627,7 @@ impl<'a> Compiler<'a> {
                     (None, Some((x, y))) => (x + w.clone() * 0.5, y + h.clone() * 0.5),
                     _ => return Err(CompileError::at(n.line, n.col, "a box is placed with 'at' (its centre) or with 'from' (its corner), one of the two")),
                 };
-                Shape::Rect { center, half_size: (w * 0.5, h * 0.5), radius: corner.unwrap_or(Expr::K(0.0)) }
+                Shape::rect(center, (w * 0.5, h * 0.5), corner.unwrap_or(Expr::K(0.0)))
             }
             // `path { move 0, 0; line 20, 10; curve 40, 0 via 32, 10; close }`
             "path" => {
@@ -3643,10 +3643,10 @@ impl<'a> Compiler<'a> {
                 extent = size;
                 // With no `move` and a `for` first, it starts where the first record there is says.
                 let starts_on_first = p.origin.is_none() && p.looped_first;
-                Shape::Path { origin: p.origin.unwrap_or(base), steps: p.steps, closed: p.closed, starts_on_first }
+                Shape::Path { origin: kid_point(p.origin.unwrap_or(base)), steps: p.steps, closed: p.closed, starts_on_first }
             }
-            "arc" => Shape::Arc { center: at.ok_or_else(|| missing("at"))?, radius: radius.ok_or_else(|| missing("radius"))?, opening: span.ok_or_else(|| missing("span"))? * 0.5, thickness: width.ok_or_else(|| missing("width"))? },
-            _ => Shape::Segment { from: from.ok_or_else(|| missing("from"))?, to: to.ok_or_else(|| missing("to"))?, thickness: width.ok_or_else(|| missing("width"))? },
+            "arc" => Shape::arc(at.ok_or_else(|| missing("at"))?, radius.ok_or_else(|| missing("radius"))?, span.ok_or_else(|| missing("span"))? * 0.5, width.ok_or_else(|| missing("width"))?),
+            _ => Shape::segment(from.ok_or_else(|| missing("from"))?, to.ok_or_else(|| missing("to"))?, width.ok_or_else(|| missing("width"))?),
         };
         if let Some(a) = rotate {
             shape = shape.rotated(a);
@@ -6277,7 +6277,7 @@ impl<'a> Compiler<'a> {
             name: zone.clone(),
             at: self.e.instrs.len(),
             zblock: self.zblock,
-            shape: Shape::Rect { center: (at.0.clone() + width.clone() * 0.5, at.1.clone() + height.clone() * 0.5), half_size: (width.clone() * 0.5, height.clone() * 0.5 + 3.0), radius: 0.0.into() },
+            shape: Shape::rect((at.0.clone() + width.clone() * 0.5, at.1.clone() + height.clone() * 0.5), (width.clone() * 0.5, height.clone() * 0.5 + 3.0), 0.0.into()),
             active: None, visible: shown, under: self.under.clone(), forced: true, cursor: Cursor::Text, cursor_when: None, carries: None, carry_icon: None, label, reach, within: None, told: None, handle: None, yields: None,
         });
         self.last_size = Some((width.clone(), height));
@@ -8631,7 +8631,7 @@ impl<'a> Compiler<'a> {
                 }
                 None => self.e.prop_with(interned(&self.counted("·scroll")), 0.0, spring.unwrap_or(Spring::QUICK)),
             };
-            let bounds = Shape::Rect { center: (vw.clone() * 0.5, vh.clone() * 0.5), half_size: (vw.clone() * 0.5, vh.clone() * 0.5), radius: corner.clone() };
+            let bounds = Shape::rect((vw.clone() * 0.5, vh.clone() * 0.5), (vw.clone() * 0.5, vh.clone() * 0.5), corner.clone());
             self.e.paint(Instr::Clip(Some(Box::new((bounds, 0.0)))));
             let scroll = Expr::K(0.0) - prop.e();
             let translate = if is_row { (scroll, Expr::K(0.0)) } else { (Expr::K(0.0), scroll) };
@@ -9145,7 +9145,7 @@ impl<'a> Compiler<'a> {
         let size = given_size.clone().or_else(|| view.clone()).unwrap_or_else(|| content.clone());
 
         if let (Some(k), Some((w, color, alpha))) = (border_slot, border) {
-            let rect = Shape::Rect { center: (size.0.clone() * 0.5, size.1.clone() * 0.5), half_size: (size.0.clone() * 0.5, size.1.clone() * 0.5), radius: corner.clone() };
+            let rect = Shape::rect((size.0.clone() * 0.5, size.1.clone() * 0.5), (size.0.clone() * 0.5, size.1.clone() * 0.5), corner.clone());
             // A stroke of 0 is the whole shape filled (`FlatShape::stroke`): `border: 0, #fff` painted
             // the layout white. A border of 0 (or less) is no border.
             let alpha = match &w {
@@ -9157,7 +9157,7 @@ impl<'a> Compiler<'a> {
         }
         if let (Some(k), Some(color)) = (background_slot, fill) {
             self.e.instrs[k] = Instr::Solid {
-                shape: Box::new(Shape::Rect { center: (size.0.clone() * 0.5, size.1.clone() * 0.5), half_size: (size.0.clone() * 0.5, size.1.clone() * 0.5), radius: corner }),
+                shape: Box::new(Shape::rect((size.0.clone() * 0.5, size.1.clone() * 0.5), (size.0.clone() * 0.5, size.1.clone() * 0.5), corner)),
                 color: Box::new(color),
                 alpha: fill_alpha,
                 glass_spec: fill_glass.map(Box::new),
@@ -9198,7 +9198,7 @@ impl<'a> Compiler<'a> {
             if let Instr::Transform(Some(t)) = &self.e.instrs[instr_base] {
                 under.push(t.clone());
             }
-            let bounds = Shape::Rect { center: (size.0.clone() * 0.5, size.1.clone() * 0.5), half_size: (size.0.clone() * 0.5, size.1.clone() * 0.5), radius: zone_corner };
+            let bounds = Shape::rect((size.0.clone() * 0.5, size.1.clone() * 0.5), (size.0.clone() * 0.5, size.1.clone() * 0.5), zone_corner);
             self.candidates.insert(base_candidates, Candidate { line: n.line, name: name.clone(), at: instr_base, zblock: self.zblock, shape: bounds, active: None, visible: None, under, forced: scroller.is_some(), cursor: stack_cursor, cursor_when: stack_cursor_when, carries: None, carry_icon: None, label: None, reach: Reach::Any, within: None, told: None, handle: None, yields: None });
             // A hidden stack does not catch the mouse: neither its children nor IT, which with
             // `view:` has a zone of its own —the one for the wheel and dragging— the
@@ -10233,7 +10233,7 @@ impl<'a> Compiler<'a> {
             name: zone.clone(),
             at: self.e.instrs.len(),
             zblock: self.zblock,
-            shape: Shape::Rect { center: (x.clone() + w.clone() * 0.5, y.clone() + h.clone() * 0.5), half_size: (w.clone() * 0.5, h.clone() * 0.5), radius: 0.0.into() },
+            shape: Shape::rect((x.clone() + w.clone() * 0.5, y.clone() + h.clone() * 0.5), (w.clone() * 0.5, h.clone() * 0.5), 0.0.into()),
             active: None, visible: Some(alpha.clone()), under: self.under.clone(), forced: true, cursor: Cursor::Text, cursor_when: None, carries: None, carry_icon: None, label, reach, within: None, told: None, handle: None, yields: None,
         });
         self.e.paint(Instr::Terminal(Box::new(TerminalSpec { name: interned(&name), zone: interned(&zone), target: (x, y, w, h), alpha, family, px, line_height, colors, cursor, selection, run, command, folder, env })));
@@ -10292,7 +10292,7 @@ impl<'a> Compiler<'a> {
             name: zone,
             at: self.e.instrs.len(),
             zblock: self.zblock,
-            shape: Shape::Rect { center: (x.clone() + w.clone() * 0.5, y.clone() + h.clone() * 0.5), half_size: (w.clone() * 0.5, h.clone() * 0.5), radius: 0.0.into() },
+            shape: Shape::rect((x.clone() + w.clone() * 0.5, y.clone() + h.clone() * 0.5), (w.clone() * 0.5, h.clone() * 0.5), 0.0.into()),
             active: None,
             visible: Some(alpha.clone()),
             under: self.under.clone(),

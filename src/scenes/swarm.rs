@@ -22,7 +22,7 @@ impl Script for Swarm {
             let (cx, cy) = (10.0 + step_x * ((k % columns) as f32 + 0.5), 8.0 + step_y * ((k / columns) as f32 + 0.5));
             let phase = if k % 2 == 0 { 1.0 } else { -1.0 };
             let shape = if k % 3 == 0 {
-                Shape::Rect { center: (cx.into(), cy.into()), half_size: (r + pulse * phase, (r * 0.7).into()), radius: (r * 0.3).into() }
+                Shape::rect((cx.into(), cy.into()), (r + pulse * phase, (r * 0.7).into()), (r * 0.3).into())
             } else {
                 Shape::circle((cx.into(), cy.into()), r + pulse * phase)
             };

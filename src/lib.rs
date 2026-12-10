@@ -166,7 +166,7 @@ pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
         use shapes::Shape;
         let mut n = [[0usize; 2]; 4];
         let mut count = |k: usize, e: &Expr| n[k][usize::from(!matches!(e, Expr::K(_) | Expr::P(_) | Expr::H(_) | Expr::Vel(_)))] += 1;
-        fn shape_exprs<'a>(s: &'a Shape, out: &mut Vec<&'a Expr>) {
+        fn shape_exprs<'a>(s: &'a Shape, out: &mut Vec<&'a scene::Kid>) {
             match s {
                 Shape::Ellipse { center, radius, scale } => out.extend([&center.0, &center.1, radius, &scale.0, &scale.1]),
                 Shape::Rect { center, half_size, radius } => out.extend([&center.0, &center.1, &half_size.0, &half_size.1, radius]),
@@ -185,7 +185,7 @@ pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
             match i {
                 Instr::Solid { shape, color, .. } => {
                     shape_exprs(shape, &mut v);
-                    v.iter().for_each(|e| count(0, e));
+                    v.iter().for_each(|e| count(0, &e.get()));
                     color.iter().for_each(|e| count(1, e));
                 }
                 Instr::Text { at, style, .. } => {
@@ -199,7 +199,7 @@ pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
         for z in &s.zones {
             v.clear();
             shape_exprs(&z.shape, &mut v);
-            v.iter().for_each(|e| count(3, e));
+            v.iter().for_each(|e| count(3, &e.get()));
         }
         for (k, name) in ["  exprs in solids' shapes", "  exprs in colours (solid, text)", "  exprs in texts' places", "  exprs in zones' shapes"].iter().enumerate() {
             out.push((format!("{name}: {} leaves, {} trees", n[k][0], n[k][1]), 0.0, 0.0));
@@ -325,7 +325,7 @@ pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
         zone_field!("cursor_when", z => z.cursor_when.take());
         zone_field!("yields", z => z.yields.take());
         zone_field!("active", z => std::mem::replace(&mut z.active, scene::Expr::K(0.0)));
-        zone_field!("shape", z => std::mem::replace(&mut z.shape, shapes::Shape::Path { origin: (scene::Expr::K(0.0), scene::Expr::K(0.0)), steps: Vec::new(), closed: false, starts_on_first: false }));
+        zone_field!("shape", z => std::mem::replace(&mut z.shape, shapes::Shape::Path { origin: (0.0.into(), 0.0.into()), steps: Vec::new(), closed: false, starts_on_first: false }));
     }
     part!(instrs, rules, zones, props, behaviors, facts, texts, prop_aliases, sources, live, zblocks, hints, zone_springs, nest, images, fonts, signals, layers, gestures, pose, postures, surfaces, attachments, shaders, blur_values, popups, models, types, translations, text_versions, plugins, services, spans, copy_rules, pages, twin_of, rows, origin, brought, scenes, libraries, permissions);
     out
@@ -1598,7 +1598,7 @@ mod tests {
             ("Trigger", size_of::<super::scene::Trigger>(), 56),
             ("Behavior", size_of::<super::scene::Behavior>(), 152),
             ("Style", size_of::<super::scene::Style>(), 312),
-            ("Shape", size_of::<super::shapes::Shape>(), 168),
+            ("Shape", size_of::<super::shapes::Shape>(), 48),
             ("Paint", size_of::<super::scene::Paint>(), 160),
             ("Glass", size_of::<super::scene::Glass>(), 480),
             ("Point", size_of::<super::scene::Point>(), 64),

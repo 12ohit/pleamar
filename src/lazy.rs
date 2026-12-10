@@ -373,13 +373,13 @@ impl<'a> ProtoReloc<'a> {
 
     fn shape(&mut self, s: &Shape) -> Shape {
         match s {
-            Shape::Ellipse { center, radius, scale } => Shape::Ellipse { center: self.point(center), radius: self.expr(radius), scale: self.point(scale) },
-            Shape::Rect { center, half_size, radius } => Shape::Rect { center: self.point(center), half_size: self.point(half_size), radius: self.expr(radius) },
-            Shape::Arc { center, radius, opening, thickness } => Shape::Arc { center: self.point(center), radius: self.expr(radius), opening: self.expr(opening), thickness: self.expr(thickness) },
-            Shape::Segment { from, to, thickness } => Shape::Segment { from: self.point(from), to: self.point(to), thickness: self.expr(thickness) },
-            Shape::Rotated(s, a) => Shape::Rotated(Box::new(self.shape(s)), self.expr(a)),
-            Shape::Stroke(s, w) => Shape::Stroke(Box::new(self.shape(s)), self.expr(w)),
-            Shape::Path { origin, steps, closed, starts_on_first } => Shape::Path { origin: self.point(origin), steps: steps.iter().map(|x| self.step(x)).collect(), closed: *closed, starts_on_first: *starts_on_first },
+            Shape::Ellipse { center, radius, scale } => Shape::Ellipse { center: self.kid_point(center), radius: self.kid(radius), scale: self.kid_point(scale) },
+            Shape::Rect { center, half_size, radius } => Shape::Rect { center: self.kid_point(center), half_size: self.kid_point(half_size), radius: self.kid(radius) },
+            Shape::Arc { center, radius, opening, thickness } => Shape::Arc { center: self.kid_point(center), radius: self.kid(radius), opening: self.kid(opening), thickness: self.kid(thickness) },
+            Shape::Segment { from, to, thickness } => Shape::Segment { from: self.kid_point(from), to: self.kid_point(to), thickness: self.kid(thickness) },
+            Shape::Rotated(s, a) => Shape::Rotated(Box::new(self.shape(s)), self.kid(a)),
+            Shape::Stroke(s, w) => Shape::Stroke(Box::new(self.shape(s)), self.kid(w)),
+            Shape::Path { origin, steps, closed, starts_on_first } => Shape::Path { origin: self.kid_point(origin), steps: steps.iter().map(|x| self.step(x)).collect(), closed: *closed, starts_on_first: *starts_on_first },
         }
     }
 
@@ -843,32 +843,32 @@ impl IdCollector {
     pub fn shape(&mut self, s: &Shape) {
         match s {
             Shape::Ellipse { center, radius, scale } => {
-                self.point(center);
-                self.expr(radius);
-                self.point(scale);
+                self.kid_point(center);
+                self.kid(radius);
+                self.kid_point(scale);
             }
             Shape::Rect { center, half_size, radius } => {
-                self.point(center);
-                self.point(half_size);
-                self.expr(radius);
+                self.kid_point(center);
+                self.kid_point(half_size);
+                self.kid(radius);
             }
             Shape::Arc { center, radius, opening, thickness } => {
-                self.point(center);
-                self.expr(radius);
-                self.expr(opening);
-                self.expr(thickness);
+                self.kid_point(center);
+                self.kid(radius);
+                self.kid(opening);
+                self.kid(thickness);
             }
             Shape::Segment { from, to, thickness } => {
-                self.point(from);
-                self.point(to);
-                self.expr(thickness);
+                self.kid_point(from);
+                self.kid_point(to);
+                self.kid(thickness);
             }
             Shape::Rotated(s, a) | Shape::Stroke(s, a) => {
                 self.shape(s);
-                self.expr(a);
+                self.kid(a);
             }
             Shape::Path { origin, steps, .. } => {
-                self.point(origin);
+                self.kid_point(origin);
                 for st in steps {
                     self.step(st);
                 }

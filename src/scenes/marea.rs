@@ -39,19 +39,11 @@ impl Script for Marea {
 
         // Stretching with velocity: an expression, not code.
         let stretch = ((orb_x.vel().abs() - orb_y.vel().abs()) / 2400.0).clamp(-0.22, 0.22);
-        let orb = Shape::Ellipse {
-            center: (orb_x.e(), orb_y.e()),
-            radius: R + breath,
-            scale: (1.0 + stretch.clone(), 1.0 / (1.0 + stretch)),
-        };
+        let orb = Shape::ellipse((orb_x.e(), orb_y.e()), R + breath, (1.0 + stretch.clone(), 1.0 / (1.0 + stretch)));
 
         let panel_x = orb_x + (R + GAP);
         let panel_y = orb_y - panel_h * (ANCHOR_Y / PANEL_H);
-        let panel = Shape::Rect {
-            center: (panel_x.clone() + panel_w * 0.5, panel_y + panel_h * 0.5),
-            half_size: (panel_w * 0.5, panel_h * 0.5),
-            radius: 24.0.into(),
-        };
+        let panel = Shape::rect((panel_x.clone() + panel_w * 0.5, panel_y + panel_h * 0.5), (panel_w * 0.5, panel_h * 0.5), 24.0.into());
 
         // The body: ball and card merged by a neck of water.
         e.paint(Instr::Group { shadow: Some(Box::new(Shadow { offset: (0.0.into(), 10.0.into()), blur: 30.0.into(), alpha: 0.34.into(), color: None })) });
@@ -69,11 +61,7 @@ impl Script for Marea {
         // however much it has grown.
         let origin_y = orb_y - ANCHOR_Y;
         let visible = content.e().clamp(0.0, 1.0);
-        let box_at = |cx: f32, cy: f32, mx: Expr, my: Expr| Shape::Rect {
-            center: (panel_x.clone() + cx, origin_y.clone() + cy),
-            half_size: (mx, my),
-            radius: 9.0.into(),
-        };
+        let box_at = |cx: f32, cy: f32, mx: Expr, my: Expr| Shape::rect((panel_x.clone() + cx, origin_y.clone() + cy), (mx, my), 9.0.into());
         e.paint(Instr::Clip(Some(Box::new((panel, 1.0)))));
         //  The content blends as a single thing: half appeared, the button
         //  does not show through its own label.
@@ -111,11 +99,7 @@ impl Script for Marea {
 
         // The eyes: two pills clipped to the face.
         let opened = (eyelid * (1.0 - sleep)).max(0.14);
-        let eye = |side: f32| Shape::Rect {
-            center: (orb_x + look_x + side, orb_y + look_y + sleep * 3.0 - 1.0),
-            half_size: (3.5.into(), 8.4 * opened.clone()),
-            radius: 3.5.into(),
-        };
+        let eye = |side: f32| Shape::rect((orb_x + look_x + side, orb_y + look_y + sleep * 3.0 - 1.0), (3.5.into(), 8.4 * opened.clone()), 3.5.into());
         e.paint(Instr::Clip(None));
         e.paint(Instr::Clip(Some(Box::new((orb.clone(), 3.0)))));
         for side in [-8.6, 8.6] {
@@ -171,11 +155,7 @@ impl Script for Marea {
 
         let whole = e.zone(
             "whole",
-            Shape::Rect {
-                center: ((OPEN_X + (GAP + PANEL_W) * 0.5).into(), (ORB_Y - ANCHOR_Y + PANEL_H * 0.5).into()),
-                half_size: (((R * 2.0 + GAP + PANEL_W) * 0.5 + 18.0).into(), (PANEL_H * 0.5 + 18.0).into()),
-                radius: 24.0.into(),
-            },
+            Shape::rect(((OPEN_X + (GAP + PANEL_W) * 0.5).into(), (ORB_Y - ANCHOR_Y + PANEL_H * 0.5).into()), (((R * 2.0 + GAP + PANEL_W) * 0.5 + 18.0).into(), (PANEL_H * 0.5 + 18.0).into()), 24.0.into()),
             //  Only while there is a card. Closed, that zone is empty, and the
             //  click has to go through to whatever is underneath.
             open.e().or(panel_w.e().gt(1.0)),

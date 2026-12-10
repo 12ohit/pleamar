@@ -8183,11 +8183,7 @@ fn error_banner(message: &str, width: f32) -> Vec<Instr> {
     // The first line is the one that says what is going on; the rest is the finger pointing.
     let said = message.lines().next().unwrap_or(message).trim().to_string();
     let height = 52.0;
-    let rect = |x: f32, w: f32, r: f32| Shape::Rect {
-        center: ((x + w * 0.5).into(), (height * 0.5).into()),
-        half_size: ((w * 0.5).into(), (height * 0.5).into()),
-        radius: r.into(),
-    };
+    let rect = |x: f32, w: f32, r: f32| Shape::rect(((x + w * 0.5).into(), (height * 0.5).into()), ((w * 0.5).into(), (height * 0.5).into()), r.into());
     vec![
         Instr::Group { shadow: Some(Box::new(Shadow { offset: (0.0.into(), 6.0.into()), blur: 18.0.into(), alpha: 0.45.into(), color: None })) },
         Instr::Shape { shape: Box::new(rect(8.0, width - 16.0, 10.0)), fusion: 0.0.into() },

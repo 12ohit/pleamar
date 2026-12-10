@@ -26,11 +26,7 @@ impl Script for Island {
         let fusion = e.prop("fusion", 0.0);
         let pulse = e.prop("pulse", 0.0);
 
-        let island = Shape::Rect {
-            center: (CX.into(), TOP + height * 0.5),
-            half_size: (width * 0.5, height * 0.5),
-            radius: (height * 0.5).min(30.0),
-        };
+        let island = Shape::rect((CX.into(), TOP + height * 0.5), (width * 0.5, height * 0.5), (height * 0.5).min(30.0));
         let drop_x = CX + width * 0.5 - 18.0 + drop * 48.0;
         let drop_y = TOP + 18.0;
 
@@ -67,7 +63,7 @@ impl Script for Island {
         e.paint(Instr::Text { content: Box::new(Content::Literal("Now playing".into())), at: Box::new(((left + OPEN.0 - 26.0).into(), (TOP + 24.0).into())), anchor: (1.0, 0.5), width: None, style: (Style::new(12.5, white.clone())).into(), alpha: Kid::from(t.clone() * 0.55), measure: None });
         e.paint(Instr::Text { content: Box::new(Content::Live(elapsed)), at: Box::new(((left + OPEN.0 - 26.0).into(), (TOP + 76.0).into())), anchor: (1.0, 0.5), width: None, style: (Style::new(12.5, white)).into(), alpha: Kid::from(t.clone() * 0.6), measure: None });
         e.paint(Instr::Solid {
-            shape: Box::new(Shape::Rect { center: ((CX - 60.0).into(), (TOP + 76.0).into()), half_size: (130.0.into(), 1.5.into()), radius: 1.5.into() }),
+            shape: Box::new(Shape::rect(((CX - 60.0).into(), (TOP + 76.0).into()), (130.0.into(), 1.5.into()), 1.5.into())),
             color: Box::new(color(0.62, 0.84, 0.74)),
             alpha: t, glass_spec: None,
         });

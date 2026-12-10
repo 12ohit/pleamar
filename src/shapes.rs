@@ -2,7 +2,7 @@
 //! they are evaluated (numbers). The same geometry serves to paint on the GPU,
 //! to know what is under the mouse and to compute the box of each element.
 
-use crate::scene::{Ctx, Expr, Point};
+use crate::scene::{kid_point, Ctx, Expr, Kid, KidPoint, Point};
 
 /// An affine transform: p' = M·p + t. Those of a group and those of its parents
 /// multiply, so rotating something inside something that scales does what one
@@ -82,27 +82,30 @@ impl Affine {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[serde(bound(deserialize = "'de: 'static"))]
+// `Kid`s, not expressions (as `Transform`'s): eight bytes each, a number or a property kept in
+// them. A rectangle was 168 bytes, boxed in every loose shape and inline in every zone; now 48.
+// They print as the expressions they hold: a scene's fingerprint does not change.
 pub enum Shape {
-    Ellipse { center: Point, radius: Expr, scale: Point },
+    Ellipse { center: KidPoint, radius: Kid, scale: KidPoint },
     /// Rounded box. With half width or height below half a pixel, it does not
     /// exist: it is neither painted nor blended with anything.
-    Rect { center: Point, half_size: Point, radius: Expr },
+    Rect { center: KidPoint, half_size: KidPoint, radius: Kid },
     /// An arc like "∩". `opening` is half the angle it spans, in radians:
     /// π/2 is half a circle.
-    Arc { center: Point, radius: Expr, opening: Expr, thickness: Expr },
+    Arc { center: KidPoint, radius: Kid, opening: Kid, thickness: Kid },
     /// A line with round ends.
-    Segment { from: Point, to: Point, thickness: Expr },
+    Segment { from: KidPoint, to: KidPoint, thickness: Kid },
     /// Rotated about its centre. Radians, and positive is clockwise.
-    Rotated(Box<Shape>, Expr),
+    Rotated(Box<Shape>, Kid),
     /// Only the outline: a circle becomes a ring.
-    Stroke(Box<Shape>, Expr),
+    Stroke(Box<Shape>, Kid),
     /// A broken or curved line. Closed it is a polygon, and gets filled; open,
     /// a line with thickness. The points are flattened here and the shader
     /// measures against them, so it comes out with the same signed distance as
     /// the others: it blends, it has shadow, edge and light.
     /// `starts_on_first`: there is no `move`, and it starts where the first step
     /// that counts says (a path whose points are a list's records).
-    Path { origin: Point, steps: Vec<PathStep>, closed: bool, starts_on_first: bool },
+    Path { origin: KidPoint, steps: Vec<PathStep>, closed: bool, starts_on_first: bool },
 }
 
 /// Where a path goes through. The first one is its `move`; the rest, this.
@@ -128,16 +131,28 @@ pub const MAX_POINTS: usize = 192;
 
 impl Shape {
     pub fn circle(center: Point, radius: impl Into<Expr>) -> Shape {
-        Shape::Ellipse { center, radius: radius.into(), scale: (1.0.into(), 1.0.into()) }
+        Shape::Ellipse { center: kid_point(center), radius: Kid::new(radius.into()), scale: (1.0.into(), 1.0.into()) }
+    }
+    pub fn ellipse(center: Point, radius: Expr, scale: Point) -> Shape {
+        Shape::Ellipse { center: kid_point(center), radius: Kid::new(radius), scale: kid_point(scale) }
+    }
+    pub fn rect(center: Point, half_size: Point, radius: Expr) -> Shape {
+        Shape::Rect { center: kid_point(center), half_size: kid_point(half_size), radius: Kid::new(radius) }
+    }
+    pub fn arc(center: Point, radius: Expr, opening: Expr, thickness: Expr) -> Shape {
+        Shape::Arc { center: kid_point(center), radius: Kid::new(radius), opening: Kid::new(opening), thickness: Kid::new(thickness) }
+    }
+    pub fn segment(from: Point, to: Point, thickness: Expr) -> Shape {
+        Shape::Segment { from: kid_point(from), to: kid_point(to), thickness: Kid::new(thickness) }
     }
     pub fn ring(center: Point, radius: impl Into<Expr>, thickness: impl Into<Expr>) -> Shape {
         Shape::circle(center, radius).stroke(thickness)
     }
     pub fn rotated(self, angle: impl Into<Expr>) -> Shape {
-        Shape::Rotated(Box::new(self), angle.into())
+        Shape::Rotated(Box::new(self), Kid::new(angle.into()))
     }
     pub fn stroke(self, thickness: impl Into<Expr>) -> Shape {
-        Shape::Stroke(Box::new(self), thickness.into())
+        Shape::Stroke(Box::new(self), Kid::new(thickness.into()))
     }
 
     /// The same as `flatten`, but leaving the points of the paths in `pts`

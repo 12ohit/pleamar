@@ -78,7 +78,7 @@ impl Script for Face {
 
         // ── the drawing ──────────────────────────────────────────
         let cy = CY + rise * S;
-        let body = Shape::Ellipse { center: (CX.into(), cy.clone()), radius: R.into(), scale: (sx.e(), sy.e()) };
+        let body = Shape::ellipse((CX.into(), cy.clone()), R.into(), (sx.e(), sy.e()));
         e.paint(Instr::Group { shadow: Some(Box::new(Shadow { offset: (0.0.into(), 12.0.into()), blur: 34.0.into(), alpha: 0.34.into(), color: None })) });
         e.paint(Instr::Shape { shape: Box::new(body.clone()), fusion: 0.0.into() });
         e.paint(Instr::Fill { paint: color(0.082, 0.086, 0.086).into(),
@@ -102,11 +102,7 @@ impl Script for Face {
         let white = color(0.96, 0.97, 0.96);
 
         // eyes · the usual two pills. While recording, the left one stays.
-        let pill = |side: f32| Shape::Rect {
-            center: (eye_x(side), eye_y(side)),
-            half_size: (width * (0.5 * S), (eyes * (0.5 * S) * eyelid).max(1.6)),
-            radius: width * (0.5 * S),
-        };
+        let pill = |side: f32| Shape::rect((eye_x(side), eye_y(side)), (width * (0.5 * S), (eyes * (0.5 * S) * eyelid).max(1.6)), width * (0.5 * S));
         e.paint(Instr::Solid { shape: Box::new(pill(-1.0)), color: Box::new(white.clone()), alpha: shows(p_eyes + p_rec), glass_spec: None });
         e.paint(Instr::Solid { shape: Box::new(pill(1.0)), color: Box::new(white.clone()), alpha: shows(p_eyes.e()), glass_spec: None });
 
@@ -120,7 +116,7 @@ impl Script for Face {
         // happy · two real arcs.
         for side in [-1.0, 1.0] {
             e.paint(Instr::Solid {
-                shape: Box::new(Shape::Arc { center: (eye_x(side), eye_y(side) + 2.5 * S), radius: (4.6 * S).into(), opening: 1.2.into(), thickness: (2.7 * S).into() }),
+                shape: Box::new(Shape::arc((eye_x(side), eye_y(side) + 2.5 * S), (4.6 * S).into(), 1.2.into(), (2.7 * S).into())),
                 color: Box::new(white.clone()),
                 alpha: shows(p_happy.e()), glass_spec: None,
             });
@@ -129,7 +125,7 @@ impl Script for Face {
         // alert · an amber exclamation mark.
         let amber = color(0.98, 0.76, 0.32);
         e.paint(Instr::Solid {
-            shape: Box::new(Shape::Rect { center: (CX.into(), cy.clone() - 4.0 * S), half_size: ((2.3 * S).into(), (7.0 * S).into()), radius: (2.3 * S).into() }),
+            shape: Box::new(Shape::rect((CX.into(), cy.clone() - 4.0 * S), ((2.3 * S).into(), (7.0 * S).into()), (2.3 * S).into())),
             color: Box::new(amber.clone()),
             alpha: shows(p_alert.e()), glass_spec: None,
         });
@@ -140,7 +136,7 @@ impl Script for Face {
         let ly = cy.clone() + look.1.clone() - 2.0 * S;
         e.paint(Instr::Solid { shape: Box::new(Shape::ring((lx.clone(), ly.clone()), 6.2 * S, 2.6 * S)), color: Box::new(white.clone()), alpha: shows(p_lens.e()), glass_spec: None });
         e.paint(Instr::Solid {
-            shape: Box::new(Shape::Segment { from: (lx.clone() + 5.4 * S, ly.clone() + 5.4 * S), to: (lx + 9.6 * S, ly + 9.6 * S), thickness: (2.9 * S).into() }),
+            shape: Box::new(Shape::segment((lx.clone() + 5.4 * S, ly.clone() + 5.4 * S), (lx + 9.6 * S, ly + 9.6 * S), (2.9 * S).into())),
             color: Box::new(white.clone()),
             alpha: shows(p_lens.e()), glass_spec: None,
         });
