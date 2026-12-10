@@ -288,3 +288,24 @@ The order 0 → 1 → 2 → 3 → 4 → 5 is also the order of value per risk. 0
 6. A page's properties start at their written values each time it is attached (as in phase 1), rather than being kept across a detach? **yes / no**
 7. Start shared templates (step 5) only if, after step 4, rows' instructions are still more than ~10 % of resident memory? **yes / no**
 8. A change of the walking order that is not frame-identical in a film (a page's rule fired in another order than written, for instance) blocks the step until fixed, even if no one would see it? **yes / no**
+
+---
+
+## 7. Step 0 as built (2026-12-10, branch `give-back`)
+
+Measured on the owner's design copy (ola, 960 972 instructions, 129 k properties), headless, `PLEAMAR_MEMORY=1` with `alloc-report`, read ahead off, a fresh disk cache each run, three saves 40 s apart (`hiscpu/idle.py`). All runs from one binary, the switches choosing the road:
+
+| Run | idle Rss / Anon | after save 1 | after save 2 | after save 3 | live heap idle → after | reload peak live |
+| --- | --- | --- | --- | --- | --- | --- |
+| before (`PLEAMAR_SCENES_THREAD=off`) | 877 / 713 | 1126 / 962 | 1305 / 1141 | 1310 / 1146 | 532 → 534 | 1173 MB |
+| scenes thread only (`PLEAMAR_SCENE_HEAPS=off`) | 899 / 736 | 1099 / 935 | 1073 / 909 | 1130 / 967 | 528 → 535 | 1175 MB |
+| scenes thread + a heap per scene (default) | 913 / 750 | 972 / 809 | 981 / 818 | 974 / 811 | 532 → 534 | 1173 MB |
+
+What held the memory (each proved by a run, not by reading):
+- **Not glibc, not the card's driver.** `glibc malloc` stayed at 31 MB in use and ~27 MB free kept; `/proc/<pid>/smaps` shows every MB of the growth in the region mimalloc names `[anon:mimalloc]` (736 → 930 MB with the thread alone).
+- **Not delayed purging.** `MIMALLOC_PURGE_DELAY=0` changed nothing (917/901/958 against 935/909/967).
+- **Blocks freed on a thread that does not own their page (§2.3.1, half of it).** mimalloc 3 (the crate's default) does give back pages of a thread that ended (a free into an abandoned page claims and frees it); what it keeps is a page **owned by a thread that lives on** (the watcher's, the logic's at start), where blocks freed from elsewhere wait on its list until that thread allocates there or collects itself. The scenes thread (reads, `prepare`, lets go, `mi_collect(true)` after each job; the render collects after a scene is let go) took ~200 MB of the ~430.
+- **Pages shared by two scenes (the other half).** Read in the one heap, the new scene and the compiler's temporaries filled the holes of the pages the scene on screen, the render and everything else held; the old scene let go, those pages stayed, pinned by a few blocks of the new one. With each reading in a mimalloc heap of its own (`alloc_report::Arena`: the global allocator allocates in the thread's current heap, `mi_heap_delete` when its scene is let go), the rest went: **+59/+68/+61 MB over idle, 6–8 %**.
+- `KEPT` did not hold this one (its 1.09 M instructions were over the 1 M cap already); it now also has `PLEAMAR_SCENES_KEPT_MB` (300), and a scene that could never be kept no longer carries its `prepared` copy.
+
+The peak during a reload is unchanged (~1 170 MB live: the scene on screen with the render's ~550 MB, plus the compiler's ~625 MB). Left for later, by size: the rule nodes with their scopes held through pass 2 (~108 MB, freed at "rules"), the compiler's tables (stamps 27 MB, `let_props` 11 MB, ~65 MB in all), the `Vec` slack before `shrink`; and the cache store, which holds the scene's bytes twice while it writes them (below the peak). (c) `prepare_readers` in the cache file and (d) `examples/scene-parts.rs` are not done.

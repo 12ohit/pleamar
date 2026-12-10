@@ -2,6 +2,15 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
+- **A reload gives its memory back.** Every scene is now read, worked out and
+  let go on one thread, each in a heap of its own: a save, a list that grows or
+  a page that opens no longer leaves the window holding what the scene before it
+  took. On ola's desktop scene (~1 million instructions) the window stayed
+  ~430 MB above its resting size after three saves; now it is within ~8 % of it.
+  A scene too big to be worth keeping for a save undone (`PLEAMAR_SCENES_KEPT_MB`,
+  300 MB together) is not kept. `PLEAMAR_SCENES_THREAD=off` and
+  `PLEAMAR_SCENE_HEAPS=off` go back to how it was.
+
 - **What a scene no longer needs is let go.** A big list that grew (a chat of
   160 messages) and has stayed under a third of its rows for a minute is read
   again with what it needs, by the same road it grew: nothing on screen
