@@ -128,6 +128,17 @@ fn scenes_kept() -> usize {
     *N.get_or_init(|| std::env::var("PLEAMAR_SCENES_KEPT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
 }
 
+/// How big the kept scenes may be together, in instructions: `PLEAMAR_SCENES_KEPT_INSTRS`
+/// (1 000 000). The newest are kept while they fit, the rest let go. ola's factory window (some
+/// 340 000 instructions) keeps its two, as before; a design that agents have made three times as
+/// big (1.1 million, about 500 MB each) keeps none: its agents edit it every few minutes, each
+/// edit left another scene kept that was never given back, and the window grew by a gigabyte.
+/// (A swap of theme no longer reads the scene again: its colours are live values.)
+fn kept_instrs() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("PLEAMAR_SCENES_KEPT_INSTRS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1_000_000))
+}
+
 /// How long a kept scene waits to be given back before it is let go: `PLEAMAR_SCENES_KEPT_FOR`,
 /// in seconds (600). ola's scene is some 250 MB: a theme swapped once and never back held it
 /// for as long as the window lived.
@@ -182,7 +193,15 @@ pub fn keep(scene: Scene) {
     let gone = {
         let mut k = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         k.insert(0, (scene, std::time::Instant::now()));
-        let past = k.len().min(n);
+        let mut past = k.len().min(n);
+        let (budget, mut sum) = (kept_instrs(), 0usize);
+        for (i, (e, _)) in k.iter().enumerate().take(past) {
+            sum += e.instrs.len();
+            if sum > budget {
+                past = i;
+                break;
+            }
+        }
         k.split_off(past)
     };
     if !gone.is_empty() {
