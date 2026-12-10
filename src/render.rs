@@ -681,6 +681,7 @@ pub fn run(
     // Who would see what a blink, a wave or a spin moves (see `Onlookers`).
     let mut onlookers = Onlookers::default();
     let mut sleepers = Sleepers::default();
+    let mut pending_queries: Vec<(&'static str, std::sync::mpsc::Sender<String>)> = Vec::new();
     let mut pending: Vec<(Instant, Transition)> = Vec::new();
     let mut layers: Vec<LayerState> = Vec::new();
     let mut rules: Vec<RuleState> = Vec::new();
@@ -1407,6 +1408,7 @@ pub fn run(
                     lazy_rt.reset(&scene);
                     z_memo = None;
                     window_instrs = None;
+                    sleepers = Sleepers::default();
                     draw.hidden.clear();
                     draw.new_scene();
                     // The list made from the scene that was is not this one's: a saved part whose
@@ -1872,22 +1874,13 @@ pub fn run(
                     draw.collect_texts = true;
                     compose_memo = None;
                 }
+                // Answered once a round has gone by with nothing asleep (see `Sleepers`): a property
+                // nobody sees may not be what it is now.
+                // Answered at the end of the rules and springs of a round with nothing asleep (see
+                // `Sleepers`): a property nobody sees may not be what it is now.
                 ToRender::Query(name, reply_to) => {
-                    let number = |v: f32| if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") };
-                    let r = if let Some(i) = scene.facts.iter().position(|h| h.0 == name) {
-                        // As it would be written: `true`, `critical`, or the number.
-                        match scene.types.iter().find(|(n, _)| n == name) {
-                            Some((_, t)) => t.to_text(facts[i]),
-                            None => number(facts[i]),
-                        }
-                    } else if let Some(i) = scene.texts.iter().position(|t| t.0 == name) {
-                        texts.get(i).cloned().unwrap_or_default()
-                    } else if let Some(i) = scene.props.iter().position(|p| p.0 == name) {
-                        number(props[i].x)
-                    } else {
-                        format!("? I don't know '{name}'")
-                    };
-                    let _ = reply_to.send(r);
+                    sleepers.hold = 2;
+                    pending_queries.push((name, reply_to));
                 }
                 ToRender::Signal(name) => match scene.signals.iter().position(|s| s.0 == name) {
                     Some(i) => {
@@ -4309,7 +4302,7 @@ pub fn run(
             for &k in &awake.binds {
                 let k = k as usize;
                 let behavior = &scene.behaviors[k];
-                if !readers.dirty[k] {
+                if !readers.dirty[k] || sleepers.asleep(k) {
                     continue;
                 }
                 if let Behavior::Bind { prop, to } = behavior {
@@ -5165,8 +5158,23 @@ pub fn run(
         let n_words = scene.behaviors.len().div_ceil(64);
         let mut extra = awake.always.clone();
         extra.resize(n_words, 0);
-        // The blinks and waves nobody sees stay asleep (see `Sleepers`).
-        sleepers.fit(&scene.behaviors, lazy_rt.generation);
+        // The blinks, waves and binds nobody sees stay asleep (see `Sleepers`).
+        sleepers.hold = sleepers.hold.saturating_sub(1);
+        let sleep_allowed = waits.is_empty() && watchers.is_empty() && op.trace.is_empty() && sleepers.hold == 0 && pending_queries.is_empty();
+        for k in sleepers.fit(&scene.behaviors, lazy_rt.generation, sleep_allowed) {
+            match &scene.behaviors[k] {
+                b @ Behavior::Blink { .. } => {
+                    blink_or_wave(b, k, &mut props, &facts, &mut blinks, &mut rng, now, dt, t_total, reduced_motion, &from_a_gesture, &mut moved_by, &mut blink_wakes, false, true);
+                }
+                Behavior::Bind { .. } => {
+                    if let Some(d) = readers.dirty.get_mut(k) {
+                        *d = true;
+                        readers.bits[k >> 6] |= 1 << (k & 63);
+                    }
+                }
+                _ => {}
+            }
+        }
         for (e, s) in extra.iter_mut().zip(&sleepers.bits) {
             *e &= !s;
         }
@@ -5385,6 +5393,7 @@ pub fn run(
                             eprintln!("check dirty · a follow left out does not hold: {} target {} kept {kept:?} now {now}", scene.props[prop.0 as usize].0, props[prop.0 as usize].target);
                         }
                     }
+                    Behavior::Bind { .. } if sleepers.asleep(k) => {}
                     Behavior::Bind { prop, to } => {
                         let now = to.eval(Ctx { props: &props, facts: &facts, seen: None });
                         if now.to_bits() != props[prop.0 as usize].x.to_bits() {
@@ -5492,7 +5501,7 @@ pub fn run(
         for &k in &awake.binds {
             let k = k as usize;
             let behavior = &scene.behaviors[k];
-            if !readers.dirty[k] {
+            if !readers.dirty[k] || sleepers.asleep(k) {
                 continue;
             }
             if let Behavior::Bind { prop, to } = behavior {
@@ -5538,6 +5547,11 @@ pub fn run(
             }
         }
         facts_at_binds.clone_from(&facts);
+        if !sleepers.allowed {
+            for (name, reply_to) in pending_queries.drain(..) {
+                let _ = reply_to.send(query_answer(&scene, &facts, &texts, &props, name));
+            }
+        }
         lap!(8);
         // `stick: end` starts at its end: the first frame it is seen, when it is shown again, or
         // when it goes from nothing to scroll to something, the scroll is put there without travelling,
@@ -6094,7 +6108,7 @@ pub fn run(
                 workshop_came = false;
                 if measured {
                     measured_in_frame = true;
-                    rebind(&scene.behaviors, &awake.binds, &mut readers, &mut follows, &mut props, &facts, &absent_behaviors);
+                    rebind(&scene.behaviors, &awake.binds, &mut readers, &mut follows, &mut props, &facts, &absent_behaviors, &sleepers);
                 }
                 compose_seen.watch_clock(scene.clock.map(|p| p.0));
                 compose_seen.reset(facts.len(), props.len());
@@ -6109,11 +6123,17 @@ pub fn run(
             // again, so that it is never shown a round behind.
             if sleepers.seen_for.as_ref().is_none_or(|w| !compose_seen.same_props(w)) {
                 onlookers.begin(&scene);
-                let woken = sleepers.work_out(&scene.behaviors, &awake.always, &mut onlookers, &compose_seen, scene.clock, &blinks, now);
+                let woken = sleepers.work_out(&scene.behaviors, &awake.always, &mut onlookers, &compose_seen, scene.clock, &blinks, now, &awake.binds);
                 if !woken.is_empty() {
                     sleepers.woken += woken.len() as u32;
+                    // The binds woken, worked out in their order once the blinks and waves have moved.
+                    let mut woken_binds = vec![0u64; scene.behaviors.len().div_ceil(64)];
                     for &k in &woken {
                         let b = &scene.behaviors[k];
+                        if matches!(b, Behavior::Bind { .. }) {
+                            woken_binds[k >> 6] |= 1 << (k & 63);
+                            continue;
+                        }
                         if let Behavior::Blink { prop, .. } | Behavior::Wave { prop, .. } = b {
                             readers.touch(*prop);
                         }
@@ -6126,7 +6146,20 @@ pub fn run(
                         let step = matches!(b, Behavior::Wave { .. });
                         blink_or_wave(b, k, &mut props, &facts, &mut blinks, &mut rng, now, dt, t_total, reduced_motion, &from_a_gesture, &mut moved_by, &mut blink_wakes, step, true);
                     }
-                    rebind(&scene.behaviors, &awake.binds, &mut readers, &mut follows, &mut props, &facts, &absent_behaviors);
+                    for &k in &awake.binds {
+                        let k = k as usize;
+                        if woken_binds[k >> 6] >> (k & 63) & 1 == 0 {
+                            continue;
+                        }
+                        if let Behavior::Bind { prop, to } = &scene.behaviors[k] {
+                            let v = follows.kept_or_value(true, k, to, &props, &facts);
+                            if props[prop.0 as usize].x.to_bits() != v.to_bits() {
+                                readers.touch(*prop);
+                            }
+                            props.set(prop.0 as usize, v);
+                        }
+                    }
+                    rebind(&scene.behaviors, &awake.binds, &mut readers, &mut follows, &mut props, &facts, &absent_behaviors, &sleepers);
                     compose_seen.watch_clock(scene.clock.map(|p| p.0));
                     compose_seen.reset(facts.len(), props.len());
                     props.take_written(LOOK_DRAW, &mut draw_take);
@@ -7788,7 +7821,7 @@ pub fn run(
                 println!("timing · behaviors a round: {:.0} of their order walked, {:.0} visited, {:.0} that act every round (of {})", beh_counts[0] as f64 / f, beh_counts[1] as f64 / f, beh_counts[2] as f64 / f, scene.behaviors.len());
                 beh_counts = [0; 3];
                 println!("timing · behaviors visited a round, by kind: {}", std::mem::take(&mut beh_kinds).iter().map(|(k, n)| format!("{k} {:.0}", *n as f64 / f)).collect::<Vec<_>>().join(" · "));
-                println!("timing · blinks and waves nobody sees, asleep: {} (worked out again {} times in 300 rounds, {} woken)", sleepers.count, std::mem::take(&mut sleepers.worked_out), std::mem::take(&mut sleepers.woken));
+                println!("timing · nobody sees them, asleep: {} blinks and waves, {} binds (worked out again {} times in 300 rounds, {} woken)", sleepers.count, sleepers.binds_count, std::mem::take(&mut sleepers.worked_out), std::mem::take(&mut sleepers.woken));
                 let mut by: Vec<_> = props.writers.drain().collect();
                 by.sort_by(|a, b| b.1.cmp(&a.1));
                 for (w, n) in by.iter().take(6) {
@@ -8072,6 +8105,24 @@ fn blink_or_wave(
     }
 }
 
+/// What a fact, a text or a property is worth now, as `--say NAME get` asks.
+fn query_answer(scene: &Scene, facts: &[f32], texts: &[String], props: &Props, name: &str) -> String {
+    let number = |v: f32| if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") };
+    if let Some(i) = scene.facts.iter().position(|h| h.0 == name) {
+        // As it would be written: `true`, `critical`, or the number.
+        match scene.types.iter().find(|(n, _)| n == name) {
+            Some((_, t)) => t.to_text(facts[i]),
+            None => number(facts[i]),
+        }
+    } else if let Some(i) = scene.texts.iter().position(|t| t.0 == name) {
+        texts.get(i).cloned().unwrap_or_default()
+    } else if let Some(i) = scene.props.iter().position(|p| p.0 == name) {
+        number(props[i].x)
+    } else {
+        format!("? I don't know '{name}'")
+    }
+}
+
 /// A blink's next appointment: when it ends, halfway through; otherwise, when the next one starts.
 fn blink_due(behavior: &Behavior, (next, since): &(Instant, Option<Instant>)) -> Option<Instant> {
     let Behavior::Blink { duration, .. } = behavior else { return None };
@@ -8101,26 +8152,48 @@ struct Sleepers {
     due: std::collections::BinaryHeap<std::cmp::Reverse<(Instant, u32)>>,
     /// Those whose appointment is this round (a bit for each).
     due_bits: Vec<u64>,
-    /// (`PLEAMAR_TIMING`) how many are asleep, how many times they were worked out, how many woken.
+    /// (`PLEAMAR_TIMING`) how many are asleep (blinks and waves; binds), how many times they were
+    /// worked out, how many woken.
     count: usize,
+    binds_count: usize,
+    /// Nothing sleeps while something outside reads values as they are (a wait, a watch, `--record`).
+    allowed: bool,
+    /// Rounds left with nothing asleep: a property asked for is answered then (`pending_queries`).
+    hold: u32,
     worked_out: u32,
     woken: u32,
 }
 
 impl Sleepers {
-    /// Another scene, or lazy branches attached or let go: all awake until worked out again.
-    fn fit(&mut self, behaviors: &[Behavior], generation: u64) {
+    /// Lazy branches attached or let go, or something outside reading values (`allowed` false):
+    /// all awake until worked out again. Returns those that were asleep, to be woken (a blink
+    /// writes what it moves as it stands, a bind is worked out again).
+    fn fit(&mut self, behaviors: &[Behavior], generation: u64, allowed: bool) -> Vec<usize> {
         let of = (behaviors.as_ptr() as usize, behaviors.len(), generation);
-        if self.of != of {
+        let mut woken = Vec::new();
+        if self.of != of || (!allowed && self.seen_for.is_some()) {
             self.of = of;
+            for (w, &word) in self.bits.iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    let k = w * 64 + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    if k < behaviors.len() {
+                        woken.push(k);
+                    }
+                }
+            }
             self.bits.clear();
             self.bits.resize(behaviors.len().div_ceil(64), 0);
             self.seen_for = None;
             self.count = 0;
+            self.binds_count = 0;
             self.due.clear();
         }
+        self.allowed = allowed;
         self.due_bits.clear();
         self.due_bits.resize(self.bits.len(), 0);
+        woken
     }
 
     /// The blinks asleep whose appointment has come, among those this round goes through.
@@ -8167,9 +8240,10 @@ impl Sleepers {
         clock: Option<PropId>,
         blinks: &std::collections::HashMap<usize, (Instant, Option<Instant>)>,
         now: Instant,
+        binds: &[u32],
     ) -> Vec<usize> {
         let mut woken = Vec::new();
-        if self.bits.len() != behaviors.len().div_ceil(64) {
+        if self.bits.len() != behaviors.len().div_ceil(64) || !self.allowed {
             return woken;
         }
         self.worked_out += 1;
@@ -8200,6 +8274,25 @@ impl Sleepers {
                 }
             }
         }
+        // And the `let`s made of what changes (`bind`s) whose property nobody sees: worked out
+        // again, in their order, when something comes to see them.
+        self.binds_count = 0;
+        for &k in binds {
+            let k = k as usize;
+            let Some(Behavior::Bind { prop, .. }) = behaviors.get(k) else { continue };
+            let (w, b) = (k >> 6, k & 63);
+            let unseen = !onlookers.seen(prop.0, drawn);
+            let was = self.bits[w] >> b & 1 == 1;
+            if unseen {
+                self.bits[w] |= 1 << b;
+                self.binds_count += 1;
+            } else {
+                self.bits[w] &= !(1 << b);
+                if was {
+                    woken.push(k);
+                }
+            }
+        }
         let mut words = self.seen_for.take().unwrap_or_default();
         drawn.props_into(&mut words);
         self.seen_for = Some(words);
@@ -8207,11 +8300,12 @@ impl Sleepers {
     }
 }
 
-fn rebind(behaviors: &[Behavior], binds: &[u32], readers: &mut Readers, follows: &mut Follows, props: &mut Props, facts: &[f32], absent: &[std::ops::Range<usize>]) {
+#[allow(clippy::too_many_arguments)]
+fn rebind(behaviors: &[Behavior], binds: &[u32], readers: &mut Readers, follows: &mut Follows, props: &mut Props, facts: &[f32], absent: &[std::ops::Range<usize>], sleepers: &Sleepers) {
     readers.look(2, behaviors, facts, props, absent);
     for &k in binds {
         let k = k as usize;
-        if !readers.dirty[k] || absent.iter().any(|r| r.contains(&k)) {
+        if !readers.dirty[k] || sleepers.asleep(k) || absent.iter().any(|r| r.contains(&k)) {
             continue;
         }
         match &behaviors[k] {
@@ -10727,6 +10821,19 @@ impl Onlookers {
 
     fn seen_by(&mut self, prop: u32, drawn: &crate::scene::Seen, own_drawn: bool) -> bool {
         let Onlookers { outside, starts, feeds, extra_feeds, answers, walked, stack, .. } = self;
+        // Read by nothing drawn, named by nothing outside, feeding nothing: unseen, with no walk
+        // (most of what sleeps, see `Sleepers`).
+        let p = prop as usize;
+        if own_drawn
+            && p < outside.len()
+            && starts.len() == outside.len() + 1
+            && !outside[p]
+            && drawn.read_prop(p) == Some(false)
+            && starts[p] == starts[p + 1]
+            && !extra_feeds.contains_key(&prop)
+        {
+            return false;
+        }
         if let Some(a) = answers.get(&prop).filter(|_| own_drawn) {
             return *a;
         }

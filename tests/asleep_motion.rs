@@ -27,7 +27,7 @@ fn film(all_seen: bool, script: &str) -> Vec<image::RgbaImage> {
     if all_seen {
         // Named by a rule (that never fires): seen, so never asleep.
         let at = text.rfind('}').unwrap();
-        text.insert_str(at, "    fact named = false\n    on change lid + lid2 + lid3 + sway + seen_lid > 100 { toggle named }\n");
+        text.insert_str(at, "    fact named = false\n    on change lid + lid2 + lid3 + sway + seen_lid + tilt > 1000 { toggle named }\n");
     }
     let scene = dir.join("asleep_motion.plm");
     std::fs::write(&scene, text).unwrap();

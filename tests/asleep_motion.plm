@@ -16,6 +16,8 @@ scene WakeFilm {
     blink seen_lid every 0.2s..0.45s for 100ms
     prop lid3 = 1
     blink lid3 every 0.1s..0.3s for 90ms
+    // Made of what moves (a `bind`), seen only through the hidden group.
+    let tilt = sway * 25 + lid2 * 6 + floor(time * 3) * 0.5
     zone box z { from: 0, 0; size: 240, 120 }
     on press z { toggle shown }
     box { from: 10, 10; size: 30, 40 * max(seen_lid, 0.1); color: #446688 }
@@ -23,6 +25,7 @@ scene WakeFilm {
         group { pivot: 120, 60; rotate: sway * 40deg
             box { from: 100, 40; size: 40, 40 * max(lid, 0.1); color: #888888 }
             box { from: 150, 40; size: 20, 40 * max(lid2, 0.1); color: #aa6644 }
+            box { from: 60, 30 + tilt; size: 12, 12; color: #cc4488 }
         }
     }
     group { show: shown == false
