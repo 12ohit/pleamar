@@ -9277,10 +9277,6 @@ impl<'a> Compiler<'a> {
         let row = self.scopes.iter().rev().find_map(|s| s.row_of.as_ref())?.clone();
         let (mut props, mut facts) = (Vec::new(), Vec::new());
         show.inputs(&mut props, &mut facts);
-        // Written where something outside names what is inside it (`rows::keep_branch_site`): made always.
-        if crate::language::rows::branch_site_kept(&self.site_id(child)) {
-            return None;
-        }
         let record = format!("{}.{}.", row.model, row.k);
         let telling = row.k == 0 && std::env::var_os("PLEAMAR_BRANCH_LOG").is_some();
         if !props.is_empty() || facts.is_empty() || !facts.iter().all(|f| self.e.facts.get(*f as usize).is_some_and(|x| {
@@ -9294,9 +9290,10 @@ impl<'a> Compiler<'a> {
             }
             return None;
         }
+        // (It reads no property: so none is copied for it, a copy of them all in every row was most of
+        // the reading's time.)
         let written: Vec<f32> = self.e.facts.iter().map(|f| f.1).collect();
-        let still: Vec<Animated> = self.e.props.iter().map(|p| Animated::at(p.1, p.2)).collect();
-        if show.is_true(Ctx { props: &still, facts: &written, seen: None }) {
+        if show.is_true(Ctx { props: &[], facts: &written, seen: None }) {
             if telling {
                 eprintln!("branch · {}: shown for a record as written", super::location(self.files, child.line));
             }
@@ -9307,6 +9304,10 @@ impl<'a> Compiler<'a> {
             eprintln!("branch · {} weighs {weight} (made only where shown from {})", super::location(self.files, child.line), crate::language::rows::branch_min());
         }
         if weight < crate::language::rows::branch_min() {
+            return None;
+        }
+        // Written where something outside names what is inside it (`rows::keep_branch_site`): made always.
+        if crate::language::rows::branch_site_kept(&self.site_id(child)) {
             return None;
         }
         // Something outside it names what it declares: made in every row, as before (a reading with it
