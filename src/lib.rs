@@ -45,6 +45,7 @@ mod a11y;
 mod hint;
 #[cfg(target_os = "linux")]
 pub mod dmabuf;
+mod film_server;
 mod layout;
 mod lens;
 mod markdown;
@@ -173,6 +174,9 @@ const HELP: &str = "pleamar [options]
   --no-permissions    the scene's logic has none, whatever it declares (no run, spawn or service:
                       no network either), and its terminals start nothing: to look at a scene
                       nobody approved yet
+  --film-server       stays, and films what it is asked on its input (a JSON line each: scene, the
+                      options after it, where what it says goes), each scene compiled once and
+                      kept: many stills of a few scenes for the price of one compile each (Unix)
   --layout SCENE      (with no permissions) paints the scene a moment with no screen and says, as the last line (JSON),
                       how it is laid out: texts over each other, past their surface, hard to read,
                       a shadow or a drawing its surface cuts
@@ -252,6 +256,11 @@ fn args(given: Vec<String>) -> Args {
             "--report" => {
                 let rest: Vec<String> = it.by_ref().collect();
                 std::process::exit(report(rest, None));
+            }
+            // `--film-server`: films of a few scenes, each compiled once (film_server.rs).
+            "--film-server" => {
+                let rest: Vec<String> = it.by_ref().collect();
+                std::process::exit(film_server::serve(&rest));
             }
             "--version" => {
                 println!("pleamar {} · language {}.{}", env!("CARGO_PKG_VERSION"), language::VERSION.0, language::VERSION.1);
