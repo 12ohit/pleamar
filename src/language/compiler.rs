@@ -1731,6 +1731,23 @@ fn hoists(e: &Entry) -> bool {
 
 /// An `include` mark of a page: `Some(true)` where it starts (`include "…" while …`), `Some(false)`
 /// where it ends (a bare `include`, which no one can write).
+/// The names a node and what is inside it write (the words after the first of each statement:
+/// `column of_d_appr`, `zone box hit`, `prop lit`): what something outside may name.
+fn names_written(n: &Node, out: &mut Vec<String>) {
+    for t in n.head.iter().skip(1).take(2) {
+        if let TokenKind::Id(w) = &t.kind {
+            if !out.contains(w) {
+                out.push(w.clone());
+            }
+        }
+    }
+    for e in n.body.as_deref().unwrap_or(&[]) {
+        if let Entry::Node(x) = e {
+            names_written(x, out);
+        }
+    }
+}
+
 fn is_include_mark(n: &Node) -> Option<bool> {
     matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "include").then_some(n.head.len() > 1)
 }
@@ -8717,11 +8734,26 @@ impl<'a> Compiler<'a> {
             // as written, and it weighs): made only in the rows whose record shows it, the scene read
             // again when another one does (`rows::branch_left_out`, `docs/design-deferred-include.md` §13).
             // Left out, it is what a child whose `show:` does not hold is: no room, nothing drawn.
+            if shown_by.is_some()
+                && std::env::var_os("PLEAMAR_BRANCH_LOG").is_some()
+                && self.scopes.iter().rev().find_map(|s| s.row_of.as_ref()).is_some_and(|r| r.k == 0)
+                && !(forced.is_none() && inside.is_none() && self.pass == 2 && self.hoisting.is_none())
+            {
+                eprintln!("branch · {}: not a row's own child here (from outside {}, pass {}, hoisting {})", super::location(self.files, child.line), inside.is_some(), self.pass, self.hoisting.is_some());
+            }
             if forced.is_none() && inside.is_none() && self.pass == 2 && self.hoisting.is_none() && crate::language::rows::branches_can_go() {
                 if let Some(key) = shown_by.as_ref().and_then(|s| self.row_branch(child, s, extra)) {
                     // (A row around this one being read to be stamped could not carry what this notes.)
                     stamp::refuse("it holds a branch made per row");
-                    let out = crate::language::rows::branch_left_out(&key, &format!("{}:{}", child.line, child.col));
+                    let site = format!("{}:{}", child.line, child.col);
+                    let out = crate::language::rows::branch_left_out(&key, &site);
+                    if out {
+                        crate::language::rows::note_left_site(&site, || {
+                            let mut names = Vec::new();
+                            names_written(child, &mut names);
+                            names
+                        });
+                    }
                     self.e.rows.branches.push(crate::scene::RowBranch { key, when: visible.clone(), made: !out });
                     if out {
                         for _ in 0..extra {
@@ -9183,20 +9215,34 @@ impl<'a> Compiler<'a> {
     /// row's record (and constants), does not hold for a record as written (a chat's bubble, there for
     /// most records, is made in every row), and it weighs `rows::branch_min` at least.
     fn row_branch(&self, child: &'a Node, show: &Expr, extra: usize) -> Option<String> {
-        let row = self.scopes[self.scopes.len() - extra..].iter().rev().find_map(|s| s.row_of.as_ref())?;
+        // The innermost row it is in: as a child of the row's layout, or deeper in it.
+        let _ = extra;
+        let row = self.scopes.iter().rev().find_map(|s| s.row_of.as_ref())?;
         let (mut props, mut facts) = (Vec::new(), Vec::new());
         show.inputs(&mut props, &mut facts);
+        // Written where something outside names what is inside it (`rows::keep_branch_site`): made always.
+        if crate::language::rows::branch_site_kept(&format!("{}:{}", child.line, child.col)) {
+            return None;
+        }
         let record = format!("{}.{}.", row.model, row.k);
+        let telling = row.k == 0 && std::env::var_os("PLEAMAR_BRANCH_LOG").is_some();
         if !props.is_empty() || facts.is_empty() || !facts.iter().all(|f| self.e.facts.get(*f as usize).is_some_and(|x| x.0.starts_with(&record) && !x.0.ends_with(".__there") && !x.0.ends_with(".__place"))) {
+            if telling {
+                let names: Vec<&str> = facts.iter().filter_map(|f| self.e.facts.get(*f as usize).map(|x| x.0)).collect();
+                eprintln!("branch · {}: its `show:` reads more than its record ({} properties, facts {names:?})", super::location(self.files, child.line), props.len());
+            }
             return None;
         }
         let written: Vec<f32> = self.e.facts.iter().map(|f| f.1).collect();
         let still: Vec<Animated> = self.e.props.iter().map(|p| Animated::at(p.1, p.2)).collect();
         if show.is_true(Ctx { props: &still, facts: &written, seen: None }) {
+            if telling {
+                eprintln!("branch · {}: shown for a record as written", super::location(self.files, child.line));
+            }
             return None;
         }
         let weight = self.weight(child.body.as_deref().unwrap_or(&[]), &mut Vec::new(), 0);
-        if row.k == 0 && std::env::var_os("PLEAMAR_BRANCH_LOG").is_some() {
+        if telling {
             eprintln!("branch · {} weighs {weight} (made only where shown from {})", super::location(self.files, child.line), crate::language::rows::branch_min());
         }
         if weight < crate::language::rows::branch_min() {

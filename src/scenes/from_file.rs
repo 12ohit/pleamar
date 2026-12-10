@@ -82,11 +82,33 @@ fn read_file(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
     }
     // A row's branch left out (`rows::branch_left_out`) that something outside it names: read with
     // every branch made, and so from now on (`docs/design-deferred-include.md` §13).
+    // Only some of them, first: those written where the mistake names something (`of_d_appr.height`,
+    // a named layout of a card read by the row beside it) are made in every row, and the rest stay out.
+    let mut kept_sites = Vec::new();
+    while kept_sites.len() < 16
+        && let Err(m) = &r
+        && crate::language::rows::left_branches_out()
+    {
+        let named = m.split(" called '").nth(1).and_then(|x| x.split('\'').next()).unwrap_or("");
+        let sites = if named.is_empty() { Vec::new() } else { crate::language::rows::branch_sites_naming(named) };
+        if sites.is_empty() {
+            break;
+        }
+        for s in &sites {
+            crate::language::rows::keep_branch_site(path, s);
+        }
+        kept_sites.extend(sites);
+        (r, cut) = crate::language::rows::reading(path, || crate::language::read_file(path));
+    }
+    if !kept_sites.is_empty() && r.is_ok() {
+        println!("rows   · {path}: the branches written at {} are named from outside them: made in every row", kept_sites.join(", "));
+    }
     if r.is_err() && crate::language::rows::left_branches_out() {
+        let why = r.as_ref().err().map(|m| m.lines().take(3).collect::<Vec<_>>().join(" / ")).unwrap_or_default();
         crate::language::rows::every_branch(path);
         let again = crate::language::rows::reading(path, || crate::language::read_file(path));
         if again.0.is_ok() {
-            println!("rows   · {path} does not read with its rows' branches left out: they are all made");
+            println!("rows   · {path} does not read with its rows' branches left out: they are all made ({why})");
             (r, cut) = again;
         } else {
             crate::language::rows::unwant(path, "branch:*", 0, 0);
@@ -2682,15 +2704,41 @@ scene Headed {
         let w = crate::language::rows::everything_once(&path);
         let (once, _) = crate::language::rows::as_if(&path, w, || crate::language::rows::reading(&path, || crate::language::read_file(&path)).0).unwrap();
         assert_eq!(once.rows.branches.iter().filter(|b| b.made).count(), 1);
-        // A branch named from outside it: every branch made, and said so.
-        let named = BRANCHED.replace("    column chat {", "    text \"{heavy#m2.height}\" { at: 0, 0; size: 9; color: #ffffff }\n    column chat {");
-        let path2 = dir.join("named.plm");
-        std::fs::write(&path2, &named).unwrap();
-        let path2 = path2.to_str().unwrap().to_owned();
-        if crate::language::read_file(&path2).is_ok() {
-            let (e, _) = super::read_file(&path2).unwrap();
-            assert!(e.rows.branches.iter().all(|b| b.made) || e.rows.branches.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As ola's chat writes them: the branches deeper in the row's own layout, one of them named by
+    /// something beside it in the row (a card's `of_d_appr.height`). That one is made in every row,
+    /// and only it: the other stays out.
+    #[test]
+    fn a_rows_branch_deeper_in_it_and_one_named_from_outside() {
+        let dir = std::env::temp_dir().join(format!("pleamar-branch-deep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let heavy = |name: &str, n: u32| {
+            format!(
+                "                column {name} {{ gap: 1; show: m.big == {n}\n                    for i in inner {{\n                        group {{ size: 22, 6\n                            box {{ from: 0, 0; size: 22, 6; color: #ff0000 }}\n                            zone box cell{n} {{ from: 0, 0; size: 22, 6 }}\n                            box {{ from: 2, 2; size: 18, 2; color: if(cell{n}.hover, #ffffff, #202020) }}\n                            box {{ from: 0, 5; size: 22, 1; color: #303030 }}\n                        }}\n                    }}\n                }}\n"
+            )
+        };
+        let scene = format!(
+            "scene Deep {{\n    surface {{ size: 320, 320 }}\n    model said max 20 {{ id: number; big: number }}\n    model inner max 60 {{ v: number }}\n    column chat {{ at: 10, 10; view: 300, 300; gap: 2\n        for m in said key m.id {{\n            column {{ gap: 2\n                group {{ size: 300, 10\n                    box {{ from: 0, 0; size: 300, 10; color: #3050a0 }}\n                }}\n{}{}                group {{ size: 300, max(1, one.height * 0)\n                    box {{ from: 0, 0; size: 300, 1; color: #ffffff }}\n                }}\n            }}\n        }}\n    }}\n}}\n",
+            heavy("one", 1),
+            heavy("two", 2)
+        );
+        let path = dir.join("deep.plm");
+        std::fs::write(&path, &scene).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let (all, _) = crate::language::read_file(&path).unwrap();
+        let (lazy, _) = super::read_file(&path).unwrap();
+        // Only `two` is a branch now: `one` is named beside it, and made in every row.
+        assert_eq!(lazy.rows.branches.len(), 20, "{:?}", lazy.rows.branches.iter().map(|b| &b.key).collect::<Vec<_>>());
+        assert!(lazy.rows.branches.iter().all(|b| !b.made));
+        assert_eq!(lazy.zones.iter().filter(|z| z.id.starts_with("cell1")).count(), all.zones.iter().filter(|z| z.id.starts_with("cell1")).count());
+        assert!(!lazy.zones.iter().any(|z| z.id.starts_with("cell2")) && all.zones.iter().any(|z| z.id.starts_with("cell2")));
+        for b in &lazy.rows.branches {
+            crate::language::rows::want_branch(&path, &b.key, true);
         }
+        let (every, _) = super::read_file(&path).unwrap();
+        assert!(compiled(&every) == compiled(&all), "read with every branch, the scene is not the one read as before");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

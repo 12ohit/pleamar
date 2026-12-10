@@ -54,6 +54,9 @@ thread_local! {
     static PAGES_OUT: Cell<bool> = const { Cell::new(false) };
     /// Whether a row's branch was left out of this reading.
     static BRANCHES_OUT: Cell<bool> = const { Cell::new(false) };
+    /// The places of the branches left out by this reading, with the names written in them: what a
+    /// mistake of a reading with them out may be about (`branch_sites_naming`).
+    static LEFT_SITES: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
     /// Asked for every branch once (`BRANCH_ONCE`): the places of those made already.
     static ONCE_MADE: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
 }
@@ -80,7 +83,11 @@ fn asked_for<R>(path: &str, f: impl FnOnce(&mut HashMap<String, usize>) -> R) ->
         Some(r) => r,
         None => {
             let mut w = WANTED.lock().unwrap();
-            (f.take().unwrap())(w.get_or_insert_with(HashMap::new).entry(path.to_owned()).or_default())
+            let m = w.get_or_insert_with(HashMap::new).entry(path.to_owned()).or_default();
+            if let_go_branches() {
+                load_sites(path, m);
+            }
+            (f.take().unwrap())(m)
         }
     }
 }
@@ -133,6 +140,7 @@ pub fn reading<T>(path: &str, read: impl FnOnce() -> T) -> (T, bool) {
     PAGES_OUT.with(|c| c.set(false));
     BRANCHES_OUT.with(|c| c.set(false));
     ONCE_MADE.with(|o| o.borrow_mut().clear());
+    LEFT_SITES.with(|o| o.borrow_mut().clear());
     let r = read();
     LIMITS.with(|l| *l.borrow_mut() = None);
     (r, CUT.with(Cell::get))
@@ -337,6 +345,70 @@ pub(crate) fn branch_left_out(key: &str, site: &str) -> bool {
     CUT.with(|c| c.set(true));
     BRANCHES_OUT.with(|c| c.set(true));
     true
+}
+
+/// What is asked for to make the branches written at `site` in every row: something outside them
+/// names what is inside (`from_file::read_file`).
+fn site_key(site: &str) -> String {
+    format!("branch-site:{site}")
+}
+
+/// Whether the branches written at `site` are made in every row of the scene being read.
+pub(crate) fn branch_site_kept(site: &str) -> bool {
+    LIMITS.with(|l| l.borrow().as_ref().is_some_and(|l| l.wanted.contains_key(&site_key(site))))
+}
+
+/// A branch written at `site` left out, with the names written in it.
+pub(crate) fn note_left_site(site: &str, names: impl FnOnce() -> Vec<String>) {
+    LEFT_SITES.with(|o| {
+        let mut o = o.borrow_mut();
+        if !o.contains_key(site) {
+            o.insert(site.to_owned(), names());
+        }
+    });
+}
+
+/// The places of the branches the last reading on this thread left out whose names `name` is
+/// (`of_d_appr.height`: `of_d_appr`).
+pub fn branch_sites_naming(name: &str) -> Vec<String> {
+    let base = name.split(['.', '#']).next().unwrap_or(name);
+    LEFT_SITES.with(|o| o.borrow().iter().filter(|(_, n)| n.iter().any(|x| x == base)).map(|(s, _)| s.clone()).collect())
+}
+
+/// The scene at `path` reads only with the branches written at `site` made in every row: from now on,
+/// and in the next windows too (kept beside the disk cache: finding it again costs a reading that fails).
+pub fn keep_branch_site(path: &str, site: &str) {
+    want(path, &site_key(site), 1);
+    if let Some(f) = sites_file(path) {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(f.parent().unwrap_or(std::path::Path::new(".")));
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+            let _ = writeln!(out, "{site}");
+        }
+    }
+}
+
+/// Where the places of a scene's branches named from outside them are kept (`keep_branch_site`).
+fn sites_file(path: &str) -> Option<std::path::PathBuf> {
+    // (A unit test keeps them in memory only: nothing of it is written in the person's cache.)
+    if cfg!(test) {
+        return None;
+    }
+    let dir = crate::scene_cache::dir()?;
+    Some(dir.join(format!("{:016x}.branch-sites", crate::scene_cache::quick_hash(0x5173, path.as_bytes()))))
+}
+
+/// The places kept by an earlier window, put in what the scene at `path` is asked for (`m`), once in
+/// this one (before anything is asked of it: a reading, a key of the disk cache).
+fn load_sites(path: &str, m: &mut HashMap<String, usize>) {
+    static LOADED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    if !LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(Default::default).insert(path.to_owned()) {
+        return;
+    }
+    let Some(text) = sites_file(path).and_then(|f| std::fs::read_to_string(f).ok()) else { return };
+    for site in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        m.insert(site_key(site), 1);
+    }
 }
 
 /// Whether the last reading on this thread left a row's branch out.
