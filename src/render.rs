@@ -510,6 +510,8 @@ pub fn run(
     let mut zone_memo = ZoneMemo::default();
     // The zones' hover and press springs, as they were last pointed (see where they are pointed).
     let mut zs = ZoneSprings::default();
+    // Where a field's `.mention` text and `.mentioning` fact are (see where they are written).
+    let mut mention_slots: ((usize, usize, usize, usize), Option<usize>, Option<usize>) = ((0, 0, 0, usize::MAX), None, None);
     // `PLEAMAR_MEMORY=1`: said again a while after the first frame (`alloc_report`).
     let mut memory_again_at: Option<Instant> = None;
     // What an agent's look needs of the scene, made at the first look and kept until it changes.
@@ -854,7 +856,7 @@ pub fn run(
     // The same, in the thread's own CPU time: what the wall clock counts includes waiting.
     let mut prof_cpu = [0f64; 8];
     // (`PLEAMAR_TIMING`) the rules and springs, in laps: CPU of each part, since the last report.
-    let mut laps = [0f64; 10];
+    let mut laps = [0f64; 15];
     let mut lap_c = 0f64;
     macro_rules! lap {
         ($i:expr) => {
@@ -3181,17 +3183,27 @@ pub fn run(
             let at = ed.cursor.min(t.len());
             let lone = t[..at].ends_with('@') && t[..at - 1].chars().next_back().is_none_or(|b| b.is_whitespace() || b == '(');
             let writing = if lone { "@".to_owned() } else { crate::markdown::mentions(t).into_iter().find(|&(a, b)| b == at && a < b).map_or(String::new(), |(a, b)| t[a..b].to_owned()) };
-            let wanted = format!("{field}.mention");
+            // Where `field.mention` and `field.mentioning` are, looked for once for each field of a
+            // scene: going through all the scene's texts and facts by name, every round the field
+            // was being written in, was a third of a millisecond of ola's window.
+            let slots_for = (scene.texts.as_ptr() as usize, scene.texts.len(), scene.facts.len(), ed.field);
+            // (A scene read again where the last one was, same sizes: the names say whether they are still those.)
+            let still = mention_slots.1.is_none_or(|k| scene.texts.get(k).and_then(|x| x.0.strip_suffix(".mention")) == Some(field))
+                && mention_slots.2.is_none_or(|k| scene.facts.get(k).and_then(|x| x.0.strip_suffix(".mentioning")) == Some(field));
+            if mention_slots.0 != slots_for || !still {
+                let wanted = format!("{field}.mention");
+                let flag = format!("{field}.mentioning");
+                mention_slots = (slots_for, scene.texts.iter().position(|x| x.0 == wanted), scene.facts.iter().position(|x| x.0 == flag));
+            }
             // And `field.mentioning`, 1 while one is being written: what a `show:` reads.
             let busy = !writing.is_empty();
-            if let Some(k) = scene.texts.iter().position(|x| x.0 == wanted) {
+            if let Some(k) = mention_slots.1 {
                 if texts[k] != writing {
                     texts[k] = writing.clone();
                     let _ = to_logic.send(Event::Text(scene.texts[k].0, writing));
                 }
             }
-            let flag = format!("{field}.mentioning");
-            if let Some(k) = scene.facts.iter().position(|x| x.0 == flag) {
+            if let Some(k) = mention_slots.2 {
                 let v = busy as u8 as f32;
                 if facts[k] != v {
                     facts[k] = v;
@@ -3207,6 +3219,7 @@ pub fn run(
         // much finer and the scene measures it that much smaller, so it lays out again, here,
         // before this round's rules and drawing; its letters are made again at the new size
         // (the atlas follows the finest sheet), and until they are, it shows what it showed.
+        lap!(10);
         if let Some(g) = &gpu {
             let c = Ctx { props: &props, facts: &facts, seen: None };
             let zooms: Vec<f32> = sheets.iter().map(|l| zoom_of(scene.surfaces.get(l.view.surface), c)).collect();
@@ -3235,6 +3248,7 @@ pub fn run(
                 zoom_hold = Some(crate::clock::now() + Duration::from_millis(250));
             }
         }
+        lap!(11);
         // ── 2. advance time ─────────────────────────────────────
         // Reduced motion from this frame on, if it was just asked for: every
         // spring settles where it was going, and from then on at once.
@@ -3286,6 +3300,7 @@ pub fn run(
             appointments.push(t);
         }
 
+        lap!(12);
         // The copies of a `screens: each` surface for monitors that are not
         // there (see `asleep`, below): their zones catch nothing.
         let absent_spans: Vec<&crate::scene::Span> = scene.spans.iter().filter(|t| scene.surfaces.get(t.surface).is_some_and(|s| s.instance > 0) && !sheets.iter().any(|l| l.view.surface == t.surface)).collect();
@@ -3297,6 +3312,7 @@ pub fn run(
         // monitor comes, they catch up with what changed meanwhile.
         let absent_behaviors: Vec<std::ops::Range<usize>> = absent_spans.iter().map(|t| t.behaviors.clone()).chain(pages_asleep.iter().map(|p| p.behaviors.clone())).collect();
         awake.update(&scene.behaviors, &absent_behaviors);
+        lap!(13);
         // Zones: who has the mouse over them.
         let mut edges: Vec<(bool, usize)> = Vec::new(); // (enters, zone)
         {
@@ -3386,6 +3402,7 @@ pub fn run(
                 .collect();
             eprintln!("zones  · under the pointer: {names:?}");
         }
+        lap!(14);
         // An agent's own hand, by its pixels, on what is kept for a person's
         // (`agent: no`): its press does not get through, nor the release after it.
         if buttons_agent.iter().any(|a| *a) {
@@ -7481,7 +7498,7 @@ pub fn run(
                 println!("timing · properties written a round: {:.0}; that may be moving now: {}", props.writes as f64 / f, props.maybe_moving().len());
                 props.writes = 0;
                 println!("timing · rules and springs, CPU in laps (ms a round): {}", laps.iter().map(|l| format!("{:.2}", l / f)).collect::<Vec<_>>().join(" · "));
-                laps = [0.0; 10];
+                laps = [0.0; 15];
                 let mut by: Vec<_> = props.writers.drain().collect();
                 by.sort_by(|a, b| b.1.cmp(&a.1));
                 for (w, n) in by.iter().take(6) {
