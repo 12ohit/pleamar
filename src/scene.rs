@@ -2726,6 +2726,11 @@ impl Scene {
         exact(&mut self.instrs);
         exact(&mut self.zones);
         exact(&mut self.rules);
+        // Each rule's effects: most have one or two, in buffers grown for four (ola: 19561
+        // effects in 6.8 MB of buffers, 2 MB of them used).
+        for r in &mut self.rules {
+            exact(&mut r.effects);
+        }
         exact(&mut self.props);
         exact(&mut self.facts);
         exact(&mut self.texts);

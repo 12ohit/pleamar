@@ -202,6 +202,61 @@ pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
             out.push((format!("{name}: {} leaves, {} trees", n[k][0], n[k][1]), 0.0, 0.0));
         }
     }
+    // The behaviors by kind, and the inner vectors' lengths, as the instructions below.
+    {
+        use scene::Behavior as B;
+        let kind = |b: &B| match b {
+            B::Blink { .. } => "Blink",
+            B::Wave { .. } => "Wave",
+            B::Follow { .. } => "Follow",
+            B::Bind { .. } => "Bind",
+            B::Sort { .. } => "Sort",
+            B::Places { .. } => "Places",
+            B::Keep { .. } => "Keep",
+            B::Stick { .. } => "Stick",
+            B::Advance { .. } => "Advance",
+            B::Gaze { .. } => "Gaze",
+        };
+        let inner = |b: &B| match b {
+            B::Sort { keys, ord, pos } => keys.iter().map(Vec::len).sum::<usize>() + ord.len() + pos.len(),
+            B::Places { places, lengths, at, .. } => places.len() + lengths.len() + at.len(),
+            B::Keep { starts, lengths, .. } => starts.len() + lengths.len(),
+            _ => 0,
+        };
+        let all = std::mem::take(&mut s.behaviors);
+        let mut by: Vec<(&'static str, Vec<B>)> = Vec::new();
+        for b in all {
+            let k = kind(&b);
+            match by.iter_mut().find(|x| x.0 == k) {
+                Some(x) => x.1.push(b),
+                None => by.push((k, vec![b])),
+            }
+        }
+        for (k, v) in by {
+            let name = format!("  behavior {k} ×{} ({} inner items)", v.len(), v.iter().map(inner).sum::<usize>());
+            let own = v.capacity() * std::mem::size_of::<B>();
+            let a = alloc_report::live().unwrap_or(0);
+            drop(v);
+            let b = alloc_report::live().unwrap_or(0);
+            out.push((name, mb(a.saturating_sub(b)), mb(own)));
+        }
+    }
+    // The rules: their effects, guards and triggers.
+    {
+        let rules = std::mem::take(&mut s.rules);
+        let effects: usize = rules.iter().map(|r| r.effects.len()).sum();
+        let guards = rules.iter().filter(|r| r.guard.is_some()).count();
+        let n = rules.len();
+        let own = rules.capacity() * std::mem::size_of::<scene::Rule>();
+        let mut effects_own = 0;
+        for r in &rules {
+            effects_own += r.effects.capacity() * std::mem::size_of::<scene::Effect>();
+        }
+        let a = alloc_report::live().unwrap_or(0);
+        drop(rules);
+        let b = alloc_report::live().unwrap_or(0);
+        out.push((format!("  rules ×{n} with {effects} effects ({:.1} MB their buffers), {guards} guards", mb(effects_own)), mb(a.saturating_sub(b)), mb(own)));
+    }
     // The instructions by kind: how many, and what letting go of each kind's took (a tree shared
     // between kinds goes with the last kind that holds it).
     {
