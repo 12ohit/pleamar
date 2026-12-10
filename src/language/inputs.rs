@@ -11,12 +11,25 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 /// One thing a reading took from the disk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Input {
     /// A file read, and a hash of what it said (`None`: it could not be read).
     Read(PathBuf, Option<u64>),
     /// A place looked at: whether it was a file (or a folder, as asked) then.
     Looked(PathBuf, bool, bool),
+    /// A path made whole (`canonicalize`): where it led (`None`: nowhere). A link pointed
+    /// somewhere else leads the reading to other files.
+    Resolved(PathBuf, Option<PathBuf>),
+    /// A big file only opened (a font: its first bytes are looked at, the render reads the rest):
+    /// its length and when it was written, which change when it is written again.
+    Stat(PathBuf, Option<(u64, u128)>),
+}
+
+/// A file's length and when it was written (`Input::Stat`).
+fn stat(p: &Path) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(p).ok()?;
+    let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((m.len(), at))
 }
 
 impl Input {
@@ -25,6 +38,8 @@ impl Input {
         match self {
             Input::Read(p, h) => std::fs::read(p).ok().map(|b| hash(&b)) == *h,
             Input::Looked(p, dir, was) => (if *dir { p.is_dir() } else { p.is_file() }) == *was,
+            Input::Resolved(p, to) => p.canonicalize().ok() == *to,
+            Input::Stat(p, was) => stat(p) == *was,
         }
     }
 }
@@ -32,11 +47,14 @@ impl Input {
 /// What a reading noted: what it took from the disk, and what it left said outside the scene
 /// (the pictures a live image may name, the scene's folder: `text::name_scene_picture`), which a
 /// scene given back instead of read says again.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Noted {
     pub inputs: Vec<Input>,
     pub pictures: Vec<(String, PathBuf)>,
     pub folder: Option<PathBuf>,
+    /// What the reading said about the scene as it read it (notes, a figure's warnings, texts
+    /// without a translation): said again when the scene comes from the disk (`scene_cache`).
+    pub said: Vec<String>,
 }
 
 impl Noted {
@@ -116,6 +134,28 @@ pub fn hash(bytes: &[u8]) -> u64 {
     bytes.len().hash(&mut h);
     bytes.hash(&mut h);
     h.finish()
+}
+
+/// A note about the scene, said (on stderr) and noted with the reading (`Noted::said`).
+pub fn said(m: String) {
+    eprintln!("{m}");
+    NOTED.with(|n| {
+        if let Some(v) = n.borrow_mut().as_mut() {
+            v.said.push(m);
+        }
+    });
+}
+
+/// `Path::canonicalize`, noted.
+pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    let r = path.canonicalize();
+    note(Input::Resolved(path.to_owned(), r.as_ref().ok().cloned()));
+    r
+}
+
+/// A file only opened, noted by its length and date (`Input::Stat`).
+pub fn opened(path: &Path) {
+    note(Input::Stat(path.to_owned(), stat(path)));
 }
 
 /// `std::fs::read`, noted.

@@ -141,7 +141,8 @@ pub const DEFAULT_REACH: f32 = 22.0;
 
 /// One pass as written: its function, its size next to the one before, how
 /// many times in a row, and the slot it keeps its picture in.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Pass {
     pub function: String,
     pub scale: f32,
@@ -150,7 +151,8 @@ pub struct Pass {
 }
 
 /// One draw: a pass with its repeats unfolded.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Step {
     pub entry: String,
     pub scale: f32,
@@ -160,7 +162,8 @@ pub struct Step {
 }
 
 /// A frosting already read and checked.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Plan {
     /// The whole module: the readers, the bindings, its code, one entry point
     /// per function a pass names.

@@ -93,7 +93,7 @@ impl Reader {
     /// Tokenizes and groups a file, with its number put into the lines.
     fn open(&mut self, path: &Path) -> Result<Vec<tree::Entry>, CompileError> {
         let k = self.files.len();
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let canonical = inputs::canonical(&path).unwrap_or_else(|_| path.to_owned());
         let source = match self.unsaved.iter().find(|(r, _)| *r == canonical) {
             Some((_, t)) => t.clone(),
             None => inputs::read_to_string(path).map_err(|e| CompileError::at(0, 0, format!("cannot read {}: {e}", path.display())))?,
@@ -156,7 +156,7 @@ impl Reader {
                 }
             }
             let target = path.parent().unwrap_or(Path::new(".")).join(which);
-            let target = target.canonicalize().map_err(|e| CompileError::at(n.line, n.head[1].col, format!("cannot find '{which}' (looking in {}): {e}", target.display())))?;
+            let target = inputs::canonical(&target).map_err(|e| CompileError::at(n.line, n.head[1].col, format!("cannot find '{which}' (looking in {}): {e}", target.display())))?;
             if self.open_stack.contains(&target) {
                 return Err(CompileError::at(n.line, n.head[1].col, format!("'{which}' ends up including itself: {}", self.open_stack.iter().chain([&target]).map(|p| p.file_name().unwrap_or_default().to_string_lossy()).collect::<Vec<_>>().join(" → "))));
             }
@@ -230,7 +230,7 @@ impl Reader {
                     return Err(CompileError::at(n.line, n.col, usage));
                 }
                 let target = path.parent().unwrap_or(Path::new(".")).join(which);
-                let target = target.canonicalize().map_err(|e| CompileError::at(n.line, n.head[2].col, format!("cannot find '{which}' (looking in {}): {e}", target.display())))?;
+                let target = inputs::canonical(&target).map_err(|e| CompileError::at(n.line, n.head[2].col, format!("cannot find '{which}' (looking in {}): {e}", target.display())))?;
                 self.uses.push((name.clone(), target, path.to_owned(), n.line, n.head[2].col));
                 continue;
             }
@@ -285,7 +285,7 @@ impl Reader {
                 t
             } else {
                 let target = path.parent().unwrap_or(Path::new(".")).join(which);
-                target.canonicalize().map_err(|e| CompileError::at(n.line, n.head[1].col, format!("cannot find '{which}' (looking in {}): {e}", target.display())))?
+                inputs::canonical(&target).map_err(|e| CompileError::at(n.line, n.head[1].col, format!("cannot find '{which}' (looking in {}): {e}", target.display())))?
             };
             if self.open_stack.contains(&target) {
                 return Err(CompileError::at(n.line, n.head[1].col, format!("'{which}' ends up importing itself: {}", self.open_stack.iter().chain([&target]).map(|p| p.file_name().unwrap_or_default().to_string_lossy()).collect::<Vec<_>>().join(" → "))));
@@ -402,7 +402,7 @@ impl Reader {
         }
         let here = self.open_stack.first().cloned().unwrap_or_default();
         let target = here.parent().unwrap_or(Path::new(".")).join(which);
-        let target = target.canonicalize().map_err(|e| CompileError::at(n.line, n.head[2].col, format!("cannot find '{which}' (looking in {}): {e}", target.display())))?;
+        let target = inputs::canonical(&target).map_err(|e| CompileError::at(n.line, n.head[2].col, format!("cannot find '{which}' (looking in {}): {e}", target.display())))?;
         if self.open_stack.contains(&target) {
             return Err(CompileError::at(n.line, n.head[2].col, format!("'{which}' is this same scene: a scene does not bring itself in")));
         }
@@ -698,7 +698,7 @@ fn read_with(path: &str, unsaved: Vec<(PathBuf, String)>) -> Result<(Scene, Vec<
 /// needs them even when the file is half-written and does not compile.
 fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) -> (Result<(Scene, Vec<PathBuf>), (Vec<CompileError>, Vec<(PathBuf, String)>)>, Vec<compiler::Symbol>) {
     let mut l = Reader { unsaved, ..Default::default() };
-    let main = Path::new(path).canonicalize().unwrap_or_else(|_| PathBuf::from(path));
+    let main = inputs::canonical(Path::new(path)).unwrap_or_else(|_| PathBuf::from(path));
     let mut symbols = Vec::new();
     let compiled = (|| {
         l.open_stack.push(main.clone());
@@ -734,15 +734,15 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
         Ok(mut e) => {
             // Each file as a path from the scene's folder, for where a zone was written.
             let home = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_owned);
-            let home = std::fs::canonicalize(&home).unwrap_or(home);
+            let home = inputs::canonical(&home).unwrap_or(home);
             e.sources = l.files.iter().map(|(r, _)| {
-                let whole = std::fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+                let whole = inputs::canonical(&r).unwrap_or_else(|_| r.clone());
                 whole.strip_prefix(&home).map(Path::to_owned).unwrap_or(whole).display().to_string().replace('\\', "/")
             }).collect();
             if let Some(live) = e.live.as_mut() {
                 let live = std::sync::Arc::make_mut(live);
-                live.files = l.files.iter().map(|(r, t)| (std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()), t.clone())).collect();
-                live.fonts = e.fonts.iter().map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())).collect();
+                live.files = l.files.iter().map(|(r, t)| (inputs::canonical(&r).unwrap_or_else(|_| r.clone()), t.clone())).collect();
+                live.fonts = e.fonts.iter().map(|r| inputs::canonical(&r).unwrap_or_else(|_| r.clone())).collect();
             }
             Ok((e, l.files.into_iter().map(|(r, _)| r).collect()))
         }

@@ -7,7 +7,8 @@ use crate::scene::{Ctx, Expr, Point};
 /// An affine transform: p' = M·p + t. Those of a group and those of its parents
 /// multiply, so rotating something inside something that scales does what one
 /// expects.
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Affine {
     pub m: [f32; 4],
     pub t: [f32; 2],
@@ -79,7 +80,8 @@ impl Affine {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Shape {
     Ellipse { center: Point, radius: Expr, scale: Point },
     /// Rounded box. With half width or height below half a pixel, it does not
@@ -104,7 +106,8 @@ pub enum Shape {
 }
 
 /// Where a path goes through. The first one is its `move`; the rest, this.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum PathStep {
     Line(Point),
     /// A quadratic Bézier: the point it pulls towards and where it arrives.

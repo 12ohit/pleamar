@@ -68,7 +68,8 @@ fn inside(s: Shader, at: vec2<f32>) -> vec4<f32> {
 ";
 
 /// A shader already read and checked.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct UserShader {
     /// Its code with its names prefixed, ready to go into the real shader.
     pub code: String,

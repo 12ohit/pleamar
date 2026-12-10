@@ -2,6 +2,15 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
+- **A big scene compiled once is read back from the disk.** A compiled scene is
+  kept in `~/.cache/pleamar/scenes` (`PLEAMAR_SCENE_CACHE`: another folder, or
+  `off`), keyed by this program, the scene's path, its rows and the variables the
+  compiler reads, and used only while every file its compilation read says the
+  same: the window's start, a reload, a theme put back, `--check` and the films
+  read ola's desktop scene in ~0.3 s instead of compiling it in ~2 s. Up to six
+  versions of each scene (two themes at the same paths), 512 MB at most
+  (`PLEAMAR_SCENE_CACHE_MB`).
+
 - **A chat follows a reply as it streams without moving all the time.** A list
   with `stick: end` that is at its end follows a new line or two in one frame,
   instead of a spring of ~35 frames for every line; a new message or a picture

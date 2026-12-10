@@ -58,6 +58,25 @@ fn main() {
         }
         let c = pleamar::scene_counts(s);
         println!("{path}: {:016x} · {} props, {} instrs, {} rules, {} zones", all.finish(), c.0, c.1, c.2, c.3);
+        // `FINGERPRINT_ALL`: every field of the scene (the compiler can not leave one out: it is
+        // taken apart whole), maps in the order of their keys. What a scene read back from the
+        // disk (`scene_cache`) is compared with the one compiled by.
+        if std::env::var_os("FINGERPRINT_ALL").is_some() {
+            let pleamar::scene::Scene {
+                brought, scenes, libraries, props, instrs, behaviors, prop_aliases, zones, sources, live, zblocks, hints, zone_springs, nest, texts, images, fonts, facts, signals, layers, gestures, pose, postures, rules, surfaces, attachments, shaders, blur, blur_values, lens_image, lens_image_while, lens_every, lens_hold_while, keyboard_while, permissions, popups, models, types, locale, translations, text_versions, plugins, services, spans, copy_rules, pages, twin_of, wants_cursor, shader_clock, clock, rows, origin: _,
+            } = s;
+            let live = live.as_ref().map(|l| (l.colors.iter().collect::<std::collections::BTreeMap<_, _>>(), &l.files, &l.fonts));
+            let translations: Vec<_> = translations.iter().map(|(k, m)| (k, m.iter().collect::<std::collections::BTreeMap<_, _>>())).collect();
+            let rows = (&rows.path, &rows.cut, rows.lists.iter().collect::<std::collections::BTreeMap<_, _>>(), rows.grown);
+            let all = h(&(
+                (brought, scenes, libraries, props, instrs, behaviors, prop_aliases, zones, sources, live, zblocks, hints),
+                (zone_springs, nest, texts, images, fonts, facts, signals, layers, gestures, pose, postures, rules),
+                (surfaces, attachments, shaders, blur, blur_values, lens_image, lens_image_while, lens_every, lens_hold_while, keyboard_while, permissions, popups),
+                (models, types, locale, translations, text_versions, plugins, services, spans, copy_rules, pages, twin_of, wants_cursor),
+                (shader_clock, clock, rows),
+            ));
+            println!("  all fields: {all:016x}");
+        }
         if std::env::var_os("FINGERPRINT_KINDS").is_some() {
             // How many instructions of each kind (what a smaller `Instr` would save).
             let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();

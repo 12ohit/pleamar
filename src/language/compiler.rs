@@ -1371,7 +1371,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     // A scene used and not here: said, once, where it is read.
     if o.errors.is_empty() {
         for b in brought_scenes.iter().filter(|b| b.absent) {
-            eprintln!("scenes · {} is not brought in here: its facts keep their first values and its events do not come", b.name);
+            super::inputs::said(format!("scenes · {} is not brought in here: its facts keep their first values and its events do not come", b.name));
         }
     }
     // A scene brought in with a `.luau` next to it: its logic, with its own permissions, under its name (G22).
@@ -1395,7 +1395,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
             if !missing.is_empty() {
                 let list: Vec<String> = missing.iter().take(6).map(|t| format!("«{t}»")).collect();
                 let more = if missing.len() > 6 { format!(" and {} more", missing.len() - 6) } else { String::new() };
-                eprintln!("translations · {code}: {} text{} without a translation, shown as written: {}{more}", missing.len(), if missing.len() == 1 { "" } else { "s" }, list.join(", "));
+                super::inputs::said(format!("translations · {code}: {} text{} without a translation, shown as written: {}{more}", missing.len(), if missing.len() == 1 { "" } else { "s" }, list.join(", ")));
             }
         }
     }
@@ -2964,7 +2964,7 @@ impl<'a> Compiler<'a> {
         if a.len() > takes && self.extra_noted.borrow_mut().insert((l, col)) {
             let file = self.files.get(l / super::PER_FILE).map_or("", String::as_str);
             let extra = a.len() - takes;
-            eprintln!("note   \u{b7} {file}:{}:{col}: `{name}` takes {takes} argument{}: the {extra} after {} are not read", l % super::PER_FILE, if takes == 1 { "" } else { "s" }, if takes == 1 { "it" } else { "them" });
+            super::inputs::said(format!("note   \u{b7} {file}:{}:{col}: `{name}` takes {takes} argument{}: the {extra} after {} are not read", l % super::PER_FILE, if takes == 1 { "" } else { "s" }, if takes == 1 { "it" } else { "them" }));
         }
         let mut a = a.into_iter();
         let mut take = || a.next().ok_or_else(|| CompileError::at(l, col, format!("'{name}' is missing arguments")));
@@ -3951,9 +3951,17 @@ impl<'a> Compiler<'a> {
                         let dir = self.dirs.get(n.line / super::PER_FILE);
                         let path = match dir { Some(k) if written.is_relative() => k.join(written), _ => written };
                         // A video is its first picture, as a still (`picture::still_or_same`).
-                        let path = crate::picture::still_or_same(&path);
+                        let still = crate::picture::still_or_same(&path);
+                        // A video's still is kept in the cache folder: the video and the still noted.
+                        if crate::picture::is_video(&path) {
+                            // (Without ffmpeg it stays the video: one installed later makes a still.)
+                            super::inputs::opened(&path);
+                            super::inputs::canonical(&path).ok();
+                            super::inputs::is_file(&still);
+                        }
+                        let path = still;
                         // And by its name, for a live image that says it (a model's `image` field).
-                        super::inputs::scene_picture(&name, std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
+                        super::inputs::scene_picture(&name, super::inputs::canonical(&path).unwrap_or_else(|_| path.clone()));
                         ImageSource::File(path)
                     } else if c.word("pixels") {
                         // The same, for pixel art: made bigger pixel by pixel.
@@ -4046,7 +4054,7 @@ impl<'a> Compiler<'a> {
                     let data = super::inputs::read(&path).map_err(|e| CompileError::at(n.line, n.col, format!("that svg cannot be read: {e}")))?;
                     let (fig, warnings) = super::figure::read(&data).map_err(|m| CompileError::at(n.line, n.col, m))?;
                     for a in warnings {
-                        eprintln!("figure · {}: {a}", path.display());
+                        super::inputs::said(format!("figure · {}: {a}", path.display()));
                     }
                     self.e.attachments.push(path);
                     self.figures.insert(name, fig);
@@ -4065,6 +4073,7 @@ impl<'a> Compiler<'a> {
                         _ => written,
                     };
                     let mut head = [0u8; 4];
+                    super::inputs::opened(&path);
                     std::io::Read::read_exact(&mut std::fs::File::open(&path).map_err(|e| CompileError::at(n.line, n.col, format!("that font cannot be read: {e}")))?, &mut head)
                         .map_err(|e| CompileError::at(n.line, n.col, format!("that font cannot be read: {e}")))?;
                     if !matches!(&head, [0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf") {
@@ -4305,7 +4314,7 @@ impl<'a> Compiler<'a> {
                         if let Some(before) = before.filter(|b| b / super::PER_FILE != n.line / super::PER_FILE) {
                             if self.twice_noted.borrow_mut().insert(name.clone()) {
                                 let file = |line: usize| self.files.get(line / super::PER_FILE).map_or("", String::as_str);
-                                eprintln!("note   · {}:{}: there is already a `let {name}` in {}:{}: this one changes what `{name}` means in everything after it, and in a scene copied per monitor each copy may take one or the other. Give one of them another name", file(n.line), n.line % super::PER_FILE, file(before), before % super::PER_FILE);
+                                super::inputs::said(format!("note   · {}:{}: there is already a `let {name}` in {}:{}: this one changes what `{name}` means in everything after it, and in a scene copied per monitor each copy may take one or the other. Give one of them another name", file(n.line), n.line % super::PER_FILE, file(before), before % super::PER_FILE));
                             }
                         }
                     }
@@ -4313,7 +4322,7 @@ impl<'a> Compiler<'a> {
                         let what = if self.facts.contains_key(&name) { Some("fact") } else if self.props.contains_key(&name) { Some("prop") } else { None };
                         if let Some(what) = what {
                             let file = self.files.get(n.line / super::PER_FILE).map_or("", String::as_str);
-                            eprintln!("note   · {file}:{}: there is already a `{what} {name}`: this `let` hides it from everything that reads `{name}` after it. Give one of them another name", n.line % super::PER_FILE);
+                            super::inputs::said(format!("note   · {file}:{}: there is already a `{what} {name}`: this `let` hides it from everything that reads `{name}` after it. Give one of them another name", n.line % super::PER_FILE));
                         }
                     }
                     // A group does not keep its `let`s: one written in it is seen
@@ -6520,7 +6529,7 @@ impl<'a> Compiler<'a> {
             let file = self.files.get(n.line / super::PER_FILE).map_or("", String::as_str);
             let line = n.line % super::PER_FILE;
             let limit = until.map_or("the end of the scene".to_owned(), |m| format!("`surface` on line {}", m.line % super::PER_FILE));
-            eprintln!("note   · {file}:{line}: this `clip` is loose in the scene: it also clips the {reached} drawings after it, up to {limit}. To clip only some, put it inside a `group` with them");
+            super::inputs::said(format!("note   · {file}:{line}: this `clip` is loose in the scene: it also clips the {reached} drawings after it, up to {limit}. To clip only some, put it inside a `group` with them"));
         }
     }
 
@@ -10299,11 +10308,11 @@ impl<'a> Compiler<'a> {
                     // Said only across files: twice in one file is written so on purpose (ola's
                     // two fields of a key, one hidden and one shown, on the same text).
                     if first / super::PER_FILE != k.line / super::PER_FILE && self.twice_noted.borrow_mut().insert(format!("zone {first} {}", k.line)) {
-                        eprintln!(
+                        super::inputs::said(format!(
                             "note   · {}: there is already a zone called '{bare}' here, at {}: a rule takes the one written in its own file, but `{bare}.hover`, `{bare}.pressed` and an agent's press name only one of them. Give one of them another name",
                             super::location(self.files, k.line),
                             super::location(self.files, first)
-                        );
+                        ));
                     }
                 }
                 self.zones.insert(k.name, z);
