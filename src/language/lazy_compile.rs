@@ -740,8 +740,10 @@ impl<'a> Compiler<'a> {
 }
 
 /// Of what `starts_others` counts, what only notes something said or seen (a text not translated, a
-/// name used or declared, a note said once): it may grow while a branch is compiled, and stays.
-const OTHERS_NOTED: [usize; 6] = [39, 40, 50, 51, 52, 53];
+/// name used or declared, a note said once): it may grow while a branch is compiled, and stays. And
+/// the rules a layout makes as it is read (a list's window over its model): they are the branch's,
+/// taken with its other rules.
+const OTHERS_NOTED: [usize; 7] = [13, 39, 40, 50, 51, 52, 53];
 
 fn collect_rule_ids(n: &Node, out: &mut HashSet<String>) {
     for t in &n.head {

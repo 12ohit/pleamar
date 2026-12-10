@@ -1,0 +1,60 @@
+// expect: ok
+language 0.14
+// Two kinds of branch of a chat's row stamped at run time from a prototype (`crate::lazy`,
+// `tests/branch_stamp.rs`), with what ola's pieces and cards hold: deeper in the row's layout; a
+// rule written before the zone it names; a branch inside the branch (made with it); a text from
+// the record; a literal repeat; a named list that scrolls, whose `.scroll` is read beside it.
+scene BranchStamp {
+    surface { size: 320, 520 }
+    model said max 20 { id: number; n: number; kind: number; sub: number; hits: number }
+    model inner max 30 { v: number }
+    event hit ->
+    event flip ->
+    event close ->
+    event more ->
+    event again ->
+    box { from: 0, 0; size: 320, 520; color: #0b0e12 }
+    column chat { at: 10, 10; view: 300, 500; gap: 4
+        for m in said key m.id {
+            column { gap: 2
+                group { size: 300, 16
+                    box { from: 0, 0; size: 300, 16; corner: 3; color: rgb(0.15, 0.2 + mod(m.n, 4) * 0.1, 0.3) }
+                    text "row {m.n, 0}" { at: 6, 8; anchor: left center; size: 10; color: #ffffff }
+                }
+                column { gap: 0
+                    column ba { gap: 2; padding: 4; fill: #203040; show: m.kind == 1
+                        on press hitb { emit hit(m.id) }
+                        text "A {m.n, 0} · hits {m.hits, 0}" { size: 10; color: #ffffff }
+                        column { gap: 1; show: m.sub == 1
+                            group { size: 200, 10
+                                box { from: 0, 0; size: 200, 10; corner: 2; color: #ff8800 }
+                            }
+                        }
+                        group { size: 120, 20
+                            zone box hitb { from: 0, 0; size: 120, 20; cursor: pointer }
+                            box { from: 0, 0; size: 120, 20; corner: 4; color: mix(#335577, #66aaee, hitb.hover) }
+                        }
+                        repeat k in 0..12 {
+                            group { size: 280, 3
+                                box { from: 0, 0; size: 280 * (k + 1) / 12, 2; color: rgb(0.2, 0.4 + mod(k, 3) * 0.15, 0.8) }
+                            }
+                        }
+                    }
+                    column bb { gap: 2; padding: 4; fill: #302020; show: m.kind == 2
+                        group { size: 280, 76
+                            column lst { at: 0, 14; view: 280, 60; gap: 1
+                                for i in inner {
+                                    group { size: 280, 8
+                                        box { from: 0, 0; size: 280, 8; color: rgb(0.3 + mod(i.v, 5) * 0.1, 0.2, 0.2 + mod(i.v + m.n, 3) * 0.2) }
+                                        text "{i.v, 0}" { at: 4, 4; anchor: left center; size: 7; color: #ffffff }
+                                    }
+                                }
+                            }
+                            text "B {m.n, 0} · scroll {round(lst.scroll)}" { at: 0, 6; anchor: left center; size: 10; color: #ffcc00 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
