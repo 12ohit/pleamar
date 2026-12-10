@@ -3725,6 +3725,24 @@ pub struct Rows {
     /// It was read again because a list went past its rows (not saved): the render keeps
     /// what the pointer is over as it was.
     pub grown: bool,
+    /// The branches of a `for`'s rows made only in the rows whose record shows them
+    /// (`language::rows::branch_left_out`, `docs/design-deferred-include.md` §13): one for every
+    /// row made, made or not.
+    pub branches: Vec<RowBranch>,
+}
+
+/// A child of a `for`'s row whose `show:` reads only its record, made only in the rows where it
+/// holds (`docs/design-deferred-include.md` §13).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct RowBranch {
+    /// What a reading is asked to make it by (`branch:said:17:LINE:COL`): its list, its row (the
+    /// copy: a keyed record keeps its copy), and where it is written.
+    pub key: String,
+    /// While this holds (its `show:` and its row's presence), it is there.
+    pub when: Expr,
+    /// Made in this reading.
+    pub made: bool,
 }
 
 /// A model whose `for`s made fewer rows than it holds, or a list inside one of its records.

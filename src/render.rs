@@ -1363,6 +1363,13 @@ pub fn run(
                         println!("pages  · {} on screen {:.0} ms after its condition held", p.file, at.elapsed().as_secs_f64() * 1000.0);
                         let_go.asked_at = None;
                     }
+                    // A row's branch asked for (its record shows it): how long it took to come.
+                    if let Some((at, key)) = &let_go.branch_asked_at
+                        && scene.rows.branches.iter().any(|b| b.made && b.key == *key)
+                    {
+                        println!("rows   · a row's branch ({key}) on screen {:.0} ms after its record showed it", at.elapsed().as_secs_f64() * 1000.0);
+                        let_go.branch_asked_at = None;
+                    }
                     // A list's `count` or `total` said past the rows of the scene that was: this one may have them.
                     for (name, v) in std::mem::take(&mut rows_over) {
                         if let Some(i) = names.fact(&scene, name) {
@@ -2530,7 +2537,9 @@ pub fn run(
             let quiet = drag.is_none() && handle_held.is_none() && wheel_latch.is_none() && mouse_buttons == 0 && !finger_down;
             // A page holds while its condition does (in any copy per monitor).
             let holds = |p: &crate::scene::Page| p.when.is_true(Ctx { props: &props, facts: &facts, seen: None });
-            let_go_wake = crate::scenes::from_file::let_go_and_grow(&scene, &count_of, &holds, quiet, &mut let_go, &op.to_self, &to_logic);
+            // And a row's branch (`show:` of its record), while its condition does.
+            let true_now = |e: &crate::scene::Expr| e.is_true(Ctx { props: &props, facts: &facts, seen: None });
+            let_go_wake = crate::scenes::from_file::let_go_and_grow(&scene, &count_of, &holds, &true_now, quiet, &mut let_go, &op.to_self, &to_logic);
         }
         // ── an agent's hand ─────────────────────────────────────
         // What a `hints` pick answered is written where the log is, as a press by

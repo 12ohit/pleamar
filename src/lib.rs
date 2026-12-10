@@ -614,6 +614,27 @@ fn args(given: Vec<String>) -> Args {
                                 println!("pages  · always made (inside another page, or declaring a fact, model, event or live text below its own level): {}", made.join(", "));
                             }
                         }
+                        // The rows' branches made only where their record shows them (`language::rows`, §13).
+                        let (left, all) = (e.rows.branches.iter().filter(|b| !b.made).count(), e.rows.branches.len());
+                        if all > 0 {
+                            let mut sites: Vec<&str> = e.rows.branches.iter().filter_map(|b| b.key.splitn(4, ':').nth(3)).collect();
+                            sites.sort_unstable();
+                            sites.dedup();
+                            println!("rows   · {} branches made only in the rows whose record shows them (PLEAMAR_BRANCHES=off makes them all): {left} of {all} left out now", sites.len());
+                        }
+                        // What is not made at first (a page, a row's branch) is read once here, so that a
+                        // mistake in it is said now and not when it opens.
+                        let mut errors = errors;
+                        if left > 0 || e.pages.iter().any(|p| p.out) {
+                            let w = language::rows::everything_once(&path);
+                            match language::rows::as_if(&path, w, || language::rows::reading(&path, || language::read_file(&path)).0) {
+                                Ok((once, _)) => {
+                                    println!("check  · read once more with every page made and each row's branch once: {} properties, {} instructions", once.props.len(), once.instrs.len());
+                                    std::mem::forget(once);
+                                }
+                                Err(m) => errors.push(m),
+                            }
+                        }
                         if errors.is_empty() {
                             println!("{path}: ok · {} properties, {} instructions, {} layers, {} rules, {} zones, {} gestures{}", e.props.len(), e.instrs.len(), e.layers.len(), e.rules.len(), e.zones.len(), e.gestures.len(), if warnings.is_empty() { String::new() } else { format!(" · {} warnings", warnings.len()) });
                             0

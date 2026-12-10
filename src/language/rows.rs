@@ -52,6 +52,10 @@ thread_local! {
     static CUT: Cell<bool> = const { Cell::new(false) };
     /// Whether a page was left out of this reading.
     static PAGES_OUT: Cell<bool> = const { Cell::new(false) };
+    /// Whether a row's branch was left out of this reading.
+    static BRANCHES_OUT: Cell<bool> = const { Cell::new(false) };
+    /// Asked for every branch once (`BRANCH_ONCE`): the places of those made already.
+    static ONCE_MADE: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
 }
 
 /// The rows asked for so far, by the scene's path: a scene read again (saved, or grown) makes
@@ -127,6 +131,8 @@ pub fn reading<T>(path: &str, read: impl FnOnce() -> T) -> (T, bool) {
     LIMITS.with(|l| *l.borrow_mut() = Some(Limits { first, wanted }));
     CUT.with(|c| c.set(false));
     PAGES_OUT.with(|c| c.set(false));
+    BRANCHES_OUT.with(|c| c.set(false));
+    ONCE_MADE.with(|o| o.borrow_mut().clear());
     let r = read();
     LIMITS.with(|l| *l.borrow_mut() = None);
     (r, CUT.with(Cell::get))
@@ -147,7 +153,9 @@ pub fn wanted(path: &str, model: &str) -> usize {
 pub fn asked(path: &str) -> String {
     let mut w: Vec<(String, usize)> = asked_for(path, |m| m.iter().map(|(k, v)| (k.clone(), *v)).collect());
     w.sort();
-    format!("{:?} {w:?}", first())
+    // With the switch and the weight that decide which branches of a row are left out (§13).
+    let branches = if let_go_branches() { format!(" branches from {}", branch_min()) } else { String::new() };
+    format!("{:?}{branches} {w:?}", first())
 }
 
 /// The scene at `path` reads only with all its rows (something names a row past the first
@@ -276,6 +284,100 @@ pub fn want_page(path: &str, def: usize, made: bool) {
 /// The scene at `path` does not read with its pages left out: from now on, it makes them all.
 pub fn every_page(path: &str) {
     want(path, EVERY_PAGE, 1);
+}
+
+// ── a row's branch, made in the rows whose record shows it (`docs/design-deferred-include.md` §13) ──
+
+const BRANCH: &str = "branch:";
+/// Every branch is made in every row (the scene does not read with one left out).
+const EVERY_BRANCH: &str = "branch:*";
+/// Every branch made once, in the first row it is read in: what `--check` reads to see each one.
+const BRANCH_ONCE: &str = "branch:once";
+
+/// What a row's branch is asked for by: its list, its row (copy) and where it is written.
+pub fn branch_key(model: &str, k: usize, site: &str) -> String {
+    format!("{BRANCH}{model}:{k}:{site}")
+}
+
+/// Whether a reading leaves out the branches of a row whose condition did not hold: `PLEAMAR_BRANCHES=off`
+/// (or `PLEAMAR_LET_GO=off`) makes them all, in every row, as before.
+pub fn let_go_branches() -> bool {
+    let off = |v: &str| matches!(v.trim(), "off" | "0" | "no");
+    !std::env::var("PLEAMAR_BRANCHES").is_ok_and(|v| off(&v)) && !std::env::var("PLEAMAR_LET_GO").is_ok_and(|v| off(&v))
+}
+
+/// How long a branch made stays after its condition stopped holding: `PLEAMAR_LET_GO_BRANCH_SECS` (30).
+pub fn branch_keep() -> f32 {
+    std::env::var("PLEAMAR_LET_GO_BRANCH_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| *s >= 0.0).unwrap_or(30.0)
+}
+
+/// The least a branch has to weigh (`Compiler::weight`, about its instructions) to be made only where
+/// it shows: `PLEAMAR_BRANCH_MIN` (200). A small one is made in every row, as before: reading the scene
+/// again for it would cost more than it holds.
+pub fn branch_min() -> usize {
+    std::env::var("PLEAMAR_BRANCH_MIN").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(200)
+}
+
+/// Whether this reading may leave a row's branch out: read from a file, asked to, and not a scene
+/// that reads only with every branch.
+pub(crate) fn branches_can_go() -> bool {
+    let_go_branches() && LIMITS.with(|l| l.borrow().as_ref().is_some_and(|l| !l.wanted.contains_key(EVERY_BRANCH)))
+}
+
+/// Whether this reading leaves out the branch `key` (written at `site`): not asked for. Asked for every
+/// branch once (`--check`), the first row that reads it makes it.
+pub(crate) fn branch_left_out(key: &str, site: &str) -> bool {
+    if !branches_can_go() {
+        return false;
+    }
+    let (asked, once) = LIMITS.with(|l| l.borrow().as_ref().map_or((true, false), |l| (l.wanted.contains_key(key), l.wanted.contains_key(BRANCH_ONCE))));
+    if asked || (once && ONCE_MADE.with(|o| o.borrow_mut().insert(site.to_owned()))) {
+        return false;
+    }
+    CUT.with(|c| c.set(true));
+    BRANCHES_OUT.with(|c| c.set(true));
+    true
+}
+
+/// Whether the last reading on this thread left a row's branch out.
+pub fn left_branches_out() -> bool {
+    BRANCHES_OUT.with(Cell::get)
+}
+
+/// Whether the next readings of the scene at `path` make the branch `key`.
+pub fn branch_wanted(path: &str, key: &str) -> bool {
+    asked_for(path, |w| w.contains_key(key) || w.contains_key(EVERY_BRANCH))
+}
+
+/// The next readings of the scene at `path` make the branch `key` (`made`), or leave it out.
+pub fn want_branch(path: &str, key: &str, made: bool) {
+    asked_for(path, |m| {
+        if made {
+            m.insert(key.to_owned(), 1);
+        } else {
+            m.remove(key);
+        }
+    });
+}
+
+/// The branches asked for that are none of `known` (their row was let go, or the scene changed):
+/// forgotten, so that they do not make another reading's key.
+pub fn forget_branches_but(path: &str, known: &dyn Fn(&str) -> bool) {
+    asked_for(path, |m| m.retain(|k, _| !k.starts_with(BRANCH) || k == EVERY_BRANCH || k == BRANCH_ONCE || known(k)));
+}
+
+/// The scene at `path` does not read with its rows' branches left out: from now on, it makes them all.
+pub fn every_branch(path: &str) {
+    want(path, EVERY_BRANCH, 1);
+}
+
+/// What `--check` reads besides the scene: every page made, and every row's branch once, so that a
+/// mistake in one that is not made at first is said.
+pub fn everything_once(path: &str) -> HashMap<String, usize> {
+    let mut w = asked_now(path);
+    w.insert(EVERY_PAGE.to_owned(), 1);
+    w.insert(BRANCH_ONCE.to_owned(), 1);
+    w
 }
 
 /// Whether a list of `capacity` records was grown to all of them in this reading (asked for, as

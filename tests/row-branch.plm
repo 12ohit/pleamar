@@ -1,0 +1,35 @@
+// expect: ok
+language 0.14
+// A heavy branch of a chat's row (`show:` reads only its record, and a record as written does not
+// show it) is made only in the rows whose record shows it (`docs/design-deferred-include.md` §13),
+// and nothing on screen changes but the frames while it is on its way (`tests/row_branch.rs`).
+// 40 records, three with a list of 60 inside; one hides it and another shows it; ten more come.
+scene RowBranch {
+    surface { size: 320, 300 }
+    model said max 60 { id: number; n: number; big: number }
+    model inner max 60 { v: number }
+    event flip ->
+    event more ->
+    box { from: 0, 0; size: 320, 300; color: #000000 }
+    column chat { at: 10, 10; view: 300, 280; gap: 2; stick: end; keep: visible
+        for m in said key m.id {
+            group { size: 300, 14
+                box { from: 0, 0; size: 300, 14; color: rgb(0.2, 0.3 + mod(m.n, 5) * 0.12, 0.7) }
+                text "{m.n, 0}" { at: 20, 7; anchor: center; size: 10; color: #ffffff }
+            }
+            column heavy { gap: 1; show: m.big == 1
+                row { gap: 1; wrap: 12
+                    for i in inner {
+                        group { size: 22, 6
+                            box { from: 0, 0; size: 22, 6; color: rgb(0.9, mod(i.v, 7) * 0.12, 0.3) }
+                            zone box cell { from: 0, 0; size: 22, 6 }
+                            box { from: 2, 2; size: 18, 2; color: if(cell.hover, #ffffff, #202020) }
+                            box { from: 0, 5; size: 22, 1; color: #303030 }
+                        }
+                    }
+                }
+                text "piece {m.n, 0}" { size: 10; color: #ffff00 }
+            }
+        }
+    }
+}

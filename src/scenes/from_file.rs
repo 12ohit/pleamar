@@ -80,10 +80,22 @@ fn read_file(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
             crate::language::rows::unwant(path, "page:*", 0, 0);
         }
     }
+    // A row's branch left out (`rows::branch_left_out`) that something outside it names: read with
+    // every branch made, and so from now on (`docs/design-deferred-include.md` §13).
+    if r.is_err() && crate::language::rows::left_branches_out() {
+        crate::language::rows::every_branch(path);
+        let again = crate::language::rows::reading(path, || crate::language::read_file(path));
+        if again.0.is_ok() {
+            println!("rows   · {path} does not read with its rows' branches left out: they are all made");
+            (r, cut) = again;
+        } else {
+            crate::language::rows::unwant(path, "branch:*", 0, 0);
+        }
+    }
     match r {
         Ok((mut e, files)) => {
-            // Read again later with more rows or fewer, or with a page in or out.
-            if cut || !e.rows.cut.is_empty() || e.pages.iter().any(|p| p.leavable) {
+            // Read again later with more rows or fewer, or with a page or a row's branch in or out.
+            if cut || !e.rows.cut.is_empty() || e.pages.iter().any(|p| p.leavable) || !e.rows.branches.is_empty() {
                 e.rows.path = path.to_owned();
             }
             Ok((e, files))
@@ -474,6 +486,10 @@ pub struct LetGo {
     page_made: std::collections::HashMap<u32, (std::time::Instant, Option<std::time::Instant>)>,
     /// When the last page was asked for, and the scene it was asked from: how long until it came.
     pub asked_at: Option<(std::time::Instant, u32)>,
+    /// By key, a row's branch made: since when it is there, and since when its condition has not held.
+    branch_made: std::collections::HashMap<String, (std::time::Instant, Option<std::time::Instant>)>,
+    /// When the last row's branch was asked for (its condition held), and which: how long until it came.
+    pub branch_asked_at: Option<(std::time::Instant, String)>,
 }
 
 /// After the render takes in what arrived: if a list nears the end of the rows its `for`s made
@@ -483,7 +499,7 @@ pub struct LetGo {
 /// `count_of` says how many records each list has now (its `count`, or what is held of it).
 #[cfg(test)]
 pub fn grow_rows(scene: &Scene, count_of: &dyn Fn(&RowsMade) -> usize, to_render: &Sender<ToRender>, to_logic: &Sender<Event>) {
-    let _ = let_go_and_grow(scene, count_of, &|_| false, false, &mut LetGo::default(), to_render, to_logic);
+    let _ = let_go_and_grow(scene, count_of, &|_| false, &|_| false, false, &mut LetGo::default(), to_render, to_logic);
 }
 
 /// `grow_rows`, and the other way: a list that has stayed well under its rows (`rows::shrunk`) for
@@ -495,6 +511,7 @@ pub fn let_go_and_grow(
     scene: &Scene,
     count_of: &dyn Fn(&RowsMade) -> usize,
     holds: &dyn Fn(&crate::scene::Page) -> bool,
+    true_now: &dyn Fn(&Expr) -> bool,
     quiet: bool,
     st: &mut LetGo,
     to_render: &Sender<ToRender>,
@@ -604,7 +621,41 @@ pub fn let_go_and_grow(
             }
         }
     }
-    if more.is_empty() && fewer.is_empty() && page_in.is_empty() && page_out.is_empty() {
+    // A row's branch (`docs/design-deferred-include.md` §13): one left out whose condition holds is asked
+    // for at once —all those of this round in one reading—, one made whose condition has not held for
+    // `rows::branch_keep` (and that is there for a second at least) is let go.
+    let mut branch_in: Vec<&str> = Vec::new();
+    let mut branch_out: Vec<&str> = Vec::new();
+    if !scene.rows.branches.is_empty() {
+        st.branch_made.retain(|k, _| scene.rows.branches.iter().any(|b| b.made && b.key == *k));
+        let keep = Duration::from_secs_f32(rows::branch_keep());
+        for b in &scene.rows.branches {
+            let h = true_now(&b.when);
+            if !b.made {
+                // Asked for already (its reading is on its way): not again.
+                if h && !rows::branch_wanted(path, &b.key) {
+                    branch_in.push(&b.key);
+                }
+                continue;
+            }
+            let made = st.branch_made.entry(b.key.clone()).or_insert((now, None));
+            if h {
+                made.1 = None;
+                continue;
+            }
+            let since = *made.1.get_or_insert(now);
+            let due = (since + keep).max(made.0 + Duration::from_secs(1));
+            if now >= due && quiet {
+                if rows::branch_wanted(path, &b.key) {
+                    branch_out.push(&b.key);
+                }
+            } else {
+                let at = if now >= due { now + Duration::from_secs(1) } else { due };
+                wake = Some(wake.map_or(at, |w| w.min(at)));
+            }
+        }
+    }
+    if more.is_empty() && fewer.is_empty() && page_in.is_empty() && page_out.is_empty() && branch_in.is_empty() && branch_out.is_empty() {
         return wake;
     }
     if GROWING.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -629,6 +680,20 @@ pub fn let_go_and_grow(
     if let Some(def) = page_in.first() {
         st.asked_at = Some((std::time::Instant::now(), *def));
     }
+    if !branch_in.is_empty() || !branch_out.is_empty() {
+        for k in &branch_in {
+            rows::want_branch(path, k, true);
+        }
+        for k in &branch_out {
+            rows::want_branch(path, k, false);
+            st.branch_made.remove(*k);
+        }
+        // Asked for rows this scene no longer makes (rows let go, records gone): forgotten.
+        rows::forget_branches_but(path, &|k| scene.rows.branches.iter().any(|b| b.key == k));
+        if let Some(k) = branch_in.first() {
+            st.branch_asked_at = Some((std::time::Instant::now(), (*k).to_owned()));
+        }
+    }
     let file = |def: &u32| scene.pages.iter().find(|p| p.def == *def).map_or(String::new(), |p| p.file.clone());
     let said: Vec<String> = more
         .iter()
@@ -636,8 +701,12 @@ pub fn let_go_and_grow(
         .chain(fewer.iter().map(|(m, n, _)| format!("{m} back to {n}")))
         .chain(page_in.iter().map(|d| format!("page {} in", file(d))))
         .chain(page_out.iter().map(|d| format!("page {} out", file(d))))
+        .chain((!branch_in.is_empty()).then(|| format!("{} row branch(es) in", branch_in.len())))
+        .chain((!branch_out.is_empty()).then(|| format!("{} row branch(es) out", branch_out.len())))
         .collect();
     let what = match (more.is_empty() && fewer.is_empty(), page_in.is_empty() && page_out.is_empty()) {
+        (true, true) if !branch_in.is_empty() => "a row's branch shown",
+        (true, true) => "a row's branch let go",
         (true, _) if !page_in.is_empty() => "a page opened",
         (true, _) => "a page let go",
         (false, false) => "rows and pages",
@@ -2418,17 +2487,17 @@ scene Headed {
         let mut st = super::LetGo::default();
         let wait = crate::language::rows::rows_wait();
         // The first time it is seen so: only a time to look again, `rows_wait` on.
-        let wake = super::let_go_and_grow(&big, &|r| facts[r.count.0 as usize] as usize, &|_| false, true, &mut st, &to_render, &to_logic);
+        let wake = super::let_go_and_grow(&big, &|r| facts[r.count.0 as usize] as usize, &|_| false, &|_| false, true, &mut st, &to_render, &to_logic);
         assert!(wake.is_some_and(|w| w > crate::clock::now() + std::time::Duration::from_secs_f32(wait * 0.9)));
         assert!(from_rows.recv_timeout(std::time::Duration::from_millis(200)).is_err());
         // Past it (the time it was first seen moved back), but something held: not yet.
         for v in st.low.values_mut() {
             *v -= std::time::Duration::from_secs_f32(wait + 1.0);
         }
-        let _ = super::let_go_and_grow(&big, &|r| facts[r.count.0 as usize] as usize, &|_| false, false, &mut st, &to_render, &to_logic);
+        let _ = super::let_go_and_grow(&big, &|r| facts[r.count.0 as usize] as usize, &|_| false, &|_| false, false, &mut st, &to_render, &to_logic);
         assert!(from_rows.recv_timeout(std::time::Duration::from_millis(200)).is_err());
         // Nothing held: read again with the first rows, and asked for no more than them.
-        let _ = super::let_go_and_grow(&big, &|r| facts[r.count.0 as usize] as usize, &|_| false, true, &mut st, &to_render, &to_logic);
+        let _ = super::let_go_and_grow(&big, &|r| facts[r.count.0 as usize] as usize, &|_| false, &|_| false, true, &mut st, &to_render, &to_logic);
         let fewer = match from_rows.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(crate::scene::ToRender::Scene(e)) => e,
             _ => panic!("no scene with fewer rows came"),
@@ -2520,7 +2589,7 @@ scene Headed {
         let facts: Vec<f32> = both.facts.iter().map(|f| f.1).collect();
         let mut st = super::LetGo::default();
         let holds = |p: &crate::scene::Page| p.def == 1;
-        let wake = super::let_go_and_grow(&both, &|_| 0, &holds, true, &mut st, &to_render, &to_logic);
+        let wake = super::let_go_and_grow(&both, &|_| 0, &holds, &|_| false, true, &mut st, &to_render, &to_logic);
         assert!(wake.is_some());
         assert!(from_rows.recv_timeout(std::time::Duration::from_millis(200)).is_err());
         for v in st.page_made.values_mut() {
@@ -2529,7 +2598,7 @@ scene Headed {
                 *c -= std::time::Duration::from_secs(5);
             }
         }
-        let _ = super::let_go_and_grow(&both, &|_| 0, &holds, true, &mut st, &to_render, &to_logic);
+        let _ = super::let_go_and_grow(&both, &|_| 0, &holds, &|_| false, true, &mut st, &to_render, &to_logic);
         let back = match from_rows.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(crate::scene::ToRender::Scene(e)) => e,
             _ => panic!("the page was not let go"),
@@ -2538,10 +2607,89 @@ scene Headed {
         let _ = facts;
         // And it opens again: its condition holds, it is asked for at once.
         let opens = |p: &crate::scene::Page| p.def == 0 || p.def == 1;
-        let _ = super::let_go_and_grow(&back, &|_| 0, &opens, false, &mut st, &to_render, &to_logic);
+        let _ = super::let_go_and_grow(&back, &|_| 0, &opens, &|_| false, false, &mut st, &to_render, &to_logic);
         match from_rows.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(crate::scene::ToRender::Scene(e)) => assert!(!e.pages[0].out),
             _ => panic!("the page was not made again"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const BRANCHED: &str = "scene Branched {
+    surface { size: 320, 320 }
+    model said max 20 { id: number; n: number; big: number; text: text }
+    model inner max 60 { v: number }
+    column chat { at: 10, 10; view: 300, 300; gap: 2; stick: end
+        for m in said key m.id {
+            column bub { padding: 4; fill: #33405a; show: m.big == 0
+                text m.text { width: 280; size: 12; color: #ffffff }
+            }
+            column heavy { gap: 1; show: m.big == 1
+                for i in inner {
+                    group { size: 22, 6
+                        box { from: 0, 0; size: 22, 6; color: #ff0000 }
+                        zone box cell { from: 0, 0; size: 22, 6 }
+                        box { from: 2, 2; size: 18, 2; color: if(cell.hover, #ffffff, #202020) }
+                        box { from: 0, 5; size: 22, 1; color: #303030 }
+                    }
+                }
+            }
+            group { size: 30, 10; show: m.big == 2
+                box { from: 0, 0; size: 30, 10; color: #00ff00 }
+            }
+        }
+    }
+}
+";
+
+    /// A heavy child of a row whose `show:` reads only its record and does not hold for a record as
+    /// written is made only in the rows asked for; asked for in every row, the scene is the one read
+    /// as before. Something outside naming it makes every branch; `--check`'s reading makes each once.
+    #[test]
+    fn a_rows_branch_is_made_only_in_the_rows_asked_for() {
+        let dir = std::env::temp_dir().join(format!("pleamar-branch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("branch.plm");
+        std::fs::write(&path, BRANCHED).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let (all, _) = crate::language::read_file(&path).unwrap();
+        let (lazy, _) = super::read_file(&path).unwrap();
+        assert_eq!(lazy.rows.path, path);
+        // One branch a row (the bubble shows for a record as written, the small group weighs little).
+        assert_eq!(lazy.rows.branches.len(), 20);
+        assert!(lazy.rows.branches.iter().all(|b| !b.made && b.key.starts_with("branch:said:")));
+        assert!(lazy.instrs.len() * 4 < all.instrs.len() && lazy.zones.len() < all.zones.len());
+        assert_eq!(format!("{:?}{:?}", lazy.facts, lazy.texts), format!("{:?}{:?}", all.facts, all.texts));
+        assert!(!lazy.zones.iter().any(|z| z.id.starts_with("cell")));
+        // Row 3's asked for: made there only, its zones named as in the whole scene.
+        let k3 = lazy.rows.branches[3].key.clone();
+        crate::language::rows::want_branch(&path, &k3, true);
+        let (one, _) = super::read_file(&path).unwrap();
+        assert!(one.rows.branches[3].made && one.rows.branches.iter().filter(|b| b.made).count() == 1);
+        let ids: std::collections::HashSet<&str> = all.zones.iter().map(|z| z.id).collect();
+        assert!(one.zones.iter().any(|z| z.id.starts_with("cell") && z.id.contains("#m3")) && one.zones.iter().all(|z| ids.contains(z.id)));
+        // Every one asked for: the scene read as before.
+        for b in &lazy.rows.branches {
+            crate::language::rows::want_branch(&path, &b.key, true);
+        }
+        let (every, _) = super::read_file(&path).unwrap();
+        assert!(compiled(&every) == compiled(&all), "read with every branch, the scene is not the one read as before");
+        // Let go: asked for no more, none made.
+        crate::language::rows::forget_branches_but(&path, &|_| false);
+        let (none, _) = super::read_file(&path).unwrap();
+        assert!(none.rows.branches.iter().all(|b| !b.made));
+        // What `--check` reads: each branch once.
+        let w = crate::language::rows::everything_once(&path);
+        let (once, _) = crate::language::rows::as_if(&path, w, || crate::language::rows::reading(&path, || crate::language::read_file(&path)).0).unwrap();
+        assert_eq!(once.rows.branches.iter().filter(|b| b.made).count(), 1);
+        // A branch named from outside it: every branch made, and said so.
+        let named = BRANCHED.replace("    column chat {", "    text \"{heavy#m2.height}\" { at: 0, 0; size: 9; color: #ffffff }\n    column chat {");
+        let path2 = dir.join("named.plm");
+        std::fs::write(&path2, &named).unwrap();
+        let path2 = path2.to_str().unwrap().to_owned();
+        if crate::language::read_file(&path2).is_ok() {
+            let (e, _) = super::read_file(&path2).unwrap();
+            assert!(e.rows.branches.iter().all(|b| b.made) || e.rows.branches.is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

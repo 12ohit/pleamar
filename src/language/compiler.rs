@@ -8652,13 +8652,17 @@ impl<'a> Compiler<'a> {
             // `show:` decides whether the child is there: it takes room and is seen, or neither.
             // And `grow:`, how much of what is left over along the axis it asks for.
             let mut visible = Expr::K(1.0);
+            let mut shown_by: Option<Expr> = None;
             let mut grow = 0.0f32;
             let mut place: Option<Expr> = None;
             for e in child.body.as_deref().unwrap_or(&[]) {
                 if let Entry::Prop { name, value, line, col } = e {
                     let mut c = Cur::new(value, *line, *col);
                     match name.as_str() {
-                        "show" => visible = self.expr(&mut c)?,
+                        "show" => {
+                            visible = self.expr(&mut c)?;
+                            shown_by = Some(visible.clone());
+                        }
                         // `place: end`: this child, at the end across its layout —its own
                         // `align:` for it alone—; or a number from 0 (start) to 1 (end) that
                         // may change (`place: if(m.mine, 1, 0)`: a chat's two sides).
@@ -8708,6 +8712,24 @@ impl<'a> Compiler<'a> {
             }
             if let Some(f) = &forced {
                 visible = f.clone();
+            }
+            // A branch of a `for`'s row (its `show:` reads only its record, it is not there for a record
+            // as written, and it weighs): made only in the rows whose record shows it, the scene read
+            // again when another one does (`rows::branch_left_out`, `docs/design-deferred-include.md` §13).
+            // Left out, it is what a child whose `show:` does not hold is: no room, nothing drawn.
+            if forced.is_none() && inside.is_none() && self.pass == 2 && self.hoisting.is_none() && crate::language::rows::branches_can_go() {
+                if let Some(key) = shown_by.as_ref().and_then(|s| self.row_branch(child, s, extra)) {
+                    // (A row around this one being read to be stamped could not carry what this notes.)
+                    stamp::refuse("it holds a branch made per row");
+                    let out = crate::language::rows::branch_left_out(&key, &format!("{}:{}", child.line, child.col));
+                    self.e.rows.branches.push(crate::scene::RowBranch { key, when: visible.clone(), made: !out });
+                    if out {
+                        for _ in 0..extra {
+                            self.close_scope(mark);
+                        }
+                        continue;
+                    }
+                }
             }
             // What decides whether it is there, without springs: it is what switches off its zones.
             // Constant does not mean "always": `show: k < 3` inside a
@@ -9154,6 +9176,66 @@ impl<'a> Compiler<'a> {
         }
         self.last_size = Some(size);
         Ok(())
+    }
+
+    /// Whether `child`, shown by `show`, is a branch of a `for`'s row to make only where its record
+    /// shows it, and what it is asked for by (`rows::branch_key`): its `show:` reads nothing but its
+    /// row's record (and constants), does not hold for a record as written (a chat's bubble, there for
+    /// most records, is made in every row), and it weighs `rows::branch_min` at least.
+    fn row_branch(&self, child: &'a Node, show: &Expr, extra: usize) -> Option<String> {
+        let row = self.scopes[self.scopes.len() - extra..].iter().rev().find_map(|s| s.row_of.as_ref())?;
+        let (mut props, mut facts) = (Vec::new(), Vec::new());
+        show.inputs(&mut props, &mut facts);
+        let record = format!("{}.{}.", row.model, row.k);
+        if !props.is_empty() || facts.is_empty() || !facts.iter().all(|f| self.e.facts.get(*f as usize).is_some_and(|x| x.0.starts_with(&record) && !x.0.ends_with(".__there") && !x.0.ends_with(".__place"))) {
+            return None;
+        }
+        let written: Vec<f32> = self.e.facts.iter().map(|f| f.1).collect();
+        let still: Vec<Animated> = self.e.props.iter().map(|p| Animated::at(p.1, p.2)).collect();
+        if show.is_true(Ctx { props: &still, facts: &written, seen: None }) {
+            return None;
+        }
+        let weight = self.weight(child.body.as_deref().unwrap_or(&[]), &mut Vec::new(), 0);
+        if row.k == 0 && std::env::var_os("PLEAMAR_BRANCH_LOG").is_some() {
+            eprintln!("branch · {} weighs {weight} (made only where shown from {})", super::location(self.files, child.line), crate::language::rows::branch_min());
+        }
+        if weight < crate::language::rows::branch_min() {
+            return None;
+        }
+        Some(crate::language::rows::branch_key(&row.model, row.k, &format!("{}:{}", child.line, child.col)))
+    }
+
+    /// About how many instructions these entries make: each statement one, a component's body where it
+    /// is used, a `for`'s body as many times as its model holds (48 at most, 8 if it is not known).
+    fn weight(&self, entries: &[Entry], seen: &mut Vec<*const Node>, depth: usize) -> usize {
+        let mut w = 0usize;
+        for e in entries {
+            let Entry::Node(n) = e else { continue };
+            let word = match n.head.first().map(|t| &t.kind) {
+                Some(TokenKind::Id(w)) => w.as_str(),
+                _ => "",
+            };
+            let mut own = 1usize;
+            if let Some(k) = self.components.get(word) {
+                let at = k.node as *const Node;
+                if depth < 8 && !seen.contains(&at) {
+                    seen.push(at);
+                    own = own.saturating_add(self.weight(k.node.body.as_deref().unwrap_or(&[]), seen, depth + 1));
+                    seen.pop();
+                }
+            }
+            let times = match word {
+                "for" => match n.head.get(3).map(|t| &t.kind) {
+                    Some(TokenKind::Id(m)) => self.models.get(m.as_str()).or_else(|| self.models.iter().find(|(k, _)| k.ends_with(&format!(".{m}"))).map(|(_, v)| v)).copied().unwrap_or(8).min(48),
+                    _ => 8,
+                },
+                "repeat" => 8,
+                _ => 1,
+            };
+            let inner = self.weight(n.body.as_deref().unwrap_or(&[]), seen, depth + 1);
+            w = w.saturating_add(own).saturating_add(inner.saturating_mul(times));
+        }
+        w
     }
 
     /// The children of a stack, with each `repeat` unrolled into its iterations.
