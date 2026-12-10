@@ -6419,8 +6419,10 @@ pub fn run(
         onlookers.begin(&scene);
         let mut unseen_moving = 0;
         let (clock_steady, clock_next) = compose_seen.clock_reads();
+        // (While `probe` measures: the names of what moved where something sees it.)
+        let mut probe_moving: Vec<(&'static str, usize)> = Vec::new();
         for (p, what) in moved_by.drain(..) {
-            if alive && !timing {
+            if alive && !timing && probe.is_none() {
                 break;
             }
             // The scene's `time`, read by the drawing only in steps (a sticker's `cell:
@@ -6441,6 +6443,9 @@ pub fn run(
                 alive = true;
                 if timing {
                     alive_by.push(format!("{what} {}", scene.props[p.0 as usize].0));
+                }
+                if probe.is_some() && probe_moving.len() < 32 {
+                    probe_moving.push((what, p.0 as usize));
                 }
             } else {
                 unseen_moving += 1;
@@ -7882,6 +7887,18 @@ pub fn run(
             }
         }
         if let Some(p) = &mut probe {
+            // What kept this round going, by name: what moved on its own and the springs moving,
+            // where something sees them; and a logic that hears every frame.
+            let mut why: Vec<(&str, &str)> = probe_moving.iter().map(|&(w, k)| (w, &scene.props[k].0[..])).collect();
+            for &k in props.maybe_moving() {
+                if why.len() < 48 && !props[k as usize].at_rest() && onlookers.seen(k, &compose_seen) {
+                    why.push(("spring", &scene.props[k as usize].0[..]));
+                }
+            }
+            if plays && !film_only {
+                why.push(("the logic", "hears every frame"));
+            }
+            p.moving(why);
             // What the screen gives: the monitor that sets the pace, if it says.
             let pace = sheets.iter().find(|l| l.drives_pace && l.open && l.mhz > 0).map_or(period_ms, |l| 1_000_000.0 / l.mhz as f32);
             let mut s = [0f32; crate::probe::SECTIONS];

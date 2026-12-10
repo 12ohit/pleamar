@@ -44,6 +44,12 @@ pub struct Probe {
     frames: Vec<Frame>,
     previous: Option<[f32; SECTIONS]>,
     pub window_frames: u32,
+    /// What kept the rounds going, by its name in the scene (a property and what moves it: a
+    /// blink, a wave, a spin, a spring), and in how many rounds. Names the design gives, never
+    /// what a text says.
+    moving: std::collections::HashMap<String, u32>,
+    /// The rounds `moving` was told about.
+    moving_rounds: u32,
 }
 
 /// What the render knows about itself, for the report.
@@ -59,13 +65,27 @@ pub struct Context {
 
 impl Probe {
     pub fn new() -> Probe {
-        Probe { since: Instant::now(), cpu_since: process_cpu_ms(), frames: Vec::new(), previous: None, window_frames: 0 }
+        Probe { since: Instant::now(), cpu_since: process_cpu_ms(), frames: Vec::new(), previous: None, window_frames: 0, moving: Default::default(), moving_rounds: 0 }
+    }
+
+    /// A round that went on because of these: what moves them, and their names in the scene.
+    pub fn moving<'a>(&mut self, why: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        // At most a few hundred names: a scene where everything moves says so by the first ones.
+        for (what, name) in why {
+            let key = format!("{what} {name}");
+            if let Some(n) = self.moving.get_mut(&key) {
+                *n += 1;
+            } else if self.moving.len() < 500 {
+                self.moving.insert(key, 1);
+            }
+        }
     }
 
     /// A round has ended. `ms` is the frame the eye saw (see `Frame`); it
     /// counts only if the render was animating before it, not if it just woke
     /// up from resting —that wait is no stutter—.
     pub fn round(&mut self, counts: bool, ms: f32, period: f32, sections: [f32; SECTIONS], blocked: bool) {
+        self.moving_rounds += 1;
         if let (true, Some(before)) = (counts, self.previous) {
             // At most five minutes of them: whoever forgets to ask for the report does not fill the memory.
             if self.frames.len() < 5 * 60 * 360 {
@@ -173,6 +193,15 @@ impl Probe {
             for k in [0, 1, 7, 3, 4, 5, 6, 8] {
                 let (a, l) = if k == 1 { (mean(&all, 1) + mean(&all, 2), mean(&late, 1) + mean(&late, 2)) } else { (mean(&all, k), mean(&late, k)) };
                 out.push_str(&format!("| {} | {a:.2} | {} |\n", NAMES[k], if late.is_empty() { "—".to_owned() } else { format!("{l:.2}") }));
+            }
+            // What kept it going: the names of what moved where something sees it.
+            if !self.moving.is_empty() {
+                let mut most: Vec<(&String, &u32)> = self.moving.iter().collect();
+                most.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+                out.push_str(&format!("\nWhat is moving (what kept rounds going, in how many of the {} rounds it was asked about):\n", self.moving_rounds));
+                for (name, n) in most.iter().take(10) {
+                    out.push_str(&format!("- {name} · {n} rounds\n"));
+                }
             }
             // The worst five, whole.
             let mut worst: Vec<&Frame> = self.frames.iter().collect();
