@@ -326,6 +326,12 @@ pub fn branch_min() -> usize {
     std::env::var("PLEAMAR_BRANCH_MIN").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(200)
 }
 
+/// The least a branch that cannot be stamped has to weigh to be made only where it shows, by reading
+/// the scene again: `PLEAMAR_BRANCH_REREAD_MIN` (4000). A lighter one is made in every row, as before.
+pub fn branch_reread_min() -> usize {
+    std::env::var("PLEAMAR_BRANCH_REREAD_MIN").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4000)
+}
+
 /// Whether this reading may leave a row's branch out: read from a file, asked to, and not a scene
 /// that reads only with every branch.
 pub(crate) fn branches_can_go() -> bool {

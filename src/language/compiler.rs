@@ -8791,7 +8791,13 @@ impl<'a> Compiler<'a> {
                         });
                     }
                 }
-                if lazy_slot.is_none()
+                // One that cannot be stamped is made in every row, as before, unless it is heavy enough to be
+                // worth reading the scene again when it shows (seconds in a big scene: a card of a few
+                // hundred instructions must not come that late). `PLEAMAR_BRANCHES=reread` reads again for all.
+                let again = lazy_slot.is_none()
+                    && key.is_some()
+                    && (!crate::language::rows::stamp_branches() || self.weight(child.body.as_deref().unwrap_or(&[]), &mut Vec::new(), 0) >= crate::language::rows::branch_reread_min());
+                if again
                     && let Some(key) = key
                 {
                     let site = self.site_id(child);
