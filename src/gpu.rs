@@ -934,7 +934,8 @@ fn texts_named(i: &Instr, tip: &Texts, out: &mut Vec<u32>) {
             content(c, out);
             out.extend(style.family_from.map(|t| t.0));
         }
-        Instr::Field { text, placeholder, style, .. } => {
+        Instr::Field(f) => {
+            let FieldInstr { text, placeholder, style, .. } = &**f;
             out.push(text.0);
             content(placeholder, out);
             out.extend(style.family_from.map(|t| t.0));
@@ -3216,7 +3217,7 @@ impl DrawList {
                 }
                 _ if hidden => {}
                 Instr::Group { shadow } => {
-                    body = Some(OpenBody { first: self.shapes.len() / PER_SHAPE, n: 0, bounds: None, slack: 0.0, shadow: shadow.clone(), flats: Vec::new(), blends: Vec::new() })
+                    body = Some(OpenBody { first: self.shapes.len() / PER_SHAPE, n: 0, bounds: None, slack: 0.0, shadow: shadow.as_deref().cloned(), flats: Vec::new(), blends: Vec::new() })
                 }
                 Instr::Shape { shape, fusion: blend } => {
                     let (mut p, k) = match c.seen {
@@ -3470,7 +3471,8 @@ impl DrawList {
                         });
                     }
                 }
-                Instr::Shader { shader, target, corner, alpha, values, colors, time, pointer, behind } => {
+                Instr::Shader(s) => {
+                    let ShaderInstr { shader, target, corner, alpha, values, colors, time, pointer, behind } = &**s;
                     let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     if a <= 0.001 {
                         continue;
@@ -3516,7 +3518,8 @@ impl DrawList {
                         self.timed |= time.is_some();
                     }
                 }
-                Instr::Field { text, zone, at, width, style, alpha, placeholder, selection, secret, passive, lines, height, send, mentions, paste_to_logic } => {
+                Instr::Field(f) => {
+                    let FieldInstr { text, zone, at, width, style, alpha, placeholder, selection, secret, passive, lines, height, send, mentions, paste_to_logic } = &**f;
                     // Several lines (`lines:`, `height:`): it wraps at its width and scrolls down.
                     let multi = *lines > 1 || height.is_some();
                     let k = text.0 as usize;
@@ -4065,7 +4068,8 @@ impl DrawList {
                     LETTER.with(|l| l.set((0.0, 0.0)));
                     self.strike_through(&struck, (x0, y0), a, affine, &clips);
                 }
-                Instr::Clip(Some((shape, margin))) => {
+                Instr::Clip(Some(clip)) => {
+                    let (shape, margin) = (&clip.0, &clip.1);
                     let p = flatten(shape, &transforms, &mut self.points).shrink(*margin);
                     let bounds = p.bounds().unwrap_or([0.0; 4]);
                     let k = self.push_shape(p, 0.0);
@@ -7498,7 +7502,8 @@ pub fn clip_rects(scene: &crate::scene::Scene, c: Ctx) -> Vec<Option<[f32; 4]>> 
             Instr::Transform(None) => {
                 transforms.pop();
             }
-            Instr::Clip(Some((shape, margin))) => {
+            Instr::Clip(Some(clip)) => {
+                let (shape, margin) = (&clip.0, &clip.1);
                 let mut p = shape.flatten_into(c, &mut points);
                 p.affine = transforms.last().copied().unwrap_or(Affine::IDENTITY);
                 //  A clip whose shape says nothing clips nothing: it counts as the whole plane.

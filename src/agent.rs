@@ -150,7 +150,8 @@ impl Index {
     pub fn new(scene: &Scene) -> Self {
         let mut fields = std::collections::HashMap::new();
         for (k, i) in scene.instrs.iter().enumerate() {
-            if let Instr::Field { zone, .. } = i {
+            if let Instr::Field(f) = i {
+                let zone = &f.zone;
                 fields.entry(*zone).or_insert(k);
             }
         }
@@ -172,11 +173,11 @@ impl Index {
     /// As `field_of`: the field drawn where the zone is first, any other with its name after.
     fn field<'s>(&self, scene: &'s Scene, z: &Zone) -> Option<(usize, &'s crate::scene::Content, bool)> {
         let at = match scene.instrs.get(z.at) {
-            Some(Instr::Field { zone, .. }) if *zone == z.id => z.at,
+            Some(Instr::Field(f)) if f.zone == z.id => z.at,
             _ => *self.fields.get(z.id)?,
         };
         match scene.instrs.get(at) {
-            Some(Instr::Field { text, placeholder, secret, .. }) => Some((text.0 as usize, &**placeholder, *secret)),
+            Some(Instr::Field(f)) => Some((f.text.0 as usize, &*f.placeholder, f.secret)),
             _ => None,
         }
     }
@@ -193,7 +194,7 @@ pub fn role_of(scene: &Scene, k: usize, z: &Zone) -> Role {
             add_trigger(&mut t, how);
         }
     }
-    let is_field = scene.instrs.iter().any(|i| matches!(i, Instr::Field { zone, .. } if *zone == z.id));
+    let is_field = scene.instrs.iter().any(|i| matches!(i, Instr::Field(f) if f.zone == z.id));
     role_with(scene, z, is_field, t)
 }
 
@@ -240,9 +241,9 @@ fn role_with(scene: &Scene, z: &Zone, is_field: bool, (presses, drags, wheels): 
 /// The field a zone belongs to: its text, its placeholder and whether it is secret.
 pub fn field_of<'s>(scene: &'s Scene, z: &Zone) -> Option<(usize, &'s crate::scene::Content, bool)> {
     match scene.instrs.get(z.at) {
-        Some(Instr::Field { text, zone, placeholder, secret, .. }) if *zone == z.id => Some((text.0 as usize, &**placeholder, *secret)),
+        Some(Instr::Field(f)) if f.zone == z.id => Some((f.text.0 as usize, &*f.placeholder, f.secret)),
         _ => scene.instrs.iter().find_map(|i| match i {
-            Instr::Field { text, zone, placeholder, secret, .. } if *zone == z.id => Some((text.0 as usize, &**placeholder, *secret)),
+            Instr::Field(f) if f.zone == z.id => Some((f.text.0 as usize, &*f.placeholder, f.secret)),
             _ => None,
         }),
     }

@@ -54,9 +54,9 @@ impl Script for Marea {
         };
 
         // The body: ball and card merged by a neck of water.
-        e.paint(Instr::Group { shadow: Some(Shadow { offset: (0.0.into(), 10.0.into()), blur: 30.0.into(), alpha: 0.34.into(), color: None }) });
-        e.paint(Instr::Shape { shape: orb.clone(), fusion: 0.0.into() });
-        e.paint(Instr::Shape { shape: panel.clone(), fusion: fusion * panel_w.e().smoothstep(0.0, 40.0) });
+        e.paint(Instr::Group { shadow: Some(Box::new(Shadow { offset: (0.0.into(), 10.0.into()), blur: 30.0.into(), alpha: 0.34.into(), color: None })) });
+        e.paint(Instr::Shape { shape: Box::new(orb.clone()), fusion: 0.0.into() });
+        e.paint(Instr::Shape { shape: Box::new(panel.clone()), fusion: fusion * panel_w.e().smoothstep(0.0, 40.0) });
         e.paint(Instr::Fill { paint: color(0.082, 0.086, 0.086).into(),
             alpha: 1.0.into(),
             rim: 0.05.into(),
@@ -74,19 +74,19 @@ impl Script for Marea {
             half_size: (mx, my),
             radius: 9.0.into(),
         };
-        e.paint(Instr::Clip(Some((panel, 1.0))));
+        e.paint(Instr::Clip(Some(Box::new((panel, 1.0)))));
         //  The content blends as a single thing: half appeared, the button
         //  does not show through its own label.
         e.paint(Instr::Opacity(Some(visible)));
         let visible: Expr = 1.0.into();
         e.paint(Instr::Solid {
-            shape: box_at(110.0, 151.0, 84.0.into(), 23.0.into()),
+            shape: Box::new(box_at(110.0, 151.0, 84.0.into(), 23.0.into())),
             color: Box::new(color(0.18, 0.184, 0.184)),
             alpha: visible.clone(), glass_spec: None,
         });
         let view = box_at(296.0, 151.0, 84.0 + button * 2.0, 23.0 + button * 1.5);
         e.paint(Instr::Solid {
-            shape: view.clone(),
+            shape: Box::new(view.clone()),
             color: Box::new([mix(0.62, 0.74, button), mix(0.84, 0.93, button), mix(0.74, 0.84, button)]),
             alpha: visible.clone(), glass_spec: None,
         });
@@ -98,7 +98,7 @@ impl Script for Marea {
         let title = e.live_text("notice.title", "Meeting in 5 min");
         let detail = e.live_text("notice.detail", "Design review · 18:00");
         let write = |e: &mut Scene, c: Content, x: f32, y: f32, anchor: (f32, f32), width: Option<f32>, style: Style, alpha: f32| {
-            e.paint(Instr::Text { content: c, at: (panel_x.clone() + x, origin_y.clone() + y), anchor, width: width.map(Into::into), style: style.into(), alpha: alpha.into(), measure: None });
+            e.paint(Instr::Text { content: Box::new(c), at: Box::new((panel_x.clone() + x, origin_y.clone() + y)), anchor, width: width.map(Into::into), style: style.into(), alpha: alpha.into(), measure: None });
         };
         write(&mut e, Content::Live(app), 26.0, 33.0, (0.0, 0.5), None, Style::new(12.5, white.clone()), 0.62);
         write(&mut e, Content::Live(when), 380.0, 33.0, (1.0, 0.5), None, Style::new(13.5, white.clone()), 0.55);
@@ -117,9 +117,9 @@ impl Script for Marea {
             radius: 3.5.into(),
         };
         e.paint(Instr::Clip(None));
-        e.paint(Instr::Clip(Some((orb.clone(), 3.0))));
+        e.paint(Instr::Clip(Some(Box::new((orb.clone(), 3.0)))));
         for side in [-8.6, 8.6] {
-            e.paint(Instr::Solid { shape: eye(side), color: Box::new(color(0.96, 0.97, 0.96)), alpha: 1.0.into(), glass_spec: None });
+            e.paint(Instr::Solid { shape: Box::new(eye(side)), color: Box::new(color(0.96, 0.97, 0.96)), alpha: 1.0.into(), glass_spec: None });
         }
         e.paint(Instr::Clip(None));
 
