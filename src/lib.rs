@@ -75,6 +75,132 @@ pub fn scene_counts(s: &scene::Scene) -> (usize, usize, usize, usize, usize, usi
     (s.props.len(), s.instrs.len(), s.rules.len(), s.zones.len(), s.facts.len(), s.texts.len())
 }
 
+/// Bytes live in Rust's heap now: only with the `alloc-report` feature (`examples/scene-bytes.rs`).
+pub fn heap_live() -> Option<usize> {
+    alloc_report::live()
+}
+
+/// Lets go of each of the scene's parts in turn and says what went with it, in MB, and the
+/// MB of the part's own buffer (its capacity): `examples/scene-bytes.rs`, with `alloc-report`.
+pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
+    let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
+    let mut out = Vec::new();
+    macro_rules! part {
+        ($($f:ident),*) => {$(
+            let buffer = vec_buffer(&s.$f);
+            let a = alloc_report::live().unwrap_or(0);
+            drop(std::mem::take(&mut s.$f));
+            let b = alloc_report::live().unwrap_or(0);
+            out.push((stringify!($f).to_string(), mb(a.saturating_sub(b)), mb(buffer)));
+        )*};
+    }
+    trait Buffer {
+        fn buffer(&self) -> usize;
+    }
+    impl<T> Buffer for Vec<T> {
+        fn buffer(&self) -> usize {
+            self.capacity() * std::mem::size_of::<T>()
+        }
+    }
+    impl<T> Buffer for Option<T> {
+        fn buffer(&self) -> usize {
+            0
+        }
+    }
+    impl Buffer for scene::Rows {
+        fn buffer(&self) -> usize {
+            0
+        }
+    }
+    impl Buffer for scene::Permissions {
+        fn buffer(&self) -> usize {
+            0
+        }
+    }
+    fn vec_buffer<T: Buffer>(v: &T) -> usize {
+        v.buffer()
+    }
+    // What the render works out of it, as a window keeps it with the scene (and once more where
+    // the render takes it, `render::put_prepared`).
+    let a = alloc_report::live().unwrap_or(0);
+    scenes::from_file::prepare(s);
+    let b = alloc_report::live().unwrap_or(0);
+    out.push(("prepared (+its copy put)".into(), mb(b.saturating_sub(a)), 0.0));
+    let a = alloc_report::live().unwrap_or(0);
+    drop(s.origin.as_mut().and_then(|o| o.prepared.take()));
+    let b = alloc_report::live().unwrap_or(0);
+    out.push(("prepared kept".into(), mb(a.saturating_sub(b)), 0.0));
+    // The instructions by kind: how many, and what letting go of each kind's took (a tree shared
+    // between kinds goes with the last kind that holds it).
+    {
+        use scene::Instr as I;
+        let kind = |i: &I| match i {
+            I::Group { .. } => "Group",
+            I::Shape { .. } => "Shape",
+            I::Fill { .. } => "Fill",
+            I::Clip(_) => "Clip",
+            I::Transform(_) => "Transform",
+            I::Opacity(_) => "Opacity",
+            I::Particles(_) => "Particles",
+            I::TextFx(_) => "TextFx",
+            I::Selectable(_) => "Selectable",
+            I::Effect(_) => "Effect",
+            I::Fade(_) => "Fade",
+            I::Solid { .. } => "Solid",
+            I::Shader { .. } => "Shader",
+            I::Text { .. } => "Text",
+            I::Field { .. } => "Field",
+            I::Image { .. } => "Image",
+            I::Window { .. } => "Window",
+            I::Terminal(_) => "Terminal",
+        };
+        let all = std::mem::take(&mut s.instrs);
+        let buffer = all.capacity() * std::mem::size_of::<I>();
+        let mut by: Vec<(&'static str, Vec<I>)> = Vec::new();
+        for i in all {
+            let k = kind(&i);
+            match by.iter_mut().find(|b| b.0 == k) {
+                Some(b) => b.1.push(i),
+                None => by.push((k, vec![i])),
+            }
+        }
+        for (k, v) in by {
+            let name = format!("  instr {k} ×{}", v.len());
+            let own = v.capacity() * std::mem::size_of::<I>();
+            let a = alloc_report::live().unwrap_or(0);
+            drop(v);
+            let b = alloc_report::live().unwrap_or(0);
+            out.push((name, mb(a.saturating_sub(b).saturating_sub(own)), 0.0));
+        }
+        out.push(("instrs (buffer as read)".into(), mb(buffer), mb(buffer)));
+    }
+    // The zones by field: what letting go of that field in every zone took.
+    {
+        macro_rules! zone_field {
+            ($name:literal, $z:ident => $take:expr) => {
+                let a = alloc_report::live().unwrap_or(0);
+                for $z in s.zones.iter_mut() {
+                    drop($take);
+                }
+                let b = alloc_report::live().unwrap_or(0);
+                out.push((concat!("  zones.", $name).into(), mb(a.saturating_sub(b)), 0.0));
+            };
+        }
+        zone_field!("under", z => std::mem::take(&mut z.under));
+        zone_field!("label", z => z.label.take());
+        zone_field!("carries", z => z.carries.take());
+        zone_field!("carry_icon", z => z.carry_icon.take());
+        zone_field!("told", z => z.told.take());
+        zone_field!("handle", z => z.handle.take());
+        zone_field!("cursor_when", z => z.cursor_when.take());
+        zone_field!("yields", z => z.yields.take());
+        zone_field!("active", z => std::mem::replace(&mut z.active, scene::Expr::K(0.0)));
+        zone_field!("shape", z => std::mem::replace(&mut z.shape, shapes::Shape::Path { origin: (scene::Expr::K(0.0), scene::Expr::K(0.0)), steps: Vec::new(), closed: false, starts_on_first: false }));
+    }
+    part!(instrs, rules, zones, props, behaviors, facts, texts, prop_aliases, sources, live, zblocks, hints, zone_springs, nest, images, fonts, signals, layers, gestures, pose, postures, surfaces, attachments, shaders, blur_values, popups, models, types, translations, text_versions, plugins, services, spans, copy_rules, pages, twin_of, rows, origin, brought, scenes, libraries, permissions);
+    out
+}
+
 /// How big the scene's own types are, in bytes (`examples/scene-memory.rs`).
 pub fn scene_type_sizes() -> Vec<(&'static str, usize)> {
     use std::mem::size_of;
