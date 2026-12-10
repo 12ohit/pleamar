@@ -1779,6 +1779,15 @@ impl Texts {
     /// Another scene put in place with the same pictures and fonts: what each place of the one
     /// before showed is not this one's (its places are other instructions). What was laid out and
     /// made, by what it is, stays.
+    /// Every layout held (`PLEAMAR_MEMORY=owners`, to measure).
+    pub fn let_go_layouts(&mut self) {
+        self.layouts = HashMap::new();
+        self.last = HashMap::new();
+        self.requested = HashSet::new();
+        self.last_live = HashMap::new();
+        self.live = HashMap::new();
+    }
+
     pub fn forget_places(&mut self) {
         self.last.clear();
         self.last_live.clear();

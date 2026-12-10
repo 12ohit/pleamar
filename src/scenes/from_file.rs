@@ -359,6 +359,11 @@ pub fn collect_if_let_go(seen: &mut u32) {
 /// Each with when it was let go: one not asked for in `PLEAMAR_SCENES_KEPT_FOR` is let go too.
 static KEPT: std::sync::Mutex<Vec<(Scene, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
 
+/// The scenes kept, taken (`PLEAMAR_MEMORY=owners`, to measure what they hold).
+pub fn let_go_kept() -> Vec<(Scene, std::time::Instant)> {
+    KEPT.lock().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default()
+}
+
 /// How many scenes are kept besides the one shown: `PLEAMAR_SCENES_KEPT` (2; 0 keeps none).
 /// Each is as big as the scene in memory.
 fn scenes_kept() -> usize {

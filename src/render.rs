@@ -7650,6 +7650,57 @@ pub fn run(
         if memory_again_at.is_some_and(|at| crate::clock::now() >= at) {
             memory_again_at = None;
             crate::alloc_report::say("at rest, 3 s after the first frame", &memory_parts(&draw, &props, &facts, &texts, compose_memo.as_ref(), &zone_memo));
+            // `PLEAMAR_MEMORY=owners` (to measure only): the render lets go of what it holds, one
+            // owner at a time, says what went with each, and the window ends. What is left is
+            // other threads' (the text workshop, the logic, the card's driver) and statics.
+            if std::env::var("PLEAMAR_MEMORY").is_ok_and(|v| v == "owners") {
+                let live = || crate::alloc_report::live().unwrap_or(0) as f64 / 1048576.0;
+                let mut said: Vec<(&str, f64)> = Vec::new();
+                macro_rules! owner {
+                    ($name:literal, $e:expr) => {{
+                        let a = live();
+                        drop($e);
+                        said.push(($name, a - live()));
+                    }};
+                }
+                let start = live();
+                owner!("draw list (shape memo, plan, stretches kept, hidden, last frame)", std::mem::take(&mut draw));
+                owner!("previous frame", std::mem::take(&mut previous));
+                owner!("compose memo", compose_memo.take());
+                owner!("compose seen", std::mem::take(&mut compose_seen));
+                owner!("zone memo", std::mem::take(&mut zone_memo));
+                owner!("z read memo", std::mem::take(&mut z_read));
+                owner!("z memo (arrangement)", z_memo.take());
+                owner!("readers", std::mem::take(&mut readers));
+                owner!("onlookers", std::mem::take(&mut onlookers));
+                owner!("props (render)", std::mem::take(&mut props));
+                owner!("rule index", std::mem::take(&mut rule_index));
+                owner!("rule states", std::mem::take(&mut rules));
+                owner!("name index", std::mem::take(&mut names));
+                owner!("awake behaviors", std::mem::take(&mut awake));
+                owner!("follows", std::mem::take(&mut follows));
+                owner!("layers", std::mem::take(&mut layers));
+                owner!("agent index", agent_index.take());
+                owner!("zone springs", std::mem::take(&mut zs));
+                owner!("facts, texts, inside, was_live", (std::mem::take(&mut facts), std::mem::take(&mut texts), std::mem::take(&mut inside), std::mem::take(&mut was_live)));
+                owner!("text layouts (by key, by place)", letters.let_go_layouts());
+                owner!("screen readers", std::mem::take(&mut screen_readers));
+                let a = live();
+                let mut s = std::mem::take(&mut scene);
+                let origin = s.origin.take();
+                drop(s);
+                said.push(("the scene (without its origin)", a - live()));
+                owner!("the scene's origin (prepared, inputs)", origin);
+                owner!("scenes kept to give back", crate::scenes::from_file::let_go_kept());
+                owner!("sheets (windows, their gpu parts)", std::mem::take(&mut sheets));
+                owner!("gpu", gpu.take());
+                println!("memory · owners: {start:.1} MB live before letting go");
+                for (n, mb) in &said {
+                    println!("memory · owner   {n}: {mb:.2} MB");
+                }
+                println!("memory · owner   left (other threads, statics): {:.1} MB", live());
+                std::process::exit(0);
+            }
         }
 
         // What the texts measured goes into their properties: the coming frame,
