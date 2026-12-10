@@ -638,7 +638,10 @@ fn args(given: Vec<String>) -> Args {
                                     println!("check  · read once more with every page made and each row's branch once: {} properties, {} instructions", once.props.len(), once.instrs.len());
                                     std::mem::forget(once);
                                 }
-                                Err(m) => errors.push(m),
+                                Err(m) => {
+                                    eprintln!("{m}");
+                                    errors.push(m);
+                                }
                             }
                         }
                         if errors.is_empty() {
