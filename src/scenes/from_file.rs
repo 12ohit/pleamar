@@ -298,7 +298,7 @@ pub fn let_go_and_grow(
     }
     let path = &scene.rows.path;
     let now = crate::clock::now();
-    note_round(scene);
+    note_round(scene, quiet);
     let mut wake: Option<std::time::Instant> = None;
     let mut more: Vec<(String, usize)> = Vec::new();
     // By what each list's rows are asked for: the rows made, the longest count, its `max`.
@@ -444,8 +444,13 @@ pub fn let_go_and_grow(
 /// What to read ahead (`read_ahead`): the scene's path, what it is asked for now, and its pages
 /// left out (`Page::def`).
 static AHEAD: std::sync::Mutex<Option<(String, std::collections::HashMap<String, usize>, Vec<usize>)>> = std::sync::Mutex::new(None);
-/// When the render last went round with a scene that leaves pages out (the system's clock).
-static LAST_ROUND: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// When the person last held, dragged or scrolled something, or a reading last came (the system's
+/// clock): reading ahead waits for a few seconds of neither.
+static LAST_BUSY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn busy_now() {
+    *LAST_BUSY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+}
 
 /// `PLEAMAR_READ_AHEAD`: `off` reads no page ahead. `PLEAMAR_READ_AHEAD_SECS`: how long the render
 /// rests before (5).
@@ -456,12 +461,17 @@ fn read_ahead_rest() -> Option<Duration> {
     Some(Duration::from_secs_f32(std::env::var("PLEAMAR_READ_AHEAD_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|s| *s >= 0.0).unwrap_or(5.0)))
 }
 
-/// A round of the render: noted, and what to read ahead with it.
-fn note_round(scene: &Scene) {
+/// A round of the render: whether the person is doing something, and what to read ahead.
+fn note_round(scene: &Scene, quiet: bool) {
     if read_ahead_rest().is_none() {
         return;
     }
-    *LAST_ROUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+    {
+        let mut b = LAST_BUSY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !quiet || b.is_none() {
+            *b = Some(std::time::Instant::now());
+        }
+    }
     let mut out: Vec<usize> = scene.pages.iter().filter(|p| p.leavable && p.out).map(|p| p.def as usize).collect();
     out.dedup();
     let mut a = AHEAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -493,7 +503,7 @@ fn read_ahead() {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
                 let Some(rest) = read_ahead_rest() else { return };
-                let rested = LAST_ROUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some_and(|t| t.elapsed() >= rest);
+                let rested = LAST_BUSY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some_and(|t| t.elapsed() >= rest);
                 if !rested || GROWING.load(std::sync::atomic::Ordering::SeqCst) {
                     continue;
                 }
@@ -546,6 +556,7 @@ fn read_again(path: String, what: &'static str, said: Vec<String>, to_render: Se
                     let _ = to_logic.send(new_scene(&e));
                     prepare(&mut e);
                     let _ = to_render.send(ToRender::Scene(e));
+                    busy_now();
                 }
                 Err(m) => eprintln!("rows   · the scene could not be read again ({what}: {}):\n{m}", said.join(", ")),
             }
