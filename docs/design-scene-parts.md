@@ -310,3 +310,69 @@ What held the memory (each proved by a run, not by reading):
 - `KEPT` did not hold this one (its 1.09 M instructions were over the 1 M cap already); it now also has `PLEAMAR_SCENES_KEPT_MB` (300), and a scene that could never be kept no longer carries its `prepared` copy.
 
 The peak during a reload is unchanged (~1 170 MB live: the scene on screen with the render's ~550 MB, plus the compiler's ~625 MB). Left for later, by size: the rule nodes with their scopes held through pass 2 (~108 MB, freed at "rules"), the compiler's tables (stamps 27 MB, `let_props` 11 MB, ~65 MB in all), the `Vec` slack before `shrink`; and the cache store's buffer, which doubles as it grows (`scene_disk::to_bytes`). The file is now written from its parts, not copied into one buffer first: with (c) the scene's bytes twice were the reload's highest moment (1 211 MB), and are not now. (c) is done: what `prepare_readers` works out is worked out where a scene is compiled (`render::work_out_prepared`, in the scene's heap) and written in its cache file after it (`FORMAT` 3, the body is `(Scene, Option<Prepared>)`); a scene read back from the disk (a page opened, a list grown, a reload put back) brings it, said again of where the scene is now (`put_prepared` re-keys it by the scene's behaviors), instead of half a second of working it out. Checked by `a_scene_read_back_from_the_disk_brings_what_the_render_works_out_of_it`; not measured on ola's page openings. (d) `examples/scene-parts.rs` is not done.
+
+## 8. Where the memory goes, measured (2026-12-10, branch `small-instr`)
+
+Measured rather than estimated. The window: the owner's design copy in the rig (`hiscpu/idle.py`), headless, `alloc-report` build, `PLEAMAR_MEMORY=1 PLEAMAR_LET_GO=rows`. On this day that design reads to **1 094 635 instructions, 157 096 properties, 24 859 zones, 27 900 rules** (more than §7's 960 972). Idle: **598 MB live, Rss 1014 MB, anonymous 850 MB**. Two tools: `PLEAMAR_MEMORY=owners` (the render lets go of what it holds one owner at a time at rest and says what each took, then the window ends), and `examples/scene-bytes` (the same scene read alone, each list and each instruction kind let go in turn).
+
+### 8.1 Live heap at idle, by owner (598 MB)
+
+| Owner | MB | Per instruction |
+| --- | --- | --- |
+| **the scene** | **430** | 393 B |
+| render: draw list (shape memo, plan, stretches kept, hidden, last frame) | 54 | 49 B |
+| render: readers | 23 | |
+| render: follows | 9.2 | |
+| render: `z:` arrangement memo | 8.9 | |
+| render: props, zone memo, name index, rule index, compose, onlookers, rule states, the rest | 31 | |
+| everything else (text workshop, logic VM 4 MB, interned names 12 MB, prepared statics, fonts, wgpu) | 40 | |
+| text layouts kept by the render | 0.35 | |
+
+`PLEAMAR_MEMORY=1`'s own list of the render's parts said 46 MB; the draw list alone is 54 (its list leaves parts out).
+
+### 8.2 The scene (430 MB), by part (`scene-bytes`; a node shared by two parts goes with the last let go)
+
+| Part | MB | Notes |
+| --- | --- | --- |
+| `Instr` buffer (1.09 M × 64 B) | 66.8 | |
+| `Solid` ×444 079, payloads | **173.2** | `Box<Shape>` 168 B (176 taken) + `Box<Color>` 96 B + nodes: ~390 B each |
+| `Text` ×58 598, payloads | 40.5 | `Box<Style>` 312 B, `Box<Content>`, `Box<Point>` 64 B |
+| `Fill` ×53 950 | 26.0 | `Box<Paint>` 160 B, light, border |
+| `Shape` ×61 225 | 20.4 | `Box<Shape>` 168 B |
+| `Group` ×53 950 | 8.9 | |
+| `Opacity` ×152 048, `Transform` ×243 656, `TextFx`, `Clip`, `Field`, the rest | 17 | `Transform` is already `Kid`s: 3 MB for 243 k |
+| zones (×24 859 × 544 B) + `under` 11.5 + `label` 5.5 + `active` 5.6 | 37 | |
+| behaviours (`Bind` ×58 222: 17.9) | 24 | |
+| rules ×27 900 (45 039 effects) | 9.1 | |
+| props, facts, texts, types, translations, the rest | 11 | |
+
+By block size: 613 840 blocks of 168 B (`Shape`, **113 MB** with the size class's rounding), 722 113 nodes of 40 B (34 MB), 450 935 of 96 B (`Color`, 43 MB), 61 311 of 312 B (`Style`, 19 MB). Inline expressions: in loose shapes 1.92 M leaves and 163 k trees; in colours 1.24 M leaves and 265 k trees — about nine in ten are leaves, which a `Kid` holds in its 8 bytes.
+
+Type sizes (now locked by `the_scenes_types_do_not_grow`, `src/lib.rs`): `Instr` 64, `Expr` 32, `Kid` 8, `Transform` 56, `Content` 64, `Zone` 544, `Rule` 112, `Effect` 104, `Trigger` 56, `Behavior` 152, `Style` 312, `Shape` 168, `Paint` 160, `Glass` 480, `Point` 64, `Color` 96, `Light` 40, `Shadow` 224. (§2.1's `Instr` 72 and estimates of `Expr` 40 / `Shape` ~208 / `Color` 120 are not what the compiler makes.)
+
+### 8.3 Resident but not live, at idle (Rss 1014 MB)
+
+| Mapping | Rss MB |
+| --- | --- |
+| `[anon:mimalloc]` | 853 (598 live: **~255 MB held by the heap and not live**) |
+| driver libraries (`libnvidia-*` ~90, LLVM 25, the rest) | 130 |
+| `[anon]` (driver, glibc) | 40 |
+| the binary | 25 |
+| `/dev/nvidiactl` | 12 |
+
+The 255 MB the heap holds over what is live is the biggest single item after the scene. Most of it is the compiler's: the scene is read in a heap of its own (step 0), its blocks among the holes its compiler's temporaries left (peak 770 MB while reading), and nothing else ever allocates there. Packing the scene after compiling (written and read back into a new heap, `scene_disk`) took 127 MB off the anonymous memory at "scene read", but the scene read back was 47 MB **bigger** live than the one compiled (something shared when compiled is not shared when read from bytes — which also means every warm start costs that) and the reading's peak rose by 325 MB; not kept (patch parked).
+
+### 8.4 The 4.4 M-instruction design (the owner's own, 2026-12-10)
+
+4 425 048 instructions, 715 114 properties. Live at rest 1 680 MB: **the scene 1 124 MB (254 B an instruction)**, draw list **210 MB** (47 B an instruction), readers **128 MB**, `z:` memo 34, follows 34, props 27, zone memo 16, rule index 11, the rest ~49, other threads 67. Reading it peaks at 2.4 GB live. The engine of `c3ffd19` and the one before it (0.10.78) both settle there (Rss 2.14 GB against 2.60 GB, a reload right after start, four minutes, no thread spinning).
+
+### 8.5 What is left, ranked by measured gain on the 1.09 M design
+
+1. **Heap held over live, ~255 MB Rss**: the scene heap's holes (§8.3). Pack after compiling, but find first why a scene read from bytes is 47 MB bigger than compiled (the same fix makes warm starts smaller), and stream it (drop the compiled one before reading back) so the peak does not rise.
+2. **`Shape`'s `Expr`s → `Kid`** (1b): 168 → 48 B for 614 k boxes: **~75 MB** (−113 + ~8 of new nodes, hash-consed). Mechanical (~130 sites: compiler, stamp, figure, the Rust scenes, lib); the cache `FORMAT` goes up. Parked half-done.
+3. **`Color` → `[Kid; 3]`** (24 B, inline in `Solid`): 451 k boxes of 96 B: **~35–40 MB**, and every `Style`/`Paint` 72 B smaller.
+4. **The render's draw list, 49 B an instruction** (54 MB; 210 MB on the 4.4 M design): `u32` orders, sparse memos (1c). On the big design it is the second owner after the scene.
+5. **Readers** (23 MB; 128 MB on the big design): CSR instead of `Vec<Vec<u32>>`.
+6. `Style` shared (`Arc`, 61 k × 312 B: ~15 MB), `Paint` shared (54 k × 160 B: ~8 MB), `Instr` 64 → 48 (`Solid.alpha`, `Opacity`/`Fade`, `Image.alpha` as `Kid`; Text's anchor/measure boxed): ~17 MB.
+
+Together 1–6 are ~200 MB live (+ up to ~250 MB Rss from 1). The design's own size is the larger lever: 254–393 B an instruction means 4.4 M instructions cost 1.1 GB whatever is shrunk here, so shared row templates (step 5) or rows made for the window (§3.5) decide the big design.
