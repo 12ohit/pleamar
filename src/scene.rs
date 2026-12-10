@@ -554,6 +554,15 @@ impl Seen {
     pub fn read_prop(&self, k: usize) -> Option<bool> {
         self.props.get(k >> 6).map(|w| w.get() >> (k & 63) & 1 == 1)
     }
+    /// The properties read, a bit for each, into `out` (to tell later whether the same were read).
+    pub fn props_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        out.extend(self.props.iter().map(std::cell::Cell::get));
+    }
+    /// Whether exactly the properties `props_into` gave were read.
+    pub fn same_props(&self, words: &[u64]) -> bool {
+        self.props.len() == words.len() && self.props.iter().zip(words).all(|(a, b)| a.get() == *b)
+    }
 }
 
 /// A child of an expression. Most of an expression's nodes are leaves —a constant, a

@@ -1,0 +1,31 @@
+// expect: ok
+language 0.14
+// Blinks and waves hidden, then shown (render.rs, `Sleepers`): asleep while nobody sees them,
+// what they move must be, once shown, where it would have been had they moved all along
+// (tests/asleep_motion.rs films it as it is and with all of them seen).
+scene WakeFilm {
+    surface { size: 240, 120; kind: window; title: "wake" }
+    fact shown = false
+    prop sway = 0
+    wave sway = 1 at 1.3
+    prop lid = 1
+    blink lid every 0.2s..0.5s for 140ms
+    prop lid2 = 1
+    blink lid2 every 0.15s..0.4s for 120ms
+    prop seen_lid = 1
+    blink seen_lid every 0.2s..0.45s for 100ms
+    prop lid3 = 1
+    blink lid3 every 0.1s..0.3s for 90ms
+    zone box z { from: 0, 0; size: 240, 120 }
+    on press z { toggle shown }
+    box { from: 10, 10; size: 30, 40 * max(seen_lid, 0.1); color: #446688 }
+    group { show: shown
+        group { pivot: 120, 60; rotate: sway * 40deg
+            box { from: 100, 40; size: 40, 40 * max(lid, 0.1); color: #888888 }
+            box { from: 150, 40; size: 20, 40 * max(lid2, 0.1); color: #aa6644 }
+        }
+    }
+    group { show: shown == false
+        box { from: 200, 40; size: 20, 40 * max(lid3, 0.1); color: #66aa44 }
+    }
+}
