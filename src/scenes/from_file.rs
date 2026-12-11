@@ -121,7 +121,8 @@ fn units_now(path: &str, changed: &[std::path::PathBuf], to_render: &Sender<ToRe
                     }
                     drop(held);
                     for w in &list {
-                        let mut more: Vec<std::path::PathBuf> = crate::language::unit_files::unit_files(&w.path).map(|v| v.into_iter().map(|(p, _)| p).collect()).unwrap_or_default();
+                        let mut more: Vec<std::path::PathBuf> = crate::language::unit_files::unit_files(&w.path).map(|v| v.into_iter().map(|(p, _)| p).filter(|p| crate::language::include_units::real_of(p).is_none()).collect()).unwrap_or_default();
+                        more.extend(crate::language::include_units::real_of(&w.path));
                         more.extend(w.new.assets.iter().map(|(p, _)| p.clone()));
                         for f in more {
                             if !f.to_string_lossy().starts_with("pleamar:") && !watched.contains(&f) {

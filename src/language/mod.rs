@@ -10,6 +10,7 @@ pub mod inputs;
 pub mod libs;
 pub mod rows;
 pub(crate) mod unit_compile;
+pub(crate) mod include_units;
 pub(crate) mod unit_files;
 pub(crate) mod shared_file;
 mod figure;
@@ -104,6 +105,8 @@ struct Reader {
     /// `uses scene "bar.plm" as Bar`, as they were read: the name, the file, which file
     /// says it and where. Settled once every scene brought in is known (`settle_uses`).
     uses: Vec<(String, PathBuf, PathBuf, usize, usize)>,
+    /// Reading the body of the main file's `scene`: an include here may become a unit (`include_units`).
+    scene_level: bool,
 }
 
 impl Reader {
@@ -113,7 +116,10 @@ impl Reader {
         let canonical = inputs::canonical(&path).unwrap_or_else(|_| path.to_owned());
         let source = match self.unsaved.iter().find(|(r, _)| *r == canonical) {
             Some((_, t)) => t.clone(),
-            None => inputs::read_to_string(path).map_err(|e| CompileError::at(0, 0, format!("cannot read {}: {e}", path.display())))?,
+            None => match include_units::virtual_source(path) {
+                Some(t) => t,
+                None => inputs::read_to_string(path).map_err(|e| CompileError::at(0, 0, format!("cannot read {}: {e}", path.display())))?,
+            },
         };
         self.files.push((path.to_owned(), source));
         let here = |mut f: CompileError| { f.line += k * PER_FILE; f };
@@ -143,9 +149,12 @@ impl Reader {
                 continue;
             };
             if !matches!(n.head.first().map(|f| &f.kind), Some(TokenKind::Id(p)) if p == "include") {
+                let is_scene = matches!(n.head.first().map(|f| &f.kind), Some(TokenKind::Id(p)) if p == "scene");
+                let was = std::mem::replace(&mut self.scene_level, is_scene && self.open_stack.len() == 1);
                 if let Some(body) = n.body.as_mut() {
                     self.resolve_includes(path, body)?;
                 }
+                self.scene_level = was;
                 out.push(e);
                 continue;
             }
@@ -212,14 +221,28 @@ impl Reader {
             if let Some(tree::Entry::Node(i)) = body.iter().find(|d| matches!(d, tree::Entry::Node(x) if matches!(x.head.first().map(|f| &f.kind), Some(TokenKind::Id(p)) if p == "import"))) {
                 return Err(CompileError::at(i.line, i.col, "a part does not import: libraries are imported by the scene, and then the part can use them"));
             }
+            // A part at the scene's level with no imports and no includes of its own may become a unit.
+            fn has_include(entries: &[tree::Entry]) -> bool {
+                entries.iter().any(|e| matches!(e, tree::Entry::Node(x) if matches!(x.head.first().map(|f| &f.kind), Some(TokenKind::Id(p)) if p == "include") || x.body.as_deref().is_some_and(has_include)))
+            }
+            let as_unit = self.scene_level && imports == 0 && include_units::enabled() && !has_include(&body);
+            let was = std::mem::replace(&mut self.scene_level, false);
             self.resolve_includes(&target, &mut body)?;
+            self.scene_level = was;
             self.open_stack.pop();
             // A page goes between two marks: the `include` itself, which carries its
             // condition, and a bare `include` where it ends (no one can write that one).
             if paged {
                 out.push(tree::Entry::Node(tree::Node { head: n.head.clone(), body: None, line: n.line, col: n.col }));
             }
+            if as_unit {
+                let at = |kind: TokenKind| tokens::Token { kind, line: n.line, col: n.col };
+                out.push(tree::Entry::Node(tree::Node { head: vec![at(TokenKind::Id(include_units::BEGIN.into())), at(TokenKind::Str(target.to_string_lossy().into_owned()))], body: None, line: n.line, col: n.col }));
+            }
             out.extend(body);
+            if as_unit {
+                out.push(tree::Entry::Node(tree::Node { head: vec![tokens::Token { kind: TokenKind::Id(include_units::END.into()), line: n.line, col: n.col }], body: None, line: n.line, col: n.col }));
+            }
             if paged {
                 out.push(tree::Entry::Node(tree::Node { head: n.head[..1].to_vec(), body: None, line: n.line, col: n.col }));
             }
@@ -302,7 +325,12 @@ impl Reader {
                 t
             } else {
                 let target = path.parent().unwrap_or(Path::new(".")).join(which);
-                inputs::canonical(&target).map_err(|e| CompileError::at(n.line, n.head[1].col, format!("cannot find '{which}' (looking in {}): {e}", target.display())))?
+                // The library written for an include (`include_units`) is not a file.
+                if include_units::virtual_source(&target).is_some() {
+                    target
+                } else {
+                    inputs::canonical(&target).map_err(|e| CompileError::at(n.line, n.head[1].col, format!("cannot find '{which}' (looking in {}): {e}", target.display())))?
+                }
             };
             if self.open_stack.contains(&target) {
                 return Err(CompileError::at(n.line, n.head[1].col, format!("'{which}' ends up importing itself: {}", self.open_stack.iter().chain([&target]).map(|p| p.file_name().unwrap_or_default().to_string_lossy()).collect::<Vec<_>>().join(" → "))));
@@ -719,6 +747,34 @@ fn read_with(path: &str, unsaved: Vec<(PathBuf, String)>) -> Result<(Scene, Vec<
 /// The same, and also the names the scene declares with their location: the editor
 /// needs them even when the file is half-written and does not compile.
 fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) -> (Result<(Scene, Vec<PathBuf>), (Vec<CompileError>, Vec<(PathBuf, String)>)>, Vec<compiler::Symbol>) {
+    include_units::take_counts();
+    include_units::forget_denied();
+    let mut first = read_once(path, unsaved.clone(), wanted);
+    let (made, _) = include_units::take_counts();
+    // A scene whose includes became units did not compile. If the mistakes are in units (one that
+    // does not compile alone, or cannot be mounted), those includes are read inline and the rest stay
+    // units; else —the host reads a name only inline shows— every include is read inline, so its
+    // mistakes are told as they always were.
+    let mut tries = 0;
+    while let (Err((errors, _)), true) = (&first.0, made > 0 && tries < 6) {
+        tries += 1;
+        let said: Vec<(usize, String)> = errors.iter().map(|f| (f.line, f.message.clone())).collect();
+        if include_units::blame(&said) == 0 {
+            break;
+        }
+        compiler::mounted_files();
+        first = read_once(path, unsaved.clone(), wanted);
+        include_units::take_counts();
+    }
+    if first.0.is_err() && made > 0 {
+        eprintln!("note · {path}: read again with its includes inline: with {made} of them as units it did not compile");
+        compiler::mounted_files();
+        return include_units::inline_only(|| read_once(path, unsaved, wanted));
+    }
+    first
+}
+
+fn read_once(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) -> (Result<(Scene, Vec<PathBuf>), (Vec<CompileError>, Vec<(PathBuf, String)>)>, Vec<compiler::Symbol>) {
     let mut l = Reader { unsaved, ..Default::default() };
     let main = inputs::canonical(Path::new(path)).unwrap_or_else(|_| PathBuf::from(path));
     let mut symbols = Vec::new();
@@ -727,6 +783,7 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
         let mut entries = l.open(Path::new(path)).map_err(|f| vec![f])?;
         l.files[0].0 = main.clone();
         l.resolve_includes(&main, &mut entries).map_err(|f| vec![f])?;
+        include_units::apply(&mut entries, &l.files);
         // The `import`s of the parts' files: before the scene's, as if written at its top.
         let hoisted = std::mem::take(&mut l.hoisted);
         entries.splice(0..0, hoisted);
@@ -769,7 +826,9 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
             // The units it mounts are its files too: watched, and checked by the scene cache.
             let mut files: Vec<PathBuf> = l.files.into_iter().map(|(r, _)| r).collect();
             if !e.lazy.unit_sources.is_empty() {
-                e.lazy.host_files = files.iter().map(|f| inputs::canonical(f).unwrap_or_else(|_| f.clone())).collect();
+                // (A file of an include that became a unit is its unit's, not the host's.)
+                let units = include_units::unitized();
+                e.lazy.host_files = files.iter().map(|f| inputs::canonical(f).unwrap_or_else(|_| f.clone())).filter(|f| !units.contains(f)).collect();
             }
             for f in compiler::mounted_files() {
                 if !files.contains(&f) {

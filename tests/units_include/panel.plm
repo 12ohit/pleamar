@@ -1,0 +1,20 @@
+// A part that becomes a unit: see ../units_include.plm.
+part Panel {
+    fact told = 0
+    prop glow = 0 ~calm
+    event ping ->
+    let tint = mix(#335577, #66aaee, glow)
+    zone box hit { from: 10, 10; size: wide, 24; cursor: pointer }
+    box { from: 10, 10; size: wide, 24; corner: 4; color: mix(tint, #ffffff, hit.hover * 0.3) }
+    text "hello {who}" { at: 18, 22; anchor: left center; size: 11; color: ink }
+    on press hit { emit tell; told = told + 1; slide: 1 - slide; glow: 1 }
+    on ping { glow: 0 }
+    column lst { at: 10, 40; view: wide, 60; gap: 1
+        for i in items {
+            group { size: wide, 8
+                box { from: 0, 0; size: wide, 8; color: rgb(0.3 + mod(i.v, 5) * 0.1, 0.2, 0.2 + mod(i.v, 3) * 0.2) }
+                text "{i.v, 0}" { at: 4, 4; anchor: left center; size: 7; color: #ffffff }
+            }
+        }
+    }
+}

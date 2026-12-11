@@ -1,0 +1,7 @@
+// A second part that becomes a unit, reading what the panel declared: see ../units_include.plm.
+part Footer {
+    zone box fz { from: 10, 150; size: 120, 20; cursor: pointer }
+    box { from: 10, 150; size: 120, 20; corner: 4; color: mix(#553333, #ee6666, fz.hover) }
+    text "footer {told, 0} {who}" { at: 16, 160; anchor: left center; size: 9; color: ink }
+    on press fz { heard = heard + 10 }
+}

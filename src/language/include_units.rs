@@ -1,0 +1,610 @@
+//! An `include` made a unit (track N of `docs/design-units.md`, section 8): the part's drawing and
+//! rules compiled alone, kept by content, and mounted where the `include` stood, its names joining
+//! the host's as if it were inlined.
+//!
+//! The route is a rewrite of the tree, before the compiler reads it (`apply`):
+//! - The reader marks each include at the scene's level (`BEGIN` … `END`, around the part's statements).
+//! - What a part declares (`prop`, `fact`, `text`, `model`, `event`, `image`, `let`) stays in the host
+//!   as it is today: they are the host's names, and the host's code and logic read them.
+//! - What it draws and its rules (everything the compiler reads in its drawing pass) is taken out and
+//!   written as a library in memory (`build`): `library IncUnit { …interface… component Piece() { … } }`,
+//!   with a `mount` in its place. The part's own `let`s are copied into the component (they are plain
+//!   expressions), the models and events it reads are declared again in the library (its interface,
+//!   mapped by bare name to the host's), and every other host name it mentions is shared with it
+//!   (`units::Shared`: a prop is the host's own, a fact and a text too, a `let` a bound copy).
+//! - The library is not a file: it is registered here under a hidden path beside the include
+//!   (`virtual_path`), and read from here by the reader (`virtual_source`), so the unit's cache key,
+//!   its compile and its imports are the ones of any unit.
+//! - A part that cannot be a unit stays inline as it was, with one line `note · include FILE inlined: WHY`.
+//!   And if a scene with units does not compile, it is read again with every include inline
+//!   (`language::read_with_symbols`), so a mistake is told as it always was.
+//!
+//! `PLEAMAR_INCLUDE_UNITS=0` turns it off.
+
+use super::tokens::{Token, TokenKind};
+use super::tree::{Entry, Node};
+use super::{inputs, tokens, tree, PER_FILE};
+use crate::units::{Shared, SharedKind};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Where an include's statements start and end in the tree, until `apply` takes them in.
+pub(crate) const BEGIN: &str = "include·unit";
+pub(crate) const END: &str = "include·end";
+/// The `as` name of the mount of an include: no instance prefix (its names are the host's).
+pub(crate) const AS_PREFIX: &str = "inc·";
+
+/// Whether includes may become units by default.
+const DEFAULT: bool = true;
+
+thread_local! {
+    /// A reading that must keep every include inline (the second try after one with units failed).
+    static OFF: Cell<bool> = const { Cell::new(false) };
+    /// Includes made units by the reading that just ran on this thread (and the ones left inline).
+    static MADE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    /// The files of the includes made units by this reading: they are not the host's (`unitized`).
+    static UNITIZED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Where each include made a unit stands in the host (the line of its mount), and its file.
+    static MOUNT_AT: std::cell::RefCell<HashMap<usize, PathBuf>> = std::cell::RefCell::new(HashMap::new());
+    /// Includes whose unit failed to compile or to mount in the last reading: inline in the next, and why.
+    static DENIED: std::cell::RefCell<HashMap<PathBuf, String>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// The includes (their files) whose mount stands at one of `lines` of the host, as the errors say.
+pub(crate) fn blame(errors: &[(usize, String)]) -> usize {
+    let at = MOUNT_AT.with(|m| m.borrow().clone());
+    let mut n = 0;
+    for (line, message) in errors {
+        if let Some(real) = at.get(line) {
+            let why = message.trim_start_matches(super::compiler::MOUNTED_MARK).lines().next().unwrap_or("").chars().take(160).collect::<String>();
+            DENIED.with(|d| d.borrow_mut().insert(real.clone(), format!("as a unit it did not compile: {why}")));
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Starts a series of readings of one scene: nothing denied yet.
+pub(crate) fn forget_denied() {
+    DENIED.with(|d| d.borrow_mut().clear());
+}
+
+/// The files of the includes made units by the reading that just ran on this thread; reset.
+pub(crate) fn unitized() -> Vec<PathBuf> {
+    UNITIZED.with(|u| std::mem::take(&mut *u.borrow_mut()))
+}
+
+pub(crate) fn enabled() -> bool {
+    !OFF.with(Cell::get) && std::env::var("PLEAMAR_INCLUDE_UNITS").map_or(DEFAULT, |v| v != "0" && v != "off")
+}
+
+/// Reads with every include inline while `f` runs.
+pub(crate) fn inline_only<T>(f: impl FnOnce() -> T) -> T {
+    let before = OFF.with(|o| o.replace(true));
+    let r = f();
+    OFF.with(|o| o.set(before));
+    r
+}
+
+/// (made units, left inline) by the last `apply` on this thread; reset.
+pub(crate) fn take_counts() -> (usize, usize) {
+    UNITIZED.with(|u| u.borrow_mut().clear());
+    MADE.with(|m| m.replace((0, 0)))
+}
+
+/// What the host's names are, as far as the includes need them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Prop,
+    Fact,
+    Text,
+    Colour,
+    Number,
+    Model,
+    Event,
+    Image,
+}
+
+/// A unit made of an include: its library, and what it shares.
+pub(crate) struct Spec {
+    /// The include's own file (what a change in it recompiles).
+    pub real: PathBuf,
+    pub source: String,
+    pub shared: Shared,
+    /// The host's models and events its library declares again (by name, as written in the host), kept
+    /// to write the library anew when the include's file changes (`rebuild`).
+    host_decls: BTreeMap<String, String>,
+    host_kinds: BTreeMap<String, Kind>,
+    /// See `Built::host_part`.
+    host_part: String,
+}
+
+static VIRTUAL: Mutex<Option<HashMap<PathBuf, Arc<Spec>>>> = Mutex::new(None);
+
+/// The hidden path of the library written for the include at `real`.
+pub(crate) fn virtual_path(real: &Path) -> PathBuf {
+    let stem = real.file_name().unwrap_or_default().to_string_lossy();
+    real.parent().unwrap_or(Path::new("/")).join(format!(".{stem}.include-unit.plm"))
+}
+
+pub(crate) fn spec(path: &Path) -> Option<Arc<Spec>> {
+    VIRTUAL.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(path).cloned()
+}
+
+/// The text of the library registered at `path`, if it is one.
+pub(crate) fn virtual_source(path: &Path) -> Option<String> {
+    spec(path).map(|s| s.source.clone())
+}
+
+/// The include's own file when `path` is the library written for it.
+pub(crate) fn real_of(path: &Path) -> Option<PathBuf> {
+    spec(path).map(|s| s.real.clone())
+}
+
+fn register(at: PathBuf, spec: Spec) {
+    VIRTUAL.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(at, Arc::new(spec));
+}
+
+fn word(t: Option<&Token>) -> Option<&str> {
+    match t.map(|t| &t.kind) {
+        Some(TokenKind::Id(w)) => Some(w.as_str()),
+        _ => None,
+    }
+}
+
+fn head_word(n: &Node) -> &str {
+    word(n.head.first()).unwrap_or("")
+}
+
+fn is_assignment(n: &Node) -> bool {
+    matches!(n.head.get(2).map(|x| &x.kind), Some(TokenKind::Sym("=")))
+}
+
+/// What a statement of a part is for the unit.
+#[derive(Debug, PartialEq)]
+enum Class {
+    /// Stays in the host only: `prop`, `pose`, `fact`, `text NAME = …`.
+    Host,
+    /// Stays in the host, and the library declares it again: `model`, `event`, `image NAME = …`.
+    HostAndLibrary,
+    /// Stays in the host, and is copied into the component: `let`.
+    HostAndComponent,
+    /// Goes to the unit: what the drawing pass reads.
+    Unit,
+    Refused(String),
+}
+
+fn classify(e: &Entry) -> Class {
+    let Entry::Node(n) = e else { return Class::Refused("it has loose properties at its top".into()) };
+    let w = head_word(n);
+    match w {
+        "prop" | "pose" | "fact" => Class::Host,
+        "text" | "image" if is_assignment(n) => {
+            if w == "text" {
+                Class::Host
+            } else {
+                Class::HostAndLibrary
+            }
+        }
+        "model" | "event" => Class::HostAndLibrary,
+        "let" => Class::HostAndComponent,
+        _ => match super::compiler::pass_of_entry(e) {
+            2 => {
+                if matches!(w, "include" | "mount" | "share" | "import" | "uses") {
+                    Class::Refused(format!("it says `{w}`"))
+                } else {
+                    Class::Unit
+                }
+            }
+            _ => Class::Refused(format!("it declares `{w}` at the scene's level")),
+        },
+    }
+}
+
+/// A component call anywhere in a statement (`Card(…)`, `ui.Button(…)`): the unit would need its source.
+fn calls_component(n: &Node) -> Option<String> {
+    let first = word(n.head.first())?;
+    let last = first.rsplit('.').next().unwrap_or(first);
+    if last.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && matches!(n.head.get(1).map(|t| &t.kind), Some(TokenKind::Sym("(")) | None) {
+        return Some(first.to_owned());
+    }
+    n.body.as_deref().unwrap_or(&[]).iter().find_map(|e| match e {
+        Entry::Node(x) => calls_component(x),
+        Entry::Prop { .. } => None,
+    })
+}
+
+/// First and last line (1-based, in the file) of the statement that starts at `line:col`.
+fn lines_of(tokens: &[Token], line: usize, col: usize) -> Option<(usize, usize)> {
+    let i = tokens.iter().position(|t| t.line == line && t.col == col)?;
+    let mut depth = 0i32;
+    for t in &tokens[i..] {
+        match &t.kind {
+            TokenKind::Sym("{") => depth += 1,
+            TokenKind::Sym("}") => {
+                depth -= 1;
+                if depth <= 0 {
+                    return Some((line, t.line));
+                }
+            }
+            TokenKind::Line if depth == 0 => return Some((line, t.line)),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn slice(text: &str, from: usize, to: usize) -> String {
+    text.lines().skip(from - 1).take(to + 1 - from).collect::<Vec<_>>().join("\n")
+}
+
+/// The names a statement mentions: every word with its dotted beginnings (`items.3.v` is `items`,
+/// `items.3`, `items.3.v`), and the names inside a text's `{…}`.
+fn mentions(e: &Entry, out: &mut BTreeSet<String>) {
+    fn words(t: &Token, out: &mut BTreeSet<String>) {
+        let mut add = |w: &str| {
+            let mut upto = 0;
+            for part in w.split('.') {
+                upto += part.len();
+                out.insert(w[..upto].to_owned());
+                upto += 1;
+            }
+        };
+        match &t.kind {
+            TokenKind::Id(w) => add(w),
+            TokenKind::Str(s) => {
+                let mut rest = s.as_str();
+                while let Some(k) = rest.find('{') {
+                    rest = &rest[k + 1..];
+                    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.').collect();
+                    if !name.is_empty() {
+                        add(&name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match e {
+        Entry::Prop { value, .. } => value.iter().for_each(|t| words(t, out)),
+        Entry::Node(n) => {
+            n.head.iter().for_each(|t| words(t, out));
+            n.body.as_deref().unwrap_or(&[]).iter().for_each(|b| mentions(b, out));
+        }
+    }
+}
+
+/// Whether the value of a `let` is a colour, as far as it can be told by how it is written.
+fn let_is_colour(n: &Node, known: &BTreeMap<String, Kind>) -> bool {
+    let v = n.head.get(3..).unwrap_or(&[]);
+    match v.first().map(|t| &t.kind) {
+        Some(TokenKind::Color(_)) => true,
+        Some(TokenKind::Id(w)) if matches!(w.as_str(), "rgb" | "rgba" | "hsl" | "hsv" | "oklch") => true,
+        Some(TokenKind::Id(w)) if matches!(w.as_str(), "mix" | "if" | "pick") => v.iter().skip(2).take(8).any(|t| matches!(&t.kind, TokenKind::Color(_))) || v.iter().skip(2).take(4).any(|t| matches!(&t.kind, TokenKind::Id(x) if known.get(x) == Some(&Kind::Colour))),
+        Some(TokenKind::Id(w)) if v.len() == 1 => known.get(w) == Some(&Kind::Colour),
+        _ => false,
+    }
+}
+
+/// What the host declares at its scene's level, by name.
+struct Host {
+    kinds: BTreeMap<String, Kind>,
+    /// The host's models and events as written (to declare them again in a library).
+    decls: BTreeMap<String, String>,
+}
+
+fn scan_host(body: &[Entry], files: &[(PathBuf, String)]) -> Host {
+    let mut kinds: BTreeMap<String, Kind> = BTreeMap::new();
+    let mut decls = BTreeMap::new();
+    let mut cache: HashMap<usize, Vec<Token>> = HashMap::new();
+    // Lets can read lets: two rounds settle the colours that name colours.
+    for round in 0..2 {
+        for e in body {
+            let Entry::Node(n) = e else { continue };
+            let Some(name) = word(n.head.get(1)) else { continue };
+            let kind = match head_word(n) {
+                "prop" | "pose" => Kind::Prop,
+                "fact" => Kind::Fact,
+                "text" if is_assignment(n) => Kind::Text,
+                "image" if is_assignment(n) => Kind::Image,
+                "model" => Kind::Model,
+                "event" => Kind::Event,
+                "let" => {
+                    if let_is_colour(n, &kinds) {
+                        Kind::Colour
+                    } else {
+                        Kind::Number
+                    }
+                }
+                _ => continue,
+            };
+            kinds.insert(name.to_owned(), kind);
+            if round == 0 && matches!(kind, Kind::Model | Kind::Event) {
+                let k = n.line / PER_FILE;
+                if let Some((_, text)) = files.get(k) {
+                    let tokens = cache.entry(k).or_insert_with(|| tokens::tokenize(text).unwrap_or_default());
+                    if let Some((a, b)) = lines_of(tokens, n.line % PER_FILE, n.col) {
+                        decls.insert(name.to_owned(), slice(text, a, b));
+                    }
+                }
+            }
+        }
+    }
+    Host { kinds, decls }
+}
+
+/// The library written for a part's text, and what it shares with the host (`names`).
+struct Built {
+    source: String,
+    names: Vec<(String, SharedKind)>,
+    decls: BTreeMap<String, String>,
+    kinds: BTreeMap<String, Kind>,
+    /// What stays in the host (its declarations and `let`s), without comments: if it changes, the
+    /// host must be read again.
+    host_part: String,
+}
+
+/// Writes the library for the part in `text` against what the host declares.
+fn build(text: &str, host: &Host) -> Result<Built, String> {
+    let toks = tokens::tokenize(text).map_err(|f| f.message)?;
+    let entries = tree::parse(&toks).map_err(|f| f.message)?;
+    let [Entry::Node(part)] = entries.as_slice() else { return Err("it is not one `part`".into()) };
+    if head_word(part) != "part" {
+        return Err("it is not a part".into());
+    }
+    let body = part.body.as_deref().unwrap_or(&[]);
+    // Where the part ends: the last `}` of the file, alone on its line.
+    let last_close = toks.iter().rev().find(|t| matches!(t.kind, TokenKind::Sym("}"))).map(|t| t.line).ok_or("it has no closing brace")?;
+    if toks.iter().any(|t| t.line == last_close && !matches!(t.kind, TokenKind::Sym("}") | TokenKind::Line)) {
+        return Err("the part's last brace is not alone on its line".into());
+    }
+    let start_of = |e: &Entry| match e {
+        Entry::Node(n) => n.line,
+        Entry::Prop { line, .. } => *line,
+    };
+    let mut seen_lines = BTreeSet::new();
+    for e in body {
+        if !seen_lines.insert(start_of(e)) {
+            return Err("two statements are written on one line".into());
+        }
+    }
+    let mut library: Vec<String> = Vec::new();
+    let mut component: Vec<String> = Vec::new();
+    let mut own_lets: BTreeSet<String> = BTreeSet::new();
+    let mut own_decls: BTreeMap<String, String> = BTreeMap::new();
+    let mut own_kinds: BTreeMap<String, Kind> = BTreeMap::new();
+    let mut unit_entries: Vec<&Entry> = Vec::new();
+    let mut host_part = String::new();
+    for (i, e) in body.iter().enumerate() {
+        let class = classify(e);
+        if let Class::Refused(why) = class {
+            return Err(why);
+        }
+        let Entry::Node(n) = e else { continue };
+        if class == Class::Unit {
+            if let Some(c) = calls_component(n) {
+                return Err(format!("it calls the component {c}"));
+            }
+        }
+        let end = body.get(i + 1).map_or(last_close, start_of) - 1;
+        let (a, _) = lines_of(&toks, n.line, n.col).ok_or("a statement could not be placed")?;
+        let chunk = slice(text, a, end.max(a));
+        let name = word(n.head.get(1)).unwrap_or_default().to_owned();
+        if class != Class::Unit {
+            for l in chunk.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                host_part.push_str(l);
+                host_part.push('\n');
+            }
+        }
+        match class {
+            Class::Host => {
+                if let Some(k) = match head_word(n) {
+                    "prop" | "pose" => Some(Kind::Prop),
+                    "fact" => Some(Kind::Fact),
+                    _ => Some(Kind::Text),
+                } {
+                    own_kinds.insert(name, k);
+                }
+            }
+            Class::HostAndLibrary => {
+                if head_word(n) == "image" {
+                    library.push(chunk);
+                } else {
+                    let kind = if head_word(n) == "model" { Kind::Model } else { Kind::Event };
+                    own_kinds.insert(name.clone(), kind);
+                    own_decls.insert(name, chunk);
+                }
+            }
+            Class::HostAndComponent => {
+                own_lets.insert(name);
+                component.push(chunk);
+                unit_entries.push(e);
+            }
+            Class::Unit => {
+                component.push(chunk);
+                unit_entries.push(e);
+            }
+            Class::Refused(_) => {}
+        }
+    }
+    if !body.iter().any(|e| classify(e) == Class::Unit) {
+        return Err("it draws nothing and has no rules".into());
+    }
+    // Which names of the host it reads.
+    let mut said = BTreeSet::new();
+    for e in &unit_entries {
+        mentions(e, &mut said);
+    }
+    let mut names: Vec<(String, SharedKind)> = Vec::new();
+    let mut decls: BTreeMap<String, String> = BTreeMap::new();
+    let mut kinds: BTreeMap<String, Kind> = BTreeMap::new();
+    for name in &said {
+        if own_lets.contains(name) {
+            continue;
+        }
+        let kind = own_kinds.get(name).or_else(|| host.kinds.get(name)).copied();
+        let Some(kind) = kind else { continue };
+        kinds.insert(name.clone(), kind);
+        match kind {
+            Kind::Prop | Kind::Number => names.push((name.clone(), SharedKind::Number)),
+            Kind::Fact => names.push((name.clone(), SharedKind::Bool)),
+            Kind::Text => names.push((name.clone(), SharedKind::Text)),
+            Kind::Colour => names.push((name.clone(), SharedKind::Colour)),
+            Kind::Model | Kind::Event => {
+                let decl = own_decls.get(name).or_else(|| host.decls.get(name)).ok_or_else(|| format!("'{name}' is declared where it cannot be copied"))?;
+                decls.insert(name.clone(), decl.clone());
+            }
+            Kind::Image => {
+                if !own_kinds.contains_key(name) {
+                    return Err(format!("it reads the host's image '{name}'"));
+                }
+            }
+        }
+    }
+    // A model's fields are declared with it, and an event too: nothing else of theirs is needed.
+    for d in decls.values() {
+        library.push(d.clone());
+    }
+    let mut source = String::from("library IncUnit {\n");
+    for l in &library {
+        source.push_str(l);
+        source.push('\n');
+    }
+    source.push_str("    component Piece() {\n");
+    for c in &component {
+        source.push_str(c);
+        source.push('\n');
+    }
+    source.push_str("    }\n}\n");
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    names.dedup_by(|a, b| a.0 == b.0);
+    Ok(Built { source, names, decls, kinds, host_part })
+}
+
+fn shared_text(names: &[(String, SharedKind)]) -> String {
+    names.iter().map(|(n, k)| format!("{} {n}", k.word())).collect::<Vec<_>>().join("\n")
+}
+
+/// The library written again for the include at `real` after its file changed, against the names the
+/// first one was written with (what it reads that was not among them is not seen: the unit then does
+/// not compile, and the whole scene is read again).
+pub(crate) fn rebuild(at: &Path) -> Result<(), String> {
+    let old = spec(at).ok_or("not an include unit")?;
+    let text = inputs::read_to_string(&old.real).map_err(|e| format!("{}: {e}", old.real.display()))?;
+    let host = Host { kinds: old.host_kinds.clone(), decls: old.host_decls.clone() };
+    let built = build(&text, &host).map_err(|why| format!("{}: it cannot be a unit now: {why}", old.real.display()))?;
+    if built.host_part != old.host_part {
+        return Err(format!("{}: what it declares for the host (props, facts, texts, models, events, lets) changed", old.real.display()));
+    }
+    let shared = Shared { path: at.to_owned(), text: shared_text(&built.names), names: built.names };
+    register(at.to_owned(), Spec { real: old.real.clone(), source: built.source, shared, host_decls: built.decls.into_iter().chain(old.host_decls.clone()).collect(), host_kinds: old.host_kinds.clone(), host_part: old.host_part.clone() });
+    Ok(())
+}
+
+fn is_marker(e: &Entry, which: &str) -> bool {
+    matches!(e, Entry::Node(n) if head_word(n) == which)
+}
+
+fn note(file: &str, why: &str) {
+    eprintln!("note · include {file} inlined: {why}");
+}
+
+/// Turns the marked includes of the scene into mounts of units, or leaves them inline.
+pub(crate) fn apply(entries: &mut Vec<Entry>, files: &[(PathBuf, String)]) {
+    MOUNT_AT.with(|m| m.borrow_mut().clear());
+    for e in entries.iter_mut() {
+        let Entry::Node(scene) = e else { continue };
+        if head_word(scene) != "scene" {
+            continue;
+        }
+        let Some(body) = scene.body.as_mut() else { continue };
+        apply_body(body, files);
+    }
+}
+
+fn apply_body(body: &mut Vec<Entry>, files: &[(PathBuf, String)]) {
+    if !body.iter().any(|e| is_marker(e, BEGIN)) {
+        return;
+    }
+    let host = scan_host(body, files);
+    let mut out: Vec<Entry> = Vec::with_capacity(body.len());
+    let mut k = 0usize;
+    let mut i = 0usize;
+    let mut made = 0usize;
+    let mut left = 0usize;
+    let mut made_files: Vec<PathBuf> = Vec::new();
+    let all = std::mem::take(body);
+    while i < all.len() {
+        if !is_marker(&all[i], BEGIN) {
+            out.push(all[i].clone());
+            i += 1;
+            continue;
+        }
+        let Entry::Node(begin) = &all[i] else { unreachable!() };
+        let Some(close) = (i + 1..all.len()).find(|&j| is_marker(&all[j], END)) else {
+            i += 1;
+            continue;
+        };
+        let region = &all[i + 1..close];
+        let real = match begin.head.get(1).map(|t| &t.kind) {
+            Some(TokenKind::Str(p)) => PathBuf::from(p),
+            _ => PathBuf::new(),
+        };
+        let file = real.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let try_unit = || -> Result<(Vec<Entry>, Built), String> {
+            // The text the reader spliced (an editor's unsaved one wins over the disk).
+            let text = match files.iter().find(|(p, _)| *p == real) {
+                Some((_, t)) => t.clone(),
+                None => inputs::read_to_string(&real).map_err(|e| e.to_string())?,
+            };
+            let built = build(&text, &host)?;
+            let kept: Vec<Entry> = region.iter().filter(|e| classify(e) != Class::Unit && !matches!(classify(e), Class::Refused(_))).cloned().collect();
+            if kept.len() == region.len() {
+                return Err("it draws nothing and has no rules".into());
+            }
+            Ok((kept, built))
+        };
+        let denied = DENIED.with(|d| d.borrow().get(&real).cloned());
+        match denied.map_or_else(try_unit, Err) {
+            Ok((kept, built)) => {
+                made_files.push(real.clone());
+                MOUNT_AT.with(|m| m.borrow_mut().insert(begin.line, real.clone()));
+                let at = virtual_path(&real);
+                let shared = Shared { path: at.clone(), text: shared_text(&built.names), names: built.names.clone() };
+                let mount = Node {
+                    head: vec![
+                        Token { kind: TokenKind::Id("mount".into()), line: begin.line, col: begin.col },
+                        Token { kind: TokenKind::Str(at.to_string_lossy().into_owned()), line: begin.line, col: begin.col },
+                        Token { kind: TokenKind::Id("Piece".into()), line: begin.line, col: begin.col },
+                        Token { kind: TokenKind::Sym("("), line: begin.line, col: begin.col },
+                        Token { kind: TokenKind::Sym(")"), line: begin.line, col: begin.col },
+                        Token { kind: TokenKind::Id("as".into()), line: begin.line, col: begin.col },
+                        Token { kind: TokenKind::Id(format!("{AS_PREFIX}{k}")), line: begin.line, col: begin.col },
+                    ],
+                    body: None,
+                    line: begin.line,
+                    col: begin.col,
+                };
+                k += 1;
+                register(at, Spec { real: real.clone(), source: built.source, shared, host_decls: built.decls, host_kinds: built.kinds, host_part: built.host_part });
+                out.extend(kept);
+                out.push(Entry::Node(mount));
+                made += 1;
+            }
+            Err(why) => {
+                note(&file, &why);
+                out.extend(region.iter().cloned());
+                left += 1;
+            }
+        }
+        i = close + 1;
+    }
+    *body = out;
+    UNITIZED.with(|u| u.borrow_mut().extend(made_files));
+    MADE.with(|m| {
+        let (a, b) = m.get();
+        m.set((a + made, b + left));
+    });
+}

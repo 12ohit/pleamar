@@ -361,14 +361,22 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>, shared: Option<
 }
 
 fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shared>) -> Result<UnitProto, String> {
-    let whole = inputs::canonical(path).map_err(|e| format!("{}: cannot read it: {e}", path.display()))?;
+    // The library written for an include is not a file (`include_units`).
+    let written = super::include_units::virtual_source(path);
+    let whole = match &written {
+        Some(_) => path.to_owned(),
+        None => inputs::canonical(path).map_err(|e| format!("{}: cannot read it: {e}", path.display()))?,
+    };
     // The names its host shares; alone, the ones its own `share "…"` names.
-    let own_shared = match shared {
-        Some(_) => None,
-        None => crate::units::own_shared(&whole).transpose()?,
+    let own_shared = match (shared, &written) {
+        (Some(_), _) | (_, Some(_)) => None,
+        (None, None) => crate::units::own_shared(&whole).transpose()?,
     };
     let shared = shared.or(own_shared.as_ref());
-    let source = inputs::read_to_string(&whole).map_err(|e| format!("{}: cannot read it: {e}", path.display()))?;
+    let source = match written {
+        Some(t) => t,
+        None => inputs::read_to_string(&whole).map_err(|e| format!("{}: cannot read it: {e}", path.display()))?,
+    };
     let alone = [(path.to_owned(), source.clone())];
     let mine = declared(&whole, &source, 0).map_err(|f| f.with_source(&alone))?;
     let at = |l: usize, c: usize, m: String| CompileError::at(l, c, m).with_source(&alone);

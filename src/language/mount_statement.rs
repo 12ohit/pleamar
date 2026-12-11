@@ -242,13 +242,20 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
         if map.contains_key(&key) {
             continue;
         }
+        // The library written for an include (`include_units`): compiled with the names it reads.
+        let virt = super::super::include_units::spec(&key.0);
         let unit = if inside_unit {
             Err("a unit cannot mount another unit yet: import it and call its component".to_owned())
+        } else if let Some(v) = &virt {
+            crate::units::load_shared(&key.0, Some(&key.1), Some(&v.shared))
         } else {
             crate::units::load_shared(&key.0, Some(&key.1), shared.as_ref())
         };
         if let Ok(f) = super::super::unit_files::unit_files(&key.0) {
-            files.extend(f.into_iter().map(|(p, _)| p).filter(|p| !p.to_string_lossy().starts_with("pleamar:")));
+            files.extend(f.into_iter().map(|(p, _)| p).filter(|p| !p.to_string_lossy().starts_with("pleamar:") && super::super::include_units::spec(p).is_none()));
+        }
+        if let Some(v) = &virt {
+            files.push(v.real.clone());
         }
         // What it carries (images, shaders, fonts) is watched too (track H).
         if let Ok(u) = &unit {
@@ -284,6 +291,8 @@ pub(super) struct Pending {
     col: usize,
     /// Where the unit comes from (track H: `LazyBranches::unit_sources`).
     source: Key,
+    /// An include made a unit: the host names it reads (`include_units`), each given to it.
+    include_shared: Option<SharedHost>,
 }
 
 #[derive(Default)]
@@ -335,6 +344,13 @@ impl<'a> Compiler<'a> {
         let iface = &unit.iface;
         let p = &unit.proto;
 
+        // An include made a unit (`include_units`): its names are the host's, with no prefix.
+        let transparent = w.name.as_deref().is_some_and(|x| x.starts_with(super::super::include_units::AS_PREFIX));
+        let include_shared = match (transparent, super::super::include_units::spec(&key.0)) {
+            (true, Some(v)) => Some(self.build_shared(n, &v.shared, true)?),
+            (true, None) => return Err(CompileError::at(n.line, n.col, "an include's unit is not there to be mounted")),
+            _ => None,
+        };
         // Its name: `as NAME`, or one of its own per site.
         let name = match &w.name {
             Some(x) => x.clone(),
@@ -441,17 +457,18 @@ impl<'a> Compiler<'a> {
             self.current_class = class;
             r.map_err(|f| CompileError::at(n.line, n.col, format!("the interface of '{}' cannot be declared here as '{name}': {}", iface.component, f.message)))?;
         }
+        let iname = if transparent { String::new() } else { name.clone() };
         let mut facts = Vec::new();
         for (_, x) in &p.ext_facts {
             if let Some(bare) = x.strip_prefix("iface.") {
-                if let Some(&f) = self.facts.get(&self.iface_host(&name, bare)) {
+                if let Some(&f) = self.facts.get(&self.iface_host(&iname, bare)) {
                     facts.push((bare.to_owned(), f));
                 }
             }
         }
         for (_, x) in &p.ext_texts {
             if let Some(bare) = x.strip_prefix("iface.") {
-                if let Some(&t) = self.texts.get(&self.iface_host(&name, bare)) {
+                if let Some(&t) = self.texts.get(&self.iface_host(&iname, bare)) {
                     texts.push((bare.to_owned(), t));
                 }
             }
@@ -460,7 +477,7 @@ impl<'a> Compiler<'a> {
         let mut images = Vec::new();
         for (_, x) in &p.ext_images {
             if let Some(bare) = x.strip_prefix("iface.") {
-                if let Some(&i) = self.images.get(&self.iface_host(&name, bare)) {
+                if let Some(&i) = self.images.get(&self.iface_host(&iname, bare)) {
                     images.push((bare.to_owned(), i));
                 }
             }
@@ -469,7 +486,7 @@ impl<'a> Compiler<'a> {
         let mut signals = Vec::new();
         for (s, x) in &unit.ext_signals {
             let host = match x.strip_prefix("iface.") {
-                Some(bare) => self.signals.get(&self.iface_host(&name, bare)).copied(),
+                Some(bare) => self.signals.get(&self.iface_host(&iname, bare)).copied(),
                 None => Some(match self.signals.get(x) {
                     Some(&h) => h,
                     None => {
@@ -540,7 +557,7 @@ impl<'a> Compiler<'a> {
         }
 
         let slot = self.emit_lazy_slot(n, PENDING, when);
-        self.mounts.pending.push(Pending { slot, unit, name, row, facts, texts, images, params, signals, line: n.line, col: n.col, source: key });
+        self.mounts.pending.push(Pending { slot, unit, name, row, facts, texts, images, params, signals, line: n.line, col: n.col, source: key, include_shared });
         Ok(())
     }
 
@@ -561,7 +578,7 @@ impl<'a> Compiler<'a> {
     /// The host's name of the instance `name`'s interface name `bare` (`count`, `items.3.v`): as
     /// declared here, in a row with its row's mark (`Pc.items#r0.3.v`).
     fn iface_host(&self, name: &str, bare: &str) -> String {
-        let whole = format!("{name}.{bare}");
+        let whole = if name.is_empty() { bare.to_owned() } else { format!("{name}.{bare}") };
         let known = |g: &str| self.facts.contains_key(g) || self.texts.contains_key(g) || self.signals.contains_key(g) || self.images.contains_key(g);
         let g = self.global(&whole);
         if known(&g) {
@@ -652,7 +669,16 @@ impl<'a> Compiler<'a> {
             return Err(CompileError::at(n.line, n.col, format!("this scene already shares '{}' ({before}): a scene shares one file", sh.path.display())));
         }
         let shared = crate::units::read_shared(&path).map_err(|e| CompileError::at(n.line, n.col, format!("'{written}' cannot be shared: {e}")))?;
-        let mut host = SharedHost { path, line: n.line, props: Vec::new(), facts: Vec::new(), texts: Vec::new() };
+        let host = self.build_shared(n, &shared, false)?;
+        self.mounts.shared = Some(host);
+        Ok(())
+    }
+
+    /// The host's side of a shared file: each name it lists bound to the scene's own. `direct`: a name
+    /// that is a `prop` of the scene is given as it is, not through a copy bound to it (an include made
+    /// a unit writes the props it reads, and the host's code reads what it writes).
+    fn build_shared(&mut self, n: &'a Node, shared: &Shared, direct: bool) -> R<SharedHost> {
+        let mut host = SharedHost { path: shared.path.clone(), line: n.line, props: Vec::new(), facts: Vec::new(), texts: Vec::new() };
         let at = |m: String| CompileError::at(n.line, n.col, m);
         for (name, kind) in &shared.names {
             let token = [Token { kind: TokenKind::Id(name.clone()), line: n.line, col: n.col }];
@@ -693,6 +719,12 @@ impl<'a> Compiler<'a> {
                     if is_colour || self.texts.contains_key(&g) {
                         return Err(at(format!("'{name}' is a number in {file}, and here it is {}: share it as what it is", what())));
                     }
+                    if direct {
+                        if let Some(&p) = self.props.get(&g) {
+                            host.props.push((name.clone(), p));
+                            continue;
+                        }
+                    }
                     let mut cur = Cur::new(&token, n.line, n.col);
                     let e = self.expr(&mut cur).map_err(|_| at(format!("'{name}' is shared ({file}) as a number, and this scene has none called so: give it one (a `let`, `prop` or `fact {name}`)")))?;
                     let q = self.bound_arg(e);
@@ -725,8 +757,7 @@ impl<'a> Compiler<'a> {
                 },
             }
         }
-        self.mounts.shared = Some(host);
-        Ok(())
+        Ok(host)
     }
 
     /// A hidden property of the host, bound to an argument's expression.
@@ -756,7 +787,7 @@ impl<'a> Compiler<'a> {
             let reads_shared = p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1)).find(|x| x.starts_with("shared."));
             if let Some(x) = reads_shared {
                 let bare = x["shared.".len()..].split('.').next().unwrap_or_default();
-                match &self.mounts.shared {
+                match m.include_shared.as_ref().or(self.mounts.shared.as_ref()) {
                     Some(sh) => {
                         site.shared_props = sh.props.clone();
                         site.shared_facts = sh.facts.clone();

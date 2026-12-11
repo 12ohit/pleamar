@@ -1853,6 +1853,11 @@ fn deep_boundary(rest: &[&Entry]) -> bool {
     false
 }
 
+/// `pass_of`, for `include_units`: which pass reads this statement of a part.
+pub(super) fn pass_of_entry(e: &Entry) -> u8 {
+    pass_of(e)
+}
+
 fn pass_of(e: &Entry) -> u8 {
     let Entry::Node(n) = e else { return 2 };
     if is_definition(n) || is_fold(n) || hoists(e) {

@@ -298,3 +298,65 @@ Tests: `tests/units_logic.rs` (frames equal to the imported plugin's, once start
   row's branch is with its row) and adds them to `scene.lazy.slots` / `LazyRuntime::slots`; detaching
   the outer one lets them go first. A change in the inner unit swaps only the inner protos (`swap_in` over
   the inner key), the outer ones untouched; a change in the outer one re-makes its inner sites.
+
+## 8. Includes as units (track N, 2026-12-12)
+
+An `include "chat/launcher.plm"` of the scene's body is a **transparent unit**: the part's drawing and rules are
+compiled alone (as a unit), kept by content, and mounted where the `include` stood; the names it declares and
+the names it reads are the host's, with no `as` prefix. Switch: `PLEAMAR_INCLUDE_UNITS=0` turns it off (inline,
+as before). Code: `src/language/include_units.rs` (the rewrite), `mount_statement.rs` (the transparent mount),
+`reload.rs` (the swap).
+
+### 8.1 How
+
+1. The reader (`resolve_includes`) splices the part as ever, and marks it (`include·unit` … `include·end`) when
+   the include is a direct child of the main file's `scene`, has no `import`s before its `part` and no `include`
+   of its own. Includes `while …` (pages) keep their page marks around the unit's marks.
+2. `include_units::apply` (after the includes are resolved, before the imports) rewrites each marked region, with
+   the table of what the host declares at its scene's level (`prop`/`pose`, `fact`, `text NAME =`, `model`,
+   `event`, `image NAME =`, `let` — a `let` is a colour when it is written as one):
+   - **Stays in the host**, as it is today: the part's `prop`, `pose`, `fact`, `text NAME = …`, `model`, `event`,
+     `image NAME = …` and `let`. They are the host's names: the host, the other includes and the logic read
+     and write them as ever; the host reads them in its first two passes, which are cheap.
+   - **Goes to the unit** everything its drawing pass reads: groups, boxes, text, `on`/`every` rules, zones,
+     `follow`, … (`compiler::pass_of_entry` is 2). Written as a library in memory:
+     `library IncUnit { <models/events/images it declares or reads> component Piece() { <the part's lets, then its
+     statements> } }`, registered under a hidden path beside the include (`.NAME.include-unit.plm`, never on disk:
+     `include_units::virtual_source`, read by `Reader::open`/`resolve_imports`/`compile_unit_alone`).
+   - **What it reads of the host**: every word the unit's statements mention (also inside `{…}` of a text) that the
+     host declares is shared with it (`units::Shared`: its names and types, whose text is part of the unit's key,
+     never the host's values): a `prop` and a `fact` and a `text` are the host's own (direct, so the unit writes
+     them: `on press: slide: 1`), a `let` is a hidden property bound to it (a colour: four), a model or an event
+     is declared again in the library (its interface, mapped by bare name to the host's: `iface_host` with an
+     empty instance name). A part's own `let`s are copied into the component, not shared.
+   - A `mount "<hidden path>" Piece() as inc·K` replaces the statements (K counts the includes of the scene); the
+     compiler mounts it as any unit (`Pending::include_shared` is the table's `SharedHost`).
+3. **Fallback** — a part that cannot be a unit stays inline, with one line on stderr
+   `note · include FILE inlined: WHY` (a loose property, a component call, `component`/`surface`/`layer`/… at its
+   top, an `import`, a host image it reads, no drawing at all…). And if the scene with units does not compile
+   (the host reads a name only inline shows, a `let` of the wrong type, a unit that cannot see something), it is
+   read again with **every include inline** (`note · FILE: read again with its includes inline: …`), so every
+   mistake is told as it always was.
+4. **Cache**: the unit's key is its library's bytes + the shared table (names and kinds) + the engine's build, as any
+   unit. The table is only what the part mentions, so a change elsewhere in the host does not recompile it.
+5. **Hot reload** (point 2): the include's file is the unit's, not the host's (`host_files` leaves it out). When it
+   changes, `reload::plan` writes the library again from the file (`include_units::rebuild`) against the names it
+   was written with and swaps the one unit (`reload · FILE: only units changed: … swapped in`). If what the part
+   declares for the host (the statements that stay in it) changed, or it reads a host name it did not before, or it
+   cannot be a unit any more: the scene is read again whole, as before.
+
+### 8.2 Limits (what is left)
+
+- Only includes at the scene's level; one inside a group, a `for` row or a component stays inline (a row's would
+  need the row's names bound, the mount in a `for` exists but the table does not know the row variable).
+- A part that includes another (`picker` → `stickerpick`, `thread` → `appline`, `built` → `builtstate`) stays inline.
+- A part that calls a component (its own file's or the scene's) stays inline: the unit would need its source in its
+  key. Next step: compile the component's source into the library (the source goes in the key).
+- Names a part declares inside its groups (zones, named stacks and their `.width`, `.scroll`) are the unit's own: if
+  the host or another include reads one, the scene does not compile with units and is read again inline (said).
+  Next step: report which include declares the name and read only that include inline.
+- A change in what the part declares for the host (a new `fact`, a `let`) reads the whole scene again. Next step:
+  those few statements are the host's first passes and could be re-read alone.
+- Rows made (stretch 3): a list that grows past its rows inside an include still reads the whole scene again; the
+  include's unit would recompile with more rows if its models' rows were part of its key and the host's names
+  stayed unchanged.

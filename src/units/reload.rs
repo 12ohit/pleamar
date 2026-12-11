@@ -76,6 +76,10 @@ pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
         olds.push(cache.by_key(s.key));
         let mut f: Vec<PathBuf> = crate::language::unit_files::unit_files(&s.path).map(|v| v.into_iter().map(|(p, _)| canonical(&p)).collect()).unwrap_or_default();
         f.push(s.path.clone());
+        // The library written for an include is not a file: the include's own is the unit's.
+        if let Some(real) = crate::language::include_units::real_of(&s.path) {
+            f.push(canonical(&real));
+        }
         files.push(f);
     }
     let mut touched: Vec<usize> = Vec::new();
@@ -105,10 +109,19 @@ pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
     let mut swaps = Vec::new();
     for k in touched {
         let s = &m.sources[k];
+        // An include made a unit: its library is written again from its file, against the names it was
+        // written with; if what it declares for the host changed, the host is read again.
+        let virt = crate::language::include_units::real_of(&s.path).is_some();
+        if virt {
+            if let Err(why) = crate::language::include_units::rebuild(&s.path) {
+                return Plan::Whole(why);
+            }
+        }
         // Compiled as the host compiled it: with the file it shares, if it shares one.
-        let shared = match s.shared.as_deref().map(super::read_shared).transpose() {
-            Ok(sh) => sh,
-            Err(e) => return Plan::Broken(e),
+        let shared = match (virt, s.shared.as_deref().map(super::read_shared).transpose()) {
+            (true, _) => crate::language::include_units::spec(&s.path).map(|v| v.shared.clone()),
+            (false, Ok(sh)) => sh,
+            (false, Err(e)) => return Plan::Broken(e),
         };
         let new = match super::load_shared(&s.path, Some(&s.component), shared.as_ref()) {
             Ok(u) => u,
