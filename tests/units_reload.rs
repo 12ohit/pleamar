@@ -237,3 +237,53 @@ fn an_image_change_compiles_the_unit_again() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(last == again, "the frame after the reload is not the one of a fresh start with the new image");
 }
+
+/// A host that shares names (`share`), and a unit that reads them without a `share` of its own, as
+/// ola's pieces do: hot reload compiles it with the host's shared file, or it does not compile.
+const HOST_SHARING: &str = "language 0.14
+scene Host {
+    surface { size: 200, 80 }
+    let card = #203040
+    let ink = #f0f0f0
+    share \"units/shared.plm\"
+    box { from: 0, 0; size: 200, 80; color: #101010 }
+    column { at: 10, 10; gap: 6
+        mount \"units/tinted.plm\" Tinted() as T
+    }
+}
+";
+
+fn tinted(color: &str) -> String {
+    format!(
+        "library Tinted {{
+    component Tinted() {{
+        size: 180, 40
+        box {{ from: 0, 0; size: 180, 40; color: card }}
+        box {{ from: 6, 6; size: 60, 28; color: {color} }}
+        box {{ from: 80, 6; size: 60, 28; color: ink }}
+    }}
+}}
+"
+    )
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_unit_reading_shared_names_is_swapped_alone() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    let dir = scratch("shared", "#224466");
+    std::fs::write(dir.join("host.plm"), HOST_SHARING).unwrap();
+    std::fs::write(dir.join("units/shared.plm"), "shared {\n    colour card, ink\n}\n").unwrap();
+    std::fs::write(dir.join("units/tinted.plm"), tinted("#224466")).unwrap();
+    let (said, last) = film_with_change(&dir, |d| std::fs::write(d.join("units/tinted.plm"), tinted("#884422")).unwrap(), &["reload · the new scene on screen", "the one running stays"]);
+    timing(&said);
+    assert!(!said.contains("the one running stays"), "the unit did not compile with the host's shared names: {said}");
+    assert!(said.contains("only units changed:"), "the unit was not swapped alone: {said}");
+    assert!(!said.contains("host.plm read in"), "the whole scene was read again: {said}");
+    let again = fresh(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(last == again, "the frame after the swap is not the one of a fresh start with the new unit");
+}

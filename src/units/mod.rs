@@ -138,6 +138,10 @@ pub struct UnitSource {
     /// Its file (canonical) and the component mounted.
     pub path: PathBuf,
     pub component: String,
+    /// The file its host shares (`share "…"`), if any: it was compiled with it, and so is it again
+    /// when hot reload compiles it anew (without it, a unit reading `shared.x` does not compile).
+    #[serde(default)]
+    pub shared: Option<PathBuf>,
 }
 
 /// A compiled unit: a row-less `LazyProto` plus its interface.

@@ -105,7 +105,12 @@ pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
     let mut swaps = Vec::new();
     for k in touched {
         let s = &m.sources[k];
-        let new = match super::load(&s.path, Some(&s.component)) {
+        // Compiled as the host compiled it: with the file it shares, if it shares one.
+        let shared = match s.shared.as_deref().map(super::read_shared).transpose() {
+            Ok(sh) => sh,
+            Err(e) => return Plan::Broken(e),
+        };
+        let new = match super::load_shared(&s.path, Some(&s.component), shared.as_ref()) {
             Ok(u) => u,
             Err(e) => return Plan::Broken(e),
         };

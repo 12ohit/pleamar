@@ -774,7 +774,7 @@ impl<'a> Compiler<'a> {
                     let mut made = self.e.lazy.slots.pop().unwrap();
                     made.row_signals = m.signals;
                     self.e.lazy.slots[m.slot] = made;
-                    let source = crate::units::UnitSource { key: m.unit.key, path: m.source.0, component: m.source.1 };
+                    let source = crate::units::UnitSource { key: m.unit.key, path: m.source.0, component: m.source.1, shared: self.mounts.shared.as_ref().map(|sh| sh.path.clone()) };
                     if !self.e.lazy.unit_sources.contains(&source) {
                         self.e.lazy.unit_sources.push(source);
                     }
