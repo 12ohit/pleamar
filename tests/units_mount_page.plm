@@ -8,10 +8,10 @@ scene UnitsMountPage {
     fact shown = 0
     event step ->
     box { from: 0, 0; size: 320, 200; color: #0b0e12 }
-    column { at: 10, 10; gap: 6
+    column { at: 10, 10
         group { size: 300, 14
             text "page {shown, 0}" { at: 0, 7; anchor: left center; size: 10; color: #ffffff }
         }
-        include "units_mount_page_part.plm" while shown == 1
     }
+    include "units_mount_page_part.plm" while shown == 1
 }

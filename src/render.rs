@@ -12622,8 +12622,11 @@ fn sync_lazy_branches(
     }
 
     // Nothing the conditions read has changed since a look that changed nothing: the same answer.
-    if let Some(wake) = rt.looked_already(scene, props, facts, quiet, now) {
-        return (false, wake);
+    // (Not when an instance was swapped for a new compile of its unit just above: that is a change.)
+    if swapped.is_empty() {
+        if let Some(wake) = rt.looked_already(scene, props, facts, quiet, now) {
+            return (false, wake);
+        }
     }
 
     for slot_idx in 0..n_slots {

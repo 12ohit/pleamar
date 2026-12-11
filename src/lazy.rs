@@ -1798,7 +1798,7 @@ impl LazyRuntime {
     /// condition has changed, nothing is held differently, and it is not yet the time they said to
     /// look again. Then it says when to look again, as the last look did.
     pub fn looked_already(&mut self, scene: &Scene, props: &[crate::scene::Animated], facts: &[f32], quiet: bool, now: Instant) -> Option<Option<Instant>> {
-        if !self.swap_now.is_empty() || self.idle.as_ref().is_none_or(|i| i.quiet != quiet || i.wake.is_some_and(|w| now >= w)) {
+        if self.idle.as_ref().is_none_or(|i| i.quiet != quiet || i.wake.is_some_and(|w| now >= w)) {
             return None;
         }
         let bits = self.conditions_read(scene, props, facts);
