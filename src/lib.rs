@@ -50,6 +50,7 @@ pub mod dmabuf;
 mod film_server;
 mod layout;
 pub mod lazy;
+pub mod units;
 mod lens;
 mod markdown;
 mod language;

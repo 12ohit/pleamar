@@ -1,0 +1,126 @@
+# Design: units — a piece compiled alone, mounted where it is seen
+
+**State: F0 (this document and `src/units/mod.rs`), 2026-12-11.** Branch `units`, from 6b61b3d.
+
+## 1. Why
+
+Today a design is one program. `include` and `import` unfold every file into one scene, compiled
+in three passes over the whole tree; a page included later may read anything loose before it
+(section 10 of `design-deferred-include.md`). So:
+
+- changing one piece compiles and checks the whole design (ola: 5–26 s, once 12 minutes and 1.7 GB);
+- a piece checked once is checked again when anything else changes;
+- each theme of ola is a full copy of the design, compiled whole;
+- a new engine build invalidates every cached scene, so the first start after an update recompiles all;
+- every row of a list repeats what it may show; the row-branch prototypes (`crate::lazy`) only
+  soften it, and they are born inside a whole-design compile.
+
+A **unit** is a file compiled on its own, kept compiled by its own content, and mounted into a
+running scene only where and while it is seen. Hot reload stays: changing a unit recompiles that
+unit and re-mounts its live instances.
+
+## 2. What a unit is (language)
+
+A unit is a `library` file whose exported component is mounted, not unfolded:
+
+```plm
+library {
+    text title = "…"                 // interface: filled from outside (by name, per instance)
+    fact count = 0                   // interface: a fact the host or the logic sets
+    model items                      // interface: a model
+    event tell                       // interface: an event it emits (host or logic hears it)
+
+    component Piece(room: number = 620) {
+        size: room, col.height
+        …                            // anything: rules, springs, zones, components of its own file
+    }
+}
+```
+
+**What a unit sees** (and nothing else):
+
+1. its own file: its declarations, components, lets, colours, springs;
+2. the files it `import`s itself (libraries; unfolded into the unit as today);
+3. its **parameters** (`Piece(room: …)`): per instance;
+4. its **interface declarations** (`text`, `fact`, `model`, `event` at the top of the library): per instance, by name;
+5. the **global facts** every scene has (`input.*`, `time`, `ticks`, `screen.*`, `theme.*`, `lang`…):
+   the list is `units::GLOBAL_FACTS` plus any name starting with `theme.`.
+
+Anything else the unit names is a compile error, said where it is read:
+
+```
+pieces/x/x.plm:12:9: 'sidebar_w' is not something this unit can see: a unit sees its own file,
+what it imports, its parameters, its interface (text/fact/model/event) and the global facts.
+Pass it as a parameter (`Piece(sidebar_w: …)`) or declare it (`fact sidebar_w`).
+```
+
+**What the host sees of a unit**: nothing by name. Its size (`size:` of the component, measured
+per instance like a row branch's `size_w`/`size_h`), its events, and what it writes to its
+interface facts/texts. No property, zone or let of a unit is readable from the host.
+
+## 3. Mounting (host side)
+
+```plm
+mount "pieces/x/x.plm" Piece(room: w - 32) while open_x
+```
+
+- `mount PATH COMPONENT(ARGS) [while EXPR]`, anywhere a drawing statement may go, including
+  inside a `for` row (one instance per row where `while` holds).
+- `ARGS` are expressions of the host, evaluated in the host; each becomes a hidden host property
+  bound to it, mapped into the unit's parameter (`param.NAME`) for that instance.
+- Interface names map by name into the host: `text title` of the unit is the host text
+  `PATH-ID.title` per instance, where `PATH-ID` is given with `as`: `mount "…" Piece() as p7` →
+  `p7.title`, `p7.count`, events `p7.tell`. Without `as`, the interface lives in a fresh name per
+  site the host cannot address (events still bubble to the logic as `PATH:event`).
+- Not mounted while `while` is false (default true): nothing of it exists; mounted in ~1 ms when it
+  turns true (the unit is already compiled); kept `crate::lazy::LazyRuntime::grace()` after it turns
+  false, then let go (same as row branches).
+
+## 4. Compiled form and runtime (reuse of `crate::lazy`)
+
+A compiled unit is a `UnitProto` (`src/units/mod.rs`): a `crate::lazy::LazyProto` with **no row**
+(its `row_*` fields are the neutral values `UnitProto::neutral_row()` gives) plus its `UnitIface`.
+
+- Everything it reads from outside is in the proto's `ext_facts` / `ext_texts` / `ext_props` /
+  `ext_images` **by name**: global facts by their name, interface names as `iface.NAME`, parameters
+  as `param.NAME` (always `ext_props`).
+- Mounting = adding the proto to `scene.lazy.protos` (once per distinct unit key in a scene) and a
+  `LazySlot` per site (per row for a site inside a `for`), whose `row_facts`/`row_texts`/`row_props`/
+  `row_images` map each ext id to the instance's host id (global facts → the host's fact of that
+  name; `iface.*` → that instance's host names; `param.*` → the hidden host props of its args).
+- The run time attach/detach is today's `sync_lazy_branches` + `stamp_instance` +
+  `LazyRuntime::alloc_block`/`write_into_scene`/`clear_in_scene`, generalized so a slot need not
+  come from a row.
+
+## 5. Cache (on disk, by content)
+
+`UnitKey` = hash of: `FORMAT`, the engine's `scene_cache::build_id()`, the unit file's bytes, the
+bytes of every file it imports (transitively), the component name. **Nothing of the host** goes
+in the key: the same unit mounted by two hosts, two themes or two rows is one cache entry.
+
+Stored under the scene cache folder (`XDG_CACHE_HOME`/`PLEAMAR_SCENE_CACHE`) in `units/`, one file
+per key, written with `scene_disk::to_bytes`. A missing or unreadable entry is compiled again.
+Size limit: shares `PLEAMAR_SCENE_CACHE_MB`; oldest entries go first.
+
+`pleamar --check pieces/x/x.plm` on a file that is a library with one exported component checks it
+**as a unit** (compiles it alone, prints its interface and counts, `: ok ·` line as today) and writes
+its cache entry. Target: about a second for an ola piece.
+
+## 6. Phase F1: three tracks in parallel
+
+Shared: this document and `src/units/mod.rs` (types and signatures). A track changes the shared
+types only by adding fields/functions; it says so in its report. Each track works in its own
+worktree/branch from `units` and merges back into `units` (done by the integrator).
+
+| Track | Owns | Delivers | Tested by |
+|---|---|---|---|
+| **A · compile** | `src/language/unit_compile.rs` (new), the compiler's entry for it, `units::compile_unit` | a `UnitProto` from a file alone; the visibility errors of section 2; `--check` of a unit (section 5, without the cache) | `tests/units_compile.rs`: sample units in `tests/units/`; error cases; counts |
+| **B · mount at run time** | `src/lazy.rs`, `sync_lazy_branches` in `src/render.rs` | slots not born from rows: `LazySlot` with an instance context instead of a row; many instances of one proto in one scene; param props mapped per instance; attach/detach as today | `tests/units_runtime.rs`: builds slots over protos compiled today (e.g. the row-branch proto of `tests/branch_stamp.plm`) and checks frames equal to the always-made scene |
+| **C · cache** | `src/units/cache.rs` (new), `units::load` | store/load by `UnitKey`, invalidation by content/build/imports, size limit; `load` calls `compile_unit` on a miss | `tests/units_cache.rs`: keys change only with what should change; round trip; a corrupt file is recompiled |
+
+**After F1 (integrator):** the `mount` statement in the compiler (section 3) wiring A + B + C, and a
+film: a piece unfolded with `include`/`import` against the same piece mounted as a unit, frames identical.
+
+Later phases (not now): F2 hot reload of one unit and its Luau logic (a unit's `NAME.luau` beside it);
+F3 ola mounts its pieces and faces and checks only the changed unit; F4 themes as `theme.*` values;
+F5 rows of a list as unit instances, only those in sight.
