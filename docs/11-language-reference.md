@@ -2467,7 +2467,7 @@ field_types: text number bool image
 fact_types: number bool
 model: list
 path: move line curve close for repeat
-documented: translations surface permissions model service spring prop pose fact event text image figure font particles shader blur lens measure let zone body ellipse box arc line path input clip group popup component children repeat for row grid windows window terminal pages column space between live hints layer on every blink wave spin follow look ripple gesture posture import mount scene library include part language
+documented: translations surface permissions model service spring prop pose fact event text image figure font particles shader blur lens measure let zone body ellipse box arc line path input clip group popup component children repeat for row grid windows window terminal pages column space between live hints layer on every blink wave spin follow look ripple gesture posture import share mount scene library include part language
 services: clock clock.seconds audio audio.level microphone battery brightness network bluetooth media window thumbnails video workspaces apps tray notifications notification_history polkit
 services.clock: hour minute second day month year weekday time date
 services.clock.seconds: hour minute second day month year weekday time date
