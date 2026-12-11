@@ -1,0 +1,10 @@
+// A unit that reads a colour its host defines (`let card = …` in the host). Track F survey (9 of
+// 16 real pieces hit this first): `--check` says "expected a colour here … (used at
+// .host-colour.plm.unit-host.plm:8)" instead of "'card' is not something this unit can see";
+// the message also names the hidden host file. A number read the same way gets the right error.
+library HostColour {
+    component Piece(room: number = 200) {
+        size: room, 40
+        box { from: 0, 0; size: room, 40; color: card }
+    }
+}
