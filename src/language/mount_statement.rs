@@ -744,6 +744,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn finish_mounts(&mut self) {
         for m in std::mem::take(&mut self.mounts.pending) {
             let placeholder = &self.e.lazy.slots[m.slot];
+            let name = m.name.clone();
             let mut site = Site::of_slot(placeholder, m.name);
             site.row = m.row;
             site.facts = m.facts;
@@ -776,6 +777,13 @@ impl<'a> Compiler<'a> {
                     let source = crate::units::UnitSource { key: m.unit.key, path: m.source.0, component: m.source.1 };
                     if !self.e.lazy.unit_sources.contains(&source) {
                         self.e.lazy.unit_sources.push(source);
+                    }
+                    // Its logic (`NAME.luau` beside it): one for the name, as the plugin of an imported
+                    // library is: it sees the unit's interface by its bare names, which are `NAME.x` here.
+                    if let Some(logic) = &m.unit.iface.logic {
+                        if !self.e.plugins.iter().any(|p| p.name == name) {
+                            self.e.plugins.push(crate::scene::Plugin { name, logic: logic.clone(), permissions: m.unit.iface.permissions.clone(), brought: false });
+                        }
                     }
                 }
                 Err(e) => self.push_error(CompileError::at(m.line, m.col, format!("'{}' cannot be mounted here: {e}", m.unit.iface.component))),

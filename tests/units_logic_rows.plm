@@ -1,0 +1,17 @@
+// expect: ok
+language 0.14
+// units/pad.plm mounted in each of three rows of a `for`, all `as Pad`: one interface and one logic for
+// the three (tests/units_logic.rs). As units_logic_rows_inline.plm.
+scene UnitsLogicRows {
+    surface { size: 320, 300 }
+    model rows max 3 { id: number }
+    box { from: 0, 0; size: 320, 300; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        for r in rows key r.id {
+            mount "units/pad.plm" Piece(width: 300) as Pad
+        }
+        group { size: 300, 14
+            text "host reads {Pad.count, 0}" { at: 0, 7; anchor: left center; size: 10; color: #aaffaa }
+        }
+    }
+}

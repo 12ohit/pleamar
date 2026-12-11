@@ -1,0 +1,15 @@
+// expect: ok
+language 0.14
+// What units_logic.plm must draw: the same piece imported and called inline, its logic the plugin of the
+// library (tests/units_logic.rs).
+import "units/pad.plm"
+scene UnitsLogic {
+    surface { size: 320, 140 }
+    box { from: 0, 0; size: 320, 140; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        Piece(width: 300)
+        group { size: 300, 14
+            text "host reads {Pad.count, 0}" { at: 0, 7; anchor: left center; size: 10; color: #aaffaa }
+        }
+    }
+}

@@ -90,7 +90,7 @@ pub fn check_shared_in(cache: &UnitCache, path: &str, share: Option<&str>) -> i3
                 let list = |v: &[String]| if v.is_empty() { "-".to_owned() } else { v.join(", ") };
                 println!("unit   · {}({}) · texts {} · facts {} · models {} · events {}", i.component, params.join(", "), list(&i.texts), list(&i.facts), list(&i.models), list(&i.events));
                 if let Some(l) = &i.logic {
-                    println!("unit   · {}: its logic is {} (run per instance from F2)", i.component, l.display());
+                    println!("unit   · {}: its logic is {} (run once for each name it is mounted as)", i.component, l.display());
                 }
                 for f in &i.imports {
                     println!("unit   · {}: imports {}", i.component, f.display());

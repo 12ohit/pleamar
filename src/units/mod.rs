@@ -59,6 +59,7 @@ pub struct Param {
 
 /// What a unit offers and asks: section 2 of the design.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct UnitIface {
     /// The exported component that is mounted.
     pub component: String,
@@ -68,8 +69,13 @@ pub struct UnitIface {
     pub facts: Vec<String>,
     pub models: Vec<String>,
     pub events: Vec<String>,
-    /// Its logic beside it (`NAME.luau`), if any: run per instance in F2, not in F1.
+    /// Its logic beside it (`NAME.luau`), if any: a mount runs it once per `as NAME` (a plugin of the
+    /// host named NAME: `scene.plugins`, see `docs/design-units.md` 7.1).
     pub logic: Option<PathBuf>,
+    /// Added by track K: what its library asks for in `permissions { … }`, for that logic (approved
+    /// as the library's plugin is: by its `.luau` file).
+    #[serde(default)]
+    pub permissions: crate::scene::Permissions,
     /// Every file it imports, transitively (absolute), in the order read: part of its key.
     pub imports: Vec<PathBuf>,
     /// Added by track E: the value each interface text and fact starts with (as declared), for the

@@ -930,6 +930,7 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
         facts: mine.facts,
         models: mine.models,
         events: mine.events,
+        permissions: scene.plugins.iter().find(|p| p.logic == logic || inputs::canonical(&p.logic).is_ok_and(|c| c == logic)).map(|p| p.permissions.clone()).unwrap_or_default(),
         logic: inputs::is_file(&logic).then_some(logic),
         imports: unit_files.iter().skip(1).filter(|f| !f.to_string_lossy().starts_with("pleamar:")).cloned().collect(),
         text_values,
@@ -985,7 +986,7 @@ pub(crate) fn check(path: &str) -> i32 {
                 let list = |v: &[String]| if v.is_empty() { "-".to_owned() } else { v.join(", ") };
                 println!("unit   · {}({}) · texts {} · facts {} · models {} · events {}", i.component, params.join(", "), list(&i.texts), list(&i.facts), list(&i.models), list(&i.events));
                 if let Some(l) = &i.logic {
-                    println!("unit   · {}: its logic is {} (run per instance from F2)", i.component, l.display());
+                    println!("unit   · {}: its logic is {} (run once for each name it is mounted as)", i.component, l.display());
                 }
                 for f in &i.imports {
                     println!("unit   · {}: imports {}", i.component, f.display());

@@ -1,0 +1,27 @@
+// A unit with logic of its own (units/pad.luau beside it): mounted (`mount … as Pad`) by
+// units_logic*.plm and imported inline by units_logic*_inline.plm (tests/units_logic.rs). A press
+// tells the logic, which answers in its interface text and fills its model.
+library Pad {
+    text title = "waiting"
+    fact count = 0
+    model items max 4 { v: number }
+    event tell ->
+    component Piece(width: number = 300) {
+        size: width, 80
+        group { size: width, 80
+            zone box hit { from: 0, 0; size: width, 24; cursor: pointer }
+            box { from: 0, 0; size: width, 24; corner: 4; color: mix(#335577, #66aaee, hit.hover) }
+            text title { at: 8, 12; anchor: left center; size: 11; color: #ffffff }
+            text "count {count, 0}" { at: width - 8, 12; anchor: right center; size: 10; color: #ffcc00 }
+            column { at: 0, 30; gap: 2
+                for i in items {
+                    group { size: width, 10
+                        box { from: 0, 0; size: i.v * 20, 10; color: rgb(0.3 + mod(i.v, 5) * 0.1, 0.5, 0.3) }
+                        text "{i.v, 0}" { at: 4, 5; anchor: left center; size: 7; color: #ffffff }
+                    }
+                }
+            }
+            on press hit { emit tell; count = count + 1 }
+        }
+    }
+}

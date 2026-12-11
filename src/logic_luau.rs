@@ -2203,6 +2203,26 @@ impl LuauScript {
         }
     }
 
+    /// An event of a mounted unit's instance in a `for`'s row arrives as `NAME.tell#r0` (each row has
+    /// its own; track K): to the logic of that name it is `tell`, and the row's mark (`r0`) goes as
+    /// a second argument. Anything else is as it came.
+    fn unmarked<'n>(&self, n: &'n str) -> (&'n str, Option<&'n str>) {
+        match (&self.prefix, n.find('#')) {
+            (Some(p), Some(k)) if !self.brought() && n.len() > p.len() && n.starts_with(p.as_str()) && n.as_bytes()[p.len()] == b'.' => (&n[..k], Some(&n[k + 1..])),
+            _ => (n, None),
+        }
+    }
+
+    fn dispatch_row(&self, what: &str, arg: Value, row: Option<&str>) {
+        let listeners: Vec<Function> = self.c.lock().unwrap().handlers.get(what).cloned().unwrap_or_default();
+        for f in listeners {
+            match row {
+                Some(r) => self.call_handler(&f, (arg.clone(), r)),
+                None => self.call_handler(&f, arg.clone()),
+            }
+        }
+    }
+
     fn dispatch(&self, what: &str, arg: Value) {
         let listeners: Vec<Function> = self.c.lock().unwrap().handlers.get(what).cloned().unwrap_or_default();
         for f in listeners {
@@ -2289,7 +2309,10 @@ impl Script for LuauScript {
                     self.run_script();
                 }
             }
-            Event::Signal(n, payload) => self.dispatch(n, payload.map_or(Value::Nil, number)),
+            Event::Signal(n, payload) => {
+                let (n, row) = self.unmarked(n);
+                self.dispatch_row(n, payload.map_or(Value::Nil, number), row)
+            }
             // `emit moved(x: a, y: b)`: a table, `{x = …, y = …}`; unnamed, `{…, …}` by place.
             Event::SignalTable(n, values) => {
                 let Some(lua) = &self.lua else { return };
@@ -2304,7 +2327,8 @@ impl Script for LuauScript {
                         }
                     };
                 }
-                self.dispatch(n, Value::Table(t));
+                let (n, row) = self.unmarked(n);
+                self.dispatch_row(n, Value::Table(t), row);
             }
             Event::Enter(z) => self.dispatch(&format!("enter:{z}"), Value::Nil),
             Event::Leave(z) => self.dispatch(&format!("leave:{z}"), Value::Nil),
@@ -2706,7 +2730,8 @@ pub fn check_logic(scene: &Scene, scene_path: &str) -> (Vec<String>, Vec<String>
         let texts = names(&mut scene.texts.iter().map(|t| t.0.to_owned()), plugin);
         let facts = names(&mut scene.facts.iter().map(|f| f.0.to_owned()), plugin);
         let models = names(&mut scene.models.iter().map(|m| m.name.clone()), plugin);
-        let signals = names(&mut scene.signals.iter().map(|x| x.0.to_owned()), plugin);
+        // A mounted unit's event in a row of a `for` is `NAME.tell#r0`: the logic hears it as `tell`.
+        let signals = names(&mut scene.signals.iter().map(|x| if plugin.is_some() { x.0.split('#').next().unwrap_or(x.0).to_owned() } else { x.0.to_owned() }), plugin);
         let whose = match plugin {
             Some(p) => format!("the boundary of plugin '{p}'"),
             None => "the scene".to_owned(),
