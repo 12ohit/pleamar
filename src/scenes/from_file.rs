@@ -122,11 +122,12 @@ fn read_file(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
             }
             Ok((e, files))
         }
-        Err(_) if cut => {
+        Err(m) if cut => {
+            let why = m.lines().take(3).collect::<Vec<_>>().join(" / ");
             let r = crate::language::read_file(path);
             if r.is_ok() {
                 crate::language::rows::all(path);
-                println!("rows   · {path} does not read with only the first rows of its lists: all of them are made");
+                println!("rows   · {path} does not read with only the first rows of its lists: all of them are made ({why})");
             }
             r
         }

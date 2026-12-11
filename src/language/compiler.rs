@@ -904,7 +904,11 @@ fn live_asked(tree: &[Entry]) -> bool {
         [Entry::Node(n)] => n.body.as_deref().is_some_and(|b| b.iter().any(is_live_values)),
         _ => false,
     };
-    !LIVE_REFUSED.with(std::cell::Cell::get) && (written || std::env::var_os("PLEAMAR_LIVE_VALUES").is_some_and(|v| v != "0" && !v.is_empty()))
+    // A unit is compiled without them: its literals are its own, and a change to one is that
+    // unit compiled again (tens of ms), not a whole scene; live tokens would be facts of the
+    // unit's compile that no host has.
+    let unit = UNIT_HOST.with(|u| u.borrow().is_some());
+    !unit && !LIVE_REFUSED.with(std::cell::Cell::get) && (written || std::env::var_os("PLEAMAR_LIVE_VALUES").is_some_and(|v| v != "0" && !v.is_empty()))
 }
 
 /// Compiles a scene. With live values asked for, it is compiled with them; if that fails, it is

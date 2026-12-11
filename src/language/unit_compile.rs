@@ -356,6 +356,11 @@ impl Drop for HostGuard {
 }
 
 pub(crate) fn compile_unit(path: &Path, component: Option<&str>, shared: Option<&Shared>) -> Result<UnitProto, String> {
+    // Alone: not inside the reading of the host that mounts it (its rows cut, pages left out).
+    super::rows::outside(|| compile_unit_alone(path, component, shared))
+}
+
+fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shared>) -> Result<UnitProto, String> {
     let whole = inputs::canonical(path).map_err(|e| format!("{}: cannot read it: {e}", path.display()))?;
     // The names its host shares; alone, the ones its own `share "…"` names.
     let own_shared = match shared {

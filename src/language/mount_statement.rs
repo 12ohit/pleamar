@@ -273,6 +273,7 @@ pub(super) struct Pending {
     row: Option<usize>,
     facts: Vec<(String, FactId)>,
     texts: Vec<(String, TextId)>,
+    images: Vec<(String, ImageId)>,
     params: Vec<(String, PropId)>,
     signals: Vec<(u32, u32)>,
     line: usize,
@@ -444,6 +445,15 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // Its interface's pictures (a model's `image` fields): the host's of its name.
+        let mut images = Vec::new();
+        for (_, x) in &p.ext_images {
+            if let Some(bare) = x.strip_prefix("iface.") {
+                if let Some(&i) = self.images.get(&self.iface_host(&name, bare)) {
+                    images.push((bare.to_owned(), i));
+                }
+            }
+        }
         // Its events: its interface's under its name; any other, the host's of that name.
         let mut signals = Vec::new();
         for (s, x) in &unit.ext_signals {
@@ -493,7 +503,7 @@ impl<'a> Compiler<'a> {
         let row = row_idx.and_then(|r| self.scopes[r].row_of.as_ref().map(|r| r.k));
 
         let slot = self.emit_lazy_slot(n, PENDING, when);
-        self.mounts.pending.push(Pending { slot, unit, name, row, facts, texts, params, signals, line: n.line, col: n.col });
+        self.mounts.pending.push(Pending { slot, unit, name, row, facts, texts, images, params, signals, line: n.line, col: n.col });
         Ok(())
     }
 
@@ -515,7 +525,7 @@ impl<'a> Compiler<'a> {
     /// declared here, in a row with its row's mark (`Pc.items#r0.3.v`).
     fn iface_host(&self, name: &str, bare: &str) -> String {
         let whole = format!("{name}.{bare}");
-        let known = |g: &str| self.facts.contains_key(g) || self.texts.contains_key(g) || self.signals.contains_key(g);
+        let known = |g: &str| self.facts.contains_key(g) || self.texts.contains_key(g) || self.signals.contains_key(g) || self.images.contains_key(g);
         let g = self.global(&whole);
         if known(&g) {
             return g;
@@ -701,6 +711,7 @@ impl<'a> Compiler<'a> {
             site.row = m.row;
             site.facts = m.facts;
             site.texts = m.texts;
+            site.images = m.images;
             site.params = m.params;
             // What the host shares, if the unit reads any of it.
             let p = &m.unit.proto;

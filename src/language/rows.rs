@@ -146,6 +146,28 @@ pub fn reading<T>(path: &str, read: impl FnOnce() -> T) -> (T, bool) {
     (r, CUT.with(Cell::get))
 }
 
+/// `f` as a reading of its own, outside the one going on on this thread (a unit compiled alone
+/// while its host is read): no rows cut, no pages or branches left out, nothing of the host's
+/// reading seen or changed; the host's reading as it was afterwards.
+pub(crate) fn outside<T>(f: impl FnOnce() -> T) -> T {
+    let limits = LIMITS.with(|l| l.borrow_mut().take());
+    let cut = CUT.with(|c| c.replace(false));
+    let pages = PAGES_OUT.with(|c| c.replace(false));
+    let branches = BRANCHES_OUT.with(|c| c.replace(false));
+    let left = LEFT_SITES.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    let once = ONCE_MADE.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    let as_if = AS_IF.with(|a| a.borrow_mut().take());
+    let r = f();
+    LIMITS.with(|l| *l.borrow_mut() = limits);
+    CUT.with(|c| c.set(cut));
+    PAGES_OUT.with(|c| c.set(pages));
+    BRANCHES_OUT.with(|c| c.set(branches));
+    LEFT_SITES.with(|o| *o.borrow_mut() = left);
+    ONCE_MADE.with(|o| *o.borrow_mut() = once);
+    AS_IF.with(|a| *a.borrow_mut() = as_if);
+    r
+}
+
 /// Whether the last reading on this thread left a page out.
 pub fn left_pages_out() -> bool {
     PAGES_OUT.with(Cell::get)
