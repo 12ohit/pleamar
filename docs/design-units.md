@@ -195,6 +195,12 @@ files a unit carries are watched with the scene. `cache::FORMAT` 2.
 Log lines: `reload · PATH: only units changed: FILE (N instances) swapped in X ms (loaded in Y ms), the
 scene not read again`, then `reload · the new scene on screen: … ms after its files changed`.
 
+Measured (2026-12-11, release, headless film, a host of 1500 rows mounting one unit): from saving the
+unit to its new frame on screen 66–67 ms (the unit loaded in 0.6–1.1 ms, swapped in 0.02 ms, attached
+again in 0.02 ms; the rest is the watcher's polling and settling, 120 + 60 ms at most); the same host
+read again whole (a host file or the unit's interface changed): 111–117 ms (read in 42–49 ms). The gap
+grows with the host: the swap does not depend on it.
+
 Not yet (F2): a unit's `NAME.luau` run per instance (design below); a unit mounting another.
 
 ### 7.1 Design (not built): a unit's logic per instance
