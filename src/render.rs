@@ -678,6 +678,7 @@ pub fn run(
     let mut facts_at_binds: Vec<f32> = Vec::new();
     // Who reads what, to ask only those whose inputs changed.
     let mut readers = Readers::default();
+    let mut order_walk = OrderWalk::default();
     // Who would see what a blink, a wave or a spin moves (see `Onlookers`).
     let mut onlookers = Onlookers::default();
     let mut sleepers = Sleepers::default();
@@ -5206,14 +5207,42 @@ pub fn run(
             *e &= !s;
         }
         sleepers.take_due(now, &mut extra, &scene.behaviors, &blinks);
-        awake.follows_of(&readers.written, &mut extra);
+        awake.follows_of(&readers.written, &mut extra, None);
         let mut written_seen = props.listed_for(1).len();
         let mut visited: Option<Vec<u64>> = check_dirty.then(|| vec![0; n_words]);
         let mut ord_pos = 0usize;
         let mut w = 0usize;
         let mut word = if lazy_rt.behavior_order.is_none() && n_words > 0 && !awake.bits.is_empty() { (readers.bits[0] | extra[0]) & awake.bits[0] } else { 0 };
+        // In a spliced order, only the places of those that can do something are gone through
+        // (see `OrderWalk`), not every one of the order.
+        lap!(26);
+        order_walk.begin(lazy_rt.behavior_order.as_deref(), lazy_rt.generation, &readers.bits, &extra, &awake.bits);
+        lap!(27);
+        if order_walk.on {
+            readers.log = Some(std::mem::take(&mut order_walk.added));
+        }
         loop {
-            let k = if let Some(ord) = lazy_rt.behavior_order.as_deref() {
+            let k = if let (true, Some(ord)) = (order_walk.on, lazy_rt.behavior_order.as_deref()) {
+                if let Some(l) = &mut readers.log {
+                    order_walk.added.append(l);
+                }
+                order_walk.take_added(ord_pos);
+                let mut found = None;
+                while let Some(p) = order_walk.next_from(ord_pos) {
+                    ord_pos = p + 1;
+                    let cand = ord[p] as usize;
+                    let cw = cand >> 6;
+                    let cb = cand & 63;
+                    if cw < awake.bits.len() && ((readers.bits[cw] | extra[cw]) & awake.bits[cw]) & (1u64 << cb) != 0 {
+                        found = Some(cand);
+                        break;
+                    }
+                }
+                match found {
+                    Some(k) => k,
+                    None => break,
+                }
+            } else if let Some(ord) = lazy_rt.behavior_order.as_deref() {
                 let mut found = None;
                 while ord_pos < ord.len() {
                     let cand = ord[ord_pos] as usize;
@@ -5420,8 +5449,12 @@ pub fn run(
                 }
             }
         }
+        if let Some(l) = readers.log.take() {
+            order_walk.added = l;
+            order_walk.added.clear();
+        }
         if profiling {
-            beh_counts[0] += if lazy_rt.behavior_order.is_some() { ord_pos } else { w * 64 } as u64;
+            beh_counts[0] += if order_walk.on { order_walk.words_seen * 64 } else if lazy_rt.behavior_order.is_some() { ord_pos } else { w * 64 } as u64;
         }
         // (`PLEAMAR_CHECK_DIRTY`) those left out are as they would have left everything.
         if let Some(v) = &visited {
@@ -9330,7 +9363,7 @@ impl AwakeBehaviors {
     }
 
     /// The `follow`s of these properties, into `to`.
-    fn follows_of(&self, props: &[u32], to: &mut [u64]) {
+    fn follows_of(&self, props: &[u32], to: &mut [u64], mut log: Option<&mut Vec<u32>>) {
         if self.follows.is_empty() {
             return;
         }
@@ -9341,6 +9374,9 @@ impl AwakeBehaviors {
                     break;
                 }
                 to[k as usize >> 6] |= 1 << (k & 63);
+                if let Some(l) = log.as_deref_mut() {
+                    l.push(k);
+                }
             }
         }
     }
@@ -9883,6 +9919,9 @@ impl Follows {
 /// moves `mouse.x` and `mouse.y`.
 #[derive(Default)]
 struct Readers {
+    /// While the behaviors go by in a spliced order (see `OrderWalk`): each behavior `touch`
+    /// marks, so the walk takes it in when it comes to its place.
+    log: Option<Vec<u32>>,
     /// Which scene they belong to: another one, and they are found again.
     of: usize,
     facts: Vec<Vec<u32>>,
@@ -9900,6 +9939,93 @@ struct Readers {
     read_facts: Vec<u32>,
     /// The properties written since this pass last looked (`Props::take_written`).
     written: Vec<u32>,
+}
+
+/// The behaviors' walk in a spliced order (`lazy::Runtime::behavior_order`, rows attached in
+/// their places): a bit for each place of the order, set for the behaviors that can do
+/// something this round (those that read something that changed, act every round, or whose
+/// property was written), and those marked as the walk goes (`Readers::touch`, a `follow`'s
+/// property written) are set at their place if it is still ahead. The walk goes from set bit
+/// to set bit, in the order: the same behaviors, in the same order, as going through every
+/// place of it (61 000 in ola's window, to find the 300 that do something), which it did.
+#[derive(Default)]
+struct OrderWalk {
+    of: (usize, usize, u64),
+    /// Each behavior's place in the order (`u32::MAX`: not in it).
+    place: Vec<u32>,
+    bits: Vec<u64>,
+    /// Whether the order is one this walk can take (each behavior in it once).
+    can: bool,
+    /// On for this round.
+    on: bool,
+    /// Marked since the walk last looked.
+    added: Vec<u32>,
+    /// (`PLEAMAR_TIMING`) words of `bits` looked at.
+    words_seen: usize,
+}
+
+impl OrderWalk {
+    fn begin(&mut self, ord: Option<&[u32]>, generation: u64, readers: &[u64], extra: &[u64], awake: &[u64]) {
+        self.on = false;
+        self.added.clear();
+        self.words_seen = 0;
+        let Some(ord) = ord else { return };
+        let of = (ord.as_ptr() as usize, ord.len(), generation);
+        if self.of != of {
+            self.of = of;
+            let most = ord.iter().map(|&k| k as usize + 1).max().unwrap_or(0).max(awake.len() * 64);
+            self.place = vec![u32::MAX; most];
+            self.can = true;
+            for (p, &k) in ord.iter().enumerate() {
+                let slot = &mut self.place[k as usize];
+                if *slot != u32::MAX {
+                    self.can = false;
+                }
+                *slot = p as u32;
+            }
+            self.bits = vec![0; ord.len().div_ceil(64)];
+        }
+        if !self.can {
+            return;
+        }
+        self.bits.fill(0);
+        for (w, &a) in awake.iter().enumerate() {
+            let mut word = (readers.get(w).copied().unwrap_or(0) | extra.get(w).copied().unwrap_or(0)) & a;
+            while word != 0 {
+                let k = w * 64 + word.trailing_zeros() as usize;
+                word &= word - 1;
+                if let Some(&p) = self.place.get(k).filter(|p| **p != u32::MAX) {
+                    self.bits[p as usize >> 6] |= 1 << (p & 63);
+                }
+            }
+        }
+        self.on = true;
+    }
+
+    /// Those marked since, at their place if the walk has not passed it (`from`).
+    fn take_added(&mut self, from: usize) {
+        for k in self.added.drain(..) {
+            if let Some(&p) = self.place.get(k as usize).filter(|p| **p != u32::MAX && **p as usize >= from) {
+                self.bits[p as usize >> 6] |= 1 << (p & 63);
+            }
+        }
+    }
+
+    /// The next place set, at `from` or after, taken off.
+    fn next_from(&mut self, from: usize) -> Option<usize> {
+        let mut w = from >> 6;
+        let mut word = self.bits.get(w)? & (!0u64 << (from & 63));
+        loop {
+            if word != 0 {
+                let p = w * 64 + word.trailing_zeros() as usize;
+                self.bits[w] &= !(1 << (p & 63));
+                return Some(p);
+            }
+            w += 1;
+            self.words_seen += 1;
+            word = *self.bits.get(w)?;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -10269,6 +10395,9 @@ impl Readers {
                 if let Some(d) = self.dirty.get_mut(k as usize) {
                     *d = true;
                     self.bits[k as usize >> 6] |= 1 << (k & 63);
+                    if let Some(l) = &mut self.log {
+                        l.push(k);
+                    }
                 }
             }
         }
