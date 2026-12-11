@@ -782,7 +782,7 @@ impl<'a> Compiler<'a> {
                     // library is: it sees the unit's interface by its bare names, which are `NAME.x` here.
                     if let Some(logic) = &m.unit.iface.logic {
                         if !self.e.plugins.iter().any(|p| p.name == name) {
-                            self.e.plugins.push(crate::scene::Plugin { name, logic: logic.clone(), permissions: m.unit.iface.permissions.clone(), brought: false });
+                            self.e.plugins.push(crate::scene::Plugin { name, logic: logic.clone(), permissions: m.unit.iface.permissions.clone(), brought: false, mounted: true });
                         }
                     }
                 }

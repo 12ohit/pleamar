@@ -755,6 +755,9 @@ pub struct LuauScript {
     /// The last scene it said `shown` for (`SCENES_SHOWN`): once for each, whether it heard it
     /// as it started or from the render.
     shown_told: u64,
+    /// A mounted unit's logic: the names of its interface (under its name) as the last scene said
+    /// them: another set means its interface changed, and it starts again.
+    interface: Vec<String>,
 }
 
 /// Who hears what a logic writes on a plugin's boundary. A plugin's logic, the
@@ -854,9 +857,24 @@ fn qualified_listener(prefix: &Option<String>, what: &str) -> String {
     }
 }
 
+/// The names of a mounted unit's interface in the host (`Pad.title`, `Pad.items`, `Pad.tell`), without
+/// a row's mark and without a model's records (`Pad.items.3.v`): sorted, to see whether it changed.
+fn interface_names<'a>(prefix: &str, names: impl Iterator<Item = &'a str>, models: &[&str]) -> Vec<String> {
+    let own = format!("{prefix}.");
+    let mut v: Vec<String> = names
+        .filter(|n| n.starts_with(&own))
+        .map(|n| n.split('#').next().unwrap_or(n))
+        .filter(|n| !models.iter().any(|m| n.len() > m.len() && n.starts_with(m) && n.as_bytes()[m.len()] == b'.'))
+        .map(str::to_owned)
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 impl LuauScript {
     pub fn new(scene: &str, logic: &str, tx: Sender<ToRender>, to_logic: Sender<Event>, blocked: Arc<AtomicBool>) -> Self {
-        LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false, shown_told: 0 }
+        LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false, shown_told: 0, interface: Vec::new() }
     }
 
     /// A plugin's logic. The number is so that its timers and processes are not
@@ -864,7 +882,7 @@ impl LuauScript {
     fn for_plugin(&self, p: &crate::scene::Plugin, number: usize) -> Self {
         // A scene brought in is a scene, not a library's plugin: its permissions are a scene's.
         let c = Shared { next: (number as u32 + 1) * 1_000_000, plugin: (!p.brought).then(|| p.name.clone()), ..Default::default() };
-        LuauScript { scene: self.scene.clone(), logic: p.logic.to_string_lossy().into_owned(), tx: self.tx.clone(), to_logic: self.to_logic.clone(), blocked: self.blocked.clone(), lua: None, c: Arc::new(Mutex::new(c)), prefix: Some(p.name.clone()), wants_frames: Arc::default(), plugins: Vec::new(), definition: Some(p.clone()), frontier: Frontier { owner: Some(self.to_logic.clone()), plugins: Arc::default(), sender: p.brought.then(|| p.name.clone()) }, mailbox: None, stale: false, shown_told: 0 }
+        LuauScript { scene: self.scene.clone(), logic: p.logic.to_string_lossy().into_owned(), tx: self.tx.clone(), to_logic: self.to_logic.clone(), blocked: self.blocked.clone(), lua: None, c: Arc::new(Mutex::new(c)), prefix: Some(p.name.clone()), wants_frames: Arc::default(), plugins: Vec::new(), definition: Some(p.clone()), frontier: Frontier { owner: Some(self.to_logic.clone()), plugins: Arc::default(), sender: p.brought.then(|| p.name.clone()) }, mailbox: None, stale: false, shown_told: 0, interface: Vec::new() }
     }
 
     /// Sets a plugin running on its thread. From there it tends its mailbox and its timers.
@@ -2208,7 +2226,7 @@ impl LuauScript {
     /// a second argument. Anything else is as it came.
     fn unmarked<'n>(&self, n: &'n str) -> (&'n str, Option<&'n str>) {
         match (&self.prefix, n.find('#')) {
-            (Some(p), Some(k)) if !self.brought() && n.len() > p.len() && n.starts_with(p.as_str()) && n.as_bytes()[p.len()] == b'.' => (&n[..k], Some(&n[k + 1..])),
+            (Some(p), Some(k)) if self.definition.as_ref().is_some_and(|d| d.mounted) && n.len() > p.len() && n.starts_with(p.as_str()) && n.as_bytes()[p.len()] == b'.' => (&n[..k], Some(&n[k + 1..])),
             _ => (n, None),
         }
     }
@@ -2240,8 +2258,12 @@ impl Script for LuauScript {
         // What the scene takes as true at birth is what the logic believes until someone says otherwise.
         self.learn(&e, e.permissions.clone());
         self.plugins = e.plugins.iter().enumerate().map(|(k, p)| {
-            let plugin = self.for_plugin(p, k);
+            let mut plugin = self.for_plugin(p, k);
             plugin.learn(&e, crate::permissions::effective(p));
+            if p.mounted {
+                let models: Vec<&str> = e.models.iter().map(|m| m.name.as_str()).collect();
+                plugin.interface = interface_names(&p.name, e.facts.iter().map(|f| f.0).chain(e.texts.iter().map(|t| t.0)).chain(e.models.iter().map(|m| m.name.as_str())).chain(e.signals.iter().map(|s| s.0)), &models);
+            }
             plugin.c.lock().unwrap().unapproved = !crate::permissions::is_approved(p);
             Self::start(plugin)
         }).collect();
@@ -2479,6 +2501,16 @@ impl Script for LuauScript {
                     c.unapproved = !crate::permissions::is_approved(def);
                     self.definition = Some(def.clone());
                 }
+                // A mounted unit's logic whose interface is not the one it started with starts again.
+                let mut interface_changed = false;
+                if let (Some(p), Some(def)) = (&self.prefix, &self.definition) {
+                    if def.mounted {
+                        let models: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+                        let now = interface_names(p, facts.iter().map(|f| f.0).chain(texts.iter().map(|t| t.0)).chain(models.iter().copied()).chain(signals.iter().copied()), &models);
+                        interface_changed = self.lua.is_some() && !self.interface.is_empty() && self.interface != now;
+                        self.interface = now;
+                    }
+                }
                 // The scene: the plugins that stay, with what is new; the ones that arrive, start; the ones no longer there, go.
                 if self.prefix.is_none() {
                     let mut staying: Vec<LivePlugin> = Vec::new();
@@ -2541,7 +2573,10 @@ impl Script for LuauScript {
                 // A logic that failed to load may have been waiting for this scene: it is tried
                 // again once, now that the scene is known. Failing again, it waits for the next
                 // scene or for its file to be saved, as before.
-                if self.stale {
+                if interface_changed {
+                    println!("logic  · plugin '{}' · its interface changed: {} starts again", self.prefix.as_deref().unwrap_or_default(), self.logic);
+                    self.run_script();
+                } else if self.stale {
                     println!("logic  · the scene changed: {} failed to load before, tried again", self.logic);
                     self.run_script();
                 }

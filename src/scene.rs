@@ -3835,6 +3835,11 @@ pub struct Plugin {
     /// The logic of a scene brought into the one opened (`import scene`, G22), not a
     /// library's: opening the scene that brings it in is already deciding, as for its own.
     pub brought: bool,
+    /// The logic of a unit a scene mounts (`mount "…" Piece() as NAME`; `docs/design-units.md` 7.1),
+    /// not an imported library's: named for the mount (`NAME`, which is what its interface is
+    /// called in the scene), approved as the library's logic is (by its `.luau` file).
+    #[serde(default)]
+    pub mounted: bool,
 }
 
 /// Shaped data that crosses the boundary: a list of rows, all with the

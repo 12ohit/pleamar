@@ -1492,7 +1492,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
     // A library with a `.luau` next to it is a plugin: its logic, with its permissions.
     for b in libraries {
         if let Some(logic) = &b.logic {
-            o.e.plugins.push(Plugin { name: b.name.clone(), logic: logic.clone(), permissions: o.permissions_of.get(&b.file).cloned().unwrap_or_default(), brought: false });
+            o.e.plugins.push(Plugin { name: b.name.clone(), logic: logic.clone(), permissions: o.permissions_of.get(&b.file).cloned().unwrap_or_default(), brought: false, mounted: false });
         } else if o.permissions_of.contains_key(&b.file) {
             o.errors.push(CompileError::at(b.file * super::PER_FILE + 1, 1, format!("library '{}' asks for permissions, but has no logic to use them: its `.luau` is missing next to it", b.name)));
         }
@@ -1511,7 +1511,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
     for b in brought_scenes {
         let permissions = o.permissions_of.get(&b.files[0]).cloned().unwrap_or_default();
         if let Some(logic) = &b.logic {
-            o.e.plugins.push(Plugin { name: b.name.clone(), logic: logic.clone(), permissions, brought: true });
+            o.e.plugins.push(Plugin { name: b.name.clone(), logic: logic.clone(), permissions, brought: true, mounted: false });
         } else if permissions != Permissions::default() {
             o.errors.push(CompileError::at(b.files[0] * super::PER_FILE + 1, 1, format!("the scene brought in as {} asks for permissions, but has no logic to use them: its `.luau` is missing next to it", b.name)));
         }
