@@ -289,7 +289,7 @@ impl Desks {
 /// Each window's turn in the layout of its own monitor and workspace, how
 /// many share them, and the order of the ones shown. A workspace not shown
 /// is laid out all the same: its windows are in their places when it slides in.
-fn nest_places(scene: &Scene, facts: &mut [f32], texts: &mut [String], to_logic: &Sender<Event>, n: &crate::scene::Nest, order: &[usize], screens: &[usize], desks: &mut Desks) {
+fn nest_places(scene: &Scene, facts: &mut Facts, texts: &mut [String], to_logic: &Sender<Event>, n: &crate::scene::Nest, order: &[usize], screens: &[usize], desks: &mut Desks) {
     desks.grow(n.max);
     desks.programs = n.programs;
     desks.kept = n.kept;
@@ -389,7 +389,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// A fact of the scene's windows, by name: set, and told to the logic.
-fn nest_fact(scene: &Scene, facts: &mut [f32], to_logic: &Sender<Event>, name: &str, v: f32) {
+fn nest_fact(scene: &Scene, facts: &mut Facts, to_logic: &Sender<Event>, name: &str, v: f32) {
     if let Some(k) = scene.facts.iter().position(|h| h.0 == name) {
         if (facts[k] - v).abs() > f32::EPSILON {
             facts[k] = v;
@@ -399,7 +399,7 @@ fn nest_fact(scene: &Scene, facts: &mut [f32], to_logic: &Sender<Event>, name: &
 }
 
 /// Every `win.N.rule.NAME` the scene reads: the value the rules gave it, or 0.
-fn nest_rules(scene: &Scene, facts: &mut [f32], to_logic: &Sender<Event>, prefix: &str, values: &[(String, f32)]) {
+fn nest_rules(scene: &Scene, facts: &mut Facts, to_logic: &Sender<Event>, prefix: &str, values: &[(String, f32)]) {
     for (k, h) in scene.facts.iter().enumerate() {
         let Some(rule) = h.0.strip_prefix(prefix) else { continue };
         let v = values.iter().rev().find(|(n, _)| n == rule).map_or(0.0, |(_, v)| *v);
@@ -664,7 +664,7 @@ pub fn run(
     // What the scene asks of the card's pipelines (`gpu::Wants`), worked out once per scene.
     let mut card_wants = crate::gpu::Wants::nothing();
     let mut props = Props::default();
-    let mut facts: Vec<f32> = Vec::new();
+    let mut facts = Facts::default();
     let mut inside: Vec<bool> = Vec::new();
     // Whether each zone was alive last round: one that only moved under a
     // pointer that did not is not entered or left by it (see the zones, below).
@@ -674,11 +674,15 @@ pub fn run(
     let mut blinks: std::collections::HashMap<usize, (Instant, Option<Instant>)> = Default::default();
     // What each `follow` and `bind` last came to, and what it reads.
     let mut follows = Follows::default();
-    // The facts as they were when what is bound was last computed (see the rules).
-    let mut facts_at_binds: Vec<f32> = Vec::new();
+    // The facts as they were when what is bound was last computed (see the rules), and of
+    // those how many are not a number (never equal to themselves: as if always changed).
+    let mut facts_at_binds = FactsAtBinds::default();
+    // What is bound is brought up to date before the rules whatever the facts say (a branch attached).
+    let mut force_binds = false;
     // Who reads what, to ask only those whose inputs changed.
     let mut readers = Readers::default();
     let mut order_walk = OrderWalk::default();
+    let mut binds_walk = BindsWalk::default();
     // Who would see what a blink, a wave or a spin moves (see `Onlookers`).
     let mut onlookers = Onlookers::default();
     let mut sleepers = Sleepers::default();
@@ -1249,7 +1253,7 @@ pub fn run(
                     tails.iter_mut().for_each(crate::agent::Follow::lost);
                     let old_facts: std::collections::HashMap<&str, f32> = scene.facts.iter().map(|h| h.0).zip(facts.iter().copied()).collect();
                     // (A live colour's facts are what its files say now: never what the scene before had.)
-                    facts = fresh.facts.iter().map(|(n, initial)| if n.starts_with(crate::language::LIVE_PREFIX) { *initial } else { old_facts.get(n).copied().unwrap_or(*initial) }).collect();
+                    facts = Facts::new(fresh.facts.iter().map(|(n, initial)| if n.starts_with(crate::language::LIVE_PREFIX) { *initial } else { old_facts.get(n).copied().unwrap_or(*initial) }).collect());
                     // What is held by a zone's, a text's or an instruction's place —pressed,
                     // dragged, typed in, selected— is found again by its name: a scene read
                     // again with more rows (`language::rows`) has the places after those rows
@@ -2585,7 +2589,7 @@ pub fn run(
                 &mut lazy_rt,
                 &mut props,
                 &mut facts,
-                &mut facts_at_binds,
+                &mut force_binds,
                 &mut rules,
                 &mut inside,
                 &mut was_live,
@@ -4318,11 +4322,16 @@ pub fn run(
         // pleamar-wm took the keyboard going to a window on the other monitor
         // for one going to a window on the same one, and a maximized window
         // went back to its tile.
-        if facts != facts_at_binds {
+        let facts_moved = facts_at_binds.sync(&mut facts);
+        if std::mem::take(&mut force_binds) | facts_moved {
             follows.begin(&scene.behaviors);
-            readers.look(0, &scene.behaviors, &facts, &mut props, &absent_behaviors);
-            for &k in &awake.binds {
-                let k = k as usize;
+            readers.look(0, &scene.behaviors, &mut facts, &mut props, &absent_behaviors);
+            // Only those that read something that changed (and those they dirty as the walk goes), in their order.
+            binds_walk.begin(&awake.binds, awake.made, &mut readers);
+            let mut from = 0;
+            while let Some(p) = binds_walk.next(from, &awake.binds, &mut readers) {
+                from = p + 1;
+                let k = awake.binds[p] as usize;
                 let behavior = &scene.behaviors[k];
                 if !readers.dirty[k] || sleepers.asleep(k) {
                     continue;
@@ -4346,7 +4355,7 @@ pub fn run(
                     }
                 }
             }
-            facts_at_binds.clone_from(&facts);
+            binds_walk.end(&mut readers);
         }
 
         lap!(3);
@@ -5172,7 +5181,7 @@ pub fn run(
         let mut clock_stepped = false;
         follows.begin(&scene.behaviors);
         lap!(24);
-        readers.look(1, &scene.behaviors, &facts, &mut props, &absent_behaviors);
+        readers.look(1, &scene.behaviors, &mut facts, &mut props, &absent_behaviors);
         lap!(25);
         // Only the behaviors that can do something this round, in their order: those that read
         // something that changed (`readers`, also as they go: one that moves a property dirties
@@ -5575,9 +5584,12 @@ pub fn run(
         // What it reads has seldom changed, and then it is only looked at. One
         // that did change asks for another round: whatever follows it, or is
         // decided by it, read the old one above.
-        readers.look(2, &scene.behaviors, &facts, &mut props, &absent_behaviors);
-        for &k in &awake.binds {
-            let k = k as usize;
+        readers.look(2, &scene.behaviors, &mut facts, &mut props, &absent_behaviors);
+        binds_walk.begin(&awake.binds, awake.made, &mut readers);
+        let mut from = 0;
+        while let Some(p) = binds_walk.next(from, &awake.binds, &mut readers) {
+            from = p + 1;
+            let k = awake.binds[p] as usize;
             let behavior = &scene.behaviors[k];
             if !readers.dirty[k] || sleepers.asleep(k) {
                 continue;
@@ -5624,7 +5636,8 @@ pub fn run(
                 }
             }
         }
-        facts_at_binds.clone_from(&facts);
+        binds_walk.end(&mut readers);
+        facts_at_binds.sync(&mut facts);
         if !sleepers.allowed {
             for (name, reply_to) in pending_queries.drain(..) {
                 let _ = reply_to.send(query_answer(&scene, &facts, &texts, &props, name));
@@ -6098,6 +6111,13 @@ pub fn run(
         // And the stretches of the drawing (`DrawList::compose`): gathered until it is put together.
         props.take_written(LOOK_DRAW, &mut draw_take);
         draw.written.extend_from_slice(&draw_take);
+        facts.take_written(FLOOK_DRAW, &mut draw_take);
+        draw.written_facts.extend_from_slice(&draw_take);
+        // (`input.idle` is written in every round, also in those that do not put the drawing together.)
+        if draw.written_facts.len() > facts.len() + 64 {
+            draw.written_facts.sort_unstable();
+            draw.written_facts.dedup();
+        }
         draw.check_written = check_dirty;
         let c = Ctx { props: &props, facts: &facts, seen: None };
         if memo_marked.len() != props.len() {
@@ -6186,12 +6206,14 @@ pub fn run(
                 workshop_came = false;
                 if measured {
                     measured_in_frame = true;
-                    rebind(&scene.behaviors, &awake.binds, &mut readers, &mut follows, &mut props, &facts, &absent_behaviors, &sleepers);
+                    rebind(&scene.behaviors, &awake, &mut binds_walk, &mut readers, &mut follows, &mut props, &mut facts, &absent_behaviors, &sleepers);
                 }
                 compose_seen.watch_clock(scene.clock.map(|p| p.0));
                 compose_seen.reset(facts.len(), props.len());
                 props.take_written(LOOK_DRAW, &mut draw_take);
                 draw.written.extend_from_slice(&draw_take);
+                facts.take_written(FLOOK_DRAW, &mut draw_take);
+                draw.written_facts.extend_from_slice(&draw_take);
                 draw.track_written = true;
                 draw.compose(to_paint, Ctx { props: &props, facts: &facts, seen: Some(&compose_seen) }, &texts, &mut letters, view.clone(), size, op.hud);
             }
@@ -6237,11 +6259,13 @@ pub fn run(
                             props.set(prop.0 as usize, v);
                         }
                     }
-                    rebind(&scene.behaviors, &awake.binds, &mut readers, &mut follows, &mut props, &facts, &absent_behaviors, &sleepers);
+                    rebind(&scene.behaviors, &awake, &mut binds_walk, &mut readers, &mut follows, &mut props, &mut facts, &absent_behaviors, &sleepers);
                     compose_seen.watch_clock(scene.clock.map(|p| p.0));
                     compose_seen.reset(facts.len(), props.len());
                     props.take_written(LOOK_DRAW, &mut draw_take);
                     draw.written.extend_from_slice(&draw_take);
+                    facts.take_written(FLOOK_DRAW, &mut draw_take);
+                    draw.written_facts.extend_from_slice(&draw_take);
                     draw.track_written = true;
                     draw.compose(to_paint, Ctx { props: &props, facts: &facts, seen: Some(&compose_seen) }, &texts, &mut letters, view.clone(), size, op.hud);
                 }
@@ -6375,7 +6399,8 @@ pub fn run(
             m.size = size;
             m.view = view;
             m.views.clone_from(&draw.views);
-            m.facts.clone_from(&facts);
+            m.facts.clear();
+            m.facts.extend_from_slice(&facts);
             if m.texts.len() == texts.len() {
                 for (a, b) in m.texts.iter_mut().zip(&texts) {
                     if a != b {
@@ -8467,10 +8492,15 @@ impl Sleepers {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rebind(behaviors: &[Behavior], binds: &[u32], readers: &mut Readers, follows: &mut Follows, props: &mut Props, facts: &[f32], absent: &[std::ops::Range<usize>], sleepers: &Sleepers) {
+fn rebind(behaviors: &[Behavior], awake: &AwakeBehaviors, walk: &mut BindsWalk, readers: &mut Readers, follows: &mut Follows, props: &mut Props, facts: &mut Facts, absent: &[std::ops::Range<usize>], sleepers: &Sleepers) {
     readers.look(2, behaviors, facts, props, absent);
-    for &k in binds {
-        let k = k as usize;
+    let facts: &[f32] = facts;
+    let binds = &awake.binds;
+    walk.begin(binds, awake.made, readers);
+    let mut from = 0;
+    while let Some(p) = walk.next(from, binds, readers) {
+        from = p + 1;
+        let k = binds[p] as usize;
         if !readers.dirty[k] || sleepers.asleep(k) || absent.iter().any(|r| r.contains(&k)) {
             continue;
         }
@@ -8487,6 +8517,7 @@ fn rebind(behaviors: &[Behavior], binds: &[u32], readers: &mut Readers, follows:
             _ => {}
         }
     }
+    walk.end(readers);
 }
 
 /// How long a frame waits for a logic that plays to say where things are now.
@@ -8743,7 +8774,7 @@ impl OwnScreens {
         Self { surfaces, copies, plain: (fact("screen.width"), fact("screen.height")) }
     }
 
-    fn update(&self, sheets: &[Sheet], texts: &[String], facts: &mut [f32]) {
+    fn update(&self, sheets: &[Sheet], texts: &[String], facts: &mut Facts) {
         for &(k, [fi, fw, fh]) in &self.surfaces {
             let Some(monitor) = sheets.iter().find(|l| l.view.surface == k && l.view.popup.is_none()).map(|l| l.name.as_str()) else { continue };
             let copy = self.copies.iter().position(|(t, _, _)| texts.get(*t).is_some_and(|v| v == monitor));
@@ -8765,7 +8796,7 @@ impl OwnScreens {
 /// A sheet measures `new_size` in the scene's logical pixels now (the system stretched it, or its
 /// zoom changed): its canvas follows, a named surface publishes it (`name.width`), and the scene's
 /// own surface tells `screen.width` and `screen.height`.
-fn sheet_measures(g: &Gpu, l: &mut Sheet, new_size: (f32, f32), scene: &Scene, props: &mut Props, facts: &mut [f32], size: &mut (f32, f32)) {
+fn sheet_measures(g: &Gpu, l: &mut Sheet, new_size: (f32, f32), scene: &Scene, props: &mut Props, facts: &mut Facts, size: &mut (f32, f32)) {
     // A named surface publishes what it measures.
     if let Some((w, h)) = scene.surfaces.get(l.view.surface).and_then(|s| s.size_props) {
         for (p, v) in [(w, new_size.0), (h, new_size.1)] {
@@ -9313,6 +9344,8 @@ struct AwakeBehaviors {
     /// The `follow`s awake, by the property they point (sorted): one whose property was
     /// written by someone else points it again.
     follows: Vec<(u32, u32)>,
+    /// Made again how many times (`BindsWalk` knows the lists by it).
+    made: u64,
 }
 
 impl AwakeBehaviors {
@@ -9323,6 +9356,7 @@ impl AwakeBehaviors {
         }
         self.of = of;
         self.epoch = epoch;
+        self.made += 1;
         self.absent = absent.to_vec();
         self.all.clear();
         self.binds.clear();
@@ -9937,11 +9971,11 @@ struct Readers {
     dirty: Vec<bool>,
     /// The same, a bit for each (to go only through those).
     bits: Vec<u64>,
-    /// The facts someone of those reads: only these are compared, a change in any
-    /// other dirties nobody. (Of the properties, those written: `written`.)
-    read_facts: Vec<u32>,
     /// The properties written since this pass last looked (`Props::take_written`).
     written: Vec<u32>,
+    /// The facts written since this pass last looked (`Facts::take_written`): of the facts,
+    /// only these are compared, and only those someone reads.
+    written_facts: Vec<u32>,
 }
 
 /// The behaviors' walk in a spliced order (`lazy::Runtime::behavior_order`, rows attached in
@@ -10027,6 +10061,128 @@ impl OrderWalk {
             w += 1;
             self.words_seen += 1;
             word = *self.bits.get(w)?;
+        }
+    }
+}
+
+/// The facts as they were when what is bound was last brought up to date (see the rules): only
+/// those written since are compared and copied, not all of them twice a round.
+#[derive(Default)]
+struct FactsAtBinds {
+    at: Vec<f32>,
+    /// How many of `at` are not a number: never equal to themselves, so the facts are never
+    /// the same as they were while there is one (as comparing all of them said).
+    nan: usize,
+    written: Vec<u32>,
+}
+
+impl FactsAtBinds {
+    /// Whether the facts are not what they were (as `facts != at` said), and `at` brought up to date.
+    fn sync(&mut self, facts: &mut Facts) -> bool {
+        facts.take_written(FLOOK_AT_BINDS, &mut self.written);
+        if self.at.len() != facts.len() {
+            let differ = self.at[..] != **facts;
+            self.at.clear();
+            self.at.extend_from_slice(facts);
+            self.nan = self.at.iter().filter(|v| v.is_nan()).count();
+            return differ;
+        }
+        let mut differ = self.nan > 0;
+        for &k in &self.written {
+            let k = k as usize;
+            let (a, b) = (facts[k], &mut self.at[k]);
+            #[allow(clippy::float_cmp)]
+            if a != *b {
+                differ = true;
+            }
+            self.nan = self.nan + a.is_nan() as usize - b.is_nan() as usize;
+            *b = a;
+        }
+        differ
+    }
+}
+
+/// The binds, sorts and keyed lists awake (`AwakeBehaviors::binds`, in the behaviors' order, which
+/// may be spliced) walked as `OrderWalk` walks the behaviors: a bit for each place in the list, set
+/// for those that read something that changed, and for those marked as the walk goes
+/// (`Readers::touch`) if their place is still ahead. The same ones, in the same order, as going
+/// through every place of the list (tens of thousands in ola's window, twice a round, to find a
+/// handful). A list with one twice (never made) is gone through place by place, as before.
+#[derive(Default)]
+struct BindsWalk {
+    of: (usize, usize, u64),
+    /// Each behavior's place in the list (`u32::MAX`: not in it).
+    place: Vec<u32>,
+    bits: Vec<u64>,
+    can: bool,
+    log: Vec<u32>,
+}
+
+impl BindsWalk {
+    fn begin(&mut self, binds: &[u32], made: u64, readers: &mut Readers) {
+        let of = (binds.as_ptr() as usize, binds.len(), made);
+        if self.of != of {
+            self.of = of;
+            let most = binds.iter().map(|&k| k as usize + 1).max().unwrap_or(0);
+            self.place = vec![u32::MAX; most];
+            self.can = true;
+            for (p, &k) in binds.iter().enumerate() {
+                let slot = &mut self.place[k as usize];
+                if *slot != u32::MAX {
+                    self.can = false;
+                }
+                *slot = p as u32;
+            }
+            self.bits = vec![0; binds.len().div_ceil(64)];
+        }
+        if !self.can {
+            return;
+        }
+        self.bits.fill(0);
+        for (w, &word) in readers.bits.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                let k = w * 64 + word.trailing_zeros() as usize;
+                word &= word - 1;
+                if let Some(&p) = self.place.get(k).filter(|p| **p != u32::MAX) {
+                    self.bits[p as usize >> 6] |= 1 << (p & 63);
+                }
+            }
+        }
+        self.log.clear();
+        readers.log = Some(std::mem::take(&mut self.log));
+    }
+
+    /// The next place, at `from` or after, of one that read something that changed (or may have).
+    fn next(&mut self, from: usize, binds: &[u32], readers: &mut Readers) -> Option<usize> {
+        if !self.can {
+            return (from..binds.len()).find(|&p| readers.dirty.get(binds[p] as usize).copied().unwrap_or(false));
+        }
+        if let Some(l) = &mut readers.log {
+            for k in l.drain(..) {
+                if let Some(&p) = self.place.get(k as usize).filter(|p| **p != u32::MAX && **p as usize >= from) {
+                    self.bits[p as usize >> 6] |= 1 << (p & 63);
+                }
+            }
+        }
+        let mut w = from >> 6;
+        let mut word = self.bits.get(w)? & (!0u64 << (from & 63));
+        loop {
+            if word != 0 {
+                let p = w * 64 + word.trailing_zeros() as usize;
+                self.bits[w] &= !(1 << (p & 63));
+                return Some(p);
+            }
+            w += 1;
+            word = *self.bits.get(w)?;
+        }
+    }
+
+    fn end(&mut self, readers: &mut Readers) {
+        if self.can
+            && let Some(l) = readers.log.take()
+        {
+            self.log = l;
         }
     }
 }
@@ -10188,9 +10344,11 @@ impl Readers {
     /// Marks, for this pass, the behaviors that read something that changed
     /// since it last looked: all of them the first time, with a new scene, or
     /// when what is asleep is not what it was (what wakes has to catch up).
-    fn look(&mut self, pass: usize, behaviors: &[Behavior], facts: &[f32], props: &mut Props, absent: &[std::ops::Range<usize>]) {
+    fn look(&mut self, pass: usize, behaviors: &[Behavior], facts: &mut Facts, props: &mut Props, absent: &[std::ops::Range<usize>]) {
         props.take_written(pass, &mut self.written);
+        facts.take_written(pass, &mut self.written_facts);
         let props: &Props = props;
+        let facts: &[f32] = facts;
         let id = behaviors.as_ptr() as usize ^ behaviors.len();
         if self.of != id || self.facts.len() != facts.len() || self.props.len() != props.len() {
             // Made already on the thread that read the scene (see `prepare_readers`), or made here.
@@ -10201,9 +10359,8 @@ impl Readers {
             }
             self.of = id;
             self.seen = Default::default();
-            self.read_facts = (0..self.facts.len() as u32).filter(|k| !self.facts[*k as usize].is_empty()).collect();
         }
-        let Readers { facts: by_fact, props: by_prop, seen, dirty, bits, read_facts, written, .. } = self;
+        let Readers { facts: by_fact, props: by_prop, seen, dirty, bits, written, written_facts, .. } = self;
         let s = &mut seen[pass];
         let all = s.facts.len() != facts.len() || s.props.len() != props.len() || s.absent != absent;
         dirty.clear();
@@ -10218,9 +10375,13 @@ impl Readers {
         } else {
             // Compared and brought up to date in one go: only what changed is written, and
             // only what someone reads is looked at (the rest is never compared again). Of the
-            // properties, only those written since this pass last looked: no other can have changed.
-            for &i in read_facts.iter() {
+            // facts and the properties, only those written since this pass last looked: no other
+            // can have changed.
+            for &i in written_facts.iter() {
                 let i = i as usize;
+                if by_fact[i].is_empty() {
+                    continue;
+                }
                 let (a, b) = (facts[i], &mut s.facts[i]);
                 if a.to_bits() != b.to_bits() {
                     *b = a;
@@ -10262,7 +10423,6 @@ impl Readers {
             }
             self.of = id;
             self.seen = Default::default();
-            self.read_facts = (0..self.facts.len() as u32).filter(|k| !self.facts[*k as usize].is_empty()).collect();
         }
     }
 
@@ -10341,9 +10501,6 @@ impl Readers {
             p.dedup();
             for &h in &f {
                 if let Some(r) = self.facts.get_mut(h as usize) {
-                    if r.is_empty() {
-                        self.read_facts.push(h);
-                    }
                     r.push(k as u32);
                     added_facts.push(h);
                 }
@@ -10678,6 +10835,127 @@ impl Props {
     /// Those that may be moving (any not here is exactly still).
     pub(crate) fn maybe_moving(&self) -> &[u32] {
         &self.moving
+    }
+}
+
+/// Those that keep an eye on what the facts are (`Facts::take_written`): each pass of the readers
+/// (before the rules, the behaviors, after the springs: the same numbers as their passes), whether
+/// what is bound has to be brought up to date before the rules (`FACTS_AT_BINDS`), and the
+/// stretches of the drawing (`DrawList::compose`).
+const FACT_LOOKERS: usize = 5;
+const FLOOK_AT_BINDS: usize = 3;
+const FLOOK_DRAW: usize = 4;
+const FACT_LISTED_ALL: u8 = ((1u16 << FACT_LOOKERS) - 1) as u8;
+
+/// The scene's facts, and which of them were written since each one that keeps an eye on them last
+/// looked, as `Props` does for the properties: whoever writes one goes through here (`facts[k] = v`,
+/// `get_mut`, `push`: there is no `&mut [f32]` to be had), so a round looks only at what was
+/// written. `input.idle` is written in every round: only those that read it look at it again, not
+/// every bind of the scene, nor every stretch of the drawing.
+pub struct Facts {
+    all: Vec<f32>,
+    /// For each fact, a bit for each looker that has it on its list.
+    listed: Vec<u8>,
+    lists: [Vec<u32>; FACT_LOOKERS],
+    /// `PLEAMAR_CHECK_DIRTY`: what each looker saw, all of it, to check that nothing off its list changed.
+    check: Option<Box<[Vec<u32>; FACT_LOOKERS]>>,
+}
+
+impl Default for Facts {
+    fn default() -> Self {
+        Facts::new(Vec::new())
+    }
+}
+
+impl std::ops::Deref for Facts {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        &self.all
+    }
+}
+
+impl std::ops::Index<usize> for Facts {
+    type Output = f32;
+    fn index(&self, k: usize) -> &f32 {
+        &self.all[k]
+    }
+}
+
+/// Written through `facts[k]`: on every list, whether it changed or not (whoever looks compares).
+impl std::ops::IndexMut<usize> for Facts {
+    fn index_mut(&mut self, k: usize) -> &mut f32 {
+        self.mark(k);
+        &mut self.all[k]
+    }
+}
+
+impl Facts {
+    pub(crate) fn new(all: Vec<f32>) -> Self {
+        let n = all.len();
+        let check = std::env::var_os("PLEAMAR_CHECK_DIRTY").map(|_| Box::new(std::array::from_fn(|_| all.iter().map(|v| v.to_bits()).collect())));
+        Facts { all, listed: vec![FACT_LISTED_ALL; n], lists: std::array::from_fn(|_| (0..n as u32).collect()), check }
+    }
+
+    #[inline]
+    fn mark(&mut self, k: usize) {
+        let l = &mut self.listed[k];
+        if *l != FACT_LISTED_ALL {
+            for (b, list) in self.lists.iter_mut().enumerate() {
+                if *l & (1 << b) == 0 {
+                    list.push(k as u32);
+                }
+            }
+            *l = FACT_LISTED_ALL;
+        }
+    }
+
+    /// That one, to be written (or not): marked.
+    pub(crate) fn get_mut(&mut self, k: usize) -> Option<&mut f32> {
+        if k < self.all.len() {
+            self.mark(k);
+        }
+        self.all.get_mut(k)
+    }
+
+    /// One more (an attached branch's own facts), on every list.
+    pub(crate) fn push(&mut self, v: f32) {
+        let k = self.all.len();
+        self.all.push(v);
+        self.listed.push(FACT_LISTED_ALL);
+        for list in &mut self.lists {
+            list.push(k as u32);
+        }
+        if let Some(c) = &mut self.check {
+            for seen in c.iter_mut() {
+                seen.push(v.to_bits());
+            }
+        }
+    }
+
+    /// What was written since that looker last asked, into `into` (which is cleared first); off its list.
+    pub(crate) fn take_written(&mut self, looker: usize, into: &mut Vec<u32>) {
+        into.clear();
+        std::mem::swap(into, &mut self.lists[looker]);
+        for &k in into.iter() {
+            self.listed[k as usize] &= !(1 << looker);
+        }
+        if let Some(c) = &mut self.check {
+            let seen = &mut c[looker];
+            let mut on_list = vec![false; self.all.len()];
+            for &k in into.iter() {
+                on_list[k as usize] = true;
+            }
+            seen.resize(self.all.len(), 0);
+            for (k, a) in self.all.iter().enumerate() {
+                let now = a.to_bits();
+                if seen[k] != now {
+                    if !on_list[k] {
+                        eprintln!("check dirty · fact {k} changed off the list of looker {looker}: {} → {}", f32::from_bits(seen[k]), a);
+                    }
+                    seen[k] = now;
+                }
+            }
+        }
     }
 }
 
@@ -12484,8 +12762,8 @@ fn sync_lazy_branches(
     scene: &mut Scene,
     rt: &mut crate::lazy::LazyRuntime,
     props: &mut Props,
-    facts: &mut Vec<f32>,
-    facts_at_binds: &mut Vec<f32>,
+    facts: &mut Facts,
+    force_binds: &mut bool,
     rules: &mut Vec<RuleState>,
     inside: &mut Vec<bool>,
     was_live: &mut Vec<bool>,
@@ -12676,7 +12954,7 @@ fn sync_lazy_branches(
         // (Let go as it was read: `lazy::back_to_base`.)
         rt.rebuild_orders(scene);
         // Force Pass 0 binds and `Behavior::Places` to run this round with the updated spliced order.
-        facts_at_binds.clear();
+        *force_binds = true;
     }
     (changed, wake)
 }

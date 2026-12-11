@@ -830,13 +830,13 @@ fn expand(f: &str) -> std::path::PathBuf {
 /// What each one says, told to the scene where it declared it: `NAME.title`
 /// and `NAME.folder` (texts), `NAME.alive`, `NAME.bell`, `NAME.focus`, `NAME.cols`, `NAME.rows` and
 /// `NAME.pid`, its shell's process, and `NAME.back`, how many lines back through its history it is shown (facts).
-pub fn report(scene: &Scene, facts: &mut [f32], texts: &mut [String], to_logic: &Sender<Event>, hands: &mut Hands) {
+pub fn report(scene: &Scene, facts: &mut crate::render::Facts, texts: &mut [String], to_logic: &Sender<Event>, hands: &mut Hands) {
     let look_folders = hands.folders_at.elapsed() > Duration::from_millis(700);
     if look_folders {
         hands.folders_at = Instant::now();
     }
     let found = &mut hands.found;
-    let mut fact = |name: String, v: f32, facts: &mut [f32]| {
+    let mut fact = |name: String, v: f32, facts: &mut crate::render::Facts| {
         let k = *found.entry(name.clone()).or_insert_with(|| scene.facts.iter().position(|h| h.0 == name));
         if let Some(k) = k {
             if (facts[k] - v).abs() > f32::EPSILON {

@@ -211,6 +211,9 @@ pub struct DrawList {
     /// of whose properties is among them read what it read, and its properties are not compared.
     /// Without it (another caller), all of them are, as before.
     pub written: Vec<u32>,
+    /// The same for the facts (`Facts::take_written`): `input.idle`, written every round, makes
+    /// only the stretches that read it compare their facts.
+    pub written_facts: Vec<u32>,
     pub track_written: bool,
     /// `PLEAMAR_CHECK_DIRTY`: a stretch taken as unchanged by what was written is compared all the same.
     pub check_written: bool,
@@ -220,6 +223,10 @@ pub struct DrawList {
     by_prop: Vec<Vec<u32>>,
     by_prop_entries: usize,
     suspect: Vec<bool>,
+    /// The same, for the facts.
+    by_fact: Vec<Vec<u32>>,
+    by_fact_entries: usize,
+    suspect_facts: Vec<bool>,
     /// The field written in as the stretches kept saw it (see `compose`).
     kept_field: Option<FieldView>,
     /// PLEAMAR_DEBUG_STRETCHES: why stretches were put together, not copied.
@@ -1856,6 +1863,12 @@ impl DrawList {
             }
             self.by_prop_entries += props.len();
         }
+        if self.by_fact.len() == c.facts.len() {
+            for &f in &facts {
+                self.by_fact[f as usize].push(o.which as u32);
+            }
+            self.by_fact_entries += facts.len();
+        }
         if let Some(slot) = self.kept.get_mut(o.which) {
             *slot = Some(Kept { entry: o.entry, starts: o.starts, ends, facts, props, fact_values, prop_values, keys, any_hidden, hidden_ranges, copyable });
         }
@@ -2958,8 +2971,31 @@ impl DrawList {
                 }
             }
         }
+        // And the same for the facts.
+        if self.by_fact.len() != c.facts.len() {
+            self.by_fact = vec![Vec::new(); c.facts.len()];
+            self.by_fact_entries = 0;
+            for k in &mut self.kept {
+                *k = None;
+            }
+        } else if self.by_fact_entries > 4 * self.kept.iter().flatten().map(|k| k.facts.len()).sum::<usize>() + 100_000 {
+            for v in &mut self.by_fact {
+                v.clear();
+            }
+            self.by_fact_entries = 0;
+            for (w, k) in self.kept.iter().enumerate() {
+                if let Some(k) = k {
+                    for &f in &k.facts {
+                        self.by_fact[f as usize].push(w as u32);
+                    }
+                    self.by_fact_entries += k.facts.len();
+                }
+            }
+        }
         self.suspect.clear();
         self.suspect.resize(self.stretch_list.len(), !tracked);
+        self.suspect_facts.clear();
+        self.suspect_facts.resize(self.stretch_list.len(), !tracked);
         if tracked {
             for &p in &self.written {
                 for &w in self.by_prop.get(p as usize).map_or(&[][..], Vec::as_slice) {
@@ -2968,7 +3004,15 @@ impl DrawList {
                     }
                 }
             }
+            for &f in &self.written_facts {
+                for &w in self.by_fact.get(f as usize).map_or(&[][..], Vec::as_slice) {
+                    if let Some(x) = self.suspect_facts.get_mut(w as usize) {
+                        *x = true;
+                    }
+                }
+            }
             self.written.clear();
+            self.written_facts.clear();
         }
         let why_t1 = self.why_debug.then(std::time::Instant::now);
         let mut open_stretch: Option<Open> = None;
@@ -3141,7 +3185,9 @@ impl DrawList {
                     // Where it starts in the lists need not be where it started:
                     // what it made is moved along (see `moved_along`).
                     let props_same = |k: &Kept| k.props.iter().zip(&k.prop_values).all(|(p, v)| c.props.get(*p as usize).is_some_and(|x| x.x.to_bits() == v.0.to_bits() && x.v.to_bits() == v.1.to_bits()));
+                    let facts_same = |k: &Kept| k.facts.iter().zip(&k.fact_values).all(|(f, v)| c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()));
                     let suspect = self.suspect.get(which).copied().unwrap_or(true);
+                    let suspect_facts = self.suspect_facts.get(which).copied().unwrap_or(true);
                     let check_written = self.check_written;
                     let same = |k: &Kept| {
                         k.copyable
@@ -3149,7 +3195,14 @@ impl DrawList {
                             // (Points go in pairs: a path says which pair it starts at.)
                             && (k.starts.points + starts.points) % 2 == 0
                             && fits(k)
-                            && k.facts.iter().zip(&k.fact_values).all(|(f, v)| c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()))
+                            && if suspect_facts {
+                                facts_same(k)
+                            } else {
+                                if check_written && !facts_same(k) {
+                                    eprintln!("check dirty · a stretch none of whose facts was written read something else: stretch {which}");
+                                }
+                                true
+                            }
                             && if suspect {
                                 props_same(k)
                             } else {
