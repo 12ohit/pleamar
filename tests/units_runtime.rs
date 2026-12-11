@@ -1,16 +1,16 @@
 //! Units mounted at run time (track B of `docs/design-units.md`): instances of a unit's proto at
 //! sites that are not rows' branches (`crate::units::add_instance`), attached and let go through
-//! the same run time as a row's branch. Until the compiler reads `mount`, the units are the row
-//! branches' prototypes of a scene compiled today, made units (`PLEAMAR_UNITS_TRY=rows`: their row
-//! taken away, what they read named as a unit's `iface.*`/`param.*`/globals) and mounted at each
-//! slot's place, each with its own id maps and `when`; many instances share one proto.
-//! Filmed so and with every branch made in every row (`PLEAMAR_BRANCHES=off`): every frame the same.
-//! - `branch_stamp.plm` with `branch_stamp.rs`'s script: an instance attached, a press and a hover
-//!   inside one (its rule and spring), the wheel over a list inside one, one let go and its block
-//!   used again, another unit's instance.
-//! - `units_runtime.plm`: three instances of one unit attached in the same frame, then shown and
-//!   hidden in several orders (with another unit's) until none is: after each change the stamped
-//!   tail adds up (`PLEAMAR_LAZY_CHECK`), and at the end nothing is attached.
+//! the same run time as a row's branch. The unit is the first kind of branch of `branch_stamp.plm`'s
+//! rows, compiled alone (`units_runtime_ba.plm`) and mounted per row (`mount … while m.kind == 1 as ua`),
+//! each instance with its own id maps and `when`, beside the second kind still stamped as a row's
+//! branch; many instances share one proto. Filmed so, and against the same scene written whole with
+//! every branch made in every row (`PLEAMAR_BRANCHES=off`): every frame the same.
+//! - `units_runtime_stamp.plm` vs `branch_stamp.plm`, with `branch_stamp.rs`'s script: an instance
+//!   attached, a press and a hover inside one (its rule, its event heard by its row), the wheel over a
+//!   list inside a row's branch, one let go and its block used again.
+//! - `units_runtime.plm` vs `units_runtime_inline.plm`: three instances of one unit attached in the
+//!   same frame, then shown and hidden in several orders (with a row's branch) until none is: after
+//!   each change the stamped tail adds up (`PLEAMAR_LAZY_CHECK`), and at the end nothing is attached.
 //!
 //! Run with: `cargo test --release --test units_runtime -- --ignored --test-threads=1`.
 
@@ -24,8 +24,8 @@ fn has_card() -> bool {
 
 const FPS: u32 = 20;
 
-fn film(plm: &str, branches: &str, units: bool, script: &str, seconds: &str) -> (String, Vec<image::RgbaImage>) {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("units-runtime-{}-{plm}-{branches}-{units}", std::process::id()));
+fn film(plm: &str, branches: &str, script: &str, seconds: &str) -> (String, Vec<image::RgbaImage>) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("units-runtime-{}-{plm}-{branches}", std::process::id()));
     let home = dir.join("home");
     for d in [".config", ".cache", ".local/share", ".local/state", "run"] {
         std::fs::create_dir_all(home.join(d)).unwrap();
@@ -55,9 +55,6 @@ fn film(plm: &str, branches: &str, units: bool, script: &str, seconds: &str) -> 
         .env("PLEAMAR_BRANCHES", branches)
         .env("PLEAMAR_LET_GO_BRANCH_SECS", "0.5")
         .env("PLEAMAR_LAZY_CHECK", "1");
-    if units {
-        c.env("PLEAMAR_UNITS_TRY", "rows");
-    }
     c.arg("--scene").arg(&scene).arg("--film").arg(&frames).args(["--no-hud", "--seconds", seconds, "--fps", &FPS.to_string(), "--mouse", script]);
     let done = c.output().expect("pleamar runs");
     let out = String::from_utf8_lossy(&done.stdout).into_owned();
@@ -66,8 +63,7 @@ fn film(plm: &str, branches: &str, units: bool, script: &str, seconds: &str) -> 
     names.sort();
     let imgs = names.iter().map(|p| image::open(p).unwrap().to_rgba8()).collect();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(done.status.success(), "the film failed ({plm}, {branches}, units {units}):\nstdout: {out}\nstderr: {err}");
-    assert!(!err.contains("rows not mounted as units"), "the units were not mounted: {err}");
+    assert!(done.status.success(), "the film failed ({plm}, {branches}):\nstdout: {out}\nstderr: {err}");
     (out, imgs)
 }
 
@@ -83,11 +79,10 @@ fn instances_are_drawn_as_always_made() {
         return;
     }
     let script = "emit:flip@500 70,90@800 click@900 150,380@1100 wheel-@1150 wheel-@1200 out@1300 emit:close@1600 emit:more@2600 emit:again@3200";
-    let (said, on) = film("branch_stamp.plm", "on", true, script, "4");
-    let (said_off, off) = film("branch_stamp.plm", "off", false, script, "4");
-    assert!(said.contains("branches of rows mounted as instances of units"), "no unit was mounted: {said}");
+    let (said, on) = film("units_runtime_stamp.plm", "on", script, "4");
+    let (said_off, off) = film("branch_stamp.plm", "off", script, "4");
     let attached = lines(&said, "lazy   · attach");
-    assert!(!attached.is_empty() && attached.iter().all(|l| l.contains("instance u")), "attached not as instances: {attached:?}");
+    assert!(attached.iter().filter(|l| l.contains("instance ua in row")).count() >= 2, "not attached as instances: {attached:?}");
     assert!(said.contains("lazy   · detach"), "the hidden instance was not let go: {said}");
     assert!(said.contains("reused)"), "the block let go was not used again: {said}");
     assert!(!said.contains("row branch(es)") && !said.contains("reload"), "the scene was read again: {said}");
@@ -108,13 +103,13 @@ fn instances_come_and_go_in_any_order() {
         return;
     }
     let script = "emit:step@300 emit:step@900 emit:step@1700 emit:step@2300 emit:step@2900 emit:step@3500";
-    let (said, on) = film("units_runtime.plm", "on", true, script, "4.5");
-    let (_, off) = film("units_runtime.plm", "off", false, script, "4.5");
-    assert!(said.contains("branches of rows mounted as instances of units"), "no unit was mounted: {said}");
+    let (said, on) = film("units_runtime.plm", "on", script, "4.5");
+    let (_, off) = film("units_runtime_inline.plm", "off", script, "4.5");
     let attached = lines(&said, "lazy   · attach");
     let detached = lines(&said, "lazy   · detach");
-    assert!(attached.iter().all(|l| l.contains("instance u")), "attached not as instances: {attached:?}");
-    // Steps 1, 3 and 4 show 3 + 3 + 1; every one is let go by the end.
+    // Steps 1, 3 and 4 show 3 + 3 + 1 (one of them the row's branch of the second kind); every one
+    // is let go by the end.
+    assert_eq!(attached.iter().filter(|l| l.contains("instance ua in row")).count(), 6, "attached as instances: {attached:?}");
     assert_eq!(attached.len(), 7, "attached: {attached:?}");
     assert_eq!(detached.len(), 7, "let go: {detached:?}");
     assert!(attached.iter().filter(|l| l.contains("reused")).count() >= 2, "blocks let go were not used again: {attached:?}");
