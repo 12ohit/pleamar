@@ -54,11 +54,20 @@ pub struct LazyBranches {
     #[serde(default)]
     pub base_zone_springs: usize,
     pub next_zparent: u32,
+    /// Units mounted in this scene (`crate::units::add_instance`): each distinct `UnitKey` and the
+    /// index of its proto in `protos`, so the same unit mounted at many places is one proto.
+    #[serde(default)]
+    pub units: Vec<(crate::units::UnitKey, u32)>,
 }
 
 impl LazyBranches {
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// The proto of the unit `key` in this scene, if it was added already.
+    pub fn unit_proto(&self, key: crate::units::UnitKey) -> Option<u32> {
+        self.units.iter().find(|(k, _)| *k == key).map(|&(_, p)| p)
     }
 }
 
@@ -159,6 +168,37 @@ pub struct LazySlot {
     pub row_texts: Vec<(u32, u32)>,
     pub row_props: Vec<(u32, u32)>,
     pub row_images: Vec<(u32, u32)>,
+    /// What the slot is: `None`, a row's branch (made from its row's template: names carried from
+    /// the prototype's row to `row_k`, its row presence read for `row_k`); `Some`, an instance of a
+    /// unit mounted at a site (`crate::units::add_instance`), which may itself be inside a row. An
+    /// instance's names are not carried to a row, and `row_*` map the unit's `ext_*` ids (by name)
+    /// to this instance's host ids.
+    #[serde(default)]
+    pub instance: Option<Box<InstanceOf>>,
+}
+
+/// The instance of a unit a slot is (`LazySlot::instance`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct InstanceOf {
+    /// The unit mounted.
+    pub unit: crate::units::UnitKey,
+    /// Its name in the host (`mount … as p7`), or a fresh one per site: what the logs say.
+    pub name: String,
+    /// The host row the site is in, when the mount is inside a `for` (one instance per row).
+    pub row: Option<usize>,
+}
+
+impl LazySlot {
+    /// What the run time logs say of it: `row 3` or `instance p7`.
+    pub fn what(&self) -> String {
+        match &self.instance {
+            None => format!("row {}", self.row_k),
+            Some(i) => match i.row {
+                Some(r) => format!("instance {} in row {r}", i.name),
+                None => format!("instance {}", i.name),
+            },
+        }
+    }
 }
 
 /// Fixed-size storage slice inside `Scene`'s flat `Vec`s assigned to one instance of a prototype.
@@ -206,11 +246,14 @@ struct ProtoReloc<'a> {
 
 impl<'a> ProtoReloc<'a> {
     fn new(proto: &'a LazyProto, slot: &'a LazySlot, block: &'a SlotBlock) -> Self {
+        // A unit's instance is not carried to a row: its names keep the proto's marks (only the
+        // counters' names move, to the instance's own `copies_base`).
+        let to_k = if slot.instance.is_some() { proto.row_k } else { slot.row_k };
         let marks = [
             format!("#{}{}", proto.row_var, proto.row_k),
             format!("{}.{}", proto.row_model, proto.row_k),
-            format!("#{}{}", proto.row_var, slot.row_k),
-            format!("{}.{}", proto.row_model, slot.row_k),
+            format!("#{}{}", proto.row_var, to_k),
+            format!("{}.{}", proto.row_model, to_k),
         ];
         let counters = proto.counters.iter().map(|(p, n)| (format!("{p}{n}"), (p.clone(), *n))).collect();
         ProtoReloc { proto, slot, block, marks, counters, kids: HashMap::new(), named: HashMap::new() }
@@ -297,7 +340,7 @@ impl<'a> ProtoReloc<'a> {
 
     fn expr(&mut self, e: &Expr) -> Expr {
         use Expr::*;
-        if let (Some(count), Gt(a, b)) = (self.proto.row_count, e) {
+        if let (Some(count), Gt(a, b), None) = (self.proto.row_count, e, &self.slot.instance) {
             let reads_count = matches!(&*a.get(), H(h) if *h == count);
             if reads_count && b.constant() == Some(self.proto.row_k as f32 + 0.5) {
                 return H(count).gt(K(self.slot.row_k as f32 + 0.5));
@@ -1701,6 +1744,62 @@ impl LazyRuntime {
         for zs in &mut scene.zone_springs[block.zone_springs.clone()] {
             *zs = (ZoneId(u32::MAX), PropId(0), PropId(0));
         }
+    }
+
+    /// Whether what is stamped adds up: every list's tail past the scene as read is made of the
+    /// blocks attached and those in the free lists, none overlapping, each the size of its proto.
+    /// `Ok((attached, free))`. Asked after each change when `PLEAMAR_LAZY_CHECK` is set (tests).
+    pub fn check(&self, scene: &Scene) -> Result<(usize, usize), String> {
+        let l = &scene.lazy;
+        let mut blocks: Vec<(usize, &SlotBlock)> = Vec::new();
+        for (i, st) in self.slots.iter().enumerate() {
+            if let Some(b) = &st.block {
+                blocks.push((l.slots[i].proto as usize, b));
+            }
+        }
+        let attached = blocks.len();
+        for (p, fl) in self.free_lists.iter().enumerate() {
+            blocks.extend(fl.iter().map(|b| (p, b)));
+        }
+        let free = blocks.len() - attached;
+        type Of = fn(&SlotBlock) -> Range<usize>;
+        let lists: [(&str, usize, usize, Of, fn(&LazyProto) -> usize); 8] = [
+            ("instrs", l.base_instrs, scene.instrs.len(), |b| b.instrs.clone(), |p| p.instrs.len()),
+            ("props", l.base_props, scene.props.len(), |b| b.props.clone(), |p| p.props.len()),
+            ("behaviors", l.base_behaviors, scene.behaviors.len(), |b| b.behaviors.clone(), |p| p.behaviors.len()),
+            ("zones", l.base_zones, scene.zones.len(), |b| b.zones.clone(), |p| p.zones.len()),
+            ("rules", l.base_rules, scene.rules.len(), |b| b.rules.clone(), |p| p.rules.len()),
+            ("zblocks", l.base_zblocks, scene.zblocks.len(), |b| b.zblocks.clone(), |p| p.zblocks.len()),
+            ("zone_springs", l.base_zone_springs, scene.zone_springs.len(), |b| b.zone_springs.clone(), |p| p.zone_springs.len()),
+            ("facts", l.base_facts, scene.facts.len(), |b| b.facts.clone(), |p| p.facts.len()),
+        ];
+        for (name, base, len, of, size) in lists {
+            let mut spans: Vec<Range<usize>> = Vec::with_capacity(blocks.len());
+            for &(p, b) in &blocks {
+                let r = of(b);
+                if r.len() != size(&l.protos[p]) {
+                    return Err(format!("a block of proto {p} has {} {name}, its proto {}", r.len(), size(&l.protos[p])));
+                }
+                if !r.is_empty() {
+                    spans.push(r);
+                }
+            }
+            spans.sort_by_key(|r| r.start);
+            let mut at = base;
+            for r in spans {
+                if r.start != at {
+                    return Err(format!("{name}: a block at {}..{} where {at} was expected (base {base}, {len} in all)", r.start, r.end));
+                }
+                at = r.end;
+            }
+            if at != len {
+                return Err(format!("{name}: blocks end at {at}, the scene has {len} (base {base})"));
+            }
+        }
+        if self.slots.len() != l.slots.len() {
+            return Err(format!("{} slot states for {} slots", self.slots.len(), l.slots.len()));
+        }
+        Ok((attached, free))
     }
 
     /// Grace duration before a hidden instance is detached.

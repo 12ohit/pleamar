@@ -12599,9 +12599,9 @@ fn sync_lazy_branches(
             }
 
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let row_k = scene.lazy.slots[slot_idx].row_k;
+            let what = scene.lazy.slots[slot_idx].what();
             println!(
-                "lazy   · attach slot {slot_idx} (row {row_k}, {}) in {elapsed_ms:.3} ms ({} instrs, {} props)",
+                "lazy   · attach slot {slot_idx} ({what}, {}) in {elapsed_ms:.3} ms ({} instrs, {} props)",
                 if reused { "reused" } else { "tail" },
                 block.instrs.len(),
                 block.props.len()
@@ -12624,7 +12624,7 @@ fn sync_lazy_branches(
             if now >= due && quiet {
                 let block = st.block.take().unwrap();
                 let proto_idx = scene.lazy.slots[slot_idx].proto as usize;
-                let row_k = scene.lazy.slots[slot_idx].row_k;
+                let what = scene.lazy.slots[slot_idx].what();
                 let (size_w, size_h) = (scene.lazy.slots[slot_idx].size_w, scene.lazy.slots[slot_idx].size_h);
                 let rf = std::mem::take(&mut st.reader_facts);
                 let rp = std::mem::take(&mut st.reader_props);
@@ -12661,7 +12661,7 @@ fn sync_lazy_branches(
 
                 rt.free_lists[proto_idx].push(block);
                 rt.total_detaches += 1;
-                println!("lazy   · detach slot {slot_idx} (row {row_k}) -> free list ({} free)", rt.free_lists[proto_idx].len());
+                println!("lazy   · detach slot {slot_idx} ({what}) -> free list ({} free)", rt.free_lists[proto_idx].len());
                 changed = true;
             } else {
                 let at = if now >= due { now + Duration::from_secs(1) } else { due };
@@ -12675,10 +12675,22 @@ fn sync_lazy_branches(
     if changed {
         // (Let go as it was read: `lazy::back_to_base`.)
         rt.rebuild_orders(scene);
+        if lazy_check() {
+            match rt.check(scene) {
+                Ok((attached, free)) => println!("lazy   · consistent: {attached} attached, {free} free"),
+                Err(w) => panic!("lazy   · the stamped tail does not add up: {w}"),
+            }
+        }
         // Force Pass 0 binds and `Behavior::Places` to run this round with the updated spliced order.
         facts_at_binds.clear();
     }
     (changed, wake)
+}
+
+/// `PLEAMAR_LAZY_CHECK`: after each attach or detach, whether the stamped tail adds up (tests).
+fn lazy_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PLEAMAR_LAZY_CHECK").is_some())
 }
 
 fn settle_made_now(scene: &Scene, props: &mut [Animated], facts: &[f32], made: &[bool]) {

@@ -9,6 +9,10 @@
 #![allow(dead_code)]
 
 use crate::lazy::LazyProto;
+
+/// Track B: mounting a unit's instance at run time (`add_instance`, `Site`).
+pub mod mount;
+pub use mount::{add_instance, Site};
 use crate::scene::FactId;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
