@@ -1,8 +1,0 @@
-// The page of units_mount_page.plm: the piece mounted in it.
-part Gallery {
-    column { at: 10, 30
-        group { size: 300, 100
-            mount "units_mount_piece.plm" Piece(width: 300) as Pc
-        }
-    }
-}

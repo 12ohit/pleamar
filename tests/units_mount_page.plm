@@ -13,5 +13,5 @@ scene UnitsMountPage {
             text "page {shown, 0}" { at: 0, 7; anchor: left center; size: 10; color: #ffffff }
         }
     }
-    include "units_mount_page_part.plm" while shown == 1
+    include "units/mount_page_part.plm" while shown == 1
 }
