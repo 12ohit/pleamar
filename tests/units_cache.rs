@@ -337,3 +337,68 @@ fn past_the_cap_the_units_read_longest_ago_go_and_scenes_count() {
     assert!(scenes.join("0123456789abcdef0123456789abcdef-0000000000000000.scene").exists(), "scenes are not the units' to let go");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `pleamar --check FILE` of a unit, run headless with `scenes` as its scene cache: (ok, stdout, stderr).
+fn check_unit(unit: &Path, scenes: &Path) -> (bool, String, String) {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pleamar"));
+    for gone in ["WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "PLEAMAR_SOCKETS", "PLEAMAR_TIMING", "PLEAMAR_SCENE_CACHE_MB"] {
+        c.env_remove(gone);
+    }
+    let xdg = scenes.parent().unwrap().join("xdg");
+    c.env("PLEAMAR_SCENE_CACHE", scenes).env("XDG_CACHE_HOME", &xdg).env("PLEAMAR_NO_SKILL_REFRESH", "1");
+    let done = c.arg("--check").arg(unit).output().expect("pleamar --check runs");
+    (done.status.success(), String::from_utf8_lossy(&done.stdout).into_owned(), String::from_utf8_lossy(&done.stderr).into_owned())
+}
+
+fn kept_units(scenes: &Path) -> Vec<PathBuf> {
+    files_under(&scenes.join("units")).into_iter().filter(|f| f.extension().is_some_and(|e| e == "unit")).collect()
+}
+
+/// Track F: `pleamar --check` of a unit goes through the cache: the first check compiles it and
+/// keeps its entry; a second check of the unchanged unit reads it back; a change in a file it
+/// imports (two imports away) compiles it again, under another key.
+#[test]
+fn check_of_a_unit_keeps_it_and_reads_it_back_until_an_import_changes() {
+    let d = fresh("check");
+    std::fs::write(d.join("deep.plm"), "library Deep {\n    let accent = #ff8800\n}\n").unwrap();
+    std::fs::write(d.join("helper.plm"), "import \"deep.plm\"\nlibrary Helper {\n    component Dot(r: number = 4) {\n        size: r * 2, r * 2\n        ellipse { at: r, r; radius: r; color: accent }\n    }\n}\n").unwrap();
+    let u = d.join("badge.plm");
+    std::fs::write(&u, "import \"helper.plm\"\nlibrary Badge {\n    component Piece(room: number = 40) {\n        size: room, 20\n        box { from: 0, 0; size: room, 20; corner: 4; color: #336699 }\n        Dot(r: 6)\n    }\n}\n").unwrap();
+    let scenes = d.join("cache/scenes");
+
+    let (ok, out, err) = check_unit(&u, &scenes);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("unit   · Piece: compiled in ") && out.contains(", kept in "), "the first check compiles and keeps it:\n{out}");
+    assert!(out.contains(": ok · unit Piece · ") && out.contains("compiled in"), "{out}");
+    let first = kept_units(&scenes);
+    assert_eq!(first.len(), 1, "one entry kept: {first:?}");
+
+    let (ok, out, err) = check_unit(&u, &scenes);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("unit   · Piece: from the cache in "), "the second check reads it back:\n{out}");
+    assert!(!out.contains("compiled in"), "{out}");
+    assert_eq!(kept_units(&scenes), first, "nothing new kept");
+
+    // An import's import changes: compiled again, another entry.
+    std::fs::write(d.join("deep.plm"), "library Deep {\n    let accent = #0088ff\n}\n").unwrap();
+    let (ok, out, err) = check_unit(&u, &scenes);
+    assert!(ok, "{out}{err}");
+    assert!(out.contains("unit   · Piece: compiled in "), "an import changed: compiled again:\n{out}");
+    let now = kept_units(&scenes);
+    assert_eq!(now.len(), 2, "a second entry, under the new key: {now:?}");
+    let (_, out, _) = check_unit(&u, &scenes);
+    assert!(out.contains("from the cache in "), "and that one is read back too:\n{out}");
+
+    // The unit itself changes: compiled again.
+    std::fs::write(&u, std::fs::read_to_string(&u).unwrap().replace("corner: 4", "corner: 5")).unwrap();
+    let (ok, out, err) = check_unit(&u, &scenes);
+    assert!(ok && out.contains("unit   · Piece: compiled in "), "{out}{err}");
+
+    // An error is said, with how long it took, and nothing is kept for it.
+    let before = kept_units(&scenes).len();
+    std::fs::write(&u, "library Badge {\n    component Piece() {\n        size: 10, 10\n        box { from: 0, 0; size: nowhere_w, 10 }\n    }\n}\n").unwrap();
+    let (ok, out, err) = check_unit(&u, &scenes);
+    assert!(!ok && err.contains("'nowhere_w' is not something this unit can see") && err.contains("unit   · Piece: not compiled ("), "{out}{err}");
+    assert_eq!(kept_units(&scenes).len(), before);
+    let _ = std::fs::remove_dir_all(&d);
+}

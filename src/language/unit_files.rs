@@ -30,3 +30,60 @@ pub(crate) fn unit_files(path: &Path) -> Result<Vec<(PathBuf, String)>, String> 
         }
     }
 }
+
+/// A component a library offers: its name, and the first parameter a unit cannot take (its name
+/// and kind, e.g. `r: record`), if any: such a component is a helper of the others, not a unit.
+pub(crate) struct Offered {
+    pub name: String,
+    pub not_a_unit: Option<(String, String)>,
+}
+
+/// The components a library's text offers (`library X { component Piece(…) { … } }`), in the
+/// order written, read without compiling it; empty when it is not a library or does not parse.
+/// (`pleamar --check` of a unit checks each: `units::check`.)
+pub(crate) fn components(source: &str) -> Vec<Offered> {
+    use super::tokens::{Token, TokenKind};
+    use super::tree::Entry;
+    let word = |t: Option<&Token>| match t.map(|t| &t.kind) {
+        Some(TokenKind::Id(w)) => Some(w.clone()),
+        _ => None,
+    };
+    let sym = |t: Option<&Token>, s: &str| matches!(t.map(|t| &t.kind), Some(TokenKind::Sym(x)) if *x == s);
+    let Ok(tokens) = super::tokens::tokenize(source) else { return Vec::new() };
+    let Ok(entries) = super::tree::parse(&tokens) else { return Vec::new() };
+    let lib = entries.iter().find_map(|e| match e {
+        Entry::Node(n) if word(n.head.first()).as_deref() == Some("library") => Some(n),
+        _ => None,
+    });
+    let Some(lib) = lib else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in lib.body.as_deref().unwrap_or(&[]) {
+        let Entry::Node(n) = e else { continue };
+        if word(n.head.first()).as_deref() != Some("component") {
+            continue;
+        }
+        let Some(name) = word(n.head.get(1)) else { continue };
+        // Its parameters' kinds, at depth one of its parenthesis: `name: kind`.
+        let mut not_a_unit = None;
+        let (h, mut i, mut depth) = (&n.head, 2, 0);
+        while i < h.len() {
+            if sym(h.get(i), "(") {
+                depth += 1;
+            } else if sym(h.get(i), ")") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            } else if depth == 1 && sym(h.get(i + 1), ":") && (sym(h.get(i - 1), "(") || sym(h.get(i - 1), ",")) {
+                if let (Some(p), Some(k)) = (word(h.get(i)), word(h.get(i + 2))) {
+                    if !matches!(k.as_str(), "number" | "bool" | "color" | "text") && not_a_unit.is_none() {
+                        not_a_unit = Some((p, k));
+                    }
+                }
+            }
+            i += 1;
+        }
+        out.push(Offered { name, not_a_unit });
+    }
+    out
+}

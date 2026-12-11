@@ -9,6 +9,8 @@
 #![allow(dead_code)]
 
 pub mod cache;
+/// Track F: `pleamar --check` of a unit through the cache (`check::check`).
+pub mod check;
 
 use crate::lazy::LazyProto;
 
