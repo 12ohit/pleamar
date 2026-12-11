@@ -398,3 +398,46 @@ What did not pay, or was not done:
 - **C, the heap held over live (217 MB at rest; 346 MB right after a reload, 486 live / 832 anon):** a heap per reading also with the scenes thread off did not help at rest (1169 vs 1153 MB anon); the scenes thread on settles the same (1142). Packing the scene after compiling (§8.3) is still the road; not done.
 - **Readers (53 MB):** exact-capacity lists changed nothing (53.33 MB): it is the transitive closure itself (who reads each fact and property, through the binds), not slack; CSR would save only the list headers (~7 MB) and the lists grow in place when a prototype is attached (`attach_range`). Not done.
 - E (the scenes thread growing as rows grow) not looked at.
+
+### 8.7 What the heap held over live, found (2026-12-11, branch `mem2`, from `86de6e1`)
+
+Long-chat rig (`rep.sh`: the owner's design copy, 300 messages with pieces 31 32 21, a file touched after start, at rest 80 s later), ola's switches, `PLEAMAR_SCENES_THREAD=off`. Rss / anonymous; two runs of the same code differ by up to ±25 MB.
+
+**What it is.** `PLEAMAR_MEMORY` now also says mimalloc's pages (`mi_heap_visit_blocks`: blocks made ready, in use, free in them, by block size). At rest: 876 MB in pages, **801 MB in blocks used, 75 MB free in them** (447 pages under a quarter used, most in the 192, 448 and 640 B classes); live by the bytes asked 753 MB (the rest of "used", ~48 MB, is size classes rounding up); glibc's malloc 32 MB in use and 23–26 free kept, `[anon]` 37–40 MB in all (`malloc_trim(0)` after each collect took it to 37: not kept). So §8.6's "217 MB held over live" was the size classes (~48), free blocks in pages (75), the C libraries' malloc (~58) and the card's driver — and **huge pages**: on this machine `transparent_hugepage/enabled` is `always` (`khugepaged/max_ptes_none` 511), and **504 of the 887 MB** of `[anon:mimalloc]` were 2 MB pages. A 64 KB page of blocks touched makes the 2 MB around it resident, and `khugepaged` puts back together, as the window lives on, every 2 MB that a purge had freed in parts.
+
+| Run | Rss / anon at rest | `--check`, empty cache, CPU (factory · owner's) |
+| --- | --- | --- |
+| `86de6e1` | 1106 / 942, 1102 / 937 | 3.48 · 5.86 s (4 runs, medians) |
+| no huge pages anywhere (`MIMALLOC_ALLOW_THP=0`, or the heap told `MADV_NOHUGEPAGE` from the start) | 1039 / 875, 1037 / 873, 1038 / 873 | **3.67 · 6.30 s (+6 %)**: the compiler's walks miss the TLB more |
+| `PLEAMAR_HUGE_PAGES=off`: huge pages for the first reading only | 1042 / 878 | as `86de6e1` (later readings +6 %) |
+| **default now: huge pages only while a scene is read** (`c647bbd`) | 1045 / 883, 1070 / 905, 1035 / 869, 1047 / 883 | 3.27 · 5.33 against 3.30 · 5.38 (3 runs each, interleaved) |
+
+The heap's own mappings (`[anon:mimalloc]`, read from `/proc/self/maps`) are told `MADV_HUGEPAGE` before each reading (`read_on_scenes_thread`) and `MADV_NOHUGEPAGE` after each `collect`; the process is not (`PR_SET_THP_DISABLE` would go on to every program the window starts). The first reading is as the system has it. Some 50 MB at rest; and at rest `khugepaged` no longer fills the heap's holes back, which the 80 s of the rig do not show (the owner's window lives for hours). Where the system does not make huge pages by itself (`madvise` or `never`), nothing is told.
+
+**The kept scenes** (`PLEAMAR_SCENES_KEPT`, same rig, file put back as it was, then touched again: two returns to a state seen before):
+
+| `KEPT` | at rest | a return to a state seen before (files changed → on screen) |
+| --- | --- | --- |
+| 2 (default) | 1035 / 869 | given back: 465, 450 ms |
+| 1 | 1062 / 897 | given back: 456, 474 ms (the rig keeps only one) |
+| 0 | **820 / 655 (−215)** | read back from the disk cache (545–564 ms): 1067, 1017 ms (+~570 ms) |
+
+A change to a state not seen before is compiled whatever `KEPT` says (5.8–8.6 s here). Default not changed.
+
+**Where the window's memory is at rest** (`alloc-report` build, `PLEAMAR_MEMORY=owners PLEAMAR_MEMORY_AT=75`; Rss 1062, anonymous 884, live 753 MB):
+
+| Owner | MB live |
+| --- | --- |
+| the scene on screen | 272 |
+| its origin: `prepared` kept to give it back fast, inputs | 25 |
+| the scene kept to give back (`KEPT`) | 292 |
+| render: draw list (shape memo 9.7, hidden/plan/glass 10, stretches 3.4, …) | 40 |
+| render: readers | 29 |
+| render: props 9.8, follows 7.2, `z:` memo 5.7, name index 4.7, rule index 3.5, zone memo 2.8, onlookers 2.3, compose memo 2.2, rule states 1.7, the rest 3 | 43 |
+| other threads and statics (text workshop, logic VM, 12 MB of interned names, fonts) | 50 |
+| heap, not live: size classes ~48, free blocks in pages 75 | ~123 |
+| glibc's malloc (the C libraries), the card's driver `[anon]` | ~40 Rss |
+
+The scene by part (`scene-bytes`, the design alone: 637 900 instructions, 113 470 properties, 247 MB live): `Instr` buffer 38.9, `Solid` payloads 39.9, `Text` 33.2, `Fill` 8.2, `Shape` 5.6, the other kinds 9.7; `prepared` 24.7; behaviours 17.5 (`Bind` ×45 701: 14.3); zones 18.9 (`under` 6.7, `label` 2.9, `active` 2.9, the list 5.3); rules 4.1; props 3.5, facts 2.4, types 1.9, texts 1.3, translations 0.9; nodes shared between parts, freed with the scene, 21.6; statics left after it 36.4.
+
+Next, by size: the kept scene (the owner's choice, above); free blocks in pages (75 MB, small classes the compiler's temporaries leave half empty: a reading's temporaries in a heap of their own would take them); `prepared` kept with the scene on screen (25 MB, only to give it back half a second faster).
