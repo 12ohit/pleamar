@@ -568,7 +568,8 @@ fn args(given: Vec<String>) -> Args {
                 let path = value();
                 // A library with components is a unit: checked alone (`docs/design-units.md` §5).
                 if units::is_unit_file(std::path::Path::new(&path)) {
-                    std::process::exit(units::check(&path));
+                    // Through the units' cache: kept, and read back while it does not change.
+                    std::process::exit(units::check::check(&path));
                 }
                 let read = scenes::from_file::read(&path);
                 // A scene just compiled is kept on disk before the process ends (`scene_cache`).

@@ -1,0 +1,11 @@
+// A unit whose own colour is made from a host colour inside if()/mix() (`mint` is the host's).
+// Track F survey: the error names `mint` but suggests `fact mint`, which is not a colour (and a
+// unit has no interface declaration for a colour: only a `color` parameter); a second error then
+// follows at the `bg` use ("expected a colour here", naming the hidden host file).
+library HostColourLet {
+    component Piece(room: number = 200) {
+        size: room, 40
+        let bg = if(1, mint, mix(mint, #ffffff, 0.5))
+        box { from: 0, 0; size: room, 40; color: bg }
+    }
+}

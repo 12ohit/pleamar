@@ -72,6 +72,17 @@ fn key_name(key: UnitKey) -> String {
     format!("{:016x}{:016x}", key.0[0], key.0[1])
 }
 
+/// Where a loaded unit came from (`UnitCache::load_said`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Came {
+    /// Already loaded by this process.
+    Memory,
+    /// Read from its entry on disk.
+    Disk,
+    /// Compiled now (and kept, when it has a key and the cache is on disk).
+    Compiled,
+}
+
 /// Where compiled units are kept, and the ones already in memory.
 pub struct UnitCache {
     /// The scene cache folder (units go in its `units/`), or None: nothing on disk.
@@ -120,8 +131,13 @@ impl UnitCache {
     /// A unit whose files cannot be read now has no key: it is compiled, not kept (the compiler
     /// says what is wrong).
     pub fn load_with(&self, path: &Path, component: Option<&str>, compile: impl FnOnce(&Path, Option<&str>) -> Result<UnitProto, String>) -> Result<Arc<UnitProto>, String> {
+        self.load_said(path, component, compile).map(|(u, _)| u)
+    }
+
+    /// `load_with`, saying where the unit came from (`pleamar --check` of a unit says it).
+    pub fn load_said(&self, path: &Path, component: Option<&str>, compile: impl FnOnce(&Path, Option<&str>) -> Result<UnitProto, String>) -> Result<(Arc<UnitProto>, Came), String> {
         let Some(key) = key_for(path, component) else {
-            return compile(path, component).map(Arc::new);
+            return compile(path, component).map(|u| (Arc::new(u), Came::Compiled));
         };
         let who = (std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()), component.map(str::to_owned));
         {
@@ -134,11 +150,11 @@ impl UnitCache {
                 mem.by_key.remove(&old);
             }
             if let Some(u) = mem.by_key.get(&key) {
-                return Ok(u.clone());
+                return Ok((u.clone(), Came::Memory));
             }
         }
-        let unit = match self.read(key) {
-            Some(u) => u,
+        let (unit, came) = match self.read(key) {
+            Some(u) => (u, Came::Disk),
             None => {
                 let t0 = std::time::Instant::now();
                 let mut u = compile(path, component)?;
@@ -147,11 +163,11 @@ impl UnitCache {
                     println!("units  · {}: compiled in {:.0} ms", path.display(), t0.elapsed().as_secs_f64() * 1e3);
                 }
                 self.write(&u, path);
-                u
+                (u, Came::Compiled)
             }
         };
         let mut mem = self.mem.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(mem.by_key.entry(key).or_insert_with(|| Arc::new(unit)).clone())
+        Ok((mem.by_key.entry(key).or_insert_with(|| Arc::new(unit)).clone(), came))
     }
 
     /// The unit of `key` kept on disk, if there is a whole one. One that is not is removed.

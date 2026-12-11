@@ -1,0 +1,13 @@
+// A unit's own colour (`let accent`) said to be "not something this unit can see": inside a
+// `let` made with `mix(k, accent, …)`, whose first value is a number (`k`, a fact), `accent` is
+// read where a number goes. The name is the unit's own; the error should say a colour is not a
+// number. (Track F survey: a real piece hit this once the host's `card` was declared as a fact.)
+library OwnColour {
+    fact k = 0
+    let accent = #ff0000
+    component Piece(room: number = 200) {
+        size: room, 40
+        let bg = mix(k, accent, 0.5)
+        box { from: 0, 0; size: room, 40; color: bg }
+    }
+}
