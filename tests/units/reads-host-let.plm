@@ -1,0 +1,7 @@
+// Not a unit: it reads a `let` of the scene that used to import it.
+library Wide {
+    component Wide() {
+        size: sidebar_w, 20
+        box { from: 0, 0; size: sidebar_w, 20; color: #ffffff }
+    }
+}

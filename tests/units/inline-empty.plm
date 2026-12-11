@@ -1,0 +1,8 @@
+// The same host as `inline-toggle.plm`, without the toggle: what the host itself makes.
+import "toggle.plm"
+scene InlineEmpty {
+    surface { size: 400, 200 }
+    prop w = 80
+    column {
+    }
+}

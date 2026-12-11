@@ -1,0 +1,13 @@
+// A unit that imports a helper library: its colour and its component.
+import "helper.plm"
+
+library Badge {
+    component Badge(n: number = 3) {
+        size: 60, 20
+        box { from: 0, 0; size: 60, 20; corner: 10; color: accent; opacity: 0.3 }
+        row { at: 4, 2; gap: 4
+            Dot(r: n)
+            Dot(r: n + 1)
+        }
+    }
+}

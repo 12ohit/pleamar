@@ -1,0 +1,7 @@
+// Not a unit: it reads a property of a layout of the host (`panel.width`).
+library Lost {
+    component Lost(h: number = 10) {
+        size: 40, h
+        box { from: 0, 0; size: panel.width, h; color: #ffffff }
+    }
+}

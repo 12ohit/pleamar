@@ -1,0 +1,10 @@
+// The toggle unit unfolded inline, as a scene imports it today: what a mounted instance must equal
+// (`tests/units_compile.rs`, `the_proto_is_the_component_unfolded`).
+import "toggle.plm"
+scene InlineToggle {
+    surface { size: 400, 200 }
+    prop w = 80
+    column {
+        Toggle(w: w)
+    }
+}

@@ -9,6 +9,7 @@ mod compiler;
 pub mod inputs;
 pub mod libs;
 pub mod rows;
+pub(crate) mod unit_compile;
 mod figure;
 mod tokens;
 mod tree;

@@ -56,6 +56,11 @@ pub struct UnitProto {
     pub key: UnitKey,
     pub iface: UnitIface,
     pub proto: LazyProto,
+    /// Added by track A: the events the proto's rules hear or emit (`Trigger::On`, `Effect::Signal`,
+    /// `Effect::SignalWith`), as `(SignalId in the proto, name)`: the `LazyProto` has no list for
+    /// them, and a unit's events are its interface (`iface.NAME`) or global (`demo`).
+    #[serde(default)]
+    pub ext_signals: Vec<(u32, String)>,
 }
 
 impl UnitProto {
@@ -70,8 +75,32 @@ impl UnitProto {
 /// `None` for the library's only exported one (an error if there are several).
 /// Errors are ready to show (`file:line:col: …`, as the compiler's).
 pub fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitProto, String> {
-    let _ = (path, component);
-    Err("units: compiling a unit is not built yet (track A)".into())
+    crate::language::unit_compile::compile_unit(path, component)
+}
+
+/// Added by track A: whether a unit may read `name` without it being its own, imported, a
+/// parameter or its interface: `compiler::ALWAYS`, `time`, `ticks`, `demo`, live values' facts, and
+/// any name starting with one of `GLOBAL_PREFIXES` (the clock words are `clock.*`).
+pub fn is_global(name: &str) -> bool {
+    crate::language::unit_compile::is_global(name)
+}
+
+/// Added by track A: whether the file at `path` is a unit (a `library` with at least one
+/// component), read without compiling it. `pleamar --check` checks such a file as a unit.
+pub fn is_unit_file(path: &Path) -> bool {
+    crate::language::unit_compile::is_unit_file(path)
+}
+
+/// Added by track A: `pleamar --check FILE` of a unit: every component of the file compiled alone,
+/// its interface and counts printed, then `FILE: ok · …`; errors on stderr. The exit code.
+pub fn check(path: &str) -> i32 {
+    crate::language::unit_compile::check(path)
+}
+
+/// Added by track A: a scene file read whole, as the compiler makes it (no cache, nothing left
+/// out): to compare a unit with its component unfolded inline (`tests/units_compile.rs`).
+pub fn read_scene(path: &Path) -> Result<crate::scene::Scene, String> {
+    crate::language::read_file(&path.to_string_lossy()).map(|(s, _)| s)
 }
 
 /// Track C: the key of a unit as it is on disk now (reads the unit and its imports).

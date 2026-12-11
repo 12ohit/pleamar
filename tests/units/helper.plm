@@ -1,0 +1,8 @@
+// A library a unit imports (`badge.plm`).
+library Helper {
+    let accent = #ff8800
+    component Dot(r: number = 4) {
+        size: r * 2, r * 2
+        ellipse { at: r, r; radius: r; color: accent }
+    }
+}
