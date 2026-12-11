@@ -245,6 +245,10 @@ pub struct DrawList {
     why_kinds: std::collections::BTreeMap<&'static str, (std::time::Duration, u64)>,
     /// This frame: stretches copied, and stretches put together.
     pub copied: (u32, u32),
+    /// (`PLEAMAR_TIMING`) why nothing was copied in the last composing, if it was not.
+    pub copy_off: &'static str,
+    /// (`PLEAMAR_TIMING`) nanoseconds in compose: before the walk, copying stretches, keeping them, the rest of the walk and after.
+    pub inside_ns: [u64; 4],
     plan: Plan,
     /// Each body shape as it came out the last time, by instruction, and for
     /// which instructions (see `ShapeMemo`).
@@ -2689,6 +2693,7 @@ impl DrawList {
     }
 
     pub fn compose(&mut self, instrs: &[Instr], c: Ctx, texts: &[String], tip: &mut Texts, field: Option<FieldView>, size: (f32, f32), hud: bool) {
+        let inside_t0 = timing_enabled().then(std::time::Instant::now);
         tip.begin_frame();
         static WHY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         self.why_debug = *WHY.get_or_init(|| std::env::var_os("PLEAMAR_DEBUG_STRETCHES").is_some());
@@ -2711,6 +2716,9 @@ impl DrawList {
                 && k.window_tex == self.window_tex
         }) && self.copy_texts.len() == texts.len();
         let copying = !self.no_copy && c.seen.is_some() && !self.collect_texts && same_key;
+        self.copy_off = if copying { "copying" } else if self.no_copy { "no_copy" } else if c.seen.is_none() { "no seen" } else if self.collect_texts { "collect_texts" } else if let Some(k) = self.copy_key.as_ref() {
+            if k.instrs != instrs_id { "instrs" } else if k.size != size { "size" } else if k.hud != hud { "hud" } else if k.scale != tip.scale() { "scale" } else if k.reduced_motion != self.reduced_motion { "reduced" } else if k.selected != self.selected { "selected" } else if k.skip != self.skip { "skip" } else if k.order != self.order { "order" } else if k.views != self.views { "views" } else if k.window_tex != self.window_tex { "window_tex" } else { "texts len" }
+        } else { "no key" };
         if self.why_debug && !copying {
             let k = self.copy_key.as_ref();
             let r: &'static str = if self.no_copy { "no_copy" } else if c.seen.is_none() { "no seen" } else if self.collect_texts { "collect_texts" } else if let Some(k) = k {
@@ -2980,6 +2988,11 @@ impl DrawList {
         let mut last_idx = usize::MAX;
         self.clock_readers.clear();
         let mut why_step: Option<(std::time::Instant, &'static str)> = None;
+        let timing_inside = timing_enabled();
+        let walk_t0 = timing_inside.then(std::time::Instant::now);
+        if let Some(t) = walk_t0 {
+            self.inside_ns[0] += (t - inside_t0.unwrap()).as_nanos() as u64;
+        }
         while next < sequence.len() {
             let here = next;
             if self.why_debug {
@@ -3012,7 +3025,11 @@ impl DrawList {
             if open_stretch.as_ref().is_some_and(|o| here >= o.to) {
                 if let Some(o) = open_stretch.take() {
                     let closed = body.is_none() && text_fx.is_none() && text_select.is_none();
+                    let t = timing_inside.then(std::time::Instant::now);
                     self.keep(o, c, tip, placed_stops.len(), (transforms.len(), clips.len(), opacity_groups.len()), closed, sequence);
+                    if let Some(t) = t {
+                        self.inside_ns[2] += t.elapsed().as_nanos() as u64;
+                    }
                 }
             }
             // One that starts here: copied from the frame before if nothing it
@@ -3137,6 +3154,7 @@ impl DrawList {
                                 true
                             }
                     };
+                    let copy_t = timing_inside.then(std::time::Instant::now);
                     if copying && self.kept.get(which).and_then(Option::as_ref).is_some_and(same) {
                         // Taken out while it is copied: the lists are moved along meanwhile.
                         let k = self.kept[which].take().unwrap();
@@ -3184,6 +3202,9 @@ impl DrawList {
                         self.kept[which] = Some(k);
                         copied += 1;
                         next = to;
+                        if let Some(t) = copy_t {
+                            self.inside_ns[1] += t.elapsed().as_nanos() as u64;
+                        }
                         continue;
                     }
                     if self.why_debug {
@@ -4413,6 +4434,9 @@ impl DrawList {
         }
         let why_t2 = self.why_debug.then(std::time::Instant::now);
         self.copied = (copied, made);
+        if let Some(t) = walk_t0 {
+            self.inside_ns[3] += t.elapsed().as_nanos() as u64;
+        }
         self.plan = plan;
         for message in [self.shadow.end_frame(true), self.clipping.end_frame(false)].into_iter().flatten() {
             eprintln!("{message}");

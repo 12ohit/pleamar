@@ -876,11 +876,12 @@ pub fn run(
     // The same, in the thread's own CPU time: what the wall clock counts includes waiting.
     let mut prof_cpu = [0f64; 8];
     // (`PLEAMAR_TIMING`) the rules and springs, in laps: CPU of each part, since the last report.
-    let mut laps = [0f64; 24];
+    let mut laps = [0f64; 28];
     // (`PLEAMAR_TIMING`) the behaviors: of their order walked, those visited, and those that act every round.
     let mut beh_counts = [0u64; 3];
     // (`PLEAMAR_TIMING`) the behaviors visited, by kind.
     let mut beh_kinds: std::collections::BTreeMap<&'static str, u64> = Default::default();
+    let mut beh_names: std::collections::HashMap<String, u64> = Default::default();
     let mut lap_c = 0f64;
     macro_rules! lap {
         ($i:expr) => {
@@ -892,6 +893,11 @@ pub fn run(
         };
     }
     let mut prof_c = thread_cpu_ms();
+    // (`PLEAMAR_TIMING`) a round that costs much more than the others: what came in it, and why.
+    let mut round_in: Vec<&'static str> = Vec::new();
+    let mut round_sleep = (0usize, false, 0usize, 0u32);
+    let mut round_visited = 0u64;
+    let mut round_writes = 0u64;
     let mut prof_frames = 0u32;
     let mut prof_t = crate::clock::now();
     let mut prof_since = crate::clock::now();
@@ -1141,6 +1147,21 @@ pub fn run(
                     _ => 9,
                 };
                 prof_arrived[kind] += 1;
+                if round_in.len() < 24 {
+                    round_in.push(match m {
+                        ToRender::Scene(_) => "scene",
+                        ToRender::LiveValues(..) => "live values",
+                        ToRender::Command(_) => "command",
+                        ToRender::Workshop(_) => "workshop",
+                        ToRender::Fact(n, _) | ToRender::ExternalFact(n, _) | ToRender::ExternalFactTold(n, _) | ToRender::Text(n, _) => n,
+                        ToRender::Describe(..) => "describe",
+                        ToRender::Query(..) => "query",
+                        ToRender::Signal(n) => n,
+                        ToRender::Frame(_) | ToRender::Shown(..) => "frame",
+                        ToRender::Wake => "wake",
+                        _ => "other",
+                    });
+                }
                 if let ToRender::Fact(name, _) | ToRender::ExternalFact(name, _) | ToRender::Text(name, _) = m {
                     *prof_named.entry(name).or_insert(0) += 1;
                 }
@@ -5149,7 +5170,9 @@ pub fn run(
         let mut clock_speed = 0.0f32;
         let mut clock_stepped = false;
         follows.begin(&scene.behaviors);
+        lap!(24);
         readers.look(1, &scene.behaviors, &facts, &mut props, &absent_behaviors);
+        lap!(25);
         // Only the behaviors that can do something this round, in their order: those that read
         // something that changed (`readers`, also as they go: one that moves a property dirties
         // whoever reads it further on), those that act every round (a blink, a wave, a spin, a
@@ -5161,7 +5184,11 @@ pub fn run(
         // The blinks, waves and binds nobody sees stay asleep (see `Sleepers`).
         sleepers.hold = sleepers.hold.saturating_sub(1);
         let sleep_allowed = waits.is_empty() && watchers.is_empty() && op.trace.is_empty() && sleepers.hold == 0 && pending_queries.is_empty();
-        for k in sleepers.fit(&scene.behaviors, lazy_rt.generation, sleep_allowed) {
+        let fit_woken = sleepers.fit(&scene.behaviors, lazy_rt.generation, sleep_allowed);
+        if timing {
+            round_sleep = (fit_woken.len(), sleep_allowed, waits.len() + watchers.len() + pending_queries.len(), sleepers.hold);
+        }
+        for k in fit_woken {
             match &scene.behaviors[k] {
                 b @ Behavior::Blink { .. } => {
                     blink_or_wave(b, k, &mut props, &facts, &mut blinks, &mut rng, now, dt, t_total, reduced_motion, &from_a_gesture, &mut moved_by, &mut blink_wakes, false, true);
@@ -5230,8 +5257,14 @@ pub fn run(
                     _ => "other",
                 };
                 *beh_kinds.entry(kind).or_default() += 1;
+                if let Behavior::Bind { prop, .. } | Behavior::Advance { prop, .. } = &scene.behaviors[k] {
+                    let n: &str = &scene.props[prop.0 as usize].0;
+                    let n = n.split('#').next().unwrap_or(n).trim_end_matches(|c: char| c.is_ascii_digit());
+                    *beh_names.entry(n.to_owned()).or_default() += 1;
+                }
             }
             if profiling {
+                round_visited += 1;
                 beh_counts[1] += 1;
                 if matches!(scene.behaviors[k], Behavior::Blink { .. } | Behavior::Wave { .. } | Behavior::Advance { .. }) {
                     beh_counts[2] += 1;
@@ -7872,11 +7905,17 @@ pub fn run(
                 println!("timing · properties written a round: {:.0}; that may be moving now: {}", props.writes as f64 / f, props.maybe_moving().len());
                 props.writes = 0;
                 println!("timing · compose, CPU in laps (ms a round): {}", laps[16..24].iter().map(|l| format!("{:.2}", l / f)).collect::<Vec<_>>().join(" · "));
+                println!("timing · before the behaviors, CPU in laps (ms a round): {}", laps[24..28].iter().map(|l| format!("{:.2}", l / f)).collect::<Vec<_>>().join(" · "));
+                println!("timing · compose inside (ms a round): {}", draw.inside_ns.iter().map(|n| format!("{:.2}", *n as f64 / 1e6 / f)).collect::<Vec<_>>().join(" · "));
+                draw.inside_ns = [0; 4];
                 println!("timing · rules and springs, CPU in laps (ms a round): {}", laps[..15].iter().map(|l| format!("{:.2}", l / f)).collect::<Vec<_>>().join(" · "));
-                laps = [0.0; 24];
+                laps = [0.0; 28];
                 println!("timing · behaviors a round: {:.0} of their order walked, {:.0} visited, {:.0} that act every round (of {})", beh_counts[0] as f64 / f, beh_counts[1] as f64 / f, beh_counts[2] as f64 / f, scene.behaviors.len());
                 beh_counts = [0; 3];
                 println!("timing · behaviors visited a round, by kind: {}", std::mem::take(&mut beh_kinds).iter().map(|(k, n)| format!("{k} {:.0}", *n as f64 / f)).collect::<Vec<_>>().join(" · "));
+                let mut names: Vec<_> = std::mem::take(&mut beh_names).into_iter().collect();
+                names.sort_by(|a, b| b.1.cmp(&a.1));
+                println!("timing · binds and spins visited a round, by name: {}", names.iter().take(10).map(|(k, n)| format!("{k} {:.0}", *n as f64 / f)).collect::<Vec<_>>().join(" · "));
                 println!("timing · nobody sees them, asleep: {} blinks and waves, {} binds (worked out again {} times in 300 rounds, {} woken)", sleepers.count, sleepers.binds_count, std::mem::take(&mut sleepers.worked_out), std::mem::take(&mut sleepers.woken));
                 let mut by: Vec<_> = props.writers.drain().collect();
                 by.sort_by(|a, b| b.1.cmp(&a.1));
@@ -7936,6 +7975,17 @@ pub fn run(
             } else {
                 println!("render · slow frame: {ms:.0} ms at {t_total:.2} s");
             }
+        }
+        if timing {
+            if sec[1] + sec[2] + sec[3] > 15.0 {
+                eprintln!(
+                    "timing · a long round: rules and springs {:.1} · compose {:.1} ms · came in: {:?} · sleepers woken {} (allowed {}, waits/watchers/queries {}, hold {}) · behaviors visited {} · properties written {} · stretches copied {} made {} ({}) · scene generation {}",
+                    sec[1] + sec[2], sec[3], round_in, round_sleep.0, round_sleep.1, round_sleep.2, round_sleep.3, round_visited, props.writes.saturating_sub(round_writes), draw.copied.0, draw.copied.1, draw.copy_off, lazy_rt.generation
+                );
+            }
+            round_in.clear();
+            round_visited = 0;
+            round_writes = props.writes;
         }
         if let Some(p) = &mut probe {
             // What kept this round going, by name: what moved on its own and the springs moving,
