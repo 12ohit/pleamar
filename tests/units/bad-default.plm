@@ -1,0 +1,7 @@
+// A default that is not a constant: an error that says what is allowed.
+library BadDefault {
+    component Bad(w: number = screen.width / 2) {
+        size: w, 10
+        box { from: 0, 0; size: w, 10; color: #336699 }
+    }
+}

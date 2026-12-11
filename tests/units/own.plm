@@ -1,0 +1,22 @@
+// A unit with what it has of its own (`tests/units_compile.rs`): an imported library's text, an
+// image by path, a library `prop` with its spring (each instance has its own), particles that
+// burst on its event, and parameters of every kind with constant defaults.
+import "words.plm"
+
+library Own {
+    image logo = file "logo.png", 16, 16
+    prop glow = 0 ~quick
+    event pop ->
+    fact open = false
+
+    component Own(w: number = 20 * 3 + 4, h: number = w / 2, tone: color = #ff000080, label: text = "hi", pic: image = logo, ease: spring = quick) {
+        size: w, h
+        box hit { from: 0, 0; size: w, h; color: tone; opacity: 0.5 + glow * 0.5; cursor: pointer }
+        image pic { at: 2, 2; size: 16, 16 }
+        image logo { at: 20, 2; size: 16, 16 }
+        text Words.greeting { at: 40, 10; size: 12; color: #ffffff }
+        text label { at: 40, 24; size: 12; color: #ffffff }
+        particles { at: 10, 10; count: 20; life: 1s; speed: 50 .. 80; spread: 360deg; size: 3; colors: #5ef2b0; opacity: 90%, 0%; shape: square; burst: pop }
+        on press hit { glow: 1 ~ease; emit pop }
+    }
+}

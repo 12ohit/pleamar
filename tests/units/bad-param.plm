@@ -1,0 +1,7 @@
+// A parameter a unit cannot take: an error that says what instead.
+library BadParam {
+    component Bad(r: record) {
+        size: 10, 10
+        box { from: 0, 0; size: 10, 10; color: #336699 }
+    }
+}
