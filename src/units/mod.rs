@@ -8,6 +8,8 @@
 //! A track may ADD fields or functions to these types; it must not rename or remove any.
 #![allow(dead_code)]
 
+pub mod cache;
+
 use crate::lazy::LazyProto;
 
 /// Track B: mounting a unit's instance at run time (`add_instance`, `Site`).
@@ -110,12 +112,17 @@ pub fn read_scene(path: &Path) -> Result<crate::scene::Scene, String> {
 /// Track C: the key of a unit as it is on disk now (reads the unit and its imports).
 /// `None` when a file cannot be read.
 pub fn key_for(path: &Path, component: Option<&str>) -> Option<UnitKey> {
-    let _ = (path, component);
-    None
+    cache::key_for(path, component)
 }
 
 /// Track C: the compiled unit, from the cache when its key matches, else compiled (`compile_unit`)
 /// and stored. Shared: the same key loaded twice gives the same `Arc`.
 pub fn load(path: &Path, component: Option<&str>) -> Result<Arc<UnitProto>, String> {
-    compile_unit(path, component).map(Arc::new)
+    load_with(path, component, compile_unit)
+}
+
+/// `load`, compiling with `compile` on a miss (added by track C: for tests, and for whoever
+/// compiles a unit another way). The program's cache (`cache::UnitCache::global`).
+pub fn load_with(path: &Path, component: Option<&str>, compile: impl FnOnce(&Path, Option<&str>) -> Result<UnitProto, String>) -> Result<Arc<UnitProto>, String> {
+    cache::UnitCache::global().load_with(path, component, compile)
 }
