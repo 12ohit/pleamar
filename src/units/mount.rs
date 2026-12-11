@@ -352,7 +352,7 @@ pub fn unit_of_row_proto(scene: &Scene, k: usize) -> UnitProto {
     proto.ext_texts = ext_texts;
     proto.ext_props = ext_props;
     proto.ext_images = ext_images;
-    UnitProto { key: UnitKey([0x756e_6974_7320_7472, k as u64]), iface, proto }
+    UnitProto { key: UnitKey([0x756e_6974_7320_7472, k as u64]), iface, proto, ext_signals: Vec::new() }
 }
 
 /// The site of a row's branch slot of `scene`, for the unit `unit_of_row_proto` made of its proto:

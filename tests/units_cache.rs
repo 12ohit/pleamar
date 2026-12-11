@@ -80,7 +80,7 @@ fn fake(component: Option<&str>) -> UnitProto {
         logic: None,
         imports: vec![],
     };
-    UnitProto { key: UnitKey([0, 0]), iface, proto }
+    UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals: Vec::new() }
 }
 
 /// A compile step that counts its calls.
