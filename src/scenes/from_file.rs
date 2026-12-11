@@ -55,6 +55,93 @@ fn live_now(path: &str, changed: &[std::path::PathBuf]) -> Option<(Vec<(FactId, 
 
 fn note_plugins(path: &str, e: &Scene) {
     *PLUGIN_LOGIC.lock().unwrap() = Some((path.to_owned(), e.plugins.iter().map(|p| p.logic.to_string_lossy().into_owned()).collect()));
+    *MOUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((path.to_owned(), crate::units::reload::Mounted::of(e)));
+}
+
+/// The units the scene on screen mounts, and the files its host read (track H): a change only in
+/// a unit's files swaps that unit in the running scene (`units::reload`), not read again whole.
+static MOUNTED: std::sync::Mutex<Option<(String, crate::units::reload::Mounted)>> = std::sync::Mutex::new(None);
+
+fn mounted(path: &str) -> Option<crate::units::reload::Mounted> {
+    MOUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().filter(|(p, m)| p == path && !m.sources.is_empty()).map(|(_, m)| m.clone())
+}
+
+/// What `units_now` did with a change.
+enum UnitsDid {
+    /// Swapped (or nothing to swap), or a unit that does not compile left as it ran: the scene is not read.
+    Done,
+    /// The scene is read again whole.
+    Whole,
+}
+
+/// Files of `path` changed: when only units' files, each unit changed swapped in the running scene
+/// (the render says whether it could). New files the units read now are added to `watched`.
+fn units_now(path: &str, changed: &[std::path::PathBuf], to_render: &Sender<ToRender>, watched: &mut Vec<std::path::PathBuf>, seen_at: std::time::Instant) -> UnitsDid {
+    use crate::units::reload::Plan;
+    let Some(m) = mounted(path) else { return UnitsDid::Whole };
+    let t0 = std::time::Instant::now();
+    match crate::units::reload::plan(&m, changed) {
+        Plan::NotUnits => UnitsDid::Whole,
+        Plan::Whole(why) => {
+            println!("reload · {path}: only units changed, but {why}: the scene is read again whole");
+            UnitsDid::Whole
+        }
+        Plan::Broken(e) => {
+            println!("reload · {path}: a unit does not compile: the one running stays");
+            eprintln!("reload · a unit does not compile: the one running stays:\n{e}");
+            let _ = to_render.send(ToRender::ReloadError(Some(e)));
+            UnitsDid::Done
+        }
+        Plan::Swap(list) if list.is_empty() => {
+            println!("reload · {path}: its units' files changed, not what they are: nothing to do");
+            // Put back as it runs (after one that did not compile): its error goes.
+            let _ = to_render.send(ToRender::ReloadError(None));
+            UnitsDid::Done
+        }
+        Plan::Swap(list) => {
+            let loaded_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let (tx, rx) = std::sync::mpsc::channel();
+            *RELOAD_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(seen_at);
+            crate::scene::SCENES_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if to_render.send(ToRender::Units(list.clone(), tx)).is_err() {
+                return UnitsDid::Done;
+            }
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(said)) => {
+                    println!("reload · {path}: only units changed: {said} (loaded in {loaded_ms:.1} ms), the scene not read again");
+                    let _ = to_render.send(ToRender::ReloadError(None));
+                    // What the scene runs with now, and what those units read now.
+                    let mut held = MOUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some((_, m)) = held.as_mut() {
+                        for w in &list {
+                            for s in m.sources.iter_mut().filter(|s| s.key == w.old.key) {
+                                s.key = w.new.key;
+                            }
+                        }
+                    }
+                    drop(held);
+                    for w in &list {
+                        let mut more: Vec<std::path::PathBuf> = crate::language::unit_files::unit_files(&w.path).map(|v| v.into_iter().map(|(p, _)| p).collect()).unwrap_or_default();
+                        more.extend(w.new.assets.iter().map(|(p, _)| p.clone()));
+                        for f in more {
+                            if !f.to_string_lossy().starts_with("pleamar:") && !watched.contains(&f) {
+                                watched.push(f);
+                            }
+                        }
+                    }
+                    UnitsDid::Done
+                }
+                Ok(Err(why)) => {
+                    println!("reload · {path}: a unit cannot be swapped in place ({why}): the scene is read again whole");
+                    UnitsDid::Whole
+                }
+                Err(_) => {
+                    println!("reload · {path}: the render did not answer the units' swap: the scene is read again whole");
+                    UnitsDid::Whole
+                }
+            }
+        }
+    }
 }
 
 /// The files the last compilation of `path` read (empty if it was another scene).
@@ -1300,6 +1387,23 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                         return;
                     }
                     last = read_as;
+                    let waiting = {
+                        let mut t = scene_turn.lock().unwrap();
+                        t.seen = watched.iter().cloned().zip(last.iter().copied()).collect();
+                        t.reading = false;
+                        t.compiling = false;
+                        t.take()
+                    };
+                    if !waiting.is_empty() && to_the_logic.send(Event::ReloadLogicOf(waiting.into())).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                // Only units changed: each swapped in the running scene, the scene not read again.
+                let before_units = watched.len();
+                if let UnitsDid::Done = units_now(&path, &changed, &to_render, &mut watched, seen_at) {
+                    last = read_as;
+                    last.extend(date(&watched[before_units..]));
                     let waiting = {
                         let mut t = scene_turn.lock().unwrap();
                         t.seen = watched.iter().cloned().zip(last.iter().copied()).collect();

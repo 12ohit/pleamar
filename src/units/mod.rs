@@ -17,6 +17,8 @@ use crate::lazy::LazyProto;
 /// Track B: mounting a unit's instance at run time (`add_instance`, `Site`).
 pub mod mount;
 pub use mount::{add_instance, Site};
+/// Track H (F2): hot reload of one unit in a running scene (`reload::plan`, `reload::swap_in`).
+pub mod reload;
 use crate::scene::FactId;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -121,6 +123,17 @@ pub fn read_shared(path: &Path) -> Result<Shared, String> {
     crate::language::shared_file::read(path)
 }
 
+/// Added by track H: a unit a scene mounts, where it comes from (`LazyBranches::unit_sources`):
+/// what hot reload looks at when a file changes (`reload::plan`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct UnitSource {
+    /// The key it was mounted with (its `UnitProto::key`).
+    pub key: UnitKey,
+    /// Its file (canonical) and the component mounted.
+    pub path: PathBuf,
+    pub component: String,
+}
+
 /// A compiled unit: a row-less `LazyProto` plus its interface.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[serde(bound(deserialize = "'de: 'static"))]
@@ -151,6 +164,16 @@ pub struct UnitProto {
     pub shaders: Vec<crate::shaders::UserShader>,
     #[serde(default)]
     pub fonts: Vec<PathBuf>,
+    /// Added by track H: the files it carries besides its `.plm` files —its images, shaders, fonts
+    /// and other attachments (`Scene::attachments` of its compile)—, each with the hash of its bytes
+    /// when it was compiled (`cache::asset_hash`). Part of its key: a unit whose `logo.png` changed
+    /// is compiled again (`cache::UnitCache::load_said`).
+    #[serde(default)]
+    pub assets: Vec<(PathBuf, u64)>,
+    /// Added by track H: the key of its `.plm` files alone (`key_for`), under which it is kept on
+    /// disk; `key` is this one with `assets` (the same when it carries none).
+    #[serde(default)]
+    pub files_key: Option<UnitKey>,
 }
 
 impl UnitProto {
@@ -221,7 +244,8 @@ pub fn instance_marks(i: &crate::lazy::InstanceOf) -> [String; 4] {
 }
 
 /// Track C: the key of a unit as it is on disk now (reads the unit and its imports).
-/// `None` when a file cannot be read.
+/// `None` when a file cannot be read. (Track H: this is the key of its `.plm` files, under which it
+/// is kept; a loaded unit's `UnitProto::key` adds the bytes of what it carries, `assets`.)
 pub fn key_for(path: &Path, component: Option<&str>) -> Option<UnitKey> {
     cache::key_for(path, component)
 }

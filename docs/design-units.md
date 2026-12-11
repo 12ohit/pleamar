@@ -196,3 +196,71 @@ compile: `tests/units_compile.rs`.
 Later phases (not now): F2 hot reload of one unit and its Luau logic (a unit's `NAME.luau` beside it);
 F3 ola mounts its pieces and faces and checks only the changed unit; F4 themes as `theme.*` values;
 F5 rows of a list as unit instances, only those in sight.
+
+## 7. F2: hot reload of one unit (track H, 2026-12-11)
+
+`src/units/reload.rs`. The scene's watcher (`scenes::from_file::units_now`) knows the units the scene on
+screen mounts and the files its host read itself (`LazyBranches::unit_sources`, `host_files`, noted with
+the plugins). When every file that changed is a unit's (its `.plm` or what it imports) and none is the
+host's, the scene is not read again:
+
+1. `reload::plan`: each unit touched is loaded again (`units::load`: compiled, or found by its key) and
+   compared with the one the scene runs with (`UnitCache::by_key`: kept in memory, `gone`, or on disk).
+   It has to fit what the host compiled for it (`reload::fits`): the same component, parameters,
+   interface (`text`/`fact`/`model`/`event`) and their starting values, the same texts, images, shaders
+   and fonts of its own. Else the whole scene is read again (`reload · …: only units changed, but …`).
+   A unit that does not compile: the one running stays, and its error is shown as a scene's.
+   A file it carries that is not a `.plm` (an image, a shader, a font) changed: read again whole (the
+   pictures are made again with it); the unit is compiled again because its key has those bytes.
+2. `ToRender::Units`: the render swaps it (`reload::swap_in`): the new proto is added (the old one stays,
+   holding the blocks let go of it), each instance's maps are made by name from what it mapped (every
+   name the new unit reads has to be one it mapped, or a global the host has: else the whole scene is
+   read again), its slot points at the new proto, and its block is noted in `LazyRuntime::swap_now`.
+   `sync_lazy_branches` detaches those whatever their grace and attaches them again from the new proto
+   in the same frame; a block of the same size goes to the new proto's free list (used again at once).
+   The render answers through a channel; the watcher waits for it (5 s at most).
+3. State: an instance's own properties (`x`, `v`, `target`) and facts start from what they had, by name,
+   where the new one has the name (`LazyRuntime::carry`). The interface is the host's and stays.
+
+Cache key (track E's report): a unit is kept under the key of its `.plm` files (`key_for`); its
+`UnitProto::key` is that with the hash of each file it carries (`assets`: its compile's attachments,
+its images from files, its fonts), and one kept whose assets say something else now is compiled
+again. A file's hash is read again only when its date or size changed (`cache::asset_hash`). The
+files a unit carries are watched with the scene. `cache::FORMAT` 2.
+
+Log lines: `reload · PATH: only units changed: FILE (N instances) swapped in X ms (loaded in Y ms), the
+scene not read again`, then `reload · the new scene on screen: … ms after its files changed`.
+
+Measured (2026-12-11, release, headless film, a host of 1500 rows mounting one unit): from saving the
+unit to its new frame on screen 66–67 ms (the unit loaded in 0.6–1.1 ms, swapped in 0.02 ms, attached
+again in 0.02 ms; the rest is the watcher's polling and settling, 120 + 60 ms at most); the same host
+read again whole (a host file or the unit's interface changed): 111–117 ms (read in 42–49 ms). The gap
+grows with the host: the swap does not depend on it.
+
+Not yet (F2): a unit's `NAME.luau` run per instance (design below); a unit mounting another.
+
+### 7.1 Design (not built): a unit's logic per instance
+
+- A unit's `NAME.luau` (`UnitIface::logic`) runs once per attached instance, in a Luau state of its own
+  (`logic_luau` makes one per plugin today: the same, keyed by the instance's name `SITE`).
+- It sees its interface by its bare names: `fact.count`, `text.title`, `model.items`, `on("tell", …)`,
+  `emit("tell")`; the logic thread maps them to the host's `SITE.count`… (the names `add_instance`
+  gave the instance, `LazySlot::row_*` by name). It sees the global facts as any logic.
+- Started when the instance is attached (`sync_lazy_branches` tells the logic thread: `Event::UnitUp(SITE,
+  logic path, names)`), stopped after its grace when detached (`UnitDown`), so a unit not in sight runs nothing.
+- Hot reload: the logic's watcher watches each unit's `.luau`; a change restarts only that unit's states
+  (`ReloadLogicOf` with the unit's file: each instance's state started again, its interface values kept
+  in the host).
+- Missing: the instance events on the logic side (`Event` variants), the name mapping per state in
+  `logic_luau.rs`, and the watcher's list growing with the units' `.luau` files.
+
+### 7.2 Design (not built): a unit mounting another
+
+- Today `mount_statement::preload` refuses it inside a unit's compile (`UNIT_HOST`). Nested: the inner
+  unit is loaded first (its own key), the outer one's proto carries an inner **site** (a `LazySlot`
+  template with the outer proto's local ids: `when`, size props, splice points inside the outer proto),
+  and its key includes the inner unit's key.
+- At run time, attaching an outer instance makes its inner slots (relocated with the outer block, as a
+  row's branch is with its row) and adds them to `scene.lazy.slots` / `LazyRuntime::slots`; detaching
+  the outer one lets them go first. A change in the inner unit swaps only the inner protos (`swap_in` over
+  the inner key), the outer ones untouched; a change in the outer one re-makes its inner sites.

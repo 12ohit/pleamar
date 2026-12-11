@@ -1743,6 +1743,32 @@ pub fn run(
                     }
                     None => eprintln!("render · I don't know the text '{name}'"),
                 },
+                ToRender::Units(swaps, reply) => {
+                    // Only units changed (`units::reload`): their instances swapped in place, attached
+                    // again from the new proto by `sync_lazy_branches` in this same frame.
+                    let t0 = std::time::Instant::now();
+                    let mut said = Vec::new();
+                    let mut failed = None;
+                    for w in &swaps {
+                        match crate::units::reload::swap_in(&mut scene, &mut lazy_rt, &w.old, &w.new) {
+                            Ok(n) => said.push(format!("{} ({n} instance{})", w.path.display(), if n == 1 { "" } else { "s" })),
+                            Err(why) => {
+                                failed = Some(format!("{}: {why}", w.path.display()));
+                                break;
+                            }
+                        }
+                    }
+                    match failed {
+                        Some(why) => {
+                            let _ = reply.send(Err(why));
+                        }
+                        None => {
+                            scenes_placed += 1;
+                            shown_pending = Some((scenes_placed, crate::clock::now(), std::time::Instant::now()));
+                            let _ = reply.send(Ok(format!("{} swapped in {:.2} ms", said.join(", "), t0.elapsed().as_secs_f64() * 1000.0)));
+                        }
+                    }
+                }
                 ToRender::LiveValues(set, fonts) => {
                     // A font file replaced at its path: what is written is laid out again with it.
                     atlas_stale |= fonts;
@@ -12480,6 +12506,72 @@ fn rows_count(scene: &Scene, name: &'static str, v: f32, over: &mut std::collect
 /// per-prototype free list when available), and detaches hidden instances after their grace
 /// time while `quiet`. Never re-reads or re-prepares the whole scene.
 #[allow(clippy::too_many_arguments)]
+/// Lets go of the instance attached at `slot_idx` now: its block cleared and given to `proto_idx`'s
+/// free list (its own proto's, or the one its unit was swapped for when their blocks are the same size).
+#[allow(clippy::too_many_arguments)]
+fn detach_slot(
+    slot_idx: usize,
+    proto_idx: usize,
+    scene: &mut Scene,
+    rt: &mut crate::lazy::LazyRuntime,
+    props: &mut Props,
+    rules: &mut Vec<RuleState>,
+    inside: &mut Vec<bool>,
+    was_live: &mut Vec<bool>,
+    keeps: &mut Vec<usize>,
+    kept: &mut std::collections::HashMap<usize, (usize, f32)>,
+    sticks: &mut Vec<usize>,
+    stuck: &mut std::collections::HashMap<usize, (f32, bool, Option<Instant>)>,
+    stuck_resting: &mut std::collections::HashSet<usize>,
+    follows: &mut Follows,
+    readers: &mut Readers,
+    onlookers: &mut Onlookers,
+    draw: &mut crate::gpu::DrawList,
+    letters: &mut crate::text::Texts,
+    zone_memo: &mut ZoneMemo,
+) {
+    let st = &mut rt.slots[slot_idx];
+    let block = st.block.take().unwrap();
+    let what = scene.lazy.slots[slot_idx].what();
+    let (size_w, size_h) = (scene.lazy.slots[slot_idx].size_w, scene.lazy.slots[slot_idx].size_h);
+    let rf = std::mem::take(&mut st.reader_facts);
+    let rp = std::mem::take(&mut st.reader_props);
+    let oe = std::mem::take(&mut st.onlooker_edges);
+    st.hidden_since = None;
+    st.attached_at = None;
+
+    crate::lazy::LazyRuntime::clear_in_scene(scene, &block);
+    props.reset_still(block.props.clone());
+    props.set(size_w.0 as usize, 0.0);
+    props.set(size_h.0 as usize, 0.0);
+    readers.touch(size_w);
+    readers.touch(size_h);
+    for k in block.zones.clone() {
+        if let Some(i) = inside.get_mut(k) { *i = false; }
+        if let Some(w) = was_live.get_mut(k) { *w = false; }
+    }
+    for k in block.rules.clone() {
+        if let Some(r) = rules.get_mut(k) { *r = RuleState::default(); }
+    }
+    keeps.retain(|k| !block.behaviors.contains(k));
+    sticks.retain(|k| !block.behaviors.contains(k));
+    for k in block.behaviors.clone() {
+        kept.remove(&k);
+        stuck.remove(&k);
+        stuck_resting.remove(&k);
+    }
+    follows.sync_lazy(&scene.behaviors, block.behaviors.clone(), false);
+    readers.detach_range(&scene.behaviors, block.behaviors.clone(), &rf, &rp);
+    onlookers.detach_block(scene, &block, &oe);
+    draw.invalidate_range(block.instrs.clone(), scene.instrs.as_ptr() as usize, scene.instrs.len());
+    letters.forget_places_in(block.instrs.clone());
+    zone_memo.clear_range(block.zones.clone());
+
+    rt.free_lists[proto_idx].push(block);
+    rt.total_detaches += 1;
+    println!("lazy   · detach slot {slot_idx} ({what}) -> free list ({} free)", rt.free_lists[proto_idx].len());
+}
+
 fn sync_lazy_branches(
     scene: &mut Scene,
     rt: &mut crate::lazy::LazyRuntime,
@@ -12508,6 +12600,26 @@ fn sync_lazy_branches(
     let mut changed = false;
     let mut wake: Option<Instant> = None;
     let n_slots = scene.lazy.slots.len();
+
+    // Instances of a unit swapped for its new compile (`units::reload::swap_in`): let go now, whatever
+    // their grace, with what they had by name, and attached again below from the new proto.
+    let swapped = std::mem::take(&mut rt.swap_now);
+    for &(slot_idx, old_proto) in &swapped {
+        let Some(block) = rt.slots[slot_idx].block.as_ref() else { continue };
+        let mut carried = crate::lazy::Carried::default();
+        for k in block.props.clone() {
+            let a = &props[k];
+            carried.props.insert(scene.props[k].0, (a.x, a.v, a.target));
+        }
+        for k in block.facts.clone() {
+            carried.facts.insert(scene.facts[k].0, facts[k]);
+        }
+        rt.carry.insert(slot_idx, carried);
+        let new_proto = scene.lazy.slots[slot_idx].proto as usize;
+        let to = if crate::units::reload::same_blocks(&scene.lazy.protos[old_proto], &scene.lazy.protos[new_proto]) { new_proto } else { old_proto };
+        detach_slot(slot_idx, to, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);
+        changed = true;
+    }
 
     for slot_idx in 0..n_slots {
         let holds = {
@@ -12558,6 +12670,22 @@ fn sync_lazy_branches(
                 was_live.resize(block.zones.end, false);
             }
             crate::lazy::LazyRuntime::write_into_scene(scene, &block, reused, stamped);
+            // Swapped for a new compile of its unit: what it had, by name, where the new one has it.
+            if let Some(c) = rt.carry.remove(&slot_idx) {
+                for k in block.props.clone() {
+                    if let Some(&(x, v, target)) = c.props.get(scene.props[k].0) {
+                        let a = &mut props[k];
+                        a.x = x;
+                        a.v = v;
+                        a.target = target;
+                    }
+                }
+                for k in block.facts.clone() {
+                    if let Some(&v) = c.facts.get(scene.facts[k].0) {
+                        facts[k] = v;
+                    }
+                }
+            }
 
             // Track any Keep / Stick behaviors inside the newly attached block.
             for k in block.behaviors.clone() {
@@ -12622,46 +12750,8 @@ fn sync_lazy_branches(
             let live_until = st.attached_at.unwrap_or(now) + min_live;
             let due = (since + grace).max(live_until);
             if now >= due && quiet {
-                let block = st.block.take().unwrap();
                 let proto_idx = scene.lazy.slots[slot_idx].proto as usize;
-                let what = scene.lazy.slots[slot_idx].what();
-                let (size_w, size_h) = (scene.lazy.slots[slot_idx].size_w, scene.lazy.slots[slot_idx].size_h);
-                let rf = std::mem::take(&mut st.reader_facts);
-                let rp = std::mem::take(&mut st.reader_props);
-                let oe = std::mem::take(&mut st.onlooker_edges);
-                st.hidden_since = None;
-                st.attached_at = None;
-
-                crate::lazy::LazyRuntime::clear_in_scene(scene, &block);
-                props.reset_still(block.props.clone());
-                props.set(size_w.0 as usize, 0.0);
-                props.set(size_h.0 as usize, 0.0);
-                readers.touch(size_w);
-                readers.touch(size_h);
-                for k in block.zones.clone() {
-                    if let Some(i) = inside.get_mut(k) { *i = false; }
-                    if let Some(w) = was_live.get_mut(k) { *w = false; }
-                }
-                for k in block.rules.clone() {
-                    if let Some(r) = rules.get_mut(k) { *r = RuleState::default(); }
-                }
-                keeps.retain(|k| !block.behaviors.contains(k));
-                sticks.retain(|k| !block.behaviors.contains(k));
-                for k in block.behaviors.clone() {
-                    kept.remove(&k);
-                    stuck.remove(&k);
-                    stuck_resting.remove(&k);
-                }
-                follows.sync_lazy(&scene.behaviors, block.behaviors.clone(), false);
-                readers.detach_range(&scene.behaviors, block.behaviors.clone(), &rf, &rp);
-                onlookers.detach_block(scene, &block, &oe);
-                draw.invalidate_range(block.instrs.clone(), scene.instrs.as_ptr() as usize, scene.instrs.len());
-                letters.forget_places_in(block.instrs.clone());
-                zone_memo.clear_range(block.zones.clone());
-
-                rt.free_lists[proto_idx].push(block);
-                rt.total_detaches += 1;
-                println!("lazy   · detach slot {slot_idx} ({what}) -> free list ({} free)", rt.free_lists[proto_idx].len());
+                detach_slot(slot_idx, proto_idx, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);
                 changed = true;
             } else {
                 let at = if now >= due { now + Duration::from_secs(1) } else { due };

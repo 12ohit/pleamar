@@ -4155,6 +4155,10 @@ pub enum ToRender {
     /// A file of a scene with `live values` changed only in its colours: their facts, set
     /// (`scenes::from_file`). The scene is on screen with them in the next frame (`shown` again).
     LiveValues(Vec<(FactId, f32)>, bool),
+    /// Only units' files changed (track H, `units::reload`): each unit's instances swapped for its
+    /// new compile in place, the host untouched. The render says through the channel whether it
+    /// could (`Ok`: what it did, for the log) or not (`Err`: the scene is read again whole).
+    Units(Vec<crate::units::reload::Swap>, std::sync::mpsc::Sender<Result<String, String>>),
     /// The boundary: the logic tells what happens, and nothing more.
     Fact(&'static str, f32),
     Text(&'static str, String),
