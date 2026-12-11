@@ -108,6 +108,11 @@ impl<K: std::hash::Hash + Eq + stamp::Journaled, V, const M: u8> JMap<K, V, M> {
         stamp::wrote(M, &k);
         self.0.entry(k)
     }
+    /// A write nobody reads while a row is being read: not noted (and so not a reason to refuse
+    /// carrying it, for a key that is not a name).
+    fn entry_unnoted(&mut self, k: K) -> std::collections::hash_map::Entry<'_, K, V> {
+        self.0.entry(k)
+    }
 }
 
 impl<K: std::hash::Hash + Eq, V, const M: u8> FromIterator<(K, V)> for JMap<K, V, M> {
@@ -4043,7 +4048,9 @@ impl<'a> Compiler<'a> {
                             0 => &mut self.e.permissions,
                             k => {
                                 let k = self.brought_scenes.iter().find(|b| b.files.contains(&k)).map_or(k, |b| b.files[0]);
-                                self.permissions_of.entry(k).or_default()
+                                // (A library says its permissions where its component is first read, which may be
+                                // in a row; what it says is the same in every one, and nothing of a row reads it.)
+                                self.permissions_of.entry_unnoted(k).or_default()
                             }
                         };
                         match target {

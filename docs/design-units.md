@@ -193,7 +193,7 @@ Films: `tests/units_mount.rs`, `tests/units_runtime.rs`.
 Films: `tests/units_mount.rs` (`shared_names_are_drawn_as_inline`, `one_name_is_one_interface`);
 compile: `tests/units_compile.rs`.
 
-Later phases (not now): F2 hot reload of one unit and its Luau logic (a unit's `NAME.luau` beside it);
+Later phases (not now): (F2 hot reload of one unit and its Luau logic are built: sections 7 and 7.1);
 F3 ola mounts its pieces and faces and checks only the changed unit; F4 themes as `theme.*` values;
 F5 rows of a list as unit instances, only those in sight.
 
@@ -237,22 +237,56 @@ again in 0.02 ms; the rest is the watcher's polling and settling, 120 + 60 ms at
 read again whole (a host file or the unit's interface changed): 111–117 ms (read in 42–49 ms). The gap
 grows with the host: the swap does not depend on it.
 
-Not yet (F2): a unit's `NAME.luau` run per instance (design below); a unit mounting another.
+Not yet: a unit mounting another (7.2).
 
-### 7.1 Design (not built): a unit's logic per instance
+### 7.1 A unit's logic: one per `as NAME` (track K, built)
 
-- A unit's `NAME.luau` (`UnitIface::logic`) runs once per attached instance, in a Luau state of its own
-  (`logic_luau` makes one per plugin today: the same, keyed by the instance's name `SITE`).
-- It sees its interface by its bare names: `fact.count`, `text.title`, `model.items`, `on("tell", …)`,
-  `emit("tell")`; the logic thread maps them to the host's `SITE.count`… (the names `add_instance`
-  gave the instance, `LazySlot::row_*` by name). It sees the global facts as any logic.
-- Started when the instance is attached (`sync_lazy_branches` tells the logic thread: `Event::UnitUp(SITE,
-  logic path, names)`), stopped after its grace when detached (`UnitDown`), so a unit not in sight runs nothing.
-- Hot reload: the logic's watcher watches each unit's `.luau`; a change restarts only that unit's states
-  (`ReloadLogicOf` with the unit's file: each instance's state started again, its interface values kept
-  in the host).
-- Missing: the instance events on the logic side (`Event` variants), the name mapping per state in
-  `logic_luau.rs`, and the watcher's list growing with the units' `.luau` files.
+A library `pieces/beatpad/beatpad.plm` with a `beatpad.luau` beside it is a **plugin** when a scene imports it
+(its Luau state and thread of its own, the names its library declares under its name, its own
+permissions and approval). Mounted, the same logic runs the same way. Since `as NAME` makes one interface
+in the host for every instance of that name (also across the rows of a `for`), there is **one logic per
+`as NAME`**, not per instance:
+
+- **It is a `Plugin` of the host's scene**: `finish_mounts` adds to `Scene::plugins` a `Plugin { name: NAME,
+  logic: the unit's .luau (UnitIface::logic), permissions: UnitIface::permissions, mounted: true }` the
+  first time it meets that `NAME`. From there everything is the plugin's, headless, film and window alike:
+  the thread, `Frontier` (what the scene writes under `NAME.` reaches it, what it writes goes to the
+  scene), the `logic · plugin 'NAME' · permissions …` line, `--approve`, the watcher of the `.luau`
+  (`PLUGIN_LOGIC`) and `--check`'s reading of the logic (`logic_luau::check_logic`).
+- **Names**: a plugin sees its names bare and the logic thread puts its prefix on them (`qualified`). With
+  the prefix `NAME`, `text.title`, `fact.count`, `model.items`, `on("tell", …)` and `emit("tell")` mean
+  `NAME.title`, `NAME.count`, `NAME.items`, `NAME.tell`: the interface the host declared for the mount.
+  Imported, the prefix is the library's name (`Pad.title`). The piece's code does not change.
+- **Without `as`**: the hidden name of the site (`mount0`, …): one logic per site, the same rules.
+- **Events from a row**: an event is each row's own in a `for` (`NAME.tell#r0`, `#r1`, …). The logic of
+  `NAME` hears `tell` for each of them (`logic_luau::LuauScript::unmarked`), with the row's mark as a second
+  argument (`on("tell", function(payload, row) … end)`, `row` is `"r0"`; nil outside a row). The logic's
+  own `emit("tell")` goes to the host's `NAME.tell`, which exists when the mount is not in a row.
+- **Permissions and approval**: `UnitIface::permissions` is the `permissions { … }` of the unit's library
+  (read from the plugin its compile makes). The approval is the library's plugin's (`permissions::key` is
+  the canonical path of the `.luau`, the fingerprint is its code and what it asks for), so one already
+  approved by `pleamar --approve` for a scene that imports the library stays approved when mounted, and the
+  other way. Unapproved, it runs touching nothing and says so.
+- **Two of the same file**: an imported library and a mounted one (or two `as` names of one unit) are two
+  plugins (names `Pad` and `M`, each its own state): both run, separately. Two mounts with the same `as
+  NAME` are one.
+- **Lifetime**: it starts when the scene loads (the interface exists whether or not an instance is
+  mounted), is not started again as instances come and go, and not when only the unit's `.plm` is hot-swapped
+  (`reload::swap_in` does not touch plugins). A change of the unit's logic or permissions is not a swap
+  (`reload::fits` refuses it: the whole scene is read again). It starts again when its `.luau` (or a module
+  it `require`s) is saved, as a plugin does, and when its interface changed (the names under `NAME.`
+  that a new scene has differ from the ones it started with: `LuauScript::interface`): the scene is
+  read again whole then and `plugin 'NAME' · its interface changed: … starts again` is said. One that is
+  no longer mounted goes (`plugin 'NAME' is gone`).
+- **Cache**: `UnitIface::permissions` is new in the compiled unit: `cache::FORMAT` 3.
+- **`--check`**: of a scene with mounts, the logic is read as a plugin's (a name it writes that the unit
+  does not declare is a warning with its line: `there is no text 'titel' in the boundary of plugin 'M'`);
+  of the unit alone, `unit · Piece: its logic is …/pad.luau (run once for each name it is mounted as)`.
+- Not done: a logic of a library the unit itself imports does not run when it is mounted (only the
+  unit's own); the row's identity beyond the mark (`r0` is the row's place, not its key); a mount in a
+  `for` has no `NAME.tell` of its own for the logic to `emit` to.
+
+Tests: `tests/units_logic.rs` (frames equal to the imported plugin's, once started, restarts, approval).
 
 ### 7.2 Design (not built): a unit mounting another
 

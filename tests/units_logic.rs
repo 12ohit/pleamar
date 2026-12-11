@@ -119,7 +119,7 @@ fn check_says_the_logic_and_reads_it() {
     assert!(line.contains("pad.luau") && line.contains("once for each name it is mounted as") && !line.contains("F2"), "{line}");
     // A name the logic writes that the unit does not declare: said as for a plugin's, with the logic's line.
     std::fs::copy(tests().join("units/pad.plm"), dir.join("units/pad.plm")).unwrap();
-    std::fs::write(dir.join("units/pad.luau"), "text.titel = \"x\"\non(\"tel\", function() end)\n").unwrap();
+    std::fs::write(dir.join("units/pad.luau"), "text.titel = \"x\"\nemit(\"tel\")\n").unwrap();
     std::fs::write(dir.join("host.plm"), "language 0.14\nscene Host {\n    surface { size: 100, 100 }\n    mount \"units/pad.plm\" Piece(width: 90) as M\n}\n").unwrap();
     let (ok, said) = run(&[&dir.join("host.plm")]);
     assert!(ok, "{said}");
@@ -147,9 +147,10 @@ fn mounted_logic_is_drawn_as_the_imported_plugin() {
     assert_eq!(starts(&said_inline, "units/pad.luau"), 1, "{said_inline}");
     // It set the text and the model, and heard the presses: «told 1», «told 2».
     assert!(said.contains("Text(\"Pad.title\", \"told 2\")"), "the logic did not hear the presses: {said}");
-    assert!(changed(&on, 2, 7, 10..310, 10..34), "the logic did not write its text");
-    assert!(changed(&on, 2, 7, 10..310, 40..90), "the logic did not fill its model");
-    assert!(changed(&on, 8, 12, 10..310, 10..90), "the second press did nothing");
+    // (Frames at 20 a second: the hover at 8, the presses at 12 and 18.)
+    assert!(changed(&on, 9, 16, 10..310, 10..34), "the first press did not change its text");
+    assert!(changed(&on, 9, 16, 10..310, 40..90), "the first press did not change its model");
+    assert!(changed(&on, 16, 22, 10..310, 10..90), "the second press did nothing");
     same_frames(&on, &off);
 }
 
