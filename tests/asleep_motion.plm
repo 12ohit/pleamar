@@ -3,8 +3,9 @@ language 0.14
 // Blinks and waves hidden, then shown (render.rs, `Sleepers`): asleep while nobody sees them,
 // what they move must be, once shown, where it would have been had they moved all along
 // (tests/asleep_motion.rs films it as it is and with all of them seen).
-// And a spin at rest, started again by each click; and `input.idle`, written in every round, read
-// by a chain of `let`s and one box only.
+// And a spin at rest, started again by each click; `input.idle`, written in every round, read
+// by a chain of `let`s and one box only; and two clips whose shapes move in the lists, with what
+// is under them copied.
 scene WakeFilm {
     surface { size: 240, 120; kind: window; title: "wake" }
     fact shown = false
@@ -46,5 +47,25 @@ scene WakeFilm {
     }
     group { show: shown == false
         box { from: 200, 40; size: 20, 40 * max(lid3, 0.1); color: #66aa44 }
+    }
+    // Two clips whose shapes move in the lists —the boxes drawn before them come and go with
+    // `shown`—: the stretches under them are copied all the same, naming them where they are now
+    // (gpu.rs, `Kept::clips`). Big enough that no stretch takes a clip in: they are all under both.
+    group { show: shown
+        box { from: 228, 2; size: 4, 4; color: #222222 }
+        box { from: 234, 2; size: 4, 4; color: #222222 }
+    }
+    group {
+        clip box { from: 150, 66; size: 84, 28; corner: 6 }
+        group {
+            clip box { from: 154, 60; size: 90, 30 }
+            repeat i in 0..30 {
+                repeat j in 0..35 {
+                    group { opacity: 0.9
+                        box { from: 146 + j * 3, 62 + i; size: 2, 1; color: #44aa88 }
+                    }
+                }
+            }
+        }
     }
 }
