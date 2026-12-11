@@ -281,6 +281,20 @@ scene Watching {
 }
 ```
 
+### 5.2. A piece compiled alone: `mount`
+
+```
+mount "pieces/clock/clock.plm" Piece(room: w - 32) while open_clock as clock
+```
+
+`mount PATH Component(ARGS) [while EXPR] [as NAME]` goes wherever a drawing goes, also inside a `for` (one instance per row). The file at `PATH` (relative to the file that writes it) is a `library`, and its component is a **unit**: it is compiled alone, cached by its own bytes and those of what it imports, and mounted only while `while` holds (true when not written); when it stops holding it is let go, as a row's branch.
+
+A unit sees only its own file, what it imports, its parameters, the interface it declares (`text`, `fact`, `model`, `event` at the top of the library) and the scene's global facts (`input.*`, `screen.*`, `pointer.*`, `clock.*`, `theme.*`). Anything else it names is an error where it is read: pass it as a parameter or declare it.
+
+`ARGS` are the host's expressions, evaluated in the host. With `as NAME`, the unit's interface is the host's `NAME.title`, `NAME.count`, `NAME.items`, and its events are `NAME.tell` (`on NAME.tell { … }`, and the logic hears them); inside a `for`, per row. Without `as`, the host cannot address it. Each instance has its own zones and springs: pressing one does not light another. The host sees nothing else of a unit than its size and its interface.
+
+`pleamar --check pieces/clock/clock.plm` checks every component of a library as a unit, and says whether it came from the cache. Design: `docs/design-units.md`.
+
 ## 6. Declarations
 
 | Statement | What it declares |
@@ -2401,7 +2415,7 @@ This is the output of `pleamar --grammar`, copied. It is not a second list: thes
 
 ```vocabulary
 language: 0.15
-statements: surface permissions model service spring prop pose fact event text image figure font shader blur lens particles measure let zone body ellipse box arc line path input clip group popup component children repeat for row column grid pages space between layer on every blink wave spin follow look gesture posture translations windows window terminal hints live
+statements: surface permissions model service spring prop pose fact event text image figure font shader blur lens particles measure let zone body ellipse box arc line path input clip group popup component children repeat for row column grid pages space between layer on every blink wave spin follow look gesture posture translations windows window terminal hints live mount
 library: let spring component permissions fact text model service event image figure font shader prop pose gesture posture layer translations
 properties.surface: size anchor margin level reserve screens keyboard open kind title app_id decorations min_size zoom rate captures agent
 properties.permissions: run services env hosts
@@ -2438,7 +2452,7 @@ field_types: text number bool image
 fact_types: number bool
 model: list
 path: move line curve close for repeat
-documented: translations surface permissions model service spring prop pose fact event text image figure font particles shader blur lens measure let zone body ellipse box arc line path input clip group popup component children repeat for row grid windows window terminal pages column space between live hints layer on every blink wave spin follow look ripple gesture posture import scene library include part language
+documented: translations surface permissions model service spring prop pose fact event text image figure font particles shader blur lens measure let zone body ellipse box arc line path input clip group popup component children repeat for row grid windows window terminal pages column space between live hints layer on every blink wave spin follow look ripple gesture posture import mount scene library include part language
 services: clock clock.seconds audio audio.level microphone battery brightness network bluetooth media window thumbnails video workspaces apps tray notifications notification_history polkit
 services.clock: hour minute second day month year weekday time date
 services.clock.seconds: hour minute second day month year weekday time date

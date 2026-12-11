@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! unit   · Piece(room = 620) · texts title · facts - · models items · events open
-//! unit   · Piece: compiled in 812 ms, kept
+//! timing · unit Piece: compiled in 812 ms, kept
 //! pieces/x/x.plm: ok · unit Piece · 212 instructions, 40 properties, 3 rules, 5 zones · compiled in 812 ms
 //! ```
 //!
@@ -88,7 +88,7 @@ pub fn check_in(cache: &UnitCache, path: &str) -> i32 {
                     (Came::Compiled, false) => ", not kept (no cache on disk)".to_owned(),
                     _ => String::new(),
                 };
-                println!("unit   · {}: {how}{where_}", i.component);
+                println!("timing · unit {}: {how}{where_}", i.component);
                 let p = &u.proto;
                 said.push(format!("unit {} · {} instructions, {} properties, {} rules, {} zones · {how}", i.component, p.instrs.len(), p.props.len(), p.rules.len(), p.zones.len()));
             }

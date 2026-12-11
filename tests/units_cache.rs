@@ -369,14 +369,14 @@ fn check_of_a_unit_keeps_it_and_reads_it_back_until_an_import_changes() {
 
     let (ok, out, err) = check_unit(&u, &scenes);
     assert!(ok, "{out}{err}");
-    assert!(out.contains("unit   · Piece: compiled in ") && out.contains(", kept in "), "the first check compiles and keeps it:\n{out}");
+    assert!(out.contains("timing · unit Piece: compiled in ") && out.contains(", kept in "), "the first check compiles and keeps it:\n{out}");
     assert!(out.contains(": ok · unit Piece · ") && out.contains("compiled in"), "{out}");
     let first = kept_units(&scenes);
     assert_eq!(first.len(), 1, "one entry kept: {first:?}");
 
     let (ok, out, err) = check_unit(&u, &scenes);
     assert!(ok, "{out}{err}");
-    assert!(out.contains("unit   · Piece: from the cache in "), "the second check reads it back:\n{out}");
+    assert!(out.contains("timing · unit Piece: from the cache in "), "the second check reads it back:\n{out}");
     assert!(!out.contains("compiled in"), "{out}");
     assert_eq!(kept_units(&scenes), first, "nothing new kept");
 
@@ -384,7 +384,7 @@ fn check_of_a_unit_keeps_it_and_reads_it_back_until_an_import_changes() {
     std::fs::write(d.join("deep.plm"), "library Deep {\n    let accent = #0088ff\n}\n").unwrap();
     let (ok, out, err) = check_unit(&u, &scenes);
     assert!(ok, "{out}{err}");
-    assert!(out.contains("unit   · Piece: compiled in "), "an import changed: compiled again:\n{out}");
+    assert!(out.contains("timing · unit Piece: compiled in "), "an import changed: compiled again:\n{out}");
     let now = kept_units(&scenes);
     assert_eq!(now.len(), 2, "a second entry, under the new key: {now:?}");
     let (_, out, _) = check_unit(&u, &scenes);
@@ -393,7 +393,7 @@ fn check_of_a_unit_keeps_it_and_reads_it_back_until_an_import_changes() {
     // The unit itself changes: compiled again.
     std::fs::write(&u, std::fs::read_to_string(&u).unwrap().replace("corner: 4", "corner: 5")).unwrap();
     let (ok, out, err) = check_unit(&u, &scenes);
-    assert!(ok && out.contains("unit   · Piece: compiled in "), "{out}{err}");
+    assert!(ok && out.contains("timing · unit Piece: compiled in "), "{out}{err}");
 
     // An error is said, with how long it took, and nothing is kept for it.
     let before = kept_units(&scenes).len();
