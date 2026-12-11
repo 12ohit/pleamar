@@ -41,6 +41,8 @@ struct Declared {
     /// Components: name, parameters (name, type, default as written), line, col.
     components: Vec<(String, Vec<(String, Option<String>, Option<Vec<Token>>)>, usize, usize)>,
     library_at: (usize, usize),
+    /// `library Card`: its declarations live in the scene as `Card.NAME`.
+    library: String,
 }
 
 fn word(t: Option<&Token>) -> Option<&str> {
@@ -68,6 +70,7 @@ fn declared(path: &Path, source: &str, k: usize) -> Result<Declared, CompileErro
         return Err(CompileError::at(l, c, format!("'{}' is not a library: a unit is a file `library Name {{ … }}` with the component it offers (`component Piece(…) {{ … }}`)", path.file_name().unwrap_or_default().to_string_lossy())));
     };
     d.library_at = (lib.line, lib.col);
+    d.library = word(lib.head.get(1)).unwrap_or_default().to_owned();
     for e in lib.body.as_deref().unwrap_or(&[]) {
         let tree::Entry::Node(n) = e else { continue };
         let Some(kind) = word(n.head.first()) else { continue };
@@ -151,21 +154,30 @@ fn formatted(errors: &[CompileError], files: &[(PathBuf, String)]) -> String {
     text.join("\n\n")
 }
 
-/// The message of section 2 of the design, for a name the unit read and may not see.
-fn unseen(name: &str, component: &str) -> String {
+/// The message of section 2 of the design, for a name the unit read and may not see. `kind`: what
+/// it would be declared as (`fact`, `text`, `event`, `model`, `image`).
+fn unseen(name: &str, component: &str, kind: &str) -> String {
+    // (A dotted name, `panel.width`, is passed or declared under a plain one.)
+    let short = name.replace('.', "_");
     format!(
-        "'{name}' is not something this unit can see: a unit sees its own file, what it imports, its parameters, its interface (text/fact/model/event) and the global facts. Pass it as a parameter (`{component}({name}: …)`) or declare it (`fact {name}`)"
+        "'{name}' is not something this unit can see: a unit sees its own file, what it imports, its parameters, its interface (text/fact/model/event) and the global facts. Pass it as a parameter (`{component}({short}: …)`) or declare it (`{kind} {short}`)"
     )
 }
 
-/// The name a "there is no … called 'x'" error of the compiler is about.
-fn unknown_name(message: &str) -> Option<&str> {
+/// The name a "there is no … called 'x'" error of the compiler is about, and what it would be
+/// declared as.
+fn unknown_name(message: &str) -> Option<(&str, &'static str)> {
     let rest = message.strip_prefix("there is ")?;
     let (what, rest) = rest.split_once(" called '")?;
-    if !(what == "nothing" || what.starts_with("no ")) {
-        return None;
-    }
-    rest.split_once('\'').map(|(n, _)| n)
+    let kind = match what {
+        "nothing" | "no fact" | "no property" | "no measure" => "fact",
+        "no text" => "text",
+        "no event" => "event",
+        "no model" => "model",
+        "no image" => "image",
+        _ => return None,
+    };
+    rest.split_once('\'').map(|(n, _)| (n, kind))
 }
 
 /// Whether `name` is one every unit may read (`units::is_global`).
@@ -267,8 +279,8 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
                     f.message = format!("'{comp}' cannot be mounted as a unit: {}", f.message);
                     f.line = comp_line + PER_FILE;
                     f.col = comp_col;
-                } else if let Some(name) = unknown_name(&f.message) {
-                    f.message = unseen(name, &comp);
+                } else if let Some((name, kind)) = unknown_name(&f.message) {
+                    f.message = unseen(name, &comp, kind);
                 }
             }
             return Err(formatted(&errors, &files));
@@ -286,7 +298,10 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
 
     // What each file of the unit declares: its own (file 1) and its imports' (2…). The host is file 0.
     let unit_files: Vec<PathBuf> = files.iter().skip(1).cloned().collect();
-    let mut decl = Declared::default();
+    // Its interface and its imports' by the names they have in the scene (`NAME` or `Library.NAME`),
+    // and the name each is mounted by: `iface.NAME` (its own) or `iface.Library.NAME` (an import's).
+    // A model is a prefix: `items.0.name`, `items.count`.
+    let mut known: Vec<(String, String, bool)> = Vec::new();
     for (k, f) in unit_files.iter().enumerate() {
         let text = if k == 0 { source.clone() } else { inputs::read_to_string(f).unwrap_or_default() };
         if let Ok(d) = declared(f, &text, k + 1) {
@@ -295,13 +310,29 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
                     return Err(comp_at(format!("'{name}' is a property of the whole library {}, one for every instance of the unit: it cannot be part of a unit yet", f.display())));
                 }
             }
-            decl.texts.extend(d.texts);
-            decl.facts.extend(d.facts);
-            decl.models.extend(d.models);
-            decl.events.extend(d.events);
-            decl.images.extend(d.images);
+            let lib = d.library.clone();
+            let mounted = |n: &str| if k == 0 { format!("iface.{n}") } else { format!("iface.{lib}.{n}") };
+            for n in d.texts.iter().chain(&d.facts).chain(&d.events).chain(&d.images) {
+                known.push((n.clone(), mounted(n), false));
+                known.push((format!("{lib}.{n}"), mounted(n), false));
+            }
+            for n in &d.models {
+                known.push((n.clone(), mounted(n), true));
+                known.push((format!("{lib}.{n}"), mounted(n), true));
+            }
         }
     }
+    let iface_of = |n: &str| -> Option<String> {
+        known.iter().find_map(|(scene_name, mounted, prefix)| {
+            if n == scene_name {
+                Some(mounted.clone())
+            } else if *prefix && n.starts_with(scene_name.as_str()) && n[scene_name.len()..].starts_with('.') {
+                Some(format!("{mounted}{}", &n[scene_name.len()..]))
+            } else {
+                None
+            }
+        })
+    };
 
     // Everything it reads outside itself.
     let mut ids = IdCollector::default();
@@ -334,14 +365,13 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
             _ => format!("param.{rest}"),
         })
     };
-    let model_of = |n: &str| decl.models.iter().any(|m| n == m || n.starts_with(&format!("{m}.")));
     let mut bad: Option<String> = None;
-    let mut name_of = |n: &str, iface: &[String]| -> Option<String> {
+    let mut name_of = |n: &str| -> Option<String> {
         if let Some(p) = param_name(n) {
             return Some(p);
         }
-        if iface.iter().any(|x| x == n) || model_of(n) {
-            return Some(format!("iface.{n}"));
+        if let Some(i) = iface_of(n) {
+            return Some(i);
         }
         if is_global(n) {
             return Some(n.to_owned());
@@ -357,7 +387,7 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
             continue;
         }
         let n = scene.props.get(p as usize).map_or("", |x| x.0);
-        if let Some(named) = name_of(n, &[]) {
+        if let Some(named) = name_of(n) {
             ext_props.push((id, named));
         }
     }
@@ -367,28 +397,28 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
             continue;
         }
         let n = scene.facts.get(f as usize).map_or("", |x| x.0);
-        if let Some(named) = name_of(n, &decl.facts) {
+        if let Some(named) = name_of(n) {
             ext_facts.push((FactId(f), named));
         }
     }
     let mut ext_texts = Vec::new();
     for t in ids.texts.iter().copied().collect::<BTreeSet<_>>() {
         let n = scene.texts.get(t as usize).map_or("", |x| x.0);
-        if let Some(named) = name_of(n, &decl.texts) {
+        if let Some(named) = name_of(n) {
             ext_texts.push((TextId(t), named));
         }
     }
     let mut ext_images = Vec::new();
     for i in ids.images.iter().copied().collect::<BTreeSet<_>>() {
         let n = state.images.iter().find(|(_, k)| *k == i).map(|(n, _)| n.clone()).unwrap_or_default();
-        if let Some(named) = name_of(&n, &decl.images) {
+        if let Some(named) = name_of(&n) {
             ext_images.push((ImageId(i), named));
         }
     }
     let mut ext_signals = Vec::new();
     for s in signals_of(&proto.rules) {
         let n = scene.signals.get(s as usize).map_or("", |x| x.0);
-        if let Some(named) = name_of(n, &decl.events) {
+        if let Some(named) = name_of(n) {
             ext_signals.push((s, named));
         }
     }
@@ -396,7 +426,7 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
     if let Some(n) = bad {
         // Where it is read in the unit, if it can be found written there.
         let (l, c) = written_at(&source, &n).map_or((comp_line, comp_col), |(l, c)| (l, c));
-        return Err(at(l, c, unseen(&n, &comp)));
+        return Err(at(l, c, unseen(&n, &comp, "fact")));
     }
 
     let (row_var, row_model, row_k, row_keyed, row_count) = UnitProto::neutral_row();

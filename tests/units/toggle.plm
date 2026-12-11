@@ -1,0 +1,10 @@
+// A unit with a rule and a spring: pressed, its knob springs across.
+library Toggle {
+    component Toggle(w: number = 80) {
+        size: w, 24
+        prop on = 0 ~lively
+        box hit { from: 0, 0; size: w, 24; corner: 12; color: mix(#444444, #44aa66, on); cursor: pointer }
+        ellipse { at: 12 + on * (w - 24), 12; radius: 9; color: #ffffff }
+        on press hit { on: 1 - on ~lively }
+    }
+}

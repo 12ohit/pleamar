@@ -1,0 +1,7 @@
+// A unit: a box as big as its parameter (`tests/units_compile.rs`).
+library BoxUnit {
+    component Piece(room: number = 40) {
+        size: room, room
+        box { from: 0, 0; size: room, room; corner: 4; color: #336699 }
+    }
+}

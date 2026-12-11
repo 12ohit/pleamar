@@ -97,6 +97,12 @@ pub fn check(path: &str) -> i32 {
     crate::language::unit_compile::check(path)
 }
 
+/// Added by track A: a scene file read whole, as the compiler makes it (no cache, nothing left
+/// out): to compare a unit with its component unfolded inline (`tests/units_compile.rs`).
+pub fn read_scene(path: &Path) -> Result<crate::scene::Scene, String> {
+    crate::language::read_file(&path.to_string_lossy()).map(|(s, _)| s)
+}
+
 /// Track C: the key of a unit as it is on disk now (reads the unit and its imports).
 /// `None` when a file cannot be read.
 pub fn key_for(path: &Path, component: Option<&str>) -> Option<UnitKey> {

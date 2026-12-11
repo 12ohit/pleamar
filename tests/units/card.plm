@@ -1,0 +1,13 @@
+// A unit with an interface: a text, a fact, a model and an event it emits when pressed.
+library Card {
+    text title = "hello"
+    fact count = 0
+    model items max 4 { name: text }
+    event tell ->
+    component Card(width: number = 200) {
+        size: width, 30
+        box hit { from: 0, 0; size: width, 30; color: #223344; cursor: pointer; opacity: 0.5 + count * 0.1 }
+        text title { at: 8, 15; anchor: left center; size: 12; color: #ffffff }
+        on press hit { emit tell; count = count + 1 }
+    }
+}

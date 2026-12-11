@@ -1,0 +1,11 @@
+// Two components: which one is mounted has to be said.
+library Two {
+    component First() {
+        size: 10, 10
+        box { from: 0, 0; size: 10, 10; color: #ffffff }
+    }
+    component Second() {
+        size: 20, 20
+        box { from: 0, 0; size: 20, 20; color: #000000 }
+    }
+}
