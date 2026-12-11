@@ -3,6 +3,7 @@ language 0.14
 // Blinks and waves hidden, then shown (render.rs, `Sleepers`): asleep while nobody sees them,
 // what they move must be, once shown, where it would have been had they moved all along
 // (tests/asleep_motion.rs films it as it is and with all of them seen).
+// And a spin at rest, started again by each click.
 scene WakeFilm {
     surface { size: 240, 120; kind: window; title: "wake" }
     fact shown = false
@@ -18,8 +19,17 @@ scene WakeFilm {
     blink lid3 every 0.1s..0.3s for 90ms
     // Made of what moves (a `bind`), seen only through the hidden group.
     let tilt = sway * 25 + lid2 * 6 + floor(time * 3) * 0.5
+    // A spin at rest (`by 0`) and what is made of it: what reads it is worked out again only
+    // in the rounds it moves (render.rs, a blink, wave or spin that did not move); each click
+    // starts it again.
+    prop burst = 9
+    spin burst by if(burst < 1, 1, 0)
+    let burst_x = clamp(burst, 0, 1) * 80 + sin(clamp(burst, 0, 1) * 180) * 6
+    let burst_o = 1 - smooth(0.5, 1, burst) * clamp(burst * 3, 0, 1)
     zone box z { from: 0, 0; size: 240, 120 }
-    on press z { toggle shown }
+    on press z { toggle shown; burst: 0 ~0ms }
+    box { from: 20 + burst_x, 95; size: 14 + burst_o * 4, 14; color: #4488cc; opacity: 0.3 + 0.7 * burst_o }
+    box { from: 120 + burst_x * 0.5, 100; size: 8, 8 + burst_x * 0.05; color: #cc8844; opacity: burst_o }
     box { from: 10, 10; size: 30, 40 * max(seen_lid, 0.1); color: #446688 }
     group { show: shown
         group { pivot: 120, 60; rotate: sway * 40deg
