@@ -5274,6 +5274,7 @@ pub fn run(
                 v[kw] |= 1 << kb;
             }
             {
+                let mut moves: Option<(PropId, [u32; 3])> = None;
                 'body: {
                     let behavior = &scene.behaviors[k];
                     if sleepers.asleep(k) {
@@ -5298,8 +5299,13 @@ pub fn run(
                         }
                         break 'body;
                     }
+                    // What reads the property it moves is asked again further on (see `touch`), but only
+                    // if it did move: a spin stopped (`by 0`) or a blink between its blinks leaves it as it
+                    // was, and everything made from it would come to what it came to. (Some 1 800 `let`s
+                    // of ola's chat rows, made from spins long stopped, were worked out again every round.)
                     if let Behavior::Blink { prop, .. } | Behavior::Wave { prop, .. } | Behavior::Advance { prop, .. } = behavior {
-                        readers.touch(*prop);
+                        let a = &props[prop.0 as usize];
+                        moves = Some((*prop, [a.x.to_bits(), a.target.to_bits(), a.v.to_bits()]));
                     }
                     match behavior {
                         Behavior::Blink { .. } | Behavior::Wave { .. } => {
@@ -5397,9 +5403,15 @@ pub fn run(
                         }
                     }
                 }
+                if let Some((prop, was)) = moves {
+                    let a = &props[prop.0 as usize];
+                    if [a.x.to_bits(), a.target.to_bits(), a.v.to_bits()] != was {
+                        readers.touch(prop);
+                    }
+                }
                 // What it wrote: the `follow`s of those further on point them again.
                 if props.listed_for(1).len() != written_seen {
-                    awake.follows_of(&props.listed_for(1)[written_seen..], &mut extra);
+                    awake.follows_of(&props.listed_for(1)[written_seen..], &mut extra, order_walk.on.then_some(&mut order_walk.added));
                     written_seen = props.listed_for(1).len();
                 }
                 if lazy_rt.behavior_order.is_none() {
