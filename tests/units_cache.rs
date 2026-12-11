@@ -72,15 +72,16 @@ fn fake(component: Option<&str>) -> UnitProto {
     };
     let iface = UnitIface {
         component: component.unwrap_or("Piece").to_owned(),
-        params: vec![Param { name: "room".into(), default: Some(620.0) }],
+        params: vec![Param { name: "room".into(), default: Some(620.0), ..Default::default() }],
         texts: vec!["title".into()],
         facts: vec!["count".into()],
         models: vec![],
         events: vec!["tell".into()],
         logic: None,
         imports: vec![],
+        ..Default::default()
     };
-    UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals: Vec::new() }
+    UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals: Vec::new(), own_texts: Vec::new(), own_images: Vec::new(), shaders: Vec::new(), fonts: Vec::new() }
 }
 
 /// A compile step that counts its calls.

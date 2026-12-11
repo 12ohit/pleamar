@@ -82,8 +82,29 @@ A compiled unit is a `UnitProto` (`src/units/mod.rs`): a `crate::lazy::LazyProto
 (its `row_*` fields are the neutral values `UnitProto::neutral_row()` gives) plus its `UnitIface`.
 
 - Everything it reads from outside is in the proto's `ext_facts` / `ext_texts` / `ext_props` /
-  `ext_images` **by name**: global facts by their name, interface names as `iface.NAME`, parameters
-  as `param.NAME` (always `ext_props`).
+  `ext_images` (and `UnitProto::ext_signals`) **by name**: global facts by their name, interface
+  names as `iface.NAME`, parameters as `param.NAME`: a number in `ext_props`; a colour as four
+  properties `param.NAME.r`/`.g`/`.b`/`.a` (it keeps its alpha); a text in `ext_texts`; an image in
+  `ext_images`. A `spring` parameter needs a default and is fixed when the unit is compiled. A
+  parameter's default is a constant (a number, yes/no, a colour, a text, an image of the library or
+  a path, `+ - * / ( )` over numbers and the parameters before it), in `Param`.
+- **Closed** (track E): a unit's proto names nothing of the compile it was made in by number
+  (`crate::lazy::leaks`, checked by `compile_unit`). Its own properties and facts are `0..`
+  (`src_props`/`src_facts` 0) — the component's, then each library `prop`/`pose` and each imported
+  library's `fact` (**every instance has its own**, with its spring) — and the outside ones after,
+  in `ext_*`. Its texts `0..own_texts.len()` are its own (an imported library's texts), its images
+  `0..own_images.len()` too (every image the library and its imports declare, by path; a site
+  that gives an image by its name is drawn instead), its shaders `0..shaders.len()`; its signals
+  are numbered by `ext_signals` (`on`, `emit` and particles' `burst`). `add_instance` adds the own
+  texts, images, shaders and fonts to a scene once per unit (`LazyBranches::unit_own`) and maps them
+  per instance like the rest (`LazySlot::row_texts`/`row_images`/`row_signals`). Gradients and
+  paths are inline (no id); fonts are named (`UnitProto::fonts` is added to the scene's).
+- An interface text or fact a site does not give is the host's `SITE.NAME` if it has one, else
+  made so (starting as declared, `UnitIface::text_values`/`fact_values`); an event `iface.NAME`
+  is the host's signal `SITE.NAME`, made when missing. The host's names are found through
+  `LazyBranches::names`, made once per scene and grown with it.
+- Not yet: a library's `gesture` and `layer` (the scene's own: one pose, one player of gestures) —
+  a clear error; so `tests/plugins/face.plm` is not a unit yet.
 - Mounting = adding the proto to `scene.lazy.protos` (once per distinct unit key in a scene) and a
   `LazySlot` per site (per row for a site inside a `for`), whose `row_facts`/`row_texts`/`row_props`/
   `row_images` map each ext id to the instance's host id (global facts → the host's fact of that

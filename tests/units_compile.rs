@@ -193,3 +193,221 @@ fn check_says_a_unit() {
     let (ok, out, err) = check("inline-toggle.plm");
     assert!(ok && out.contains(": ok · ") && out.contains("properties"), "{out}{err}");
 }
+
+// ── Track E: a unit compiled alone is complete ──
+
+/// Every id it uses is its own or named (`lazy::leaks` finds nothing), for every sample unit.
+#[test]
+fn every_unit_is_closed() {
+    for f in ["box.plm", "card.plm", "badge.plm", "toggle.plm", "own.plm", "lib-prop.plm"] {
+        let u = compiled(f);
+        let numbers: Vec<u32> = u.ext_signals.iter().map(|(k, _)| *k).collect();
+        let leaked = pleamar::lazy::leaks(&u.proto, u.own_texts.len(), u.own_images.len(), &numbers, u.shaders.len());
+        assert!(leaked.is_empty(), "{f}: {leaked:?}");
+        assert_eq!((u.proto.src_props, u.proto.src_facts), (0, 0), "{f}: its own ids start at 0");
+    }
+}
+
+/// A proto that names something outside it by number is caught, and said.
+#[test]
+fn a_leak_is_said() {
+    let mut u = compiled("card.plm");
+    let gone = u.proto.ext_props.pop().expect("it has a parameter").0;
+    let numbers: Vec<u32> = u.ext_signals.iter().map(|(k, _)| *k).collect();
+    let leaked = pleamar::lazy::leaks(&u.proto, u.own_texts.len(), u.own_images.len(), &numbers, u.shaders.len());
+    assert!(leaked.contains(&format!("property {}", gone.0)), "{leaked:?}");
+    let leaked = pleamar::lazy::leaks(&u.proto, 0, 0, &[], 0);
+    assert!(leaked.iter().any(|l| l.starts_with("signal ")), "{leaked:?}");
+}
+
+/// Its own texts and images, a library `prop` with its spring, a burst's signal, and parameters of
+/// every kind with constant defaults.
+#[test]
+fn what_a_unit_has_of_its_own() {
+    let u = compiled("own.plm");
+    dump(&u);
+    // The imported library's text is its own; its image by path too, and the image parameter's default.
+    assert_eq!(u.own_texts.len(), 1, "{:?}", u.own_texts);
+    assert!(u.own_texts[0].0.ends_with("greeting") && u.own_texts[0].1 == "hello from words", "{:?}", u.own_texts);
+    assert_eq!(u.own_images.len(), 1, "{:?}", u.own_images);
+    match &u.own_images[0].1 {
+        pleamar::scene::ImageSource::File(p) => assert!(p.ends_with("tests/units/logo.png"), "{p:?}"),
+        other => panic!("{other:?}"),
+    }
+    // The library's `prop glow ~quick`: each instance's own, with its spring.
+    assert!(u.proto.props.iter().any(|p| p.0.ends_with("glow")), "{:?}", u.proto.props);
+    assert!(!names(&u.proto.ext_props).iter().any(|n| n.contains("glow")));
+    // The parameters, by name, a colour with its alpha.
+    let mut ext = names(&u.proto.ext_props);
+    ext.sort();
+    assert_eq!(ext, ["param.h", "param.tone.a", "param.tone.b", "param.tone.g", "param.tone.r", "param.w"]);
+    assert_eq!(names(&u.proto.ext_texts), ["param.label"]);
+    assert_eq!(names(&u.proto.ext_images), ["param.pic"]);
+    // The event it emits and the one its particles burst on: one signal, by name.
+    assert_eq!(names(&u.ext_signals), ["iface.pop"]);
+    let p = |n: &str| u.iface.params.iter().find(|q| q.name == n).unwrap_or_else(|| panic!("no {n}"));
+    assert_eq!((p("w").kind.as_str(), p("w").default), ("number", Some(64.0)));
+    assert_eq!(p("h").default, Some(32.0));
+    assert_eq!((p("tone").kind.as_str(), p("tone").color.map(|c| (c[0], c[3] > 0.49 && c[3] < 0.51))), ("color", Some((1.0, true))));
+    assert_eq!(p("label").text.as_deref(), Some("hi"));
+    assert_eq!(p("pic").kind, "image");
+    assert!(p("pic").image.as_deref().is_some_and(|n| n.ends_with("logo")), "{:?}", p("pic"));
+    assert_eq!(p("ease").kind, "spring");
+    assert_eq!(u.iface.fact_values, [("open".to_owned(), 0.0)]);
+}
+
+#[test]
+fn a_library_prop_and_pose_are_each_instances() {
+    let u = compiled("lib-prop.plm");
+    dump(&u);
+    assert_eq!(names(&u.proto.ext_props), ["param.w"]);
+    let lit = u.proto.props.iter().find(|p| p.0.ends_with("lit")).expect("lit is its own");
+    assert!(lit.2.stiffness.is_finite(), "lit keeps its spring");
+    assert!(u.proto.props.iter().any(|p| p.0.ends_with("tilt")), "tilt is its own");
+}
+
+#[test]
+fn a_default_that_is_not_a_constant() {
+    let e = units::compile_unit(&unit("bad-default.plm"), None).err().expect("it must not compile");
+    eprintln!("{e}");
+    assert!(e.contains("the default of 'w' of 'Bad' is not a constant") && e.contains("a number, yes/no, a colour"), "{e}");
+    let e = units::compile_unit(&unit("bad-param.plm"), None).err().expect("it must not compile");
+    eprintln!("{e}");
+    assert!(e.contains("parameter 'r' of 'Bad' is record") && e.contains("pass the record's fields"), "{e}");
+}
+
+/// The plugin's face: its gesture and layer are the scene's own, said so; the rest of it (a pose,
+/// a prop with its spring, an image by path, events) compiles alone once they are taken out.
+#[test]
+fn the_plugin_face() {
+    let face = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plugins/face.plm");
+    let e = units::compile_unit(&face, None).err().expect("a gesture cannot be part of a unit yet");
+    eprintln!("{e}");
+    assert!(e.contains("'nod' is a gesture of the library") && e.contains("face.plm:"), "{e}");
+}
+
+/// A host with two properties of its own the sites read (their size and their arguments).
+fn host() -> pleamar::scene::Scene {
+    let mut scene = units::read_scene(&unit("inline-empty.plm")).expect("the host");
+    let (w, h) = (scene.props.len() as u32, scene.props.len() as u32 + 1);
+    scene.props.push(("host_w", 64.0, pleamar::scene::Spring::INSTANT));
+    scene.props.push(("host_h", 32.0, pleamar::scene::Spring::INSTANT));
+    HOST_PROPS.with(|p| p.set((w, h)));
+    scene
+}
+
+thread_local! {
+    static HOST_PROPS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 1)) };
+}
+
+fn site(scene: &pleamar::scene::Scene, name: &str, params: &[(&str, u32)]) -> units::Site {
+    use pleamar::scene::{Expr, PropId};
+    units::Site {
+        name: name.to_owned(),
+        row: None,
+        when: Expr::K(1.0),
+        at_instr: scene.instrs.len(),
+        at_behavior: scene.behaviors.len(),
+        at_rule: scene.rules.len(),
+        size_w: PropId(HOST_PROPS.with(|p| p.get().0)),
+        size_h: PropId(HOST_PROPS.with(|p| p.get().1)),
+        under: Vec::new(),
+        visible: None,
+        within: None,
+        zblock: None,
+        facts: Vec::new(),
+        texts: Vec::new(),
+        params: params.iter().map(|&(n, p)| (n.to_owned(), PropId(HOST_PROPS.with(|q| if p == 0 { q.get().0 } else { q.get().1 })))).collect(),
+        images: Vec::new(),
+    }
+}
+
+/// Mounted twice: what it has of its own goes into the scene once, each instance gets its own
+/// interface fact, text and event, and hundreds of instances are cheap (the host's names are
+/// found once per scene).
+#[test]
+fn mounting_adds_its_own_once() {
+    let mut u = compiled("own.plm");
+    u.key = units::UnitKey([7, 7]);
+    let mut scene = host();
+    let (texts, images, signals, facts) = (scene.texts.len(), scene.images.len(), scene.signals.len(), scene.facts.len());
+    let params = [("w", 0), ("h", 1), ("tone.r", 0), ("tone.g", 0), ("tone.b", 0), ("tone.a", 1)];
+    let a = { let s = site(&scene, "a", &params); units::add_instance(&mut scene, &u, s) }.expect("a");
+    let b = { let s = site(&scene, "b", &params); units::add_instance(&mut scene, &u, s) }.expect("b");
+    // Its own text and image once; the text parameter `label` per instance (with its default).
+    assert_eq!(scene.texts.len(), texts + 1 + 2, "{:?}", &scene.texts[texts..]);
+    assert_eq!(scene.texts[texts].1, "hello from words");
+    assert!(scene.texts[texts + 1..].iter().all(|t| t.1 == "hi"));
+    assert_eq!(scene.images.len(), images + 1);
+    // `pop` per instance, reaching the logic; no fact made (the proto does not read `open`).
+    let made: Vec<&str> = scene.signals[signals..].iter().map(|s| s.0).collect();
+    assert_eq!(made, ["a.pop", "b.pop"]);
+    assert_eq!(scene.facts.len(), facts);
+    let (sa, sb) = (&scene.lazy.slots[a], &scene.lazy.slots[b]);
+    assert_eq!(sa.proto, sb.proto, "one proto");
+    assert_eq!(sa.row_images.iter().find(|m| m.0 == 0).map(|m| m.1), Some(images as u32), "its own image");
+    assert_ne!(sa.row_signals, sb.row_signals);
+    assert_eq!(sa.row_texts[0], (0, texts as u32), "its own text");
+    // Hundreds more.
+    let t = std::time::Instant::now();
+    for k in 0..300 {
+        { let s = site(&scene, &format!("n{k}"), &params); units::add_instance(&mut scene, &u, s) }.expect("one more");
+    }
+    eprintln!("300 instances added in {:?}", t.elapsed());
+    assert_eq!(scene.images.len(), images + 1);
+    assert_eq!(scene.lazy.slots.len(), 302);
+    // A parameter not given: said, and nothing changed.
+    let before = (scene.texts.len(), scene.lazy.slots.len());
+    let e = { let s = site(&scene, "c", &params[..1]); units::add_instance(&mut scene, &u, s) }.err().expect("h is missing");
+    assert!(e.contains("'param.h' (a property)"), "{e}");
+    assert_eq!((scene.texts.len(), scene.lazy.slots.len()), before);
+}
+
+/// An instance stamped (as the run time does when it is attached): its own text and image are the
+/// ones the scene was given for the unit, its event and its particles' burst the instance's signal,
+/// its parameters the site's properties, its library `prop` a property of its own block.
+#[test]
+fn an_instance_stamped_reads_its_own() {
+    use pleamar::scene::{Content, Effect, Instr, Trigger};
+    let mut u = compiled("own.plm");
+    u.key = units::UnitKey([8, 8]);
+    let mut scene = host();
+    let (texts, images, signals) = (scene.texts.len() as u32, scene.images.len() as u32, scene.signals.len() as u32);
+    let params = [("w", 0), ("h", 1), ("tone.r", 0), ("tone.g", 0), ("tone.b", 0), ("tone.a", 1)];
+    let k = { let s = site(&scene, "a", &params); units::add_instance(&mut scene, &u, s) }.expect("a");
+    let slot = scene.lazy.slots[k].clone();
+    let proto = scene.lazy.protos[slot.proto as usize].clone();
+    let at = |n: usize| n..n;
+    let block = pleamar::lazy::SlotBlock {
+        instrs: scene.instrs.len()..scene.instrs.len() + proto.instrs.len(),
+        props: scene.props.len()..scene.props.len() + proto.props.len(),
+        behaviors: scene.behaviors.len()..scene.behaviors.len() + proto.behaviors.len(),
+        zones: scene.zones.len()..scene.zones.len() + proto.zones.len(),
+        rules: at(scene.rules.len()),
+        zblocks: at(scene.zblocks.len()),
+        zone_springs: at(scene.zone_springs.len()),
+        facts: at(scene.facts.len()),
+        zparent_base: 1,
+        copies_base: 0,
+    };
+    let s = pleamar::lazy::stamp_instance(&proto, &slot, &block);
+    let live: Vec<u32> = s.instrs.iter().filter_map(|i| match i {
+        Instr::Text { content, .. } => match &**content {
+            Content::Live(t) => Some(t.0),
+            _ => None,
+        },
+        _ => None,
+    }).collect();
+    assert!(live.contains(&texts), "its own text (Words' greeting) is the scene's {texts}: {live:?}");
+    assert!(live.contains(&(texts + 1)), "its text parameter is the one made for it: {live:?}");
+    let drawn: Vec<u32> = s.instrs.iter().filter_map(|i| if let Instr::Image { image, .. } = i { Some(image.0) } else { None }).collect();
+    assert_eq!(drawn, [images, images], "its own image, twice (by name and as `pic`'s default)");
+    let burst: Vec<u32> = s.instrs.iter().filter_map(|i| if let Instr::Particles(p) = i { p.burst.map(|b| b.0) } else { None }).collect();
+    assert_eq!(burst, [signals], "the burst is the instance's `a.pop`");
+    let emitted: Vec<u32> = s.rules.iter().flat_map(|r| r.effects.iter()).filter_map(|e| if let Effect::Signal(x, _) = e { Some(x.0) } else { None }).collect();
+    assert_eq!(emitted, [signals]);
+    assert!(s.rules.iter().all(|r| !matches!(r.when, Trigger::On(_))));
+    // `glow`, the library's prop, is one of the block's.
+    let animated: Vec<u32> = s.rules.iter().flat_map(|r| r.effects.iter()).filter_map(|e| if let Effect::Animate(t) = e { Some(t.prop.0) } else { None }).collect();
+    assert!(!animated.is_empty() && animated.iter().all(|p| block.props.contains(&(*p as usize))), "{animated:?} in {:?}", block.props);
+}

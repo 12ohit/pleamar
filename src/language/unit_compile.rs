@@ -41,8 +41,10 @@ struct Declared {
     models: Vec<String>,
     events: Vec<String>,
     images: Vec<String>,
-    /// `prop`/`pose` at the library's top: one for every instance, which a unit cannot have yet.
+    /// `prop`/`pose` at the library's top: in a unit, each instance has its own.
     props: Vec<(String, usize, usize)>,
+    /// `gesture`/`layer` at the library's top: the scene's own (one pose, one player).
+    moving: Vec<(&'static str, String, usize, usize)>,
     /// Components: name, parameters (name, type, default as written), line, col.
     components: Vec<(String, Vec<(String, Option<String>, Option<Vec<Token>>)>, usize, usize)>,
     library_at: (usize, usize),
@@ -88,6 +90,8 @@ fn declared(path: &Path, source: &str, k: usize) -> Result<Declared, CompileErro
             "event" => d.events.push(name),
             "image" => d.images.push(name),
             "prop" | "pose" => d.props.push((name, n.line, n.col)),
+            "gesture" => d.moving.push(("gesture", name, n.line, n.col)),
+            "layer" => d.moving.push(("layer", name, n.line, n.col)),
             "component" => {
                 let mut params = Vec::new();
                 let h = &n.head;
@@ -133,25 +137,108 @@ fn declared(path: &Path, source: &str, k: usize) -> Result<Declared, CompileErro
     Ok(d)
 }
 
-/// A default written as a plain number (`= 620`, `= -4`, `= 20%`): its value.
-fn number_of(tokens: &[Token]) -> Option<f32> {
-    match tokens.iter().map(|t| &t.kind).collect::<Vec<_>>().as_slice() {
-        [TokenKind::Num(n)] => Some(*n),
-        [TokenKind::Sym("-"), TokenKind::Num(n)] => Some(-*n),
-        [TokenKind::Id(w)] if w == "yes" || w == "true" => Some(1.0),
-        [TokenKind::Id(w)] if w == "no" || w == "false" => Some(0.0),
-        _ => None,
+/// A parameter's default, worked out when the unit is compiled.
+#[derive(Clone, Debug, PartialEq)]
+enum Value {
+    Number(f32),
+    Color([f32; 4]),
+    Text(String),
+    /// The name of an image (one of the library's).
+    Image(String),
+}
+
+/// A default that is a constant (`= 620`, `= -4`, `= yes`, `= #9ed6bd80`, `= "hello"`,
+/// `= room * 2 + 4` over earlier parameters' defaults, `= logo` an image of the library): its
+/// value. `Err`: what it is not.
+fn constant(tokens: &[Token], earlier: &[(String, Value)], images: &[String]) -> Result<Value, String> {
+    struct P<'a> {
+        t: &'a [Token],
+        i: usize,
+        earlier: &'a [(String, Value)],
+        images: &'a [String],
     }
+    impl P<'_> {
+        fn sym(&mut self, s: &str) -> bool {
+            if matches!(self.t.get(self.i).map(|t| &t.kind), Some(TokenKind::Sym(x)) if *x == s) {
+                self.i += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn sum(&mut self) -> Result<Value, String> {
+            let mut a = self.product()?;
+            loop {
+                let op = if self.sym("+") { '+' } else if self.sym("-") { '-' } else { return Ok(a) };
+                let b = self.product()?;
+                a = arith(a, op, b)?;
+            }
+        }
+        fn product(&mut self) -> Result<Value, String> {
+            let mut a = self.unary()?;
+            loop {
+                let op = if self.sym("*") { '*' } else if self.sym("/") { '/' } else { return Ok(a) };
+                let b = self.unary()?;
+                a = arith(a, op, b)?;
+            }
+        }
+        fn unary(&mut self) -> Result<Value, String> {
+            if self.sym("-") {
+                return arith(Value::Number(0.0), '-', self.unary()?);
+            }
+            if self.sym("(") {
+                let v = self.sum()?;
+                return if self.sym(")") { Ok(v) } else { Err("a `(` without its `)`".to_owned()) };
+            }
+            let Some(t) = self.t.get(self.i) else { return Err("nothing".to_owned()) };
+            self.i += 1;
+            Ok(match &t.kind {
+                TokenKind::Num(n) | TokenKind::Angle(n) | TokenKind::Dur(n) => Value::Number(*n),
+                TokenKind::Color(k) => Value::Color(*k),
+                TokenKind::Str(s) => Value::Text(s.clone()),
+                TokenKind::Id(w) if w == "yes" || w == "true" => Value::Number(1.0),
+                TokenKind::Id(w) if w == "no" || w == "false" => Value::Number(0.0),
+                TokenKind::Id(w) => match self.earlier.iter().find(|(n, _)| n == w) {
+                    Some((_, v)) => v.clone(),
+                    None if self.images.contains(w) => Value::Image(w.clone()),
+                    None => return Err(format!("'{w}', which is not a parameter before it")),
+                },
+                TokenKind::Sym(x) => return Err(format!("`{x}`")),
+                TokenKind::Line => return Err("the end of the line".to_owned()),
+            })
+        }
+    }
+    fn arith(a: Value, op: char, b: Value) -> Result<Value, String> {
+        match (a, b) {
+            (Value::Number(a), Value::Number(b)) => Ok(Value::Number(match op {
+                '+' => a + b,
+                '-' => a - b,
+                '*' => a * b,
+                _ => a / b,
+            })),
+            _ => Err(format!("`{op}` over something that is not a number")),
+        }
+    }
+    let mut p = P { t: tokens, i: 0, earlier, images };
+    let v = p.sum()?;
+    if p.i < tokens.len() {
+        return Err("more after it".to_owned());
+    }
+    Ok(v)
 }
 
 /// How a parameter is passed by the host written for the unit.
 enum Passed {
     /// A number (or yes/no): one host property, `param.NAME`.
-    Number(f32),
-    /// A colour: three host properties, `param.NAME.r`, `.g`, `.b`.
+    Number,
+    /// A colour: four host properties, `param.NAME.r`, `.g`, `.b`, `.a`.
     Color,
     /// A text: one host live text, `param.NAME` (in `ext_texts`).
     Text,
+    /// An image: one host image, `param.NAME` (in `ext_images`).
+    Image,
+    /// A spring: not passed; the unit is compiled with its default.
+    Spring,
 }
 
 fn formatted(errors: &[CompileError], files: &[(PathBuf, String)]) -> String {
@@ -219,21 +306,61 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
         },
     };
     let (comp, params, comp_line, comp_col) = chosen.clone();
-    if let Some((name, l, c)) = mine.props.first() {
-        return Err(at(*l, *c, format!("'{name}' is a property of the whole library, one for every instance of the unit: declare it inside `{comp}` (each instance has its own), or make it a `fact` of its interface")));
+    if let Some((what, name, l, c)) = mine.moving.first() {
+        return Err(at(*l, *c, format!("'{name}' is a {what} of the library: gestures and layers are the scene's own (one pose, one player of gestures), and a unit cannot carry them yet. Move what it does into `{comp}` (rules, `prop`s with springs), or keep this library imported by the scene")));
     }
 
-    // Each parameter: how the host passes it.
+    // Each parameter: how the host passes it, and its default.
     let mut passed = Vec::new();
+    let mut values: Vec<(String, Value)> = Vec::new();
+    let mut defaults: Vec<Option<Value>> = Vec::new();
     for (name, kind, fallback) in &params {
         let p = match kind.as_deref() {
-            None | Some("number") | Some("bool") => Passed::Number(fallback.as_deref().and_then(number_of).unwrap_or(0.0)),
+            None | Some("number") | Some("bool") => Passed::Number,
             Some("color") => Passed::Color,
             Some("text") => Passed::Text,
+            Some("image") => Passed::Image,
+            Some("spring") => Passed::Spring,
             Some(other) => {
-                return Err(at(comp_line, comp_col, format!("parameter '{name}' of '{comp}' is {other}: a unit's parameters are numbers, yes/no, colours or texts. What else it needs comes through its interface (`model`, `event`, `image` declared in the library)")));
+                let instead = match other {
+                    "event" => "declare the event in the library (`event NAME ->`): it is its interface, mapped per instance",
+                    "record" => "pass the record's fields one by one (numbers, texts), or declare a `model` in the library",
+                    "gesture" => "gestures are the scene's own: a unit cannot play one",
+                    _ => "what else it needs comes through its interface (`text`, `fact`, `model`, `event` declared in the library)",
+                };
+                return Err(at(comp_line, comp_col, format!("parameter '{name}' of '{comp}' is {other}: a unit's parameters are numbers, yes/no, colours, texts, images or springs; {instead}")));
             }
         };
+        let default = match fallback {
+            // A spring's default is read by the compiler (`~quick`): it is not passed.
+            None | Some(_) if matches!(p, Passed::Spring) => None,
+            None => None,
+            Some(tokens) => Some(constant(tokens, &values, &mine.images).map_err(|why| {
+                at(comp_line, comp_col, format!("the default of '{name}' of '{comp}' is not a constant ({why} is not): a unit is compiled alone, so a default is a number, yes/no, a colour (`#9ed6bd`, `#9ed6bd80`), a text (`\"…\"`), an image of the library, or `+ - * / ( )` over numbers and the parameters before it"))
+            })?),
+        };
+        let fits = match (&p, &default) {
+            (_, None) | (Passed::Spring, _) => true,
+            (Passed::Number, Some(Value::Number(_))) | (Passed::Color, Some(Value::Color(_))) | (Passed::Text, Some(Value::Text(_))) => true,
+            (Passed::Image, Some(Value::Image(_) | Value::Text(_))) => true,
+            _ => false,
+        };
+        if !fits {
+            return Err(at(comp_line, comp_col, format!("the default of '{name}' of '{comp}' is not {}", match p {
+                Passed::Number => "a number",
+                Passed::Color => "a colour",
+                Passed::Text => "a text",
+                Passed::Image => "an image of the library or a path (`\"pic.png\"`)",
+                Passed::Spring => "a spring",
+            })));
+        }
+        if matches!(p, Passed::Spring) && fallback.is_none() {
+            return Err(at(comp_line, comp_col, format!("parameter '{name}' of '{comp}' is a spring without a default: a unit is compiled once, and its springs with it; give it one (`{name}: spring = quick`) and it is that spring in every instance")));
+        }
+        if let Some(v) = &default {
+            values.push((name.clone(), v.clone()));
+        }
+        defaults.push(if matches!(p, Passed::Spring) { None } else { default });
         passed.push((name.clone(), p));
     }
 
@@ -245,20 +372,25 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
     let mut args = Vec::new();
     for (name, p) in &passed {
         match p {
-            Passed::Number(v) => {
-                lines.push(format!("    prop {PARAM}{name} = {v}"));
+            Passed::Number => {
+                lines.push(format!("    prop {PARAM}{name} = 0"));
                 args.push(format!("{name}: {PARAM}{name}"));
             }
             Passed::Color => {
-                for c in ["r", "g", "b"] {
+                for c in ["r", "g", "b", "a"] {
                     lines.push(format!("    prop {PARAM}{name}__{c} = 0"));
                 }
-                args.push(format!("{name}: rgb({PARAM}{name}__r, {PARAM}{name}__g, {PARAM}{name}__b)"));
+                args.push(format!("{name}: rgb({PARAM}{name}__r, {PARAM}{name}__g, {PARAM}{name}__b, {PARAM}{name}__a)"));
             }
             Passed::Text => {
                 lines.push(format!("    text {PARAM}{name} = \"\""));
                 args.push(format!("{name}: {PARAM}{name}"));
             }
+            Passed::Image => {
+                lines.push(format!("    image {PARAM}{name} = icon \"unit-parameter\", 64, 64"));
+                args.push(format!("{name}: {PARAM}{name}"));
+            }
+            Passed::Spring => {}
         }
     }
     lines.push("    column {".into());
@@ -275,7 +407,7 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
     let host_s = host.to_string_lossy().into_owned();
     let read = super::read_with(&host_s, vec![(host.clone(), host_source)]);
     let state = UNIT_HOST.with(|u| u.borrow_mut().take()).unwrap_or_default();
-    let (mut scene, files) = match read {
+    let (scene, files) = match read {
         Ok(r) => r,
         Err((mut errors, files)) => {
             for f in &mut errors {
@@ -296,34 +428,67 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
         let why = state.refused.unwrap_or_else(|| "it is not drawn where a unit is mounted".to_owned());
         return Err(comp_at(format!("'{comp}' cannot be compiled as a unit: {why}")));
     }
-    let mut proto = scene.lazy.protos.pop().unwrap();
-    if !proto.springs.is_empty() {
-        return Err(comp_at(format!("'{comp}' cannot be compiled as a unit: it gives springs to what is around it")));
-    }
+    let proto = scene.lazy.protos[0].clone();
 
     // What each file of the unit declares: its own (file 1) and its imports' (2…). The host is file 0.
+    // By the names they have in the scene (`NAME` or `Library.NAME`):
+    // - its own file's texts, facts, events and models are its interface, mounted as `iface.NAME`;
+    //   its imports' events and models too, as `iface.Library.NAME` (a model is a prefix:
+    //   `items.0.name`, `items.count`);
+    // - its imports' texts are its own (one per scene), their facts and every file's `prop`/`pose`
+    //   each instance's own; every file's images its own (one per scene; a site may give another).
     let unit_files: Vec<PathBuf> = files.iter().skip(1).cloned().collect();
-    // Its interface and its imports' by the names they have in the scene (`NAME` or `Library.NAME`),
-    // and the name each is mounted by: `iface.NAME` (its own) or `iface.Library.NAME` (an import's).
-    // A model is a prefix: `items.0.name`, `items.count`.
     let mut known: Vec<(String, String, bool)> = Vec::new();
+    let (mut lib_props, mut import_facts, mut import_texts, mut images) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut text_values = Vec::new();
+    let mut fact_values = Vec::new();
     for (k, f) in unit_files.iter().enumerate() {
         let text = if k == 0 { source.clone() } else { inputs::read_to_string(f).unwrap_or_default() };
-        if let Ok(d) = declared(f, &text, k + 1) {
-            if k > 0 {
-                if let Some((name, _, _)) = d.props.first() {
-                    return Err(comp_at(format!("'{name}' is a property of the whole library {}, one for every instance of the unit: it cannot be part of a unit yet", f.display())));
+        let Ok(d) = declared(f, &text, k + 1) else { continue };
+        if k > 0 {
+            if let Some((what, name, _, _)) = d.moving.first() {
+                return Err(comp_at(format!("'{name}' is a {what} of the library {} it imports: gestures and layers are the scene's own (one pose, one player of gestures), and a unit cannot carry them yet", f.display())));
+            }
+        }
+        let lib = d.library.clone();
+        let both = |n: &str| [n.to_owned(), format!("{lib}.{n}")];
+        let mounted = |n: &str| if k == 0 { format!("iface.{n}") } else { format!("iface.{lib}.{n}") };
+        for (n, _, _) in &d.props {
+            lib_props.extend(both(n));
+        }
+        for n in &d.images {
+            images.extend(both(n));
+        }
+        if k == 0 {
+            for n in d.texts.iter().chain(&d.facts) {
+                for x in both(n) {
+                    known.push((x, mounted(n), false));
                 }
             }
-            let lib = d.library.clone();
-            let mounted = |n: &str| if k == 0 { format!("iface.{n}") } else { format!("iface.{lib}.{n}") };
-            for n in d.texts.iter().chain(&d.facts).chain(&d.events).chain(&d.images) {
-                known.push((n.clone(), mounted(n), false));
-                known.push((format!("{lib}.{n}"), mounted(n), false));
+            for n in &d.texts {
+                let v = both(n).iter().find_map(|x| scene.texts.iter().find(|t| t.0 == x.as_str()).map(|t| t.1.clone())).unwrap_or_default();
+                text_values.push((n.clone(), v));
             }
-            for n in &d.models {
-                known.push((n.clone(), mounted(n), true));
-                known.push((format!("{lib}.{n}"), mounted(n), true));
+            for n in &d.facts {
+                let v = both(n).iter().find_map(|x| scene.facts.iter().find(|t| t.0 == x.as_str()).map(|t| t.1)).unwrap_or_default();
+                fact_values.push((n.clone(), v));
+            }
+        } else {
+            for n in &d.texts {
+                import_texts.extend(both(n));
+            }
+            for n in &d.facts {
+                import_facts.extend(both(n));
+            }
+        }
+        for n in &d.events {
+            for x in both(n) {
+                known.push((x, mounted(n), false));
+            }
+        }
+        for n in &d.models {
+            for x in both(n) {
+                known.push((x, mounted(n), true));
             }
         }
     }
@@ -360,18 +525,31 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
         ids.props.insert(h.0);
         ids.props.insert(p.0);
     }
+    for &(p, _) in &proto.springs {
+        ids.props.insert(p.0);
+    }
+    for &(_, p) in &proto.prop_aliases {
+        ids.props.insert(p.0);
+    }
+    let image_name = |i: u32| state.images.iter().find(|(_, k)| *k == i).map(|(n, _)| n.clone()).unwrap_or_default();
+    // An image that shows what a text says reads that text.
+    for &i in &ids.images.clone() {
+        if let Some((ImageSource::Live(t), _)) = scene.images.get(i as usize) {
+            ids.texts.insert(t.0);
+        }
+    }
     let own_props = proto.src_props..proto.src_props + proto.props.len();
     let own_facts = proto.src_facts..proto.src_facts + proto.facts.len();
 
     let param_name = |n: &str| -> Option<String> {
         let rest = n.strip_prefix(PARAM)?;
         Some(match rest.rsplit_once("__") {
-            Some((p, c)) if ["r", "g", "b"].contains(&c) => format!("param.{p}.{c}"),
+            Some((p, c)) if ["r", "g", "b", "a"].contains(&c) => format!("param.{p}.{c}"),
             _ => format!("param.{rest}"),
         })
     };
-    let mut bad: Option<String> = None;
-    let mut name_of = |n: &str| -> Option<String> {
+    let bad = std::cell::RefCell::new(None::<String>);
+    let name_of = |n: &str| -> Option<String> {
         if let Some(p) = param_name(n) {
             return Some(p);
         }
@@ -381,57 +559,212 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
         if is_global(n) {
             return Some(n.to_owned());
         }
-        bad.get_or_insert_with(|| n.to_owned());
+        bad.borrow_mut().get_or_insert_with(|| n.to_owned());
         None
     };
+    let sorted = |set: &std::collections::HashSet<u32>| set.iter().copied().collect::<BTreeSet<u32>>();
 
-    let mut ext_props = Vec::new();
-    for p in ids.props.iter().copied().collect::<BTreeSet<_>>() {
+    // Properties: its own first (`0..`), then the libraries' (each instance's own), then the outside.
+    let mut r = crate::lazy::Renumber::default();
+    let mut new_props = Vec::new();
+    let mut outside_props = Vec::new();
+    for p in sorted(&ids.props) {
         let id = PropId(p);
         if id == SIZE_W_PLACEHOLDER || id == SIZE_H_PLACEHOLDER || own_props.contains(&(p as usize)) {
             continue;
         }
-        let n = scene.props.get(p as usize).map_or("", |x| x.0);
-        if let Some(named) = name_of(n) {
-            ext_props.push((id, named));
+        let Some(&(n, v, spring)) = scene.props.get(p as usize) else {
+            bad.borrow_mut().get_or_insert_with(|| format!("property {p}"));
+            continue;
+        };
+        if lib_props.contains(n) {
+            r.props.push((p, (proto.props.len() + new_props.len()) as u32));
+            new_props.push((n, v, spring));
+        } else if let Some(named) = name_of(n) {
+            outside_props.push((p, named));
         }
     }
-    let mut ext_facts = Vec::new();
-    for f in ids.facts.iter().copied().collect::<BTreeSet<_>>() {
+    let props_local = proto.props.len() + new_props.len();
+    let mut ext_props = Vec::new();
+    for (k, (p, named)) in outside_props.into_iter().enumerate() {
+        let to = (props_local + k) as u32;
+        r.props.push((p, to));
+        ext_props.push((PropId(to), named));
+    }
+    // Facts: its own, then its imports' (each instance's own), then the outside.
+    let mut new_facts = Vec::new();
+    let mut outside_facts = Vec::new();
+    for f in sorted(&ids.facts) {
         if own_facts.contains(&(f as usize)) {
             continue;
         }
-        let n = scene.facts.get(f as usize).map_or("", |x| x.0);
-        if let Some(named) = name_of(n) {
-            ext_facts.push((FactId(f), named));
+        let Some(&(n, v)) = scene.facts.get(f as usize) else {
+            bad.borrow_mut().get_or_insert_with(|| format!("fact {f}"));
+            continue;
+        };
+        if import_facts.contains(n) {
+            r.facts.push((f, (proto.facts.len() + new_facts.len()) as u32));
+            new_facts.push((n, v));
+        } else if let Some(named) = name_of(n) {
+            outside_facts.push((f, named));
+        }
+    }
+    let facts_local = proto.facts.len() + new_facts.len();
+    let mut ext_facts = Vec::new();
+    for (k, (f, named)) in outside_facts.into_iter().enumerate() {
+        let to = (facts_local + k) as u32;
+        r.facts.push((f, to));
+        ext_facts.push((FactId(to), named));
+    }
+    // Texts: its imports' (its own, `0..`), then the outside.
+    let mut own_texts = Vec::new();
+    let mut outside_texts = Vec::new();
+    for t in sorted(&ids.texts) {
+        let Some((n, v)) = scene.texts.get(t as usize) else {
+            bad.borrow_mut().get_or_insert_with(|| format!("text {t}"));
+            continue;
+        };
+        if import_texts.contains(*n) {
+            r.texts.push((t, own_texts.len() as u32));
+            own_texts.push((n.to_string(), v.clone()));
+        } else if let Some(named) = name_of(n) {
+            outside_texts.push((t, named));
         }
     }
     let mut ext_texts = Vec::new();
-    for t in ids.texts.iter().copied().collect::<BTreeSet<_>>() {
-        let n = scene.texts.get(t as usize).map_or("", |x| x.0);
-        if let Some(named) = name_of(n) {
-            ext_texts.push((TextId(t), named));
+    for (k, (t, named)) in outside_texts.into_iter().enumerate() {
+        let to = (own_texts.len() + k) as u32;
+        r.texts.push((t, to));
+        ext_texts.push((TextId(to), named));
+    }
+    // Images: the libraries' (its own, `0..`, and an image parameter's default path), then the outside.
+    let mut own_images: Vec<(String, ImageSource, (u32, u32))> = Vec::new();
+    let mut outside_images = Vec::new();
+    for i in sorted(&ids.images) {
+        let n = image_name(i);
+        match scene.images.get(i as usize) {
+            Some((source, size)) if images.contains(&n) => {
+                r.images.push((i, own_images.len() as u32));
+                own_images.push((n, source.clone(), *size));
+            }
+            _ => {
+                if let Some(named) = name_of(&n) {
+                    outside_images.push((i, named));
+                }
+            }
         }
+    }
+    let mut params_out = Vec::new();
+    for ((name, p), default) in passed.iter().zip(defaults) {
+        let mut q = Param { name: name.clone(), ..Default::default() };
+        q.kind = match p {
+            Passed::Number => "number",
+            Passed::Color => "color",
+            Passed::Text => "text",
+            Passed::Image => "image",
+            Passed::Spring => "spring",
+        }
+        .to_owned();
+        match default {
+            Some(Value::Number(v)) => q.default = Some(v),
+            Some(Value::Color(k)) => q.color = Some(k),
+            Some(Value::Text(t)) if matches!(p, Passed::Image) => {
+                // A path, from the unit's folder: an image of its own, `param.NAME`.
+                let own = format!("param.{name}");
+                own_images.push((own.clone(), ImageSource::File(dir.join(&t)), (64, 64)));
+                q.image = Some(own);
+            }
+            Some(Value::Text(t)) => q.text = Some(t),
+            Some(Value::Image(n)) => {
+                // One of the library's images: its own, whether it draws it itself or not.
+                let at = state.images.iter().find(|(x, _)| *x == n || x.ends_with(&format!(".{n}"))).map(|(_, k)| *k);
+                if let Some(k) = at {
+                    let full = image_name(k);
+                    if !own_images.iter().any(|(x, _, _)| *x == full) {
+                        if let Some((source, size)) = scene.images.get(k as usize) {
+                            own_images.push((full.clone(), source.clone(), *size));
+                        }
+                    }
+                    q.image = Some(full);
+                }
+            }
+            None => {}
+        }
+        params_out.push(q);
     }
     let mut ext_images = Vec::new();
-    for i in ids.images.iter().copied().collect::<BTreeSet<_>>() {
-        let n = state.images.iter().find(|(_, k)| *k == i).map(|(n, _)| n.clone()).unwrap_or_default();
-        if let Some(named) = name_of(&n) {
-            ext_images.push((ImageId(i), named));
+    for (k, (i, named)) in outside_images.into_iter().enumerate() {
+        let to = (own_images.len() + k) as u32;
+        r.images.push((i, to));
+        ext_images.push((ImageId(to), named));
+    }
+    // An image that shows a text: that text as the unit has it.
+    for (_, source, _) in &mut own_images {
+        if let ImageSource::Live(t) = source {
+            if let Some(&(_, to)) = r.texts.iter().find(|(from, _)| *from == t.0) {
+                *t = TextId(to);
+            }
         }
     }
+    // Signals: every one by its name (`iface.NAME`, or a global), numbered in order.
+    let (signals, shaders) = crate::lazy::signals_and_shaders(&proto);
     let mut ext_signals = Vec::new();
-    for s in signals_of(&proto.rules) {
+    for s in signals {
         let n = scene.signals.get(s as usize).map_or("", |x| x.0);
         if let Some(named) = name_of(n) {
-            ext_signals.push((s, named));
+            r.signals.push((s, ext_signals.len() as u32));
+            ext_signals.push((ext_signals.len() as u32, named));
         }
     }
-    drop(name_of);
-    if let Some(n) = bad {
+    // Shaders: its own, `0..`.
+    let mut own_shaders = Vec::new();
+    for s in shaders {
+        match scene.shaders.get(s as usize) {
+            Some(x) => {
+                r.shaders.push((s, own_shaders.len() as u32));
+                own_shaders.push(x.clone());
+            }
+            None => {
+                bad.borrow_mut().get_or_insert_with(|| format!("shader {s}"));
+            }
+        }
+    }
+    if let Some(n) = bad.into_inner() {
         // Where it is read in the unit, if it can be found written there.
         let (l, c) = written_at(&source, &n).map_or((comp_line, comp_col), |(l, c)| (l, c));
         return Err(at(l, c, unseen(&n, &comp, "fact")));
+    }
+
+    // What of the libraries' each instance has of its own has to be moved by the instance only: a
+    // binding, a rule or a layer outside the component would not reach it.
+    let mut outside = IdCollector::default();
+    for b in &scene.behaviors {
+        outside.behavior(b);
+    }
+    for rule in &scene.rules {
+        outside.rule(rule);
+    }
+    let moved = r.props.iter().filter(|&&(_, to)| (to as usize) >= proto.props.len() && (to as usize) < props_local).find(|(from, _)| outside.props.contains(from)).map(|&(from, _)| scene.props[from as usize].0);
+    let moved = moved.or_else(|| r.facts.iter().filter(|&&(_, to)| (to as usize) >= proto.facts.len() && (to as usize) < facts_local).find(|(from, _)| outside.facts.contains(from)).map(|&(from, _)| scene.facts[from as usize].0));
+    if let Some(n) = moved {
+        return Err(comp_at(format!("'{n}' of the library is each instance's own in a unit, and something of the library outside `{comp}` (a binding, a rule) moves it: that cannot be part of a unit yet; move it inside `{comp}`")));
+    }
+
+    r.props_at = 0;
+    r.facts_at = 0;
+    let mut proto = crate::lazy::renumbered(&proto, &r);
+    proto.props.extend(new_props);
+    proto.facts.extend(new_facts);
+    // A spring it gives a library's `prop` is that property's own now.
+    let mut springs = Vec::new();
+    for (p, s) in std::mem::take(&mut proto.springs) {
+        match proto.props.get_mut(p.0 as usize) {
+            Some(q) => q.2 = s,
+            None => springs.push((p, s)),
+        }
+    }
+    if !springs.is_empty() {
+        return Err(comp_at(format!("'{comp}' cannot be compiled as a unit: it gives springs to what is around it")));
     }
 
     let (row_var, row_model, row_k, row_keyed, row_count) = UnitProto::neutral_row();
@@ -445,47 +778,27 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
     proto.ext_texts = ext_texts;
     proto.ext_images = ext_images;
 
+    // Closed: nothing named by a number of the compile it was made in (`lazy::leaks`).
+    let numbers: Vec<u32> = ext_signals.iter().map(|(k, _)| *k).collect();
+    let leaked = crate::lazy::leaks(&proto, own_texts.len(), own_images.len(), &numbers, own_shaders.len());
+    if !leaked.is_empty() {
+        return Err(comp_at(format!("'{comp}' cannot be compiled as a unit: what it is made of names outside it by number ({}); this is a fault of pleamar, not of the unit", leaked.join(", "))));
+    }
+
     let logic = whole.with_extension("luau");
     let iface = UnitIface {
         component: comp,
-        params: passed
-            .iter()
-            .zip(&params)
-            .map(|((name, p), (_, _, fallback))| Param {
-                name: name.clone(),
-                default: match p {
-                    Passed::Number(_) => fallback.as_deref().and_then(number_of),
-                    _ => None,
-                },
-            })
-            .collect(),
+        params: params_out,
         texts: mine.texts,
         facts: mine.facts,
         models: mine.models,
         events: mine.events,
         logic: inputs::is_file(&logic).then_some(logic),
         imports: unit_files.iter().skip(1).filter(|f| !f.to_string_lossy().starts_with("pleamar:")).cloned().collect(),
+        text_values,
+        fact_values,
     };
-    Ok(UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals })
-}
-
-/// The signals a prototype's rules hear and emit.
-fn signals_of(rules: &[Rule]) -> Vec<u32> {
-    let mut out = BTreeSet::new();
-    for r in rules {
-        if let Trigger::On(s) = &r.when {
-            out.insert(s.0);
-        }
-        for e in &r.effects {
-            match e {
-                Effect::Signal(s, _) | Effect::SignalWith(s, _) => {
-                    out.insert(s.0);
-                }
-                _ => {}
-            }
-        }
-    }
-    out.into_iter().collect()
+    Ok(UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals, own_texts, own_images, shaders: own_shaders, fonts: scene.fonts.clone() })
 }
 
 /// Where `name` is first written in `source` as a whole word: (line, col), 1-based.

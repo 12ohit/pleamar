@@ -1,0 +1,12 @@
+// A library's `prop` and `pose` in a unit: each instance has its own (`tests/units_compile.rs`).
+library LibProp {
+    prop lit = 0 ~lively
+    pose tilt = 0
+    component Lamp(w: number = 40) {
+        size: w, w
+        group { pivot: w / 2, w / 2; rotate: tilt
+            box hit { from: 0, 0; size: w, w; color: mix(#222222, #ffcc00, lit); cursor: pointer }
+        }
+        on press hit { lit: 1 - lit; tilt: 0.1 }
+    }
+}

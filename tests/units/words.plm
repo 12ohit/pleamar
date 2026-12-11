@@ -1,0 +1,4 @@
+// A library `own.plm` imports: its texts are the unit's own.
+library Words {
+    text greeting = "hello from words"
+}

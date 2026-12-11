@@ -38,6 +38,21 @@ pub struct UnitKey(pub [u64; 2]);
 pub struct Param {
     pub name: String,
     pub default: Option<f32>,
+    /// Added by track E: what it is (`number`, `color`, `text`, `image`, `spring`; `number` for
+    /// a yes/no and one without a type) and its default when it is not a number: a colour's
+    /// channels and alpha (0 to 1), a text's words, an image's name among the unit's own images
+    /// (`UnitProto::own_images`; a default given as a path is one named `param.NAME`).
+    /// A colour is mapped as `param.NAME.r`, `.g`, `.b`, `.a`; a text as `param.NAME` in `ext_texts`;
+    /// an image as `param.NAME` in `ext_images`. A spring is fixed when the unit is compiled (its
+    /// default): it is not mapped.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub color: Option<[f32; 4]>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 /// What a unit offers and asks: section 2 of the design.
@@ -55,6 +70,12 @@ pub struct UnitIface {
     pub logic: Option<PathBuf>,
     /// Every file it imports, transitively (absolute), in the order read: part of its key.
     pub imports: Vec<PathBuf>,
+    /// Added by track E: the value each interface text and fact starts with (as declared), for the
+    /// host to make them per site (`add_instance` makes `SITE.NAME` with it when the site gives none).
+    #[serde(default)]
+    pub text_values: Vec<(String, String)>,
+    #[serde(default)]
+    pub fact_values: Vec<(String, f32)>,
 }
 
 /// A compiled unit: a row-less `LazyProto` plus its interface.
@@ -69,6 +90,24 @@ pub struct UnitProto {
     /// them, and a unit's events are its interface (`iface.NAME`) or global (`demo`).
     #[serde(default)]
     pub ext_signals: Vec<(u32, String)>,
+    /// Added by track E: what the unit has of its own that the host scene has to hold for it, added
+    /// once per scene (`add_instance`), whatever the instances. Its proto is closed
+    /// (`crate::lazy::leaks`): text `k < own_texts.len()` is `own_texts[k]`, image `k <
+    /// own_images.len()` is `own_images[k]`, shader `k` is `shaders[k]`, signal `k` is the k-th of
+    /// `ext_signals`; any other text or image id is in its `ext_*`, by name.
+    /// - texts of the files it imports: `(name, value)`;
+    /// - images it declares (its file's and its imports', by path, relative to the file that says
+    ///   it) and an image parameter's default path: `(name, source, size)`; a site that gives an
+    ///   image by that name (`Site::images`) is drawn instead;
+    /// - shaders and fonts it brings (`shader x = file …`, `font file …`).
+    #[serde(default)]
+    pub own_texts: Vec<(String, String)>,
+    #[serde(default)]
+    pub own_images: Vec<(String, crate::scene::ImageSource, (u32, u32))>,
+    #[serde(default)]
+    pub shaders: Vec<crate::shaders::UserShader>,
+    #[serde(default)]
+    pub fonts: Vec<PathBuf>,
 }
 
 impl UnitProto {
