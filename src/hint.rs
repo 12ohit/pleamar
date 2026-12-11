@@ -417,7 +417,7 @@ fn label_spots(boxes: &[[f32; 4]]) -> Vec<[f32; 2]> {
 ///
 /// Nothing is drawn here. The scene reads `walk.0.key`, `walk.0.x` … and paints
 /// them with its own shapes and its own springs, which is the whole point.
-pub fn publish(scene: &Scene, h: usize, walking: &Walking, texts: &mut [String], facts: &mut [f32]) {
+pub fn publish(scene: &Scene, h: usize, walking: &Walking, texts: &mut [String], facts: &mut crate::render::Facts) {
     let Some(model) = scene.hints.get(h).and_then(|h| h.model.as_ref()) else { return };
     let n = walking.zones().len().min(model.rows.len());
     for i in 0..n {
@@ -451,7 +451,7 @@ pub fn publish(scene: &Scene, h: usize, walking: &Walking, texts: &mut [String],
 }
 
 /// Takes the rows down: a count of 0 is a list the scene draws nothing of.
-pub fn unpublish(scene: &Scene, h: usize, facts: &mut [f32]) {
+pub fn unpublish(scene: &Scene, h: usize, facts: &mut crate::render::Facts) {
     if let Some(model) = scene.hints.get(h).and_then(|h| h.model.as_ref())
         && let Some(slot) = facts.get_mut(model.count.0 as usize)
     {

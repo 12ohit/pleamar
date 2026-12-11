@@ -211,6 +211,9 @@ pub struct DrawList {
     /// of whose properties is among them read what it read, and its properties are not compared.
     /// Without it (another caller), all of them are, as before.
     pub written: Vec<u32>,
+    /// The same for the facts (`Facts::take_written`): `input.idle`, written every round, makes
+    /// only the stretches that read it compare their facts.
+    pub written_facts: Vec<u32>,
     pub track_written: bool,
     /// `PLEAMAR_CHECK_DIRTY`: a stretch taken as unchanged by what was written is compared all the same.
     pub check_written: bool,
@@ -220,6 +223,10 @@ pub struct DrawList {
     by_prop: Vec<Vec<u32>>,
     by_prop_entries: usize,
     suspect: Vec<bool>,
+    /// The same, for the facts.
+    by_fact: Vec<Vec<u32>>,
+    by_fact_entries: usize,
+    suspect_facts: Vec<bool>,
     /// The field written in as the stretches kept saw it (see `compose`).
     kept_field: Option<FieldView>,
     /// PLEAMAR_DEBUG_STRETCHES: why stretches were put together, not copied.
@@ -798,6 +805,9 @@ struct Kept {
     /// Nothing in it changes by itself (particles, a shader that reads the
     /// time, an image that moves) and it closes what it opens.
     copyable: bool,
+    /// The clips it is under (their shapes' places in `shapes`), which its elements name: copied
+    /// under the same clips at other places, they are made to name those (see `moved_along`).
+    clips: Vec<u32>,
 }
 
 /// The lists of the frame before, to copy kept stretches from.
@@ -867,6 +877,8 @@ struct Open {
     before: (bool, bool, Option<f32>, usize, usize),
     /// Where its hidden groups start in `hidden_ranges`.
     hidden_from: usize,
+    /// The clips it is under (see `Kept::clips`).
+    clips: Vec<u32>,
 }
 
 /// A hash of numbers, by their bits: each one mixed in whole.
@@ -1688,7 +1700,9 @@ impl DrawList {
     /// one shape more or less early in the drawing —a workspace dot fading in
     /// one monitor's bar— put together everything after it again, every frame
     /// it lasted, on every monitor's copy (#137).
-    fn moved_along(&mut self, was: Lens, now: Lens) {
+    /// And with `clips` (those it is under as it was kept, and as they are now), its elements that
+    /// named one of those clips name it where it is now.
+    fn moved_along(&mut self, was: Lens, now: Lens, clips: Option<(&[u32], &[(usize, [f32; 4])])>) {
         fn by(from: usize, to: usize, unit: usize) -> (f32, f32) {
             ((from / unit) as f32, (to / unit) as f32 - (from / unit) as f32)
         }
@@ -1706,8 +1720,13 @@ impl DrawList {
         }
         for e in self.elements[now.elements..].chunks_exact_mut(PER_ELEMENT) {
             for j in 32..36 {
-                if e[j] >= 0.0 {
-                    e[j] = shift(e[j], shapes);
+                if e[j] >= shapes.0 {
+                    e[j] += shapes.1;
+                } else if e[j] >= 0.0
+                    && let Some((was, now)) = clips
+                    && let Some(i) = was.iter().position(|k| *k as f32 == e[j])
+                {
+                    e[j] = now[i].0 as f32;
                 }
             }
             if e[0] == 0.0 {
@@ -1856,8 +1875,14 @@ impl DrawList {
             }
             self.by_prop_entries += props.len();
         }
+        if self.by_fact.len() == c.facts.len() {
+            for &f in &facts {
+                self.by_fact[f as usize].push(o.which as u32);
+            }
+            self.by_fact_entries += facts.len();
+        }
         if let Some(slot) = self.kept.get_mut(o.which) {
-            *slot = Some(Kept { entry: o.entry, starts: o.starts, ends, facts, props, fact_values, prop_values, keys, any_hidden, hidden_ranges, copyable });
+            *slot = Some(Kept { entry: o.entry, starts: o.starts, ends, facts, props, fact_values, prop_values, keys, any_hidden, hidden_ranges, copyable, clips: o.clips });
         }
     }
 
@@ -2796,6 +2821,9 @@ impl DrawList {
         self.windows_drawn.clear();
         self.timed = false;
         let mut clips: Vec<(usize, [f32; 4])> = Vec::new();
+        // Each clip of `clips` by what its shape is (not where it is in `shapes`, which moves when
+        // anything drawn before it gives one shape more or fewer), worked out once for each one.
+        let mut clip_prints: Vec<(usize, u64)> = Vec::new();
         // Each entry is already the product of all those above it.
         let mut transforms: Vec<Affine> = Vec::new();
         let mut opacity_groups: Vec<OpacityGroup> = Vec::new();
@@ -2958,8 +2986,31 @@ impl DrawList {
                 }
             }
         }
+        // And the same for the facts.
+        if self.by_fact.len() != c.facts.len() {
+            self.by_fact = vec![Vec::new(); c.facts.len()];
+            self.by_fact_entries = 0;
+            for k in &mut self.kept {
+                *k = None;
+            }
+        } else if self.by_fact_entries > 4 * self.kept.iter().flatten().map(|k| k.facts.len()).sum::<usize>() + 100_000 {
+            for v in &mut self.by_fact {
+                v.clear();
+            }
+            self.by_fact_entries = 0;
+            for (w, k) in self.kept.iter().enumerate() {
+                if let Some(k) = k {
+                    for &f in &k.facts {
+                        self.by_fact[f as usize].push(w as u32);
+                    }
+                    self.by_fact_entries += k.facts.len();
+                }
+            }
+        }
         self.suspect.clear();
         self.suspect.resize(self.stretch_list.len(), !tracked);
+        self.suspect_facts.clear();
+        self.suspect_facts.resize(self.stretch_list.len(), !tracked);
         if tracked {
             for &p in &self.written {
                 for &w in self.by_prop.get(p as usize).map_or(&[][..], Vec::as_slice) {
@@ -2968,7 +3019,15 @@ impl DrawList {
                     }
                 }
             }
+            for &f in &self.written_facts {
+                for &w in self.by_fact.get(f as usize).map_or(&[][..], Vec::as_slice) {
+                    if let Some(x) = self.suspect_facts.get_mut(w as usize) {
+                        *x = true;
+                    }
+                }
+            }
             self.written.clear();
+            self.written_facts.clear();
         }
         let why_t1 = self.why_debug.then(std::time::Instant::now);
         let mut open_stretch: Option<Open> = None;
@@ -3096,8 +3155,23 @@ impl DrawList {
                             h.f(*v);
                         }
                         h.u(clips.len() as u64);
-                        for (k, r) in &clips {
-                            h.u(*k as u64);
+                        clip_prints.truncate(clips.len());
+                        for (i, (k, r)) in clips.iter().enumerate() {
+                            if clip_prints.get(i).is_none_or(|p| p.0 != *k) {
+                                clip_prints.truncate(i);
+                                let mut g = Fnv(0xcbf29ce484222325);
+                                let shape = self.shapes.get(k * PER_SHAPE..(k + 1) * PER_SHAPE).unwrap_or(&[]);
+                                // (A path's shape says where its points are, which moves too: such a
+                                // clip still counts by where it is, as all of them did.)
+                                if shape.first() == Some(&4.0) {
+                                    g.u(*k as u64);
+                                }
+                                for v in shape {
+                                    g.f(*v);
+                                }
+                                clip_prints.push((*k, g.0));
+                            }
+                            h.u(clip_prints[i].1);
                             for v in r {
                                 h.f(*v);
                             }
@@ -3141,7 +3215,9 @@ impl DrawList {
                     // Where it starts in the lists need not be where it started:
                     // what it made is moved along (see `moved_along`).
                     let props_same = |k: &Kept| k.props.iter().zip(&k.prop_values).all(|(p, v)| c.props.get(*p as usize).is_some_and(|x| x.x.to_bits() == v.0.to_bits() && x.v.to_bits() == v.1.to_bits()));
+                    let facts_same = |k: &Kept| k.facts.iter().zip(&k.fact_values).all(|(f, v)| c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()));
                     let suspect = self.suspect.get(which).copied().unwrap_or(true);
+                    let suspect_facts = self.suspect_facts.get(which).copied().unwrap_or(true);
                     let check_written = self.check_written;
                     let same = |k: &Kept| {
                         k.copyable
@@ -3149,7 +3225,14 @@ impl DrawList {
                             // (Points go in pairs: a path says which pair it starts at.)
                             && (k.starts.points + starts.points) % 2 == 0
                             && fits(k)
-                            && k.facts.iter().zip(&k.fact_values).all(|(f, v)| c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()))
+                            && if suspect_facts {
+                                facts_same(k)
+                            } else {
+                                if check_written && !facts_same(k) {
+                                    eprintln!("check dirty · a stretch none of whose facts was written read something else: stretch {which}");
+                                }
+                                true
+                            }
                             && if suspect {
                                 props_same(k)
                             } else {
@@ -3172,31 +3255,37 @@ impl DrawList {
                             self.why_reads[2] += k.keys.len() as u64;
                         }
                         let (a, b) = (k.starts, k.ends);
-                        let last = &self.last;
-                        self.shapes.extend_from_slice(&last.shapes[a.shapes..b.shapes]);
-                        self.shape_bounds.extend_from_slice(&last.shape_bounds[a.shape_bounds..b.shape_bounds]);
-                        self.points.extend_from_slice(&last.points[a.points..b.points]);
-                        placed_stops.extend_from_slice(&last.stops[a.stops..b.stops]);
-                        self.elements.extend_from_slice(&last.elements[a.elements..b.elements]);
-                        self.offscreen_groups.extend_from_slice(&last.offscreen_groups[a.offscreen_groups..b.offscreen_groups]);
-                        self.blend_marks.extend_from_slice(&last.blend_marks[a.blend_marks..b.blend_marks]);
-                        self.picture_marks.extend_from_slice(&last.picture_marks[a.picture_marks..b.picture_marks]);
-                        self.glass_marks.extend_from_slice(&last.glass_marks[a.glass_marks..b.glass_marks]);
-                        self.glass_regions.extend_from_slice(&last.glass_regions[a.glass_regions..b.glass_regions]);
-                        self.windows_drawn.extend_from_slice(&last.windows_drawn[a.windows_drawn..b.windows_drawn]);
-                        self.fields.extend_from_slice(&last.fields[a.fields..b.fields]);
-                        self.selectable.extend_from_slice(&last.selectable[a.selectable..b.selectable]);
-                        self.links.extend_from_slice(&last.links[a.links..b.links]);
-                        self.measurements.extend_from_slice(&last.measurements[a.measurements..b.measurements]);
+                        // Under the same clips at other places in `shapes` (something drawn before them gave
+                        // one shape more or fewer): its elements are made to name them where they are now.
+                        let clips_moved = k.clips.len() == clips.len() && k.clips.iter().zip(&clips).any(|(was, now)| *was as usize != now.0);
+                        // (One that drew nothing —a face hidden in a row— has nothing to copy nor move along.)
+                        if a != b {
+                            let last = &self.last;
+                            self.shapes.extend_from_slice(&last.shapes[a.shapes..b.shapes]);
+                            self.shape_bounds.extend_from_slice(&last.shape_bounds[a.shape_bounds..b.shape_bounds]);
+                            self.points.extend_from_slice(&last.points[a.points..b.points]);
+                            placed_stops.extend_from_slice(&last.stops[a.stops..b.stops]);
+                            self.elements.extend_from_slice(&last.elements[a.elements..b.elements]);
+                            self.offscreen_groups.extend_from_slice(&last.offscreen_groups[a.offscreen_groups..b.offscreen_groups]);
+                            self.blend_marks.extend_from_slice(&last.blend_marks[a.blend_marks..b.blend_marks]);
+                            self.picture_marks.extend_from_slice(&last.picture_marks[a.picture_marks..b.picture_marks]);
+                            self.glass_marks.extend_from_slice(&last.glass_marks[a.glass_marks..b.glass_marks]);
+                            self.glass_regions.extend_from_slice(&last.glass_regions[a.glass_regions..b.glass_regions]);
+                            self.windows_drawn.extend_from_slice(&last.windows_drawn[a.windows_drawn..b.windows_drawn]);
+                            self.fields.extend_from_slice(&last.fields[a.fields..b.fields]);
+                            self.selectable.extend_from_slice(&last.selectable[a.selectable..b.selectable]);
+                            self.links.extend_from_slice(&last.links[a.links..b.links]);
+                            self.measurements.extend_from_slice(&last.measurements[a.measurements..b.measurements]);
+                            if a != starts || clips_moved {
+                                let t = timing_inside.then(std::time::Instant::now);
+                                self.moved_along(a, starts, clips_moved.then_some((&k.clips[..], &clips[..])));
+                                if let Some(t) = t {
+                                    self.inside_ns[5] += t.elapsed().as_nanos() as u64;
+                                }
+                            }
+                        }
                         if k.any_hidden {
                             self.hidden_ranges.extend_from_slice(&k.hidden_ranges);
-                        }
-                        if a != starts {
-                            let t = timing_inside.then(std::time::Instant::now);
-                            self.moved_along(a, starts);
-                            if let Some(t) = t {
-                                self.inside_ns[5] += t.elapsed().as_nanos() as u64;
-                            }
                         }
                         tip.note_again(&k.keys);
                         for f in &k.facts {
@@ -3210,6 +3299,10 @@ impl DrawList {
                         if a != starts {
                             k.ends = starts.plus(b, a);
                             k.starts = starts;
+                        }
+                        if clips_moved {
+                            k.clips.clear();
+                            k.clips.extend(clips.iter().map(|c| c.0 as u32));
                         }
                         self.kept[which] = Some(k);
                         copied += 1;
@@ -3255,7 +3348,7 @@ impl DrawList {
                     tip.record();
                     let before = (self.timed, self.particles_alive, self.wake_at, self.texts_seen.len(), self.terminals.len());
                     (self.timed, self.particles_alive, self.wake_at) = (false, false, None);
-                    open_stretch = Some(Open { which, from: here, to, entry, starts, depth: (transforms.len(), clips.len(), opacity_groups.len()), before, hidden_from: self.hidden_ranges.len() });
+                    open_stretch = Some(Open { which, from: here, to, entry, starts, depth: (transforms.len(), clips.len(), opacity_groups.len()), before, hidden_from: self.hidden_ranges.len(), clips: clips.iter().map(|c| c.0 as u32).collect() });
                     open_t = timing_inside.then(std::time::Instant::now);
                     made += 1;
                 }
