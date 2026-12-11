@@ -248,7 +248,7 @@ pub struct DrawList {
     /// (`PLEAMAR_TIMING`) why nothing was copied in the last composing, if it was not.
     pub copy_off: &'static str,
     /// (`PLEAMAR_TIMING`) nanoseconds in compose: before the walk, copying stretches, keeping them, the rest of the walk and after.
-    pub inside_ns: [u64; 4],
+    pub inside_ns: [u64; 8],
     plan: Plan,
     /// Each body shape as it came out the last time, by instruction, and for
     /// which instructions (see `ShapeMemo`).
@@ -2990,6 +2990,7 @@ impl DrawList {
         let mut why_step: Option<(std::time::Instant, &'static str)> = None;
         let timing_inside = timing_enabled();
         let walk_t0 = timing_inside.then(std::time::Instant::now);
+        let mut open_t: Option<std::time::Instant> = None;
         if let Some(t) = walk_t0 {
             self.inside_ns[0] += (t - inside_t0.unwrap()).as_nanos() as u64;
         }
@@ -3025,6 +3026,9 @@ impl DrawList {
             if open_stretch.as_ref().is_some_and(|o| here >= o.to) {
                 if let Some(o) = open_stretch.take() {
                     let closed = body.is_none() && text_fx.is_none() && text_select.is_none();
+                    if let Some(t) = open_t.take() {
+                        self.inside_ns[6] += t.elapsed().as_nanos() as u64;
+                    }
                     let t = timing_inside.then(std::time::Instant::now);
                     self.keep(o, c, tip, placed_stops.len(), (transforms.len(), clips.len(), opacity_groups.len()), closed, sequence);
                     if let Some(t) = t {
@@ -3084,6 +3088,7 @@ impl DrawList {
                         self.why_aff[which] = now;
                         self.why_parts[which] = parts;
                     }
+                    let check_t = timing_inside.then(std::time::Instant::now);
                     let entry = {
                         let mut h = Fnv(0xcbf29ce484222325);
                         let a = transforms.last().copied().unwrap_or(Affine::IDENTITY);
@@ -3156,6 +3161,9 @@ impl DrawList {
                     };
                     let copy_t = timing_inside.then(std::time::Instant::now);
                     if copying && self.kept.get(which).and_then(Option::as_ref).is_some_and(same) {
+                        if let (Some(a), Some(b)) = (check_t, timing_inside.then(std::time::Instant::now)) {
+                            self.inside_ns[4] += (b - a).as_nanos() as u64;
+                        }
                         // Taken out while it is copied: the lists are moved along meanwhile.
                         let k = self.kept[which].take().unwrap();
                         if self.why_debug {
@@ -3184,7 +3192,11 @@ impl DrawList {
                             self.hidden_ranges.extend_from_slice(&k.hidden_ranges);
                         }
                         if a != starts {
+                            let t = timing_inside.then(std::time::Instant::now);
                             self.moved_along(a, starts);
+                            if let Some(t) = t {
+                                self.inside_ns[5] += t.elapsed().as_nanos() as u64;
+                            }
                         }
                         tip.note_again(&k.keys);
                         for f in &k.facts {
@@ -3244,6 +3256,7 @@ impl DrawList {
                     let before = (self.timed, self.particles_alive, self.wake_at, self.texts_seen.len(), self.terminals.len());
                     (self.timed, self.particles_alive, self.wake_at) = (false, false, None);
                     open_stretch = Some(Open { which, from: here, to, entry, starts, depth: (transforms.len(), clips.len(), opacity_groups.len()), before, hidden_from: self.hidden_ranges.len() });
+                    open_t = timing_inside.then(std::time::Instant::now);
                     made += 1;
                 }
             }

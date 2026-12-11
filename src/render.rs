@@ -7952,7 +7952,7 @@ pub fn run(
                 println!("timing · compose, CPU in laps (ms a round): {}", laps[16..24].iter().map(|l| format!("{:.2}", l / f)).collect::<Vec<_>>().join(" · "));
                 println!("timing · before the behaviors, CPU in laps (ms a round): {}", laps[24..28].iter().map(|l| format!("{:.2}", l / f)).collect::<Vec<_>>().join(" · "));
                 println!("timing · compose inside (ms a round): {}", draw.inside_ns.iter().map(|n| format!("{:.2}", *n as f64 / 1e6 / f)).collect::<Vec<_>>().join(" · "));
-                draw.inside_ns = [0; 4];
+                draw.inside_ns = [0; 8];
                 println!("timing · rules and springs, CPU in laps (ms a round): {}", laps[..15].iter().map(|l| format!("{:.2}", l / f)).collect::<Vec<_>>().join(" · "));
                 laps = [0.0; 28];
                 println!("timing · behaviors a round: {:.0} of their order walked, {:.0} visited, {:.0} that act every round (of {})", beh_counts[0] as f64 / f, beh_counts[1] as f64 / f, beh_counts[2] as f64 / f, scene.behaviors.len());
