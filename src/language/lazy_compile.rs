@@ -73,12 +73,21 @@ impl<'a> Compiler<'a> {
         let row = self.scopes[row_idx].row_of.clone()?;
         let telling = row.k == 0 && std::env::var_os("PLEAMAR_BRANCH_LOG").is_some();
         let files = self.files;
+        let unit = unit_marker(child.line);
         let refused = |why: &str| {
             if telling {
                 eprintln!("stamp  · {}: read again ({why})", crate::language::location(files, child.line));
             }
+            // A unit compiled alone says why its component could not be made a prototype.
+            if unit {
+                UNIT_HOST.with(|u| {
+                    if let Some(u) = u.borrow_mut().as_mut() {
+                        u.refused.get_or_insert_with(|| why.to_owned());
+                    }
+                });
+            }
         };
-        if !crate::lazy::enabled() {
+        if !crate::lazy::enabled() && !unit {
             return None;
         }
         let why = if self.symbols {
@@ -688,6 +697,12 @@ impl<'a> Compiler<'a> {
     /// row-dependent external IDs (`row_facts`, `row_texts`, `row_props`, `row_images`), and
     /// records base scene sizes.
     pub(super) fn finish_lazy_slots_after_rules(&mut self, starts_at: &[usize]) {
+        // A unit compiled alone keeps the images' names: its prototype names what it reads from outside.
+        UNIT_HOST.with(|u| {
+            if let Some(u) = u.borrow_mut().as_mut() {
+                u.images = self.images.iter().map(|(n, i)| (n.clone(), i.0)).collect();
+            }
+        });
         if self.e.lazy.is_empty() {
             return;
         }

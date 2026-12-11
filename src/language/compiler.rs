@@ -155,6 +155,35 @@ pub(crate) fn carry_name<S: std::hash::BuildHasher>(s: &str, marks: &[String; 4]
     stamp::carry_name(s, marks, counters, from, to)
 }
 
+/// While a unit is compiled alone (`super::unit_compile`): the host written for it draws the unit's
+/// component as the one branch of a one-record `for`, and that branch is made a prototype whatever
+/// the switches and weights of row branches say (`crate::lazy`, `docs/design-units.md` §4).
+#[derive(Default)]
+pub(crate) struct UnitHost {
+    /// The line (with its file's number in it, `PER_FILE`) of the component's call in the host.
+    pub line: usize,
+    /// The fact of the record that says whether the branch is there (`unit__rows.0.on`).
+    pub on_fact: String,
+    /// Why the branch could not be made a prototype, if it could not.
+    pub refused: Option<String>,
+    /// The scene's images by name, kept at the end of the reading (the scene keeps none).
+    pub images: Vec<(String, u32)>,
+}
+
+thread_local! {
+    pub(crate) static UNIT_HOST: std::cell::RefCell<Option<UnitHost>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The facts every scene has (`ALWAYS`): a unit may read them (`units::is_global`).
+pub(crate) fn always_facts() -> &'static [&'static str] {
+    &ALWAYS
+}
+
+/// Whether `line` is the call of the unit's component in the host being read for a unit.
+fn unit_marker(line: usize) -> bool {
+    UNIT_HOST.with(|u| u.borrow().as_ref().is_some_and(|u| u.line == line))
+}
+
 type R<T> = Result<T, CompileError>;
 
 fn interned(s: &str) -> &'static str {
@@ -8747,6 +8776,15 @@ impl<'a> Compiler<'a> {
                     }
                 }
             }
+            // A unit compiled alone: its component is the branch, there while its record says (`UnitHost`).
+            let unit_child = self.pass == 2 && unit_marker(child.line);
+            if unit_child && shown_by.is_none() {
+                let on = UNIT_HOST.with(|u| u.borrow().as_ref().map(|u| u.on_fact.clone())).unwrap_or_default();
+                if let Some(f) = self.facts.get(&on) {
+                    visible = f.e().gt(Expr::K(0.5));
+                    shown_by = Some(visible.clone());
+                }
+            }
             let mut keyed: Option<Expr> = None;
             let mut keyed_by: Option<(usize, usize)> = None;
             let mut windowed: Option<Expr> = None;
@@ -8778,7 +8816,7 @@ impl<'a> Compiler<'a> {
             }
             let mut lazy_slot: Option<(u32, Expr)> = None;
             // (Inside a branch being compiled to be stamped, a branch of it is made with it: the instance is one.)
-            if forced.is_none() && inside.is_none() && self.pass == 2 && self.hoisting.is_none() && !self.lazy.in_proto && crate::language::rows::branches_can_go() {
+            if forced.is_none() && inside.is_none() && self.pass == 2 && self.hoisting.is_none() && !self.lazy.in_proto && (unit_child || crate::language::rows::branches_can_go()) {
                 let key = shown_by.as_ref().and_then(|s| self.row_branch(child, s, extra));
                 if key.is_some() {
                     // (A row around this one being read to be stamped could not carry what this notes.)
@@ -9314,7 +9352,8 @@ impl<'a> Compiler<'a> {
         if telling {
             eprintln!("branch · {} weighs {weight} (made only where shown from {})", super::location(self.files, child.line), crate::language::rows::branch_min());
         }
-        if weight < crate::language::rows::branch_min() {
+        // (A unit's component is its branch whatever it weighs.)
+        if weight < crate::language::rows::branch_min() && !unit_marker(child.line) {
             return None;
         }
         // Written where something outside names what is inside it (`rows::keep_branch_site`): made always.
