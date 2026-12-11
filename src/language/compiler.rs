@@ -3406,8 +3406,10 @@ impl<'a> Compiler<'a> {
                 let g = self.expr(c)?;
                 c.expect_sym(",")?;
                 let b = self.expr(c)?;
+                // `rgb(r, g, b, a)`: how much of it shows, too (a unit's colour parameter is passed so).
+                let a = if c.sym(",") { self.expr(c)? } else { Expr::K(1.0) };
                 c.expect_sym(")")?;
-                *self.last_alpha.borrow_mut() = Expr::K(1.0);
+                *self.last_alpha.borrow_mut() = a;
                 Ok([r, g, b])
             }
             // `pick(i, #a, #b, #c)`: the one at place i, channel by channel.
@@ -7606,6 +7608,11 @@ impl<'a> Compiler<'a> {
             }
             Some("color") => {
                 env.colors.insert(name.clone(), self.color(c).map_err(|_| expected(c, "a colour"))?);
+                // `tone: #ffffff1f`: how much of it shows goes in with it, as for one without a type.
+                let said = self.take_alpha();
+                if !opaque(&said) {
+                    env.color_alpha.insert(name.clone(), said);
+                }
             }
             Some("text") => match c.peek() {
                 Some(TokenKind::Str(t)) => {

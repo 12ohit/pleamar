@@ -76,10 +76,20 @@ impl Site {
 /// Adds `unit` to `scene` (once per `unit.key`: a second instance reuses its proto) and an
 /// instance slot of it at `site`. Returns the slot's index in `scene.lazy.slots`.
 ///
-/// The scene has to be as read (before it runs: nothing stamped in it yet). Every name the unit
-/// reads has to be found: `param.*` in `site.params`, `iface.*` in `site.facts`/`texts`/`images`,
-/// any other in the host by that name (its first fact, text or property so named); else an error
-/// that names each one missing, and the scene is not changed.
+/// The scene has to be as read (before it runs: nothing stamped in it yet). What the unit has of
+/// its own (`UnitProto::own_texts`, `own_images`, `shaders`, `fonts`) is added to the scene with
+/// its first instance. Every name the unit reads has to be found:
+/// - `param.NAME` (`param.NAME.r`/`.g`/`.b`/`.a` for a colour): a property in `site.params`; a text
+///   parameter, a text in `site.texts` under `NAME` (else the host's text `SITE.NAME`, else one made
+///   with its default); an image parameter, `site.images` under `NAME` (else its default image);
+/// - `iface.NAME`: `site.facts`/`site.texts` under `NAME`; else the host's fact or text named
+///   `SITE.NAME` (`SITE`: `site.name`); else, for a text or fact the unit declares, one made so,
+///   starting as declared (`UnitIface::text_values`, `fact_values`). An event `iface.NAME` is the
+///   host's signal `SITE.NAME`, made when the host has none (it reaches the logic);
+/// - an image of its own is drawn as `site.images` gives it under its name, if it does;
+/// - any other name: the host's (its first fact, text, property or signal so named; a signal is
+///   made when it has none).
+/// Else an error that names each one missing, and the scene is not changed.
 pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<usize, String> {
     let l = &scene.lazy;
     if !l.slots.is_empty() {
@@ -99,26 +109,25 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
         return Err(format!("unit {}: the list or `z:` block around it is not in the scene", site.name));
     }
 
+    // The host's names, found once per scene (and grown with it), not read again per instance.
+    {
+        let Scene { lazy, facts, texts, props, signals, .. } = &mut *scene;
+        lazy.names.update(facts, texts, props, signals);
+    }
+    let names = &scene.lazy.names;
     let p = &unit.proto;
+    let added = scene.lazy.unit_own.iter().find(|(k, _, _)| *k == unit.key).map(|&(_, t, i)| (t, i));
+    // What this instance makes in the scene (made only when nothing is missing): its own texts and
+    // images first when the unit is new here, then the texts, facts and signals of this site.
+    let (own_text_at, own_image_at) = added.unwrap_or((scene.texts.len() as u32, scene.images.len() as u32));
+    let mut new_texts: Vec<(String, String)> = Vec::new();
+    let mut new_facts: Vec<(String, f32)> = Vec::new();
+    let mut new_signals: Vec<String> = Vec::new();
+    let text_at = scene.texts.len() as u32 + if added.is_none() { unit.own_texts.len() as u32 } else { 0 };
+    let (fact_at, signal_at) = (scene.facts.len() as u32, scene.signals.len() as u32);
     let mut missing: Vec<String> = Vec::new();
-    // The host's globals asked for, found in one pass over each of its lists.
-    let globals = |names: &mut dyn Iterator<Item = &str>| -> HashSet<String> { names.filter(|n| !n.starts_with("iface.") && !n.starts_with("param.")).map(str::to_owned).collect() };
-    let first_of = |want: HashSet<String>, have: &mut dyn Iterator<Item = &str>| -> HashMap<String, u32> {
-        let mut found = HashMap::new();
-        if want.is_empty() {
-            return found;
-        }
-        for (k, n) in have.enumerate() {
-            if want.contains(n) && !found.contains_key(n) {
-                found.insert(n.to_owned(), k as u32);
-            }
-        }
-        found
-    };
-    let host_facts = first_of(globals(&mut p.ext_facts.iter().map(|(_, n)| n.as_str())), &mut scene.facts.iter().map(|f| f.0));
-    let host_texts = first_of(globals(&mut p.ext_texts.iter().map(|(_, n)| n.as_str())), &mut scene.texts.iter().map(|t| t.0));
-    let host_props = first_of(globals(&mut p.ext_props.iter().map(|(_, n)| n.as_str())), &mut scene.props.iter().map(|t| t.0));
     let given = |list: &[(String, u32)], bare: &str| list.iter().find(|(n, _)| n == bare).map(|&(_, id)| id);
+    let at_site = |bare: &str| format!("{}.{bare}", site.name);
 
     let site_facts: Vec<(String, u32)> = site.facts.iter().map(|(n, f)| (n.clone(), f.0)).collect();
     let site_texts: Vec<(String, u32)> = site.texts.iter().map(|(n, t)| (n.clone(), t.0)).collect();
@@ -128,21 +137,38 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
     let mut row_facts = Vec::with_capacity(p.ext_facts.len());
     for (id, name) in &p.ext_facts {
         let to = match (name.strip_prefix("iface."), name.strip_prefix("param.")) {
-            (Some(bare), _) => given(&site_facts, bare),
+            (Some(bare), _) => given(&site_facts, bare).or_else(|| names.facts.get(at_site(bare).as_str()).copied()).or_else(|| {
+                let v = unit.iface.fact_values.iter().find(|(n, _)| n == bare).map(|(_, v)| *v).or_else(|| unit.iface.facts.iter().any(|n| n == bare).then_some(0.0))?;
+                new_facts.push((at_site(bare), v));
+                Some(fact_at + new_facts.len() as u32 - 1)
+            }),
             (_, Some(_)) => None,
-            _ => host_facts.get(name).copied(),
+            _ => names.facts.get(name.as_str()).copied(),
         };
         match to {
             Some(t) => row_facts.push((id.0, t)),
             None => missing.push(format!("'{name}' (a fact)")),
         }
     }
-    let mut row_texts = Vec::with_capacity(p.ext_texts.len());
+    let mut row_texts = Vec::with_capacity(p.ext_texts.len() + unit.own_texts.len());
+    for k in 0..unit.own_texts.len() as u32 {
+        row_texts.push((k, own_text_at + k));
+    }
     for (id, name) in &p.ext_texts {
+        let made = |bare: &str, v: Option<String>, new_texts: &mut Vec<(String, String)>| -> Option<u32> {
+            new_texts.push((at_site(bare), v?));
+            Some(text_at + new_texts.len() as u32 - 1)
+        };
         let to = match (name.strip_prefix("iface."), name.strip_prefix("param.")) {
-            (Some(bare), _) => given(&site_texts, bare),
-            (_, Some(_)) => None,
-            _ => host_texts.get(name).copied(),
+            (Some(bare), _) => given(&site_texts, bare).or_else(|| names.texts.get(at_site(bare).as_str()).copied()).or_else(|| {
+                let v = unit.iface.text_values.iter().find(|(n, _)| n == bare).map(|(_, v)| v.clone()).or_else(|| unit.iface.texts.iter().any(|n| n == bare).then(String::new));
+                made(bare, v, &mut new_texts)
+            }),
+            (_, Some(bare)) => given(&site_texts, bare).or_else(|| names.texts.get(at_site(bare).as_str()).copied()).or_else(|| {
+                let v = unit.iface.params.iter().find(|q| q.name == bare && q.kind == "text").map(|q| q.text.clone().unwrap_or_default());
+                made(bare, v, &mut new_texts)
+            }),
+            _ => names.texts.get(name.as_str()).copied(),
         };
         match to {
             Some(t) => row_texts.push((id.0, t)),
@@ -154,39 +180,105 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
         let to = match (name.strip_prefix("param."), name.strip_prefix("iface.")) {
             (Some(bare), _) => given(&site_params, bare),
             (_, Some(_)) => None,
-            _ => host_props.get(name).copied(),
+            _ => names.props.get(name.as_str()).copied(),
         };
         match to {
             Some(t) => row_props.push((id.0, t)),
             None => missing.push(format!("'{name}' (a property)")),
         }
     }
-    let mut row_images = Vec::with_capacity(p.ext_images.len());
+    let own_image = |name: &str| unit.own_images.iter().position(|(n, _, _)| n == name).map(|k| own_image_at + k as u32);
+    let mut row_images = Vec::with_capacity(p.ext_images.len() + unit.own_images.len());
+    for (k, (name, _, _)) in unit.own_images.iter().enumerate() {
+        row_images.push((k as u32, given(&site_images, name).unwrap_or(own_image_at + k as u32)));
+    }
     for (id, name) in &p.ext_images {
-        let bare = name.strip_prefix("iface.").unwrap_or(name);
-        match given(&site_images, bare) {
+        let to = match name.strip_prefix("param.") {
+            Some(bare) => given(&site_images, bare).or_else(|| unit.iface.params.iter().find(|q| q.name == bare).and_then(|q| q.image.as_deref()).and_then(own_image)),
+            None => given(&site_images, name.strip_prefix("iface.").unwrap_or(name)),
+        };
+        match to {
             Some(t) => row_images.push((id.0, t)),
             None => missing.push(format!("'{name}' (an image)")),
         }
     }
-    if let Some(bad) = row_facts.iter().find(|&&(_, t)| t as usize >= scene.facts.len()) {
+    let mut row_signals = Vec::with_capacity(unit.ext_signals.len());
+    for (id, name) in &unit.ext_signals {
+        let host = match name.strip_prefix("iface.") {
+            Some(bare) => at_site(bare),
+            None => name.clone(),
+        };
+        let to = match names.signals.get(host.as_str()) {
+            Some(&s) => s,
+            None => match new_signals.iter().position(|n| *n == host) {
+                Some(k) => signal_at + k as u32,
+                None => {
+                    new_signals.push(host);
+                    signal_at + new_signals.len() as u32 - 1
+                }
+            },
+        };
+        row_signals.push((*id, to));
+    }
+    if let Some(bad) = row_facts.iter().find(|&&(_, t)| t >= fact_at + new_facts.len() as u32) {
         missing.push(format!("fact {} given is not in the scene", bad.1));
     }
     if let Some(bad) = row_props.iter().find(|&&(_, t)| t as usize >= scene.props.len()) {
         missing.push(format!("property {} given is not in the scene", bad.1));
     }
-    if let Some(bad) = row_texts.iter().find(|&&(_, t)| t as usize >= scene.texts.len()) {
+    if let Some(bad) = row_texts.iter().find(|&&(_, t)| t >= text_at + new_texts.len() as u32) {
         missing.push(format!("text {} given is not in the scene", bad.1));
     }
     if !missing.is_empty() {
         return Err(format!("unit {} ({}): {}", site.name, unit.iface.component, missing.join(", ")));
     }
-    for m in [&mut row_facts, &mut row_texts, &mut row_props, &mut row_images] {
+    for m in [&mut row_facts, &mut row_texts, &mut row_props, &mut row_images, &mut row_signals] {
         m.sort_by_key(|&(a, _)| a);
+        m.dedup_by_key(|&mut (a, _)| a);
+    }
+
+    // What the unit has of its own, once per scene: its texts, images, fonts and shaders.
+    let mut shader_map = Vec::new();
+    if added.is_none() && (!unit.own_texts.is_empty() || !unit.own_images.is_empty() || !unit.shaders.is_empty() || !unit.fonts.is_empty()) {
+        for (n, v) in &unit.own_texts {
+            scene.texts.push((intern(n), v.clone()));
+        }
+        for (_, source, size) in &unit.own_images {
+            let source = match source {
+                // An image that shows a text: the text as the scene has it.
+                ImageSource::Live(t) => ImageSource::Live(TextId(row_texts.binary_search_by_key(&t.0, |&(a, _)| a).map_or(t.0, |k| row_texts[k].1))),
+                other => other.clone(),
+            };
+            scene.images.push((source, *size));
+        }
+        for f in &unit.fonts {
+            if !scene.fonts.contains(f) {
+                scene.fonts.push(f.clone());
+            }
+        }
+        for (k, s) in unit.shaders.iter().enumerate() {
+            shader_map.push((k as u32, scene.shaders.len() as u32));
+            scene.shaders.push(s.clone());
+        }
+        scene.lazy.unit_own.push((unit.key, own_text_at, own_image_at));
+    }
+    // What this site makes: its texts, facts and signals.
+    for (n, v) in new_texts {
+        scene.texts.push((intern(&n), v));
+    }
+    let l = &mut scene.lazy;
+    let made_facts = new_facts.len();
+    for (n, v) in new_facts {
+        scene.facts.push((intern(&n), v));
+    }
+    if !l.slots.is_empty() {
+        l.base_facts += made_facts;
+    }
+    for n in new_signals {
+        scene.signals.push((intern(&n), true));
     }
 
     // As read: the run time's tail starts here (a scene with no branch of a row had none).
-    let l = &mut scene.lazy;
     if l.slots.is_empty() {
         l.base_instrs = scene.instrs.len();
         l.base_props = scene.props.len();
@@ -203,7 +295,13 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
         Some(k) => k,
         None => {
             let k = l.protos.len() as u32;
-            l.protos.push(unit.proto.clone());
+            // Its shaders, numbered as the scene has them.
+            let proto = if shader_map.is_empty() {
+                unit.proto.clone()
+            } else {
+                crate::lazy::renumbered(&unit.proto, &crate::lazy::Renumber { props_at: unit.proto.src_props, facts_at: unit.proto.src_facts, shaders: shader_map, ..Default::default() })
+            };
+            l.protos.push(proto);
             l.units.push((unit.key, k));
             k
         }
@@ -225,6 +323,7 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
         row_texts,
         row_props,
         row_images,
+        row_signals,
         instance: Some(Box::new(InstanceOf { unit: unit.key, name: site.name, row: site.row })),
     };
     l.slots.push(slot);
@@ -345,14 +444,14 @@ pub fn unit_of_row_proto(scene: &Scene, k: usize) -> UnitProto {
         component: format!("row branch {k} (row {template_k})"),
         facts: ext_facts.iter().filter_map(|(_, n)| n.strip_prefix("iface.").map(str::to_owned)).collect(),
         texts: ext_texts.iter().filter_map(|(_, n)| n.strip_prefix("iface.").map(str::to_owned)).collect(),
-        params: ext_props.iter().filter_map(|(_, n)| n.strip_prefix("param.")).map(|n| super::Param { name: n.to_owned(), default: None }).collect(),
+        params: ext_props.iter().filter_map(|(_, n)| n.strip_prefix("param.")).map(|n| super::Param { name: n.to_owned(), default: None, kind: "number".to_owned(), ..Default::default() }).collect(),
         ..UnitIface::default()
     };
     proto.ext_facts = ext_facts;
     proto.ext_texts = ext_texts;
     proto.ext_props = ext_props;
     proto.ext_images = ext_images;
-    UnitProto { key: UnitKey([0x756e_6974_7320_7472, k as u64]), iface, proto, ext_signals: Vec::new() }
+    UnitProto { key: UnitKey([0x756e_6974_7320_7472, k as u64]), iface, proto, ext_signals: Vec::new(), own_texts: Vec::new(), own_images: Vec::new(), shaders: Vec::new(), fonts: Vec::new() }
 }
 
 /// The site of a row's branch slot of `scene`, for the unit `unit_of_row_proto` made of its proto:

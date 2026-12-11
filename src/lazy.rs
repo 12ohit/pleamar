@@ -58,6 +58,47 @@ pub struct LazyBranches {
     /// index of its proto in `protos`, so the same unit mounted at many places is one proto.
     #[serde(default)]
     pub units: Vec<(crate::units::UnitKey, u32)>,
+    /// What each unit added to the scene once (`crate::units::add_instance`), by its key: where its
+    /// own texts and images start in the scene's.
+    #[serde(default)]
+    pub unit_own: Vec<(crate::units::UnitKey, u32, u32)>,
+    /// The scene's names, the first of each, for the units' instances to find globals by name in
+    /// (`crate::units::add_instance`): made once and grown with the scene, not kept on disk.
+    #[serde(skip)]
+    pub names: NameIndex,
+}
+
+/// The first fact, text, property and signal of a scene with each name (`LazyBranches::names`).
+/// It remembers how far it has read each list: a list grown since is read from there on, one
+/// shorter (let go back to as read) is read again.
+#[derive(Clone, Debug, Default)]
+pub struct NameIndex {
+    pub facts: HashMap<&'static str, u32>,
+    pub texts: HashMap<&'static str, u32>,
+    pub props: HashMap<&'static str, u32>,
+    pub signals: HashMap<&'static str, u32>,
+    read: [usize; 4],
+}
+
+impl NameIndex {
+    /// Brought up to `scene`'s lists (cheap when nothing changed).
+    pub fn update(&mut self, facts: &[(&'static str, f32)], texts: &[(&'static str, String)], props: &[(&'static str, f32, Spring)], signals: &[(&'static str, bool)]) {
+        fn grow<'a>(map: &mut HashMap<&'static str, u32>, read: &mut usize, names: impl ExactSizeIterator<Item = &'static str>) {
+            let len = names.len();
+            if len < *read {
+                map.clear();
+                *read = 0;
+            }
+            for (k, n) in names.enumerate().skip(*read) {
+                map.entry(n).or_insert(k as u32);
+            }
+            *read = len;
+        }
+        grow(&mut self.facts, &mut self.read[0], facts.iter().map(|f| f.0));
+        grow(&mut self.texts, &mut self.read[1], texts.iter().map(|t| t.0));
+        grow(&mut self.props, &mut self.read[2], props.iter().map(|p| p.0));
+        grow(&mut self.signals, &mut self.read[3], signals.iter().map(|s| s.0));
+    }
 }
 
 impl LazyBranches {
@@ -175,6 +216,11 @@ pub struct LazySlot {
     /// to this instance's host ids.
     #[serde(default)]
     pub instance: Option<Box<InstanceOf>>,
+    /// A unit's instance: its proto's signals (`UnitProto::ext_signals`, by name) and this
+    /// instance's host signals, `(proto_id, host_id)` sorted. Empty for a row's branch, whose
+    /// signals are the scene's own.
+    #[serde(default)]
+    pub row_signals: Vec<(u32, u32)>,
 }
 
 /// The instance of a unit a slot is (`LazySlot::instance`).
@@ -242,6 +288,8 @@ struct ProtoReloc<'a> {
     counters: HashMap<String, (String, usize)>,
     kids: HashMap<usize, Kid>,
     named: HashMap<String, String>,
+    /// Shaders given other numbers (`renumbered`): `(from, to)` sorted. Empty when stamping.
+    shaders: Vec<(u32, u32)>,
 }
 
 impl<'a> ProtoReloc<'a> {
@@ -256,7 +304,7 @@ impl<'a> ProtoReloc<'a> {
             format!("{}.{}", proto.row_model, to_k),
         ];
         let counters = proto.counters.iter().map(|(p, n)| (format!("{p}{n}"), (p.clone(), *n))).collect();
-        ProtoReloc { proto, slot, block, marks, counters, kids: HashMap::new(), named: HashMap::new() }
+        ProtoReloc { proto, slot, block, marks, counters, kids: HashMap::new(), named: HashMap::new(), shaders: Vec::new() }
     }
 
     fn name(&mut self, s: &str) -> String {
@@ -316,6 +364,20 @@ impl<'a> ProtoReloc<'a> {
             return ImageId(self.slot.row_images[k].1);
         }
         i
+    }
+
+    fn signal(&self, s: SignalId) -> SignalId {
+        match self.slot.row_signals.binary_search_by_key(&s.0, |&(a, _)| a) {
+            Ok(k) => SignalId(self.slot.row_signals[k].1),
+            Err(_) => s,
+        }
+    }
+
+    fn shader(&self, s: u32) -> u32 {
+        match self.shaders.binary_search_by_key(&s, |&(a, _)| a) {
+            Ok(k) => self.shaders[k].1,
+            Err(_) => s,
+        }
     }
 
     fn local_zone(&self, z: ZoneId) -> ZoneId {
@@ -562,7 +624,7 @@ impl<'a> ProtoReloc<'a> {
                 opacity: (self.expr(&p.opacity.0), self.expr(&p.opacity.1)),
                 shape: p.shape,
                 emit: self.expr(&p.emit),
-                burst: p.burst,
+                burst: p.burst.map(|s| self.signal(s)),
                 alpha: self.expr(&p.alpha),
             })),
             Instr::TextFx(f) => Instr::TextFx(Box::new(TextFx {
@@ -587,7 +649,7 @@ impl<'a> ProtoReloc<'a> {
                     Mask::Radial(a, b, c) => Mask::Radial(self.point(a), self.expr(b), self.expr(c)),
                 }),
                 mode: x.mode,
-                shader: x.shader.as_ref().map(|s| GroupShader { shader: s.shader, values: self.exprs(&s.values), time: self.opt(&s.time), on: self.opt(&s.on) }),
+                shader: x.shader.as_ref().map(|s| GroupShader { shader: self.shader(s.shader), values: self.exprs(&s.values), time: self.opt(&s.time), on: self.opt(&s.on) }),
             })),
             Instr::Fade(e) => Instr::Fade(self.expr(e)),
             Instr::Solid { shape, color, alpha, glass_spec } => Instr::Solid {
@@ -597,7 +659,7 @@ impl<'a> ProtoReloc<'a> {
                 glass_spec: glass_spec.as_ref().map(|g| Box::new(self.glass(g))),
             },
             Instr::Shader(s) => Instr::Shader(Box::new(ShaderInstr {
-                shader: s.shader,
+                shader: self.shader(s.shader),
                 target: (self.expr(&s.target.0), self.expr(&s.target.1), self.expr(&s.target.2), self.expr(&s.target.3)),
                 corner: self.expr(&s.corner),
                 alpha: self.expr(&s.alpha),
@@ -757,7 +819,7 @@ impl<'a> ProtoReloc<'a> {
             Trigger::Every { between, during } => Trigger::Every { between: *between, during: self.expr(during) },
             Trigger::Change(e) => Trigger::Change(self.expr(e)),
             Trigger::Still { value, duration } => Trigger::Still { value: self.expr(value), duration: *duration },
-            Trigger::On(s) => Trigger::On(*s),
+            Trigger::On(s) => Trigger::On(self.signal(*s)),
         }
     }
 
@@ -767,8 +829,8 @@ impl<'a> ProtoReloc<'a> {
             Effect::Fact(f, v) => Effect::Fact(self.fact(*f), self.expr(v)),
             Effect::FactAt(fs, i, v) => Effect::FactAt(fs.iter().map(|f| self.fact(*f)).collect(), self.expr(i), self.expr(v)),
             Effect::Toggle(f) => Effect::Toggle(self.fact(*f)),
-            Effect::Signal(s, v) => Effect::Signal(*s, self.opt(v)),
-            Effect::SignalWith(s, vs) => Effect::SignalWith(*s, vs.iter().map(|(n, v)| (*n, self.expr(v))).collect()),
+            Effect::Signal(s, v) => Effect::Signal(self.signal(*s), self.opt(v)),
+            Effect::SignalWith(s, vs) => Effect::SignalWith(self.signal(*s), vs.iter().map(|(n, v)| (*n, self.expr(v))).collect()),
             Effect::Impulse(p, v) => Effect::Impulse(self.prop(*p), self.expr(v)),
             Effect::Fling { prop, row, until, pinned } => Effect::Fling { prop: self.prop(*prop), row: *row, until: self.expr(until), pinned: pinned.map(|f| self.fact(f)) },
             Effect::Halt { prop, until, pinned } => Effect::Halt { prop: self.prop(*prop), until: self.expr(until), pinned: pinned.map(|f| self.fact(f)) },
@@ -830,6 +892,234 @@ impl<'a> ProtoReloc<'a> {
 /// Stamp `proto` for `slot` into the storage slice `block`.
 pub fn stamp_instance(proto: &LazyProto, slot: &LazySlot, block: &SlotBlock) -> Stamped {
     ProtoReloc::new(proto, slot, block).stamp()
+}
+
+/// New numbers for a proto's ids (`renumbered`): what a unit compiled alone is given so that it
+/// is closed (`crate::units`, `docs/design-units.md` §4). Each map is `(old, new)`; an id in no map
+/// and not local keeps its number.
+#[derive(Default, Debug)]
+pub struct Renumber {
+    /// Where its own properties and facts (`src_props..`, `src_facts..`) start after.
+    pub props_at: usize,
+    pub facts_at: usize,
+    pub props: Vec<(u32, u32)>,
+    pub facts: Vec<(u32, u32)>,
+    pub texts: Vec<(u32, u32)>,
+    pub images: Vec<(u32, u32)>,
+    pub signals: Vec<(u32, u32)>,
+    pub shaders: Vec<(u32, u32)>,
+}
+
+/// `proto` with its ids renumbered by `r` (its own properties and facts moved to `r.props_at`/
+/// `r.facts_at`, everything else by the maps): the same relocation as an instance's stamping, with
+/// nothing of a row or a site. Names, zones, instructions and `z:` parents keep theirs.
+pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
+    let sorted = |v: &[(u32, u32)]| {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v
+    };
+    let slot = LazySlot {
+        proto: 0,
+        row_k: proto.row_k,
+        when: Expr::K(1.0),
+        at_instr: 0,
+        at_behavior: 0,
+        at_rule: 0,
+        size_w: SIZE_W_PLACEHOLDER,
+        size_h: SIZE_H_PLACEHOLDER,
+        under: Vec::new(),
+        visible: None,
+        within: None,
+        zblock: None,
+        row_facts: sorted(&r.facts),
+        row_texts: sorted(&r.texts),
+        row_props: sorted(&r.props),
+        row_images: sorted(&r.images),
+        row_signals: sorted(&r.signals),
+        instance: Some(Box::new(InstanceOf { unit: crate::units::UnitKey([0, 0]), name: String::new(), row: None })),
+    };
+    let block = SlotBlock {
+        instrs: 0..proto.instrs.len(),
+        props: r.props_at..r.props_at + proto.props.len(),
+        behaviors: 0..proto.behaviors.len(),
+        zones: 0..proto.zones.len(),
+        rules: 0..proto.rules.len(),
+        zblocks: 0..proto.zblocks.len(),
+        zone_springs: 0..proto.zone_springs.len(),
+        facts: r.facts_at..r.facts_at + proto.facts.len(),
+        zparent_base: proto.src_zparent,
+        copies_base: proto.src_copies,
+    };
+    let mut reloc = ProtoReloc::new(proto, &slot, &block);
+    reloc.shaders = sorted(&r.shaders);
+    let aliases: Vec<(&'static str, PropId)> = proto.prop_aliases.iter().map(|&(n, p)| (n, reloc.prop(p))).collect();
+    let s = reloc.stamp();
+    let mut out = proto.clone();
+    out.instrs = s.instrs;
+    out.props = s.props;
+    out.behaviors = s.behaviors;
+    out.zones = s.zones;
+    out.rules = s.rules;
+    out.zblocks = s.zblocks;
+    out.zone_springs = s.zone_springs;
+    out.facts = s.facts;
+    out.springs = s.springs;
+    out.prop_aliases = aliases;
+    out.src_props = r.props_at;
+    out.src_facts = r.facts_at;
+    out
+}
+
+/// The signals and shaders a proto names: its rules' (`on`, `emit`), its particles' `burst`, its
+/// shaders' (`shader`, a group's `effects` shader). Sorted, once each.
+pub fn signals_and_shaders(proto: &LazyProto) -> (Vec<u32>, Vec<u32>) {
+    let (mut signals, mut shaders) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    for r in &proto.rules {
+        if let Trigger::On(s) = &r.when {
+            signals.insert(s.0);
+        }
+        for e in &r.effects {
+            if let Effect::Signal(s, _) | Effect::SignalWith(s, _) = e {
+                signals.insert(s.0);
+            }
+        }
+    }
+    for i in &proto.instrs {
+        match i {
+            Instr::Particles(p) => {
+                if let Some(s) = p.burst {
+                    signals.insert(s.0);
+                }
+            }
+            Instr::Shader(s) => {
+                shaders.insert(s.shader);
+            }
+            Instr::Effect(x) => {
+                if let Some(s) = &x.shader {
+                    shaders.insert(s.shader);
+                }
+            }
+            _ => {}
+        }
+    }
+    (signals.into_iter().collect(), shaders.into_iter().collect())
+}
+
+/// What a closed proto (a unit's, after `renumbered`) names outside itself without a name for it:
+/// every property, fact, text, image, signal and shader it uses has to be its own (local, or one of
+/// the `own_*` the unit carries: the first `own_texts` texts, …) or in its `ext_*` (`ext_signals`
+/// for signals, by their number); every zone, instruction and `z:` block it points at, its own; a
+/// `z:` parent, its own or the root (0). Each that is not, said (empty: closed).
+pub fn leaks(proto: &LazyProto, own_texts: usize, own_images: usize, signals: &[u32], own_shaders: usize) -> Vec<String> {
+    let mut ids = IdCollector::default();
+    for i in &proto.instrs {
+        ids.instr(i);
+    }
+    for b in &proto.behaviors {
+        ids.behavior(b);
+    }
+    for z in &proto.zones {
+        ids.zone(z);
+    }
+    for r in &proto.rules {
+        ids.rule(r);
+    }
+    for zb in &proto.zblocks {
+        ids.expr(&zb.z);
+    }
+    for &(_, h, p) in &proto.zone_springs {
+        ids.props.insert(h.0);
+        ids.props.insert(p.0);
+    }
+    for &(p, _) in &proto.springs {
+        ids.props.insert(p.0);
+    }
+    for &(_, p) in &proto.prop_aliases {
+        ids.props.insert(p.0);
+    }
+    let mut out = Vec::new();
+    let sorted = |set: &HashSet<u32>| {
+        let mut v: Vec<u32> = set.iter().copied().collect();
+        v.sort_unstable();
+        v
+    };
+    let local_props = proto.src_props as u32..(proto.src_props + proto.props.len()) as u32;
+    for p in sorted(&ids.props) {
+        if !local_props.contains(&p) && PropId(p) != SIZE_W_PLACEHOLDER && PropId(p) != SIZE_H_PLACEHOLDER && !proto.ext_props.iter().any(|(q, _)| q.0 == p) {
+            out.push(format!("property {p}"));
+        }
+    }
+    let local_facts = proto.src_facts as u32..(proto.src_facts + proto.facts.len()) as u32;
+    for f in sorted(&ids.facts) {
+        if !local_facts.contains(&f) && !proto.ext_facts.iter().any(|(q, _)| q.0 == f) {
+            out.push(format!("fact {f}"));
+        }
+    }
+    for t in sorted(&ids.texts) {
+        if t as usize >= own_texts && !proto.ext_texts.iter().any(|(q, _)| q.0 == t) {
+            out.push(format!("text {t}"));
+        }
+    }
+    for i in sorted(&ids.images) {
+        if i as usize >= own_images && !proto.ext_images.iter().any(|(q, _)| q.0 == i) {
+            out.push(format!("image {i}"));
+        }
+    }
+    let (sigs, shaders) = signals_and_shaders(proto);
+    for s in sigs {
+        if !signals.contains(&s) {
+            out.push(format!("signal {s}"));
+        }
+    }
+    for s in shaders {
+        if s as usize >= own_shaders {
+            out.push(format!("shader {s}"));
+        }
+    }
+    let zones = proto.zones.len() as u32;
+    let zone_ids = |t: &Trigger| -> Vec<u32> {
+        use Trigger::*;
+        match t {
+            Enter(z) | Leave(z) | Press(z) | Double(z) | Grab(z) | PressWith(z, _) | Release(z) | Wheel(z) | Pinch(z) | Drag(z) | Throw(z) | Receive(z) | Carry(z) => vec![z.0],
+            Hold { zone, .. } => vec![zone.0],
+            Above { zone, also, .. } | Away { zone, also, .. } => std::iter::once(zone.0).chain(also.iter().map(|z| z.0)).collect(),
+            _ => Vec::new(),
+        }
+    };
+    for r in &proto.rules {
+        let mut zs = zone_ids(&r.when);
+        zs.extend(r.effects.iter().filter_map(|e| if let Effect::Ripple(z) = e { Some(z.0) } else { None }));
+        for z in zs.into_iter().filter(|&z| z >= zones) {
+            out.push(format!("zone {z} (of a rule)"));
+        }
+    }
+    for (k, z) in proto.zones.iter().enumerate() {
+        if z.at > proto.instrs.len() {
+            out.push(format!("instruction {} (of zone {k})", z.at));
+        }
+        if let Some(w) = z.within.filter(|w| w.0 >= zones) {
+            out.push(format!("zone {} (the list zone {k} is in)", w.0));
+        }
+        if let Some(b) = z.zblock.filter(|&b| b as usize >= proto.zblocks.len()) {
+            out.push(format!("z: block {b} (of zone {k})"));
+        }
+    }
+    for &(z, _, _) in &proto.zone_springs {
+        if z.0 >= zones {
+            out.push(format!("zone {} (of a hover spring)", z.0));
+        }
+    }
+    for zb in &proto.zblocks {
+        if zb.range.end > proto.instrs.len() {
+            out.push(format!("instructions {:?} (of a z: block)", zb.range));
+        }
+        if zb.parent != 0 && zb.parent < proto.src_zparent {
+            out.push(format!("z: parent {} (outside it, not the root)", zb.parent));
+        }
+    }
+    out.dedup();
+    out
 }
 
 // ── Static ID collector (used once at compile time to build `ext_*` tables) ──
