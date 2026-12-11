@@ -418,9 +418,14 @@ impl<'a> Compiler<'a> {
             }
             None => false,
         };
-        for d in loaded.decls.iter().filter(|_| !declared) {
+        // Its events are its instance's even with one interface: a press in one row's instance is
+        // that row's `on NAME.event` (per row inside a `for`), never every row's.
+        for d in loaded.decls.iter().filter(|d| !declared || is_event(d)) {
             let mut node = d.clone();
             let bare = word(node.head.get(1)).unwrap_or_default().to_owned();
+            if declared && !self.in_row() && self.signals.contains_key(&self.global(&format!("{name}.{bare}"))) {
+                continue;
+            }
             node.head[1].kind = TokenKind::Id(format!("{name}.{bare}"));
             relocate(&mut node, n.line, n.col);
             let node: &'a Node = self.generated.alloc(node);
@@ -574,7 +579,7 @@ impl<'a> Compiler<'a> {
             let Some(loaded) = found.get(&key) else { continue };
             self.mounts.named.insert(name.clone(), key.clone());
             let component = key.1.clone();
-            for d in &loaded.decls {
+            for d in loaded.decls.iter().filter(|d| !is_event(d)) {
                 let mut node = d.clone();
                 let bare = word(node.head.get(1)).unwrap_or_default().to_owned();
                 node.head[1].kind = TokenKind::Id(format!("{name}.{bare}"));
@@ -741,6 +746,11 @@ impl<'a> Compiler<'a> {
             }
         }
     }
+}
+
+/// Whether an interface declaration is an `event` (declared per instance, at its mount).
+fn is_event(d: &Node) -> bool {
+    matches!(d.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "event")
 }
 
 /// A unit's declaration declared in the host: said at the mount.
