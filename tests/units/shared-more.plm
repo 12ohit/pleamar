@@ -1,0 +1,7 @@
+// units/shared.plm and one more name: another file, another key for the units compiled with it.
+shared {
+    colour card, ink
+    number bw, bh
+    bool dark
+    text who
+}

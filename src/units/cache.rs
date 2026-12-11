@@ -68,6 +68,16 @@ pub fn key_for(path: &Path, component: Option<&str>) -> Option<UnitKey> {
     key_of(&crate::language::unit_files::unit_files(path).ok()?, component)
 }
 
+/// Track G: the key of the unit at `path` compiled with the shared file `shared` (its bytes are
+/// part of it, after the unit's files); `key_for` when there is none.
+pub fn key_for_shared(path: &Path, component: Option<&str>, shared: Option<&super::Shared>) -> Option<UnitKey> {
+    let mut files = crate::language::unit_files::unit_files(path).ok()?;
+    if let Some(s) = shared {
+        files.push((s.path.clone(), format!("\0shared\0{}", s.text)));
+    }
+    key_of(&files, component)
+}
+
 fn key_name(key: UnitKey) -> String {
     format!("{:016x}{:016x}", key.0[0], key.0[1])
 }
@@ -136,7 +146,22 @@ impl UnitCache {
 
     /// `load_with`, saying where the unit came from (`pleamar --check` of a unit says it).
     pub fn load_said(&self, path: &Path, component: Option<&str>, compile: impl FnOnce(&Path, Option<&str>) -> Result<UnitProto, String>) -> Result<(Arc<UnitProto>, Came), String> {
-        let Some(key) = key_for(path, component) else {
+        self.load_keyed(path, component, key_for(path, component), compile)
+    }
+
+    /// Track G: the unit compiled with the names its host shares (`shared`; `None`: the unit's own
+    /// `share "…"`, if it says one). Its key has the shared file's bytes.
+    pub fn load_shared(&self, path: &Path, component: Option<&str>, shared: Option<&super::Shared>) -> Result<(Arc<UnitProto>, Came), String> {
+        let own = match shared {
+            Some(_) => None,
+            None => super::own_shared(path).transpose()?,
+        };
+        let shared = shared.or(own.as_ref());
+        self.load_keyed(path, component, key_for_shared(path, component, shared), |p, c| super::compile_unit_shared(p, c, shared))
+    }
+
+    fn load_keyed(&self, path: &Path, component: Option<&str>, key: Option<UnitKey>, compile: impl FnOnce(&Path, Option<&str>) -> Result<UnitProto, String>) -> Result<(Arc<UnitProto>, Came), String> {
+        let Some(key) = key else {
             return compile(path, component).map(|u| (Arc::new(u), Came::Compiled));
         };
         let who = (std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()), component.map(str::to_owned));

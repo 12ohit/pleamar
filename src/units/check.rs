@@ -31,9 +31,28 @@ pub fn check(path: &str) -> i32 {
     check_in(UnitCache::global(), path)
 }
 
+/// Track G: `pleamar --check FILE --share SHARED`: checked with the names a host shares (`None`:
+/// the unit's own `share "…"`, if it says one).
+pub fn check_shared(path: &str, share: Option<&str>) -> i32 {
+    check_shared_in(UnitCache::global(), path, share)
+}
+
 /// `check` over `cache` (a test's own).
 pub fn check_in(cache: &UnitCache, path: &str) -> i32 {
+    check_shared_in(cache, path, None)
+}
+
+/// `check_shared` over `cache`.
+pub fn check_shared_in(cache: &UnitCache, path: &str, share: Option<&str>) -> i32 {
     let file = Path::new(path);
+    let shared = match share.map(|s| super::read_shared(Path::new(s))) {
+        Some(Ok(s)) => Some(s),
+        Some(Err(m)) => {
+            eprintln!("{m}");
+            return 1;
+        }
+        None => None,
+    };
     let Ok(source) = crate::language::inputs::read_to_string(file) else {
         eprintln!("{path}: cannot read it");
         return 1;
@@ -55,7 +74,7 @@ pub fn check_in(cache: &UnitCache, path: &str) -> i32 {
     }
     for c in &components {
         let t0 = Instant::now();
-        let loaded = cache.load_said(file, Some(c), super::compile_unit);
+        let loaded = cache.load_shared(file, Some(c), shared.as_ref());
         let took = t0.elapsed();
         match loaded {
             Ok((u, came)) => {
@@ -75,6 +94,10 @@ pub fn check_in(cache: &UnitCache, path: &str) -> i32 {
                 }
                 for f in &i.imports {
                     println!("unit   · {}: imports {}", i.component, f.display());
+                }
+                if !i.shared.is_empty() {
+                    let read: Vec<&str> = i.shared.iter().map(|(n, _)| n.as_str()).filter(|n| reads_shared(&u, n)).collect();
+                    println!("unit   · {}: shared names {} · reads {}", i.component, i.shared.len(), if read.is_empty() { "none".to_owned() } else { read.join(", ") });
                 }
                 let how = match came {
                     Came::Compiled => format!("compiled in {}", ms(took)),
@@ -105,4 +128,11 @@ pub fn check_in(cache: &UnitCache, path: &str) -> i32 {
     }
     println!("{path}: ok · {}", said.join(" · "));
     0
+}
+
+/// Whether the unit reads the shared name `name` (`shared.NAME` or a colour's `shared.NAME.r`…).
+fn reads_shared(u: &super::UnitProto, name: &str) -> bool {
+    let whole = format!("shared.{name}");
+    let p = &u.proto;
+    p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1)).any(|x| *x == whole || x.strip_prefix(whole.as_str()).is_some_and(|r| r.starts_with('.')))
 }

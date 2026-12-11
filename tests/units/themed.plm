@@ -1,0 +1,11 @@
+// A unit that reads what its host shares (units/shared.plm) by bare names: colours `card`, `ink`,
+// numbers `bw`, `bh`, the yes/no `dark`. Its own `share` is for checking it alone.
+library Themed {
+    share "shared.plm"
+    component Piece(pad: number = 4) {
+        size: bw, bh
+        box { from: 0, 0; size: bw, bh; corner: 6; color: card }
+        box { from: pad, pad; size: bw - pad * 2, 8; corner: 3; color: if(dark, ink, mix(card, ink, 0.5)) }
+        text "w {bw, 0}" { at: pad, bh - 10; anchor: left center; size: 9; color: ink }
+    }
+}

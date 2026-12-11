@@ -289,9 +289,24 @@ mount "pieces/clock/clock.plm" Piece(room: w - 32) while open_clock as clock
 
 `mount PATH Component(ARGS) [while EXPR] [as NAME]` goes wherever a drawing goes, also inside a `for` (one instance per row). The file at `PATH` (relative to the file that writes it) is a `library`, and its component is a **unit**: it is compiled alone, cached by its own bytes and those of what it imports, and mounted only while `while` holds (true when not written); when it stops holding it is let go, as a row's branch.
 
-A unit sees only its own file, what it imports, its parameters, the interface it declares (`text`, `fact`, `model`, `event` at the top of the library) and the scene's global facts (`input.*`, `screen.*`, `pointer.*`, `clock.*`, `theme.*`). Anything else it names is an error where it is read: pass it as a parameter or declare it.
+A unit sees only its own file, what it imports, its parameters, the interface it declares (`text`, `fact`, `model`, `event` at the top of the library), the scene's global facts (`input.*`, `screen.*`, `pointer.*`, `clock.*`, `theme.*`) and what its host **shares** (below). Anything else it names is an error where it is read: pass it as a parameter, declare it, or share it.
 
-`ARGS` are the host's expressions, evaluated in the host. With `as NAME`, the unit's interface is the host's `NAME.title`, `NAME.count`, `NAME.items`, and its events are `NAME.tell` (`on NAME.tell { … }`, and the logic hears them); inside a `for`, per row. Without `as`, the host cannot address it. Each instance has its own zones and springs: pressing one does not light another. The host sees nothing else of a unit than its size and its interface.
+`ARGS` are the host's expressions, evaluated in the host. With `as NAME`, the unit's interface is the host's `NAME.title`, `NAME.count`, `NAME.items`, and its events are `NAME.tell` (`on NAME.tell { … }`, and the logic hears them). **One name is one interface**: every mount that says `as NAME` —several in the file, or one inside a `for`, in every row— sees the same `NAME.count`, written once by the host or the logic; and `NAME.count` can be read anywhere in the scene, above the mount too. Without `as`, each mount has its own, and the host cannot address it. Each instance has its own zones and springs: pressing one does not light another. The host sees nothing else of a unit than its size and its interface.
+
+**Shared names: `share`.** What a host has for all its pieces —its theme's colours, a size— is shared by name, without passing it to each mount. A shared file lists the names and their types, no values:
+
+```
+shared {
+    colour card, ink, faint, mint
+    number bw, bh
+    bool dark
+    text who
+}
+```
+
+(`colour` or `color`; `number`; `bool`, a yes/no; `text`.) The scene says `share "chat/shared.plm"` at its level (the path relative to the file that says it; one shared file per scene), and must have each name, of a fitting type: a colour `let` for a `colour`; a `let`, `prop` or `fact` for a `number`; a `fact` for a `bool`; a `text` for a `text`. One missing, or of another type, is an error at the `share` line. Every unit the scene mounts reads them by their bare names (`color: card`, `size: bw, bh`, `if(dark, ink, faint)`), typed as declared, and they change and move with the host's: a colour `let` made from a spring animates in every unit. A unit that reads a shared name mounted by a scene that shares none is an error at the mount.
+
+A unit is compiled with the shared file's names, not with the host's values: the same unit and the same shared file are one entry of the cache, whatever the host's colours are; another shared file is another entry. To check a unit alone with them, `pleamar --check piece.plm --share chat/shared.plm`; or the unit says its own `share "…"` inside its library (relative to the unit), which is used when it is checked alone and when its host shares nothing. When it is mounted by a scene that shares a file, the scene's wins. Imported as a library (not mounted), its `share` means nothing: it reads the scene's names as any library does.
 
 `pleamar --check pieces/clock/clock.plm` checks every component of a library as a unit, and says whether it came from the cache. Design: `docs/design-units.md`.
 

@@ -154,8 +154,44 @@ its own names carried to the instance's (`units::instance_marks`: `#unit__0` →
 mount's `while` is its `show:` for the layout around it. A unit's error is said in the unit, then
 `mounted at HOST:line:col`. The unit's files are the host's too (watched, in the scene cache's check).
 Not yet: a unit mounting another; images in a unit's interface; defaults of text/colour parameters
-(they must be given); reading `NAME.x` above the mount in the file (it is declared at the mount).
+(they must be given). (Reading `NAME.x` above the mount: done in track G.)
 Films: `tests/units_mount.rs`, `tests/units_runtime.rs`.
+
+**Track G, done (2026-12-11): what a host shares, and one interface per name.**
+
+- A **shared file** lists names and types, no values: `shared { colour card, ink · number bw, bh ·
+  bool dark · text who }` (`src/language/shared_file.rs`, `units::read_shared` → `units::Shared`).
+- The host says `share "chat/shared.plm"` at its level (`Compiler::share`, `mount_statement.rs`, read
+  in pass 2 when its `let`s are known). Each name must be the host's, of a fitting type, else an error at
+  that line. Each becomes hidden host values bound to the host's own (`bound_arg`, as a mount's
+  arguments): a colour four properties (r, g, b and its alpha), a number one; a bool is the host's fact
+  itself (or the fact a `let` names), a text the host's text. They are given to every instance whose
+  unit reads any (`Site::shared_props`/`shared_facts`/`shared_texts`, in `finish_mounts`).
+- The unit is compiled with the declarations: the host written for it (`unit_compile`) declares each
+  shared name by its bare name (a colour as a `let` over four properties `unit__s__NAME__r…`, a number
+  a `prop`, a bool a `fact`, a text a `text`), so the unit reads them typed; its proto names them
+  `shared.NAME` (`shared.NAME.r`/`.g`/`.b`/`.a`) in `ext_*`, and `add_instance` maps them to the site's.
+  A name the unit declares itself, or a parameter of that name, is its own. `UnitIface::shared` lists
+  the names it was compiled with.
+- Key: the shared file's bytes are added to the unit's files (`cache::key_for_shared`; the only change
+  to `cache.rs` with `UnitCache::load_shared`). Never the host's values: one entry per unit and shared
+  file. `units::load_shared` / `compile_unit_shared` take the host's `Shared`; without one, the unit's
+  own `share "…"` (inside its `library`, relative to it) is used, for checking it alone. `pleamar --check
+  piece.plm --share shared.plm` checks with a given one (it wins over the unit's own, as the host's
+  does). Imported as a library, a unit's `share` is dropped (the scene's names are read as ever).
+- The shared file is one of the scene's files (watched, in the scene cache's check:
+  `mounted_files`).
+- **One interface per `as NAME`**: before the body is read (pass 0, `declare_mount_interfaces`), the
+  interface of every mount named with `as` is declared once at the scene's level; every mount with that
+  name —in several places, and in every row of a `for`— is an instance with that one interface (its own
+  zones and springs still). So `NAME.count` is readable above the mount. Two units under one name is an
+  error. A mount without `as` keeps its own interface per site (per row).
+- Errors (the survey's repros, `tests/units/host-colour*.plm`, `own-colour-unseen.plm`): a colour the
+  unit cannot see says so and suggests a `color` parameter or `share` (never names the hidden host
+  file); a unit's own colour read where a number goes says it is a colour, not that it is unseen.
+
+Films: `tests/units_mount.rs` (`shared_names_are_drawn_as_inline`, `one_name_is_one_interface`);
+compile: `tests/units_compile.rs`.
 
 Later phases (not now): F2 hot reload of one unit and its Luau logic (a unit's `NAME.luau` beside it);
 F3 ola mounts its pieces and faces and checks only the changed unit; F4 themes as `theme.*` values;

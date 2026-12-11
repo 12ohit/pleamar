@@ -10,11 +10,11 @@ pub const STATEMENTS: &[&str] = &[
     "body", "ellipse", "box", "arc", "line", "path", "input", "clip", "group", "popup",
     "component", "children", "repeat", "for", "row", "column", "grid", "pages", "space", "between",
     "layer", "on", "every", "blink", "wave", "spin", "follow", "look", "gesture", "posture",
-    "translations", "windows", "window", "terminal", "hints", "live", "mount",
+    "translations", "windows", "window", "terminal", "hints", "live", "mount", "share",
 ];
 
 /// What a library can declare.
-pub const LIBRARY_STATEMENTS: &[&str] = &["let", "spring", "component", "permissions", "fact", "text", "model", "service", "event", "image", "figure", "font", "shader", "prop", "pose", "gesture", "posture", "layer", "translations"];
+pub const LIBRARY_STATEMENTS: &[&str] = &["share", "let", "spring", "component", "permissions", "fact", "text", "model", "service", "event", "image", "figure", "font", "shader", "prop", "pose", "gesture", "posture", "layer", "translations"];
 
 /// Which properties each element accepts. `shape` are the ones common to all shapes.
 pub const PROPERTIES: &[(&str, &[&str])] = &[

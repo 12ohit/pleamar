@@ -1100,6 +1100,8 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         // their pages' names are taken before other declarations use them.
         if pass == 0 {
             o.declare_pages_early(body);
+            // The interfaces of the mounts named with `as`: once each, readable anywhere.
+            o.declare_mount_interfaces(body);
         }
         // The surfaces are already known: if any is repeated per monitor, its named
         // stacks have one measure per copy (`desks#screen1.width`).
@@ -4008,6 +4010,7 @@ impl<'a> Compiler<'a> {
                 }
                 "model" => self.model(n, &mut c)?,
                 "mount" => self.mount(n)?,
+                "share" => self.share(n)?,
                 "service" => self.service(n, &mut c)?,
                 "windows" => self.windows(n, &mut c)?,
                 "permissions" => {

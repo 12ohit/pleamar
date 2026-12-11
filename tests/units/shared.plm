@@ -1,0 +1,6 @@
+// Names a host shares with the units it mounts (track G): types, no values.
+shared {
+    colour card, ink
+    number bw, bh
+    bool dark
+}

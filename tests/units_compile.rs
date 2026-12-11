@@ -319,6 +319,9 @@ fn site(scene: &pleamar::scene::Scene, name: &str, params: &[(&str, u32)]) -> un
         texts: Vec::new(),
         params: params.iter().map(|&(n, p)| (n.to_owned(), PropId(HOST_PROPS.with(|q| if p == 0 { q.get().0 } else { q.get().1 })))).collect(),
         images: Vec::new(),
+        shared_props: Vec::new(),
+        shared_facts: Vec::new(),
+        shared_texts: Vec::new(),
     }
 }
 
@@ -410,4 +413,109 @@ fn an_instance_stamped_reads_its_own() {
     // `glow`, the library's prop, is one of the block's.
     let animated: Vec<u32> = s.rules.iter().flat_map(|r| r.effects.iter()).filter_map(|e| if let Effect::Animate(t) = e { Some(t.prop.0) } else { None }).collect();
     assert!(!animated.is_empty() && animated.iter().all(|p| block.props.contains(&(*p as usize))), "{animated:?} in {:?}", block.props);
+}
+
+// ── Track G: what a host shares ──
+
+fn scene_file(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name)
+}
+
+/// A unit reading shared names compiles with the shared file's declarations: each is named
+/// `shared.NAME` (a colour by its four channels), typed (a colour where a colour goes, a number in
+/// its size, a yes/no in an `if`), and closed.
+#[test]
+fn shared_names_compile() {
+    let shared = units::read_shared(&unit("shared.plm")).unwrap();
+    assert_eq!(shared.names.iter().map(|(n, k)| format!("{} {n}", k.word())).collect::<Vec<_>>(), ["colour card", "colour ink", "number bw", "number bh", "bool dark"]);
+    let u = units::compile_unit_shared(&unit("themed.plm"), None, Some(&shared)).unwrap_or_else(|e| panic!("{e}"));
+    dump(&u);
+    let props = names(&u.proto.ext_props);
+    for n in ["shared.card.r", "shared.card.g", "shared.card.b", "shared.ink.r", "shared.bw", "shared.bh", "param.pad"] {
+        assert!(props.contains(&n), "{n} not read: {props:?}");
+    }
+    assert_eq!(names(&u.proto.ext_facts), ["shared.dark"]);
+    assert_eq!(u.iface.shared.len(), 5);
+    let numbers: Vec<u32> = u.ext_signals.iter().map(|(k, _)| *k).collect();
+    assert!(pleamar::lazy::leaks(&u.proto, u.own_texts.len(), u.own_images.len(), &numbers, u.shaders.len()).is_empty());
+    // Alone, with its own `share "shared.plm"`: the same.
+    let alone = units::compile_unit(&unit("themed.plm"), None).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(names(&alone.proto.ext_props), props);
+    // Without any shared file, `card` is a name it cannot see.
+    let lib = unit("host-colour.plm");
+    let e = units::compile_unit(&lib, None).err().expect("host-colour.plm must not compile");
+    assert!(e.contains("'card' is not something this unit can see"), "{e}");
+    let with = units::compile_unit_shared(&lib, None, Some(&shared)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(names(&with.proto.ext_props).contains(&"shared.card.r"));
+}
+
+/// The survey's error repros: what each says now.
+#[test]
+fn errors_about_colours() {
+    let e = units::compile_unit(&unit("host-colour.plm"), None).err().expect("it must not compile");
+    eprintln!("{e}\n");
+    assert!(e.contains("'card' is not something this unit can see"), "{e}");
+    assert!(e.contains("colour parameter (`Piece(card: color)`)") && e.contains("share"), "{e}");
+    assert!(!e.contains("unit-host"), "names the hidden host file: {e}");
+    let e = units::compile_unit(&unit("host-colour-in-let.plm"), None).err().expect("it must not compile");
+    eprintln!("{e}\n");
+    assert!(e.contains("'mint' is not something this unit can see"), "{e}");
+    assert!(!e.contains("fact mint") && e.contains("`colour mint`"), "{e}");
+    assert!(!e.contains("expected a colour") && !e.contains("unit-host"), "{e}");
+    let e = units::compile_unit(&unit("own-colour-unseen.plm"), None).err().expect("it must not compile");
+    eprintln!("{e}\n");
+    assert!(e.contains("'accent' is a colour, read here where a number goes"), "{e}");
+    assert!(!e.contains("not something this unit can see"), "{e}");
+}
+
+/// The key has the shared file's bytes: another shared file, another key; the same, the same.
+#[test]
+fn the_key_changes_with_the_shared_file() {
+    let a = units::read_shared(&unit("shared.plm")).unwrap();
+    let b = units::read_shared(&unit("shared-more.plm")).unwrap();
+    let k = |s: Option<&units::Shared>| units::cache::key_for_shared(&unit("themed.plm"), Some("Piece"), s).expect("a key");
+    assert_eq!(k(Some(&a)), k(Some(&a)));
+    assert_ne!(k(Some(&a)), k(Some(&b)));
+    assert_ne!(k(Some(&a)), k(None));
+    // The same bytes at another path: the same key (only the bytes count).
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("units-shared-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("copy.plm"), &a.text).unwrap();
+    let c = units::read_shared(&dir.join("copy.plm")).unwrap();
+    assert_eq!(k(Some(&a)), k(Some(&c)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn check_args(args: &[&Path]) -> (bool, String) {
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("units-compile-g-{}", std::process::id()));
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pleamar"));
+    for gone in ["WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "PLEAMAR_SOCKETS", "PLEAMAR_TIMING"] {
+        c.env_remove(gone);
+    }
+    c.env("XDG_CACHE_HOME", &cache).env("PLEAMAR_SCENE_CACHE", "off").env("PLEAMAR_NO_SKILL_REFRESH", "1");
+    let done = c.arg("--check").args(args).output().expect("pleamar --check runs");
+    (done.status.success(), format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr)))
+}
+
+/// `--check` of a unit with `--share`, and of hosts that share well and badly.
+#[test]
+fn check_with_shared_names() {
+    let (ok, said) = check_args(&[&unit("host-colour.plm"), Path::new("--share"), &unit("shared.plm")]);
+    assert!(ok, "{said}");
+    assert!(said.contains("shared names 5 · reads card"), "{said}");
+    let (ok, said) = check_args(&[&unit("themed.plm")]);
+    assert!(ok && said.contains("reads card, ink, bw, bh, dark"), "{said}");
+    let (ok, said) = check_args(&[&scene_file("units_shared.plm")]);
+    assert!(ok && said.contains(": ok ·"), "{said}");
+    let (ok, said) = check_args(&[&scene_file("units_shared_missing.plm")]);
+    assert!(!ok, "{said}");
+    assert!(said.contains("units_shared_missing.plm:10:") && said.contains("'ink' is shared (shared.plm) as a colour, and this scene has none called so"), "{said}");
+    let (ok, said) = check_args(&[&scene_file("units_shared_bad_type.plm")]);
+    assert!(!ok, "{said}");
+    assert!(said.contains("units_shared_bad_type.plm:11:") && said.contains("'bw' is a number in shared.plm, and here it is a colour"), "{said}");
+    let (ok, said) = check_args(&[&scene_file("units_shared_none.plm")]);
+    assert!(!ok, "{said}");
+    assert!(said.contains("reads 'card', a name its host shares, and this scene shares nothing"), "{said}");
+    let (ok, said) = check_args(&[&scene_file("units_mount_one_iface.plm")]);
+    assert!(ok, "{said}");
 }

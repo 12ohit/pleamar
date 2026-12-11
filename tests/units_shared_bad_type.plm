@@ -1,0 +1,13 @@
+// expect: error
+language 0.14
+// Shares `bw` as a number, and here it is a colour: said at the `share` line (tests/units_compile.rs).
+scene UnitsSharedBadType {
+    surface { size: 320, 140 }
+    fact dark = 0
+    let card = #203040
+    let ink = #ffffff
+    let bw = #ff0000
+    let bh = 50
+    share "units/shared.plm"
+    mount "units/themed.plm" Piece()
+}

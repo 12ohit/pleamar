@@ -1,0 +1,17 @@
+// expect: ok
+language 0.14
+// What units_mount_one_iface.plm must draw: the piece imported, one `count` for all rows.
+import "units/counted.plm"
+scene UnitsMountOneIface {
+    surface { size: 320, 140 }
+    model rows max 3 { id: number }
+    event go ->
+    on go { count = 7 }
+    box { from: 0, 0; size: 320, 140; color: #0b0e12 }
+    text "host {count, 0}" { at: 10, 10; anchor: left center; size: 10; color: #ffffff }
+    column { at: 10, 24; gap: 4
+        for r in rows key r.id {
+            Piece(width: 300)
+        }
+    }
+}

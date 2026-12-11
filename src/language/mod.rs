@@ -11,6 +11,7 @@ pub mod libs;
 pub mod rows;
 pub(crate) mod unit_compile;
 pub(crate) mod unit_files;
+pub(crate) mod shared_file;
 mod figure;
 mod tokens;
 mod tree;
@@ -384,6 +385,11 @@ impl Reader {
                 // `text now = "…"` declares; `text "hello" { … }` paints, and that is not a library's business.
                 let ok = matches!(&d, tree::Entry::Node(x) if matches!(x.head.first().map(|f| &f.kind), Some(TokenKind::Id(p)) if vocabulary::LIBRARY_STATEMENTS.contains(&p.as_str())
                     && (!["text", "image"].contains(&p.as_str()) || matches!(x.head.get(2).map(|f| &f.kind), Some(TokenKind::Sym("="))))));
+                // `share "…"` in a library is its own when it is checked alone as a unit: imported, the
+                // scene's names are what it reads.
+                if matches!(&d, tree::Entry::Node(x) if matches!(x.head.first().map(|f| &f.kind), Some(TokenKind::Id(p)) if p == "share")) {
+                    continue;
+                }
                 if !ok {
                     let (l, c) = match &d { tree::Entry::Node(x) => (x.line, x.col), tree::Entry::Prop { line, col, .. } => (*line, *col) };
                     return Err(CompileError::at(l, c, "a library only declares: `let`, `spring`, `component`, its frontier (`fact`, `text`, `model`, `event`, `image x = …`, `permissions`) and what it moves inside (`prop`, `pose`, `gesture`, `posture`, `layer`). What gets painted, and loose rules, belong to the scene"));

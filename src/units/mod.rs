@@ -76,6 +76,49 @@ pub struct UnitIface {
     pub text_values: Vec<(String, String)>,
     #[serde(default)]
     pub fact_values: Vec<(String, f32)>,
+    /// Added by track G: the shared names it was compiled with (its host's shared file, or its own
+    /// `share` when checked alone), whether it reads them or not. What it reads of them is in its
+    /// proto's `ext_*` as `shared.NAME` (a colour: `shared.NAME.r`/`.g`/`.b`/`.a`).
+    #[serde(default)]
+    pub shared: Vec<(String, SharedKind)>,
+}
+
+/// Track G: the type of a name a host shares with the units it mounts (`shared { colour card … }`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedKind {
+    /// Four properties in the unit, `shared.NAME.r`/`.g`/`.b`/`.a`; the host's colour `let`.
+    Colour,
+    /// A property, `shared.NAME`; the host's `let`, `prop` or `fact` of that name.
+    Number,
+    /// A fact, `shared.NAME`; the host's `fact` (or a `let` that is one).
+    Bool,
+    /// A text, `shared.NAME`; the host's `text`.
+    Text,
+}
+
+impl SharedKind {
+    pub fn word(self) -> &'static str {
+        match self {
+            SharedKind::Colour => "colour",
+            SharedKind::Number => "number",
+            SharedKind::Bool => "bool",
+            SharedKind::Text => "text",
+        }
+    }
+}
+
+/// Track G: a shared file read (`language::shared_file::read`): its names and types, and its bytes
+/// (part of the key of every unit compiled with it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shared {
+    pub path: PathBuf,
+    pub text: String,
+    pub names: Vec<(String, SharedKind)>,
+}
+
+/// Track G: reads a shared file. Errors are ready to show.
+pub fn read_shared(path: &Path) -> Result<Shared, String> {
+    crate::language::shared_file::read(path)
 }
 
 /// A compiled unit: a row-less `LazyProto` plus its interface.
@@ -122,7 +165,22 @@ impl UnitProto {
 /// `None` for the library's only exported one (an error if there are several).
 /// Errors are ready to show (`file:line:col: …`, as the compiler's).
 pub fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitProto, String> {
-    crate::language::unit_compile::compile_unit(path, component)
+    crate::language::unit_compile::compile_unit(path, component, None)
+}
+
+/// Added by track G: `compile_unit` with the names a host shares (`shared`); with `None`, the
+/// unit's own `share "…"` if it says one (a unit checked alone), else none.
+pub fn compile_unit_shared(path: &Path, component: Option<&str>, shared: Option<&Shared>) -> Result<UnitProto, String> {
+    crate::language::unit_compile::compile_unit(path, component, shared)
+}
+
+/// Added by track G: the shared file a unit says itself (`share "…"` in its library), resolved
+/// from its folder and read; `None` when it says none; an error when it cannot be read.
+pub fn own_shared(path: &Path) -> Option<Result<Shared, String>> {
+    let source = crate::language::inputs::read_to_string(path).ok()?;
+    let (written, line, col) = crate::language::shared_file::said_by_library(&source)?;
+    let at = path.parent().unwrap_or(Path::new(".")).join(&written);
+    Some(read_shared(&at).map_err(|e| format!("{}:{line}:{col}: the unit's `share \"{written}\"`: {e}", path.display())))
 }
 
 /// Added by track A: whether a unit may read `name` without it being its own, imported, a
@@ -171,7 +229,13 @@ pub fn key_for(path: &Path, component: Option<&str>) -> Option<UnitKey> {
 /// Track C: the compiled unit, from the cache when its key matches, else compiled (`compile_unit`)
 /// and stored. Shared: the same key loaded twice gives the same `Arc`.
 pub fn load(path: &Path, component: Option<&str>) -> Result<Arc<UnitProto>, String> {
-    load_with(path, component, compile_unit)
+    load_shared(path, component, None)
+}
+
+/// Added by track G: `load` with the names a host shares (`None`: the unit's own `share`, if any).
+/// The key has the shared file's bytes (only them: never the host's values).
+pub fn load_shared(path: &Path, component: Option<&str>, shared: Option<&Shared>) -> Result<Arc<UnitProto>, String> {
+    cache::UnitCache::global().load_shared(path, component, shared).map(|(u, _)| u)
 }
 
 /// `load`, compiling with `compile` on a miss (added by track C: for tests, and for whoever

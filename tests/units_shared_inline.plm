@@ -1,0 +1,20 @@
+// expect: ok
+language 0.14
+// What units_shared.plm must draw: the piece imported and called inline (tests/units_mount.rs).
+import "units/themed.plm"
+scene UnitsShared {
+    surface { size: 320, 140 }
+    fact dark = 0
+    prop tone = 0 ~calm
+    event go ->
+    let card = mix(#203040, #c0a060, tone)
+    let ink = #f0f0f0
+    let bw = 160 + tone * 100
+    let bh = 50
+    on go { tone: 1; dark = 1 }
+    box { from: 0, 0; size: 320, 140; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        Piece()
+        Piece(pad: 10)
+    }
+}
