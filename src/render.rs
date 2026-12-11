@@ -12621,6 +12621,11 @@ fn sync_lazy_branches(
         changed = true;
     }
 
+    // Nothing the conditions read has changed since a look that changed nothing: the same answer.
+    if let Some(wake) = rt.looked_already(scene, props, facts, quiet, now) {
+        return (false, wake);
+    }
+
     for slot_idx in 0..n_slots {
         let holds = {
             let c = Ctx { props, facts, seen: None };
@@ -12774,6 +12779,7 @@ fn sync_lazy_branches(
         // Force Pass 0 binds and `Behavior::Places` to run this round with the updated spliced order.
         facts_at_binds.clear();
     }
+    rt.looked(scene, props, facts, quiet, changed, wake);
     (changed, wake)
 }
 

@@ -1726,6 +1726,19 @@ pub struct LazyRuntime {
     /// What an instance swapped had, by name, for the one attached in its place to start from:
     /// its properties (`x`, `v`, `target`) and its own facts.
     pub carry: HashMap<usize, Carried>,
+    /// What every slot's condition reads (properties, facts), worked out once per scene.
+    reads: Option<(Vec<u32>, Vec<u32>)>,
+    /// The last look at the slots that changed nothing: what their conditions read then, and when to
+    /// look again. While it is all the same, looking at every slot again would find the same.
+    idle: Option<IdleLook>,
+}
+
+/// See `LazyRuntime::idle`.
+struct IdleLook {
+    /// The bits of each property read (its value and its velocity), then of each fact.
+    seen: Vec<u32>,
+    quiet: bool,
+    wake: Option<Instant>,
 }
 
 /// An instance's own state by name, carried across a swap (`LazyRuntime::carry`).
@@ -1752,6 +1765,50 @@ impl LazyRuntime {
         self.total_detaches = 0;
         self.swap_now.clear();
         self.carry.clear();
+        self.reads = None;
+        self.idle = None;
+    }
+
+    /// The bits of what the slots' conditions read, as they are now.
+    fn conditions_read(&mut self, scene: &Scene, props: &[crate::scene::Animated], facts: &[f32]) -> Vec<u32> {
+        let (ps, fs) = self.reads.get_or_insert_with(|| {
+            let (mut ps, mut fs) = (Vec::new(), Vec::new());
+            let (mut seen_p, mut seen_f) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+            for s in &scene.lazy.slots {
+                let (mut p, mut f) = (Vec::new(), Vec::new());
+                s.when.inputs(&mut p, &mut f);
+                ps.extend(p.into_iter().filter(|k| seen_p.insert(*k)));
+                fs.extend(f.into_iter().filter(|k| seen_f.insert(*k)));
+            }
+            (ps, fs)
+        });
+        let mut bits = Vec::with_capacity(ps.len() * 2 + fs.len());
+        for &k in ps.iter() {
+            let a = props.get(k as usize);
+            bits.push(a.map_or(0, |a| a.x.to_bits()));
+            bits.push(a.map_or(0, |a| a.v.to_bits()));
+        }
+        for &k in fs.iter() {
+            bits.push(facts.get(k as usize).map_or(0, |f| f.to_bits()));
+        }
+        bits
+    }
+
+    /// Whether looking at every slot again would find what the last look did: nothing read by any
+    /// condition has changed, nothing is held differently, and it is not yet the time they said to
+    /// look again. Then it says when to look again, as the last look did.
+    pub fn looked_already(&mut self, scene: &Scene, props: &[crate::scene::Animated], facts: &[f32], quiet: bool, now: Instant) -> Option<Option<Instant>> {
+        if !self.swap_now.is_empty() || self.idle.as_ref().is_none_or(|i| i.quiet != quiet || i.wake.is_some_and(|w| now >= w)) {
+            return None;
+        }
+        let bits = self.conditions_read(scene, props, facts);
+        let idle = self.idle.as_ref()?;
+        (idle.seen == bits).then_some(idle.wake)
+    }
+
+    /// A look at the slots that changed nothing (`looked_already`), or one that did.
+    pub fn looked(&mut self, scene: &Scene, props: &[crate::scene::Animated], facts: &[f32], quiet: bool, changed: bool, wake: Option<Instant>) {
+        self.idle = if changed { None } else { Some(IdleLook { seen: self.conditions_read(scene, props, facts), quiet, wake }) };
     }
 
     pub fn active(&self) -> bool {
