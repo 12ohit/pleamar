@@ -168,6 +168,10 @@ pub struct LazySlot {
     pub row_texts: Vec<(u32, u32)>,
     pub row_props: Vec<(u32, u32)>,
     pub row_images: Vec<(u32, u32)>,
+    /// A unit's events at this instance (track D, `mount`): `(SignalId in the proto, host SignalId)`,
+    /// sorted. A row's branch has none: its signals are the host's already.
+    #[serde(default)]
+    pub row_signals: Vec<(u32, u32)>,
     /// What the slot is: `None`, a row's branch (made from its row's template: names carried from
     /// the prototype's row to `row_k`, its row presence read for `row_k`); `Some`, an instance of a
     /// unit mounted at a site (`crate::units::add_instance`), which may itself be inside a row. An
@@ -248,13 +252,17 @@ impl<'a> ProtoReloc<'a> {
     fn new(proto: &'a LazyProto, slot: &'a LazySlot, block: &'a SlotBlock) -> Self {
         // A unit's instance is not carried to a row: its names keep the proto's marks (only the
         // counters' names move, to the instance's own `copies_base`).
-        let to_k = if slot.instance.is_some() { proto.row_k } else { slot.row_k };
-        let marks = [
-            format!("#{}{}", proto.row_var, proto.row_k),
-            format!("{}.{}", proto.row_model, proto.row_k),
-            format!("#{}{}", proto.row_var, to_k),
-            format!("{}.{}", proto.row_model, to_k),
-        ];
+        // (Track D: an instance's names are its own, `crate::units::instance_marks`: two instances
+        // never share a zone's or a property's name.)
+        let marks = match &slot.instance {
+            Some(i) => crate::units::instance_marks(i),
+            None => [
+                format!("#{}{}", proto.row_var, proto.row_k),
+                format!("{}.{}", proto.row_model, proto.row_k),
+                format!("#{}{}", proto.row_var, slot.row_k),
+                format!("{}.{}", proto.row_model, slot.row_k),
+            ],
+        };
         let counters = proto.counters.iter().map(|(p, n)| (format!("{p}{n}"), (p.clone(), *n))).collect();
         ProtoReloc { proto, slot, block, marks, counters, kids: HashMap::new(), named: HashMap::new() }
     }
@@ -309,6 +317,13 @@ impl<'a> ProtoReloc<'a> {
             return TextId(self.slot.row_texts[i].1);
         }
         t
+    }
+
+    fn signal(&self, s: SignalId) -> SignalId {
+        match self.slot.row_signals.binary_search_by_key(&s.0, |&(a, _)| a) {
+            Ok(k) => SignalId(self.slot.row_signals[k].1),
+            Err(_) => s,
+        }
     }
 
     fn image(&self, i: ImageId) -> ImageId {
@@ -757,7 +772,7 @@ impl<'a> ProtoReloc<'a> {
             Trigger::Every { between, during } => Trigger::Every { between: *between, during: self.expr(during) },
             Trigger::Change(e) => Trigger::Change(self.expr(e)),
             Trigger::Still { value, duration } => Trigger::Still { value: self.expr(value), duration: *duration },
-            Trigger::On(s) => Trigger::On(*s),
+            Trigger::On(s) => Trigger::On(self.signal(*s)),
         }
     }
 
@@ -767,8 +782,8 @@ impl<'a> ProtoReloc<'a> {
             Effect::Fact(f, v) => Effect::Fact(self.fact(*f), self.expr(v)),
             Effect::FactAt(fs, i, v) => Effect::FactAt(fs.iter().map(|f| self.fact(*f)).collect(), self.expr(i), self.expr(v)),
             Effect::Toggle(f) => Effect::Toggle(self.fact(*f)),
-            Effect::Signal(s, v) => Effect::Signal(*s, self.opt(v)),
-            Effect::SignalWith(s, vs) => Effect::SignalWith(*s, vs.iter().map(|(n, v)| (*n, self.expr(v))).collect()),
+            Effect::Signal(s, v) => Effect::Signal(self.signal(*s), self.opt(v)),
+            Effect::SignalWith(s, vs) => Effect::SignalWith(self.signal(*s), vs.iter().map(|(n, v)| (*n, self.expr(v))).collect()),
             Effect::Impulse(p, v) => Effect::Impulse(self.prop(*p), self.expr(v)),
             Effect::Fling { prop, row, until, pinned } => Effect::Fling { prop: self.prop(*prop), row: *row, until: self.expr(until), pinned: pinned.map(|f| self.fact(f)) },
             Effect::Halt { prop, until, pinned } => Effect::Halt { prop: self.prop(*prop), until: self.expr(until), pinned: pinned.map(|f| self.fact(f)) },

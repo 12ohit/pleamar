@@ -109,6 +109,18 @@ pub fn read_scene(path: &Path) -> Result<crate::scene::Scene, String> {
     crate::language::read_file(&path.to_string_lossy()).map(|(s, _)| s)
 }
 
+/// Added by track D: the marks a unit's names are carried with in one instance (`lazy::ProtoReloc`):
+/// from the row its component was compiled in alone (`#unit__0`, `unit__rows.0`) to the instance's
+/// own (`#@NAME`, or `#@NAME@ROW` inside a host's row), so two instances never share a name.
+pub fn instance_marks(i: &crate::lazy::InstanceOf) -> [String; 4] {
+    let (var, rows) = crate::language::unit_compile::row_names();
+    let own = match i.row {
+        Some(r) => format!("@{}@{r}", i.name),
+        None => format!("@{}", i.name),
+    };
+    [format!("#{var}0"), format!("{rows}.0"), format!("#{own}"), format!("{own}.0")]
+}
+
 /// Track C: the key of a unit as it is on disk now (reads the unit and its imports).
 /// `None` when a file cannot be read.
 pub fn key_for(path: &Path, component: Option<&str>) -> Option<UnitKey> {

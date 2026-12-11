@@ -61,6 +61,10 @@ impl CompileError {
         let n = self.line % PER_FILE;
         let line = source.lines().nth(n.saturating_sub(1)).unwrap_or("");
         let margin = format!("{n:>4} | ");
+        // A unit's error (`mount`): said where it is in the unit, then where it is mounted.
+        if let Some(unit) = self.message.strip_prefix(compiler::MOUNTED_MARK) {
+            return format!("{unit}\n{:>4} = mounted at {path}:{n}:{}\n{margin}{line}\n{}^", "", self.col, " ".repeat(margin.len() + self.col.saturating_sub(1)));
+        }
         // A mistake inside an installed library is the library's, not the scene's: said so.
         let library = files.get(self.line / PER_FILE).and_then(|(r, _)| libs::library_of(r)).map_or(String::new(), |(root, m)| format!("\n{:>4} = inside the library '{}' {} ({})", "", m.name, m.version, root.display()));
         format!("{path}:{n}:{}: {}\n{margin}{line}\n{}^{library}", self.col, self.message, " ".repeat(margin.len() + self.col.saturating_sub(1)))
@@ -756,7 +760,14 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
                 live.files = l.files.iter().map(|(r, t)| (inputs::canonical(&r).unwrap_or_else(|_| r.clone()), t.clone())).collect();
                 live.fonts = e.fonts.iter().map(|r| inputs::canonical(&r).unwrap_or_else(|_| r.clone())).collect();
             }
-            Ok((e, l.files.into_iter().map(|(r, _)| r).collect()))
+            // The units it mounts are its files too: watched, and checked by the scene cache.
+            let mut files: Vec<PathBuf> = l.files.into_iter().map(|(r, _)| r).collect();
+            for f in compiler::mounted_files() {
+                if !files.contains(&f) {
+                    files.push(f);
+                }
+            }
+            Ok((e, files))
         }
         Err(errors) => Err((errors, l.files)),
     };

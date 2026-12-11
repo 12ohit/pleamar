@@ -145,6 +145,9 @@ mod branch_names;
 mod lazy_compile;
 #[path = "stamp.rs"]
 mod stamp;
+#[path = "mount_statement.rs"]
+mod mount_statement;
+pub(crate) use mount_statement::{mounted_files, MOUNTED_MARK};
 
 /// Whether stamping is forced on this thread (`stamp::forced_here`).
 pub(crate) fn stamp_forced_here() -> bool {
@@ -845,6 +848,8 @@ struct Compiler<'a> {
     stamps: stamp::Stamps<'a>,
     /// Lazy conditional branch prototypes and slots (`crate::lazy`).
     lazy: lazy_compile::LazyCompile<'a>,
+    /// The units mounted (`mount`), until they are made instances (`mount_statement`).
+    mounts: mount_statement::Mounts,
 }
 
 /// A page being read: its place in `Scene::pages`, and how long each list was at its start.
@@ -908,6 +913,8 @@ fn live_asked(tree: &[Entry]) -> bool {
 /// note when they had to be left off). A scene compiled so has no `Scene::live`, and
 /// `sys.ask("live values")` says false.
 pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path::PathBuf], strict_files: &'a [usize], libraries: &'a [Library], brought_scenes: &'a [BroughtScene], symbols: bool) -> (Result<Scene, Vec<CompileError>>, Vec<Symbol>) {
+    // The units it mounts, loaded (and compiled if they must be) before it is compiled (`mount_statement`).
+    let _units = mount_statement::preload(tree, dirs);
     if !live_asked(tree) {
         return compile_once(tree, files, dirs, strict_files, libraries, brought_scenes, symbols);
     }
@@ -977,7 +984,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         })).collect(),
         under: Vec::new(), candidates: Vec::new(), zparents: vec![0], next_zparent: 1, zblock: None, rules: Vec::new(), errors: Vec::new(), declared: Vec::new(), symbols, noting: Default::default(), scratch: Default::default(), resolved_name: Default::default(), used: Default::default(), current_class: String::new(),
         scrolls: Vec::new(), row_scrolls: Default::default(), pending_surfaces: Vec::new(), pending_levels: Vec::new(), pending_reserves: Vec::new(), pending_zooms: Vec::new(), pending_margins: Vec::new(), pending_keyboards: Vec::new(), pending_rates: Vec::new(), hover_mentions: Default::default(), declaring_zone: false, zone_springs: Vec::new(), zone_springs_named: Default::default(), pending_anchors: Vec::new(), pending_screens: Vec::new(), files, dirs, strict_files, libraries, brought_scenes, event_fields: Default::default(), boundary_of: Default::default(), permissions_of: Default::default(), pass: 0, next_origin: 0.0, values: Default::default(), ambiguous: Default::default(), instance_children: Vec::new(), from_library: Default::default(), unrequested: Default::default(), unwatched: Default::default(), hiding_noted: Default::default(), extra_noted: Default::default(), in_letters: Default::default(), in_cursor: Default::default(), scopes: Vec::new(), components: Default::default(), copies: 0, let_props: Default::default(), copy_props: Default::default(), later_copy: false, twins: Default::default(), bound: Vec::new(), bound_by_read: Default::default(), bound_twins: Default::default(), effects_depth: 0, in_slot: false, last_size: None, imposed_measure: None, pending_keyboard: None, prop_sites: Default::default(), arrays: Default::default(), elements: Default::default(), hoisted: Default::default(), in_hoisted: 0, hoisting: None, top: &[], rows: Default::default(), inner_cut: Vec::new(), fold_scope: None, turns: Default::default(), folds: Default::default(), image_sites: Default::default(), type_index: Default::default(),
-        page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_def_of: Default::default(), next_page: None, stamps: Default::default(), lazy: Default::default(),
+        page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_def_of: Default::default(), next_page: None, stamps: Default::default(), lazy: Default::default(), mounts: Default::default(),
     };
     // Two facts that always exist: what the surface really measures. The
     // render sets them when the compositor configures it.
@@ -3998,6 +4005,7 @@ impl<'a> Compiler<'a> {
                     self.surface(n)?
                 }
                 "model" => self.model(n, &mut c)?,
+                "mount" => self.mount(n)?,
                 "service" => self.service(n, &mut c)?,
                 "windows" => self.windows(n, &mut c)?,
                 "permissions" => {
@@ -8775,6 +8783,10 @@ impl<'a> Compiler<'a> {
                         _ => {}
                     }
                 }
+            }
+            // A unit's mount is there while its `while` holds, as a child with `show:` (`mount_statement`).
+            if let Some(w) = self.mount_while(child)? {
+                visible = w;
             }
             // A unit compiled alone: its component is the branch, there while its record says (`UnitHost`).
             let unit_child = self.pass == 2 && unit_marker(child.line);
