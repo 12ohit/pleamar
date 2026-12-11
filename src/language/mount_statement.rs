@@ -219,6 +219,10 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
         if let Ok(f) = super::super::unit_files::unit_files(&key.0) {
             files.extend(f.into_iter().map(|(p, _)| p).filter(|p| !p.to_string_lossy().starts_with("pleamar:")));
         }
+        // What it carries (images, shaders, fonts) is watched too (track H).
+        if let Ok(u) = &unit {
+            files.extend(u.assets.iter().map(|(p, _)| p.clone()));
+        }
         let decls = interface_of(&key.0);
         map.insert(key, Loaded { unit, decls });
     }
@@ -246,6 +250,8 @@ pub(super) struct Pending {
     signals: Vec<(u32, u32)>,
     line: usize,
     col: usize,
+    /// Where the unit comes from (track H: `LazyBranches::unit_sources`).
+    source: Key,
 }
 
 #[derive(Default)]
@@ -437,7 +443,7 @@ impl<'a> Compiler<'a> {
         let row = row_idx.and_then(|r| self.scopes[r].row_of.as_ref().map(|r| r.k));
 
         let slot = self.emit_lazy_slot(n, PENDING, when);
-        self.mounts.pending.push(Pending { slot, unit, name, row, facts, texts, params, signals, line: n.line, col: n.col });
+        self.mounts.pending.push(Pending { slot, unit, name, row, facts, texts, params, signals, line: n.line, col: n.col, source: key });
         Ok(())
     }
 
@@ -505,6 +511,10 @@ impl<'a> Compiler<'a> {
                     let mut made = self.e.lazy.slots.pop().unwrap();
                     made.row_signals = m.signals;
                     self.e.lazy.slots[m.slot] = made;
+                    let source = crate::units::UnitSource { key: m.unit.key, path: m.source.0, component: m.source.1 };
+                    if !self.e.lazy.unit_sources.contains(&source) {
+                        self.e.lazy.unit_sources.push(source);
+                    }
                 }
                 Err(e) => self.push_error(CompileError::at(m.line, m.col, format!("'{}' cannot be mounted here: {e}", m.unit.iface.component))),
             }

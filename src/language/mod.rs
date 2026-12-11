@@ -762,6 +762,9 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
             }
             // The units it mounts are its files too: watched, and checked by the scene cache.
             let mut files: Vec<PathBuf> = l.files.into_iter().map(|(r, _)| r).collect();
+            if !e.lazy.unit_sources.is_empty() {
+                e.lazy.host_files = files.iter().map(|f| inputs::canonical(f).unwrap_or_else(|_| f.clone())).collect();
+            }
             for f in compiler::mounted_files() {
                 if !files.contains(&f) {
                     files.push(f);

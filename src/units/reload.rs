@@ -1,0 +1,295 @@
+//! Track H (F2 of `docs/design-units.md`): hot reload of one unit in a running scene.
+//!
+//! When the files that changed are only a unit's (its `.plm`, what it imports), the scene is not
+//! read again: the unit is loaded again (`units::load`: compiled, or found by its key), and in the
+//! running scene its proto is replaced by the new one and each of its instances detached and
+//! attached again from it in the same frame (`swap_in`, then `render::sync_lazy_branches`). The
+//! host is not touched: its facts, texts, properties and rules stay as they are.
+//!
+//! - Two threads: the scene's watcher decides (`plan`, with what it knows of the scene on screen,
+//!   `Mounted`), the render swaps (`swap_in`) and says whether it could.
+//! - What the host compiled for the mount has to fit the new unit: the same interface (parameters,
+//!   texts, facts, models, events, their starting values) and the same things of its own the host
+//!   holds for it (texts, images, shaders, fonts). Every name the new unit reads has to be one the
+//!   instance already maps, or a global the host has. Else the whole scene is read again, as before.
+//! - A unit that does not compile now: the one running stays, and the error is shown as a scene's.
+//! - A file it carries that is not a `.plm` (an image, a shader): the whole scene is read again
+//!   (its pictures are made again with it), and the unit is compiled again (its key has the bytes).
+//! - An instance's own properties and facts start from the values they had, by name, where the new
+//!   one has the name (`LazyRuntime::carry`); its interface is the host's and stays.
+
+use super::{UnitProto, UnitSource};
+use crate::lazy::{LazyRuntime, LazySlot};
+use crate::scene::Scene;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// What the scene's watcher knows of the units of the scene on screen.
+#[derive(Clone, Debug, Default)]
+pub struct Mounted {
+    pub host_files: Vec<PathBuf>,
+    pub sources: Vec<UnitSource>,
+}
+
+impl Mounted {
+    pub fn of(e: &Scene) -> Mounted {
+        Mounted { host_files: e.lazy.host_files.clone(), sources: e.lazy.unit_sources.clone() }
+    }
+}
+
+/// One unit to swap: what the scene runs with, and what it is now.
+#[derive(Clone, Debug)]
+pub struct Swap {
+    pub old: Arc<UnitProto>,
+    pub new: Arc<UnitProto>,
+    pub path: PathBuf,
+}
+
+/// What a change of files is to the units of a scene.
+#[derive(Debug)]
+pub enum Plan {
+    /// Not only units' files (or no unit): the scene is read again.
+    NotUnits,
+    /// Only units' files, but one of them does not fit what the host compiled: read again, why.
+    Whole(String),
+    /// A unit does not compile: the one running stays. The error, ready to show.
+    Broken(String),
+    /// Swap these (none: the units are as they were, nothing to do).
+    Swap(Vec<Swap>),
+}
+
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned())
+}
+
+/// What to do with `changed` files of a scene that mounts `m`.
+pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
+    if m.sources.is_empty() || changed.is_empty() {
+        return Plan::NotUnits;
+    }
+    let cache = super::cache::UnitCache::global();
+    // Each source's files as they are now, and what it carried when it was compiled.
+    let mut olds: Vec<Option<Arc<UnitProto>>> = Vec::with_capacity(m.sources.len());
+    let mut files: Vec<Vec<PathBuf>> = Vec::with_capacity(m.sources.len());
+    for s in &m.sources {
+        olds.push(cache.by_key(s.key));
+        let mut f: Vec<PathBuf> = crate::language::unit_files::unit_files(&s.path).map(|v| v.into_iter().map(|(p, _)| canonical(&p)).collect()).unwrap_or_default();
+        f.push(s.path.clone());
+        files.push(f);
+    }
+    let mut touched: Vec<usize> = Vec::new();
+    let mut carried_changed = false;
+    for c in changed {
+        let c = canonical(c);
+        if m.host_files.contains(&c) {
+            return Plan::NotUnits;
+        }
+        let mut found = false;
+        for (k, s) in m.sources.iter().enumerate() {
+            let plm = files[k].contains(&c) || olds[k].as_ref().is_some_and(|o| o.iface.imports.iter().any(|i| canonical(i) == c));
+            let asset = olds[k].as_ref().is_some_and(|o| o.assets.iter().any(|(a, _)| canonical(a) == c));
+            if plm || asset {
+                found = true;
+                carried_changed |= asset && !plm;
+                if !touched.contains(&k) {
+                    touched.push(k);
+                }
+            }
+            let _ = s;
+        }
+        if !found {
+            return Plan::NotUnits;
+        }
+    }
+    let mut swaps = Vec::new();
+    for k in touched {
+        let s = &m.sources[k];
+        let new = match super::load(&s.path, Some(&s.component)) {
+            Ok(u) => u,
+            Err(e) => return Plan::Broken(e),
+        };
+        let Some(old) = olds[k].clone() else {
+            return Plan::Whole(format!("{}: the unit the scene runs with is not known here", s.path.display()));
+        };
+        if new.key == old.key {
+            continue;
+        }
+        if carried_changed {
+            return Plan::Whole(format!("{}: a file it carries (an image, a shader, a font) changed", s.path.display()));
+        }
+        if let Err(why) = fits(&old, &new) {
+            return Plan::Whole(format!("{}: {why}", s.path.display()));
+        }
+        swaps.push(Swap { old, new, path: s.path.clone() });
+    }
+    Plan::Swap(swaps)
+}
+
+/// Whether what the host compiled for `old` fits `new`: the same interface, the same things of
+/// its own the host holds for it.
+pub fn fits(old: &UnitProto, new: &UnitProto) -> Result<(), String> {
+    let (a, b) = (&old.iface, &new.iface);
+    if a.component != b.component {
+        return Err("another component".into());
+    }
+    if a.params != b.params {
+        return Err("its parameters changed".into());
+    }
+    if a.texts != b.texts || a.facts != b.facts || a.models != b.models || a.events != b.events {
+        return Err("its interface (text, fact, model, event) changed".into());
+    }
+    if a.text_values != b.text_values || a.fact_values != b.fact_values {
+        return Err("what its interface starts with changed".into());
+    }
+    if old.own_texts != new.own_texts {
+        return Err("the texts it brings changed".into());
+    }
+    let dbg = |x: &dyn std::fmt::Debug| format!("{x:?}");
+    if dbg(&old.own_images) != dbg(&new.own_images) {
+        return Err("its images changed".into());
+    }
+    if old.shaders.len() != new.shaders.len() || old.shaders.iter().zip(&new.shaders).any(|(x, y)| x.code != y.code) {
+        return Err("its shaders changed".into());
+    }
+    if old.fonts != new.fonts {
+        return Err("its fonts changed".into());
+    }
+    Ok(())
+}
+
+/// `old`'s instances in `scene` made `new`'s: its proto added, each instance's maps made by name
+/// from what it mapped, its slot pointed at the new proto and noted in `rt.swap_now` (detached and
+/// attached again on the next `sync_lazy_branches`). Nothing changes when it says `Err`.
+/// Returns how many instances it has.
+pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &UnitProto) -> Result<usize, String> {
+    fits(old, new)?;
+    let l = &scene.lazy;
+    let Some(old_idx) = l.unit_proto(old.key) else {
+        return Err("the scene does not mount it".into());
+    };
+    // Its shaders, numbered as the scene has them (where the old one's were put).
+    let mut shader_map = Vec::new();
+    if !old.shaders.is_empty() {
+        let n = old.shaders.len();
+        let base = (0..=scene.shaders.len().saturating_sub(n)).find(|&b| scene.shaders[b..b + n].iter().zip(&old.shaders).all(|(x, y)| x.code == y.code));
+        let Some(base) = base else { return Err("its shaders are not where the scene put them".into()) };
+        shader_map = (0..n as u32).map(|k| (k, base as u32 + k)).collect();
+    }
+    {
+        let Scene { lazy, facts, texts, props, signals, .. } = &mut *scene;
+        lazy.names.update(facts, texts, props, signals);
+    }
+    let names = &scene.lazy.names;
+    let own_texts = old.own_texts.len() as u32;
+    let own_images = old.own_images.len() as u32;
+    let mut made: Vec<(usize, LazySlot)> = Vec::new();
+    for (k, slot) in scene.lazy.slots.iter().enumerate() {
+        if slot.instance.as_ref().is_none_or(|i| i.unit != old.key) {
+            continue;
+        }
+        let mut missing = Vec::new();
+        let by_name = |ext: &[(u32, String)], rows: &[(u32, u32)]| -> HashMap<String, u32> {
+            ext.iter().filter_map(|(id, n)| rows.binary_search_by_key(id, |&(a, _)| a).ok().map(|i| (n.clone(), rows[i].1))).collect()
+        };
+        let ext = |v: &[(u32, String)]| v.to_vec();
+        let o = &old.proto;
+        let n = &new.proto;
+        let old_facts = by_name(&ext(&o.ext_facts.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>()), &slot.row_facts);
+        let old_texts = by_name(&o.ext_texts.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>(), &slot.row_texts);
+        let old_props = by_name(&o.ext_props.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>(), &slot.row_props);
+        let old_images = by_name(&o.ext_images.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>(), &slot.row_images);
+        let old_signals = by_name(&old.ext_signals, &slot.row_signals);
+        let local = |name: &str| !name.starts_with("iface.") && !name.starts_with("param.");
+        let mut row_facts = Vec::new();
+        for (id, name) in &n.ext_facts {
+            match old_facts.get(name).copied().or_else(|| if local(name) { names.facts.get(name.as_str()).copied() } else { None }) {
+                Some(t) => row_facts.push((id.0, t)),
+                None => missing.push(format!("'{name}' (a fact)")),
+            }
+        }
+        // Its own texts and images are where the old one's are (the same: `fits`).
+        let mut row_texts: Vec<(u32, u32)> = slot.row_texts.iter().filter(|(a, _)| *a < own_texts).copied().collect();
+        for (id, name) in &n.ext_texts {
+            match old_texts.get(name).copied().or_else(|| if local(name) { names.texts.get(name.as_str()).copied() } else { None }) {
+                Some(t) => row_texts.push((id.0, t)),
+                None => missing.push(format!("'{name}' (a text)")),
+            }
+        }
+        let mut row_props = Vec::new();
+        for (id, name) in &n.ext_props {
+            match old_props.get(name).copied().or_else(|| if local(name) { names.props.get(name.as_str()).copied() } else { None }) {
+                Some(t) => row_props.push((id.0, t)),
+                None => missing.push(format!("'{name}' (a property)")),
+            }
+        }
+        let mut row_images: Vec<(u32, u32)> = slot.row_images.iter().filter(|(a, _)| *a < own_images).copied().collect();
+        for (id, name) in &n.ext_images {
+            match old_images.get(name).copied() {
+                Some(t) => row_images.push((id.0, t)),
+                None => missing.push(format!("'{name}' (an image)")),
+            }
+        }
+        let mut row_signals = Vec::new();
+        for (id, name) in &new.ext_signals {
+            match old_signals.get(name).copied().or_else(|| if local(name) { names.signals.get(name.as_str()).copied() } else { None }) {
+                Some(t) => row_signals.push((*id, t)),
+                None => missing.push(format!("'{name}' (an event)")),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!("instance {} reads what it did not before and the host has not: {}", slot.what(), missing.join(", ")));
+        }
+        for m in [&mut row_facts, &mut row_texts, &mut row_props, &mut row_images, &mut row_signals] {
+            m.sort_by_key(|&(a, _)| a);
+            m.dedup_by_key(|&mut (a, _)| a);
+        }
+        let mut s = slot.clone();
+        s.row_facts = row_facts;
+        s.row_texts = row_texts;
+        s.row_props = row_props;
+        s.row_images = row_images;
+        s.row_signals = row_signals;
+        if let Some(i) = s.instance.as_mut() {
+            i.unit = new.key;
+        }
+        made.push((k, s));
+    }
+    // Nothing missing: put in place.
+    let proto = if shader_map.is_empty() {
+        new.proto.clone()
+    } else {
+        crate::lazy::renumbered(&new.proto, &crate::lazy::Renumber { props_at: new.proto.src_props, facts_at: new.proto.src_facts, shaders: shader_map, ..Default::default() })
+    };
+    let l = &mut scene.lazy;
+    let new_idx = l.protos.len();
+    l.protos.push(proto);
+    rt.free_lists.push(Vec::new());
+    for u in l.units.iter_mut().filter(|(k, _)| *k == old.key) {
+        *u = (new.key, new_idx as u32);
+    }
+    if let Some(&(_, t, i)) = l.unit_own.iter().find(|(k, _, _)| *k == old.key) {
+        l.unit_own.push((new.key, t, i));
+    }
+    for s in l.unit_sources.iter_mut().filter(|s| s.key == old.key) {
+        s.key = new.key;
+    }
+    let count = made.len();
+    for (k, s) in made {
+        l.slots[k] = s;
+        l.slots[k].proto = new_idx as u32;
+        if rt.slots.get(k).is_some_and(|st| st.block.is_some()) {
+            rt.swap_now.push((k, old_idx as usize));
+        }
+    }
+    Ok(count)
+}
+
+/// Whether two protos' blocks are the same size in every list: a block let go of one can be used
+/// by the other.
+pub fn same_blocks(a: &crate::lazy::LazyProto, b: &crate::lazy::LazyProto) -> bool {
+    (a.instrs.len(), a.props.len(), a.behaviors.len(), a.zones.len(), a.rules.len(), a.zblocks.len(), a.zone_springs.len(), a.facts.len())
+        == (b.instrs.len(), b.props.len(), b.behaviors.len(), b.zones.len(), b.rules.len(), b.zblocks.len(), b.zone_springs.len(), b.facts.len())
+        && a.zparent_span == b.zparent_span
+        && a.copies_span == b.copies_span
+}

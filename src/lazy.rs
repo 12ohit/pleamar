@@ -66,6 +66,12 @@ pub struct LazyBranches {
     /// (`crate::units::add_instance`): made once and grown with the scene, not kept on disk.
     #[serde(skip)]
     pub names: NameIndex,
+    /// Added by track H: where each unit mounted comes from (`crate::units::reload`), and the files
+    /// the host itself read (a change in one of them is the host's: the whole scene is read again).
+    #[serde(default)]
+    pub unit_sources: Vec<crate::units::UnitSource>,
+    #[serde(default)]
+    pub host_files: Vec<std::path::PathBuf>,
 }
 
 /// The first fact, text, property and signal of a scene with each name (`LazyBranches::names`).
@@ -1713,6 +1719,20 @@ pub struct LazyRuntime {
     pub total_attaches: usize,
     pub total_reuses: usize,
     pub total_detaches: usize,
+    /// Added by track H: slots of a unit swapped for a new compile of it (`crate::units::reload::swap_in`),
+    /// with the proto their block (if attached) is of: detached on the next pass whatever their
+    /// grace, and attached again from their new proto in the same pass.
+    pub swap_now: Vec<(usize, usize)>,
+    /// What an instance swapped had, by name, for the one attached in its place to start from:
+    /// its properties (`x`, `v`, `target`) and its own facts.
+    pub carry: HashMap<usize, Carried>,
+}
+
+/// An instance's own state by name, carried across a swap (`LazyRuntime::carry`).
+#[derive(Default, Debug)]
+pub struct Carried {
+    pub props: HashMap<&'static str, (f32, f32, f32)>,
+    pub facts: HashMap<&'static str, f32>,
 }
 
 impl LazyRuntime {
@@ -1730,6 +1750,8 @@ impl LazyRuntime {
         self.total_attaches = 0;
         self.total_reuses = 0;
         self.total_detaches = 0;
+        self.swap_now.clear();
+        self.carry.clear();
     }
 
     pub fn active(&self) -> bool {

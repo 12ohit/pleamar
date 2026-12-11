@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The units' own format: a change in how units are compiled or written makes every key another.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 const MAGIC: &[u8; 8] = b"PLMUNIT\0";
 /// Magic, format, build, key, the body's length, its checksum.
 const HEADER: usize = 8 + 4 + 8 + 16 + 8 + 8;
@@ -97,6 +97,24 @@ struct Mem {
     by_key: HashMap<UnitKey, Arc<UnitProto>>,
     /// The key each unit (its path, its component) had when it was loaded last.
     latest: HashMap<(PathBuf, Option<String>), UnitKey>,
+    /// The whole key (with its assets) last loaded for the key of its `.plm` files.
+    by_files: HashMap<UnitKey, UnitKey>,
+    /// The last one let go of each unit (its path, its component): what a scene running with it
+    /// was made with, for hot reload to compare (`by_key`). One per unit.
+    gone: HashMap<(PathBuf, Option<String>), Arc<UnitProto>>,
+}
+
+impl Mem {
+    /// `who` is `key` now: what it was is let go here (kept in `gone` until the next change).
+    fn note_latest(&mut self, who: (PathBuf, Option<String>), key: UnitKey) {
+        if let Some(old) = self.latest.insert(who.clone(), key)
+            && old != key
+            && !self.latest.values().any(|k| *k == old)
+            && let Some(u) = self.by_key.remove(&old)
+        {
+            self.gone.insert(who, u);
+        }
+    }
 }
 
 impl UnitCache {
@@ -135,30 +153,36 @@ impl UnitCache {
     }
 
     /// `load_with`, saying where the unit came from (`pleamar --check` of a unit says it).
+    ///
+    /// Its key (`UnitProto::key`) is the key of its `.plm` files (`key_for`, the one it is kept
+    /// under on disk) with the bytes of what it carries (`UnitProto::assets`: images, shaders,
+    /// fonts): one kept whose assets say something else now is compiled again.
     pub fn load_said(&self, path: &Path, component: Option<&str>, compile: impl FnOnce(&Path, Option<&str>) -> Result<UnitProto, String>) -> Result<(Arc<UnitProto>, Came), String> {
-        let Some(key) = key_for(path, component) else {
-            return compile(path, component).map(|u| (Arc::new(u), Came::Compiled));
+        let Some(base) = key_for(path, component) else {
+            return compile(path, component).map(|mut u| {
+                fill_assets(&mut u);
+                (Arc::new(u), Came::Compiled)
+            });
         };
         let who = (std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()), component.map(str::to_owned));
         {
             let mut mem = self.mem.lock().unwrap_or_else(PoisonError::into_inner);
-            // The unit changed since it was loaded last: what it was is let go here.
-            if let Some(old) = mem.latest.insert(who.clone(), key)
-                && old != key
-                && !mem.latest.values().any(|k| *k == old)
+            if let Some(&key) = mem.by_files.get(&base)
+                && let Some(u) = mem.by_key.get(&key).cloned()
+                && assets_fresh(&u)
             {
-                mem.by_key.remove(&old);
-            }
-            if let Some(u) = mem.by_key.get(&key) {
-                return Ok((u.clone(), Came::Memory));
+                mem.note_latest(who, key);
+                return Ok((u, Came::Memory));
             }
         }
-        let (unit, came) = match self.read(key) {
+        let (unit, came) = match self.read(base).filter(assets_fresh) {
             Some(u) => (u, Came::Disk),
             None => {
                 let t0 = std::time::Instant::now();
                 let mut u = compile(path, component)?;
-                u.key = key;
+                fill_assets(&mut u);
+                u.files_key = Some(base);
+                u.key = with_assets(base, &u.assets);
                 if log() {
                     println!("units  · {}: compiled in {:.0} ms", path.display(), t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -166,8 +190,45 @@ impl UnitCache {
                 (u, Came::Compiled)
             }
         };
+        let key = unit.key;
         let mut mem = self.mem.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok((mem.by_key.entry(key).or_insert_with(|| Arc::new(unit)).clone(), came))
+        mem.by_files.insert(base, key);
+        mem.note_latest(who, key);
+        let u = match mem.by_key.get(&key) {
+            Some(u) => u.clone(),
+            None => {
+                let u = Arc::new(unit);
+                mem.by_key.insert(key, u.clone());
+                u
+            }
+        };
+        Ok((u, came))
+    }
+
+    /// A unit loaded before by its whole key (`UnitProto::key`), if this process still holds it or
+    /// it is kept on disk: what a scene running with it was made with (the unit's files may say
+    /// something else now). Hot reload compares the old with the new (`units::reload`).
+    pub fn by_key(&self, key: UnitKey) -> Option<Arc<UnitProto>> {
+        {
+            let mem = self.mem.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(u) = mem.by_key.get(&key).or_else(|| mem.gone.values().find(|u| u.key == key)) {
+                return Some(u.clone());
+            }
+        }
+        // On disk it is kept under the key of its files: any entry whose whole key is this one.
+        let dir = self.dir()?;
+        for e in std::fs::read_dir(dir).ok()?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(&format!(".{EXT}")) else { continue };
+            if stem.len() != 32 {
+                continue;
+            }
+            let (Ok(a), Ok(b)) = (u64::from_str_radix(&stem[..16], 16), u64::from_str_radix(&stem[16..], 16)) else { continue };
+            if let Some(u) = self.read(UnitKey([a, b])).filter(|u| u.key == key) {
+                return Some(Arc::new(u));
+            }
+        }
+        None
     }
 
     /// The unit of `key` kept on disk, if there is a whole one. One that is not is removed.
@@ -206,9 +267,11 @@ impl UnitCache {
         }
     }
 
-    /// Keeps `unit` on disk: written beside its place and renamed into it. Then the cap.
+    /// Keeps `unit` on disk (under the key of its files): written beside its place and renamed
+    /// into it. Then the cap.
     fn write(&self, unit: &UnitProto, path: &Path) {
-        let (Some(dir), Some(file)) = (self.dir(), self.file_for(unit.key)) else { return };
+        let key = unit.files_key.unwrap_or(unit.key);
+        let (Some(dir), Some(file)) = (self.dir(), self.file_for(key)) else { return };
         let body = match crate::scene_disk::to_bytes(unit) {
             Ok(b) => b,
             Err(e) => {
@@ -218,7 +281,6 @@ impl UnitCache {
                 return;
             }
         };
-        let key = unit.key;
         let mut bytes = Vec::with_capacity(HEADER + body.len());
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
@@ -309,8 +371,73 @@ fn parse(bytes: &[u8], key: UnitKey) -> Result<UnitProto, String> {
         return Err("its checksum is not right".into());
     }
     let u: UnitProto = crate::scene_disk::from_bytes(body).map_err(|e| e.0)?;
-    if u.key != key {
+    if u.files_key.unwrap_or(u.key) != key || with_assets(key, &u.assets) != u.key {
         return Err("another key inside".into());
     }
     Ok(u)
+}
+
+/// The key of a unit whose `.plm` files make `base` and that carries `assets`: `base` itself when
+/// it carries none.
+pub fn with_assets(base: UnitKey, assets: &[(PathBuf, u64)]) -> UnitKey {
+    if assets.is_empty() {
+        return base;
+    }
+    let mut words = Vec::with_capacity(16 + assets.len() * 8);
+    words.extend_from_slice(&base.0[0].to_le_bytes());
+    words.extend_from_slice(&base.0[1].to_le_bytes());
+    for (_, h) in assets {
+        words.extend_from_slice(&h.to_le_bytes());
+    }
+    UnitKey([quick_hash(base.0[0] ^ 0xA55E_75, &words), quick_hash(base.0[1] ^ 0x0A55_E750, &words)])
+}
+
+/// The files a compiled unit carries besides its `.plm` files: its compile's attachments (shaders,
+/// figures' files…), its images from files, its fonts. Each once.
+fn asset_files(u: &UnitProto) -> Vec<PathBuf> {
+    use crate::scene::ImageSource;
+    let mut out: Vec<PathBuf> = Vec::new();
+    let images = u.own_images.iter().filter_map(|(_, s, _)| match s {
+        ImageSource::File(p) | ImageSource::Pixels(p) => Some(p.clone()),
+        _ => None,
+    });
+    for f in u.assets.iter().map(|(p, _)| p.clone()).chain(images).chain(u.fonts.iter().cloned()) {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+/// `u.assets` made whole: every file it carries with the hash of its bytes now (0: unreadable).
+fn fill_assets(u: &mut UnitProto) {
+    u.assets = asset_files(u).into_iter().map(|f| {
+        let h = asset_hash(&f).unwrap_or(0);
+        (f, h)
+    }).collect();
+}
+
+/// Whether what a kept unit carries says what it said when it was compiled.
+fn assets_fresh(u: &UnitProto) -> bool {
+    u.assets.iter().all(|(f, h)| asset_hash(f).unwrap_or(0) == *h)
+}
+
+/// The hash of a file's bytes, read again only when its date or its size changed (within this
+/// process): asking it for an unchanged `logo.png` costs one `stat`.
+pub fn asset_hash(path: &Path) -> Option<u64> {
+    type Seen = HashMap<PathBuf, (std::time::SystemTime, u64, u64)>;
+    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
+    let m = std::fs::metadata(path).ok()?;
+    let (at, len) = (m.modified().ok()?, m.len());
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(&(a, l, h)) = seen.lock().unwrap_or_else(PoisonError::into_inner).get(path)
+        && a == at
+        && l == len
+    {
+        return Some(h);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let h = quick_hash(len ^ 0x1A55E7, &bytes);
+    seen.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_owned(), (at, len, h));
+    Some(h)
 }

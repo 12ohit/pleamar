@@ -798,7 +798,7 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
         text_values,
         fact_values,
     };
-    Ok(UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals, own_texts, own_images, shaders: own_shaders, fonts: scene.fonts.clone() })
+    Ok(UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals, own_texts, own_images, shaders: own_shaders, fonts: scene.fonts.clone(), assets: scene.attachments.iter().map(|f| (f.clone(), 0)).collect(), files_key: None })
 }
 
 /// Where `name` is first written in `source` as a whole word: (line, col), 1-based.
