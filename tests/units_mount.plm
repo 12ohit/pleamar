@@ -1,0 +1,19 @@
+// expect: ok
+language 0.14
+// The piece of units_mount_piece.plm mounted as a unit (`mount … as Pc`): drawn as the same piece
+// unfolded inline (units_mount_inline.plm), frame by frame (tests/units_mount.rs).
+scene UnitsMount {
+    surface { size: 320, 200 }
+    fact heard = 0
+    box { from: 0, 0; size: 320, 200; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        group { size: 300, 14
+            text "heard {heard, 0}" { at: 0, 7; anchor: left center; size: 10; color: #ffffff }
+        }
+        mount "units_mount_piece.plm" Piece(width: 300) as Pc
+        group { size: 300, 14
+            text "host reads {Pc.count, 0}" { at: 0, 7; anchor: left center; size: 10; color: #aaffaa }
+        }
+    }
+    on Pc.tell { heard = heard + 1 }
+}

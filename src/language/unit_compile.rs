@@ -23,6 +23,11 @@ const ROWS: &str = "unit__rows";
 const ROW_VAR: &str = "unit__";
 const PARAM: &str = "unit__p__";
 
+/// The row variable and the model the host written for a unit draws it in (`units::instance_marks`).
+pub(crate) fn row_names() -> (&'static str, &'static str) {
+    (ROW_VAR, ROWS)
+}
+
 /// The facts every scene has (`compiler::ALWAYS`).
 pub(crate) fn always_facts() -> &'static [&'static str] {
     super::compiler::always_facts()

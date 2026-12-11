@@ -1,0 +1,12 @@
+// expect: ok
+language 0.14
+// Two instances of one unit (`as a`, `as b`): each its own zones, rules and interface, so a hover or
+// a press over one never lights or counts in the other (tests/units_mount.rs).
+scene UnitsMountTwo {
+    surface { size: 320, 240 }
+    box { from: 0, 0; size: 320, 240; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        mount "units_mount_piece.plm" Piece(width: 300) as a
+        mount "units_mount_piece.plm" Piece(width: 300) as b
+    }
+}

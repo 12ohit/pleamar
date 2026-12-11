@@ -1,0 +1,9 @@
+// expect: error «'Piece' has no parameter 'widht'»
+language 0.14
+// A mount naming a parameter its unit does not have (tests/units_mount.rs).
+scene UnitsMountUnknownParam {
+    surface { size: 320, 200 }
+    column { at: 10, 10
+        mount "units_mount_piece.plm" Piece(widht: 300)
+    }
+}

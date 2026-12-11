@@ -1,0 +1,28 @@
+// A unit mounted by tests/units_mount*.plm (tests/units_mount.rs), and imported inline by
+// units_mount_inline.plm to compare: a press and a hover (its rule, its interface fact), a list of its
+// interface model that scrolls, its interface text, an event it emits to the host.
+library Pc {
+    text title = "hello"
+    fact count = 0
+    model items max 30 { v: number }
+    event tell ->
+    component Piece(width: number = 200) {
+        size: width, 100
+        group { size: width, 100
+            zone box hit { from: 0, 0; size: width, 24; cursor: pointer }
+            box { from: 0, 0; size: width, 24; corner: 4; color: mix(#335577, #66aaee, hit.hover) }
+            text title { at: 8, 12; anchor: left center; size: 11; color: #ffffff }
+            text "count {count, 0}" { at: width - 8, 12; anchor: right center; size: 10; color: #ffcc00 }
+            on press hit { emit tell; count = count + 1 }
+            column lst { at: 0, 30; view: width, 60; gap: 1
+                for i in items {
+                    group { size: width, 8
+                        box { from: 0, 0; size: width, 8; color: rgb(0.3 + mod(i.v, 5) * 0.1, 0.2, 0.2 + mod(i.v, 3) * 0.2) }
+                        text "{i.v, 0}" { at: 4, 4; anchor: left center; size: 7; color: #ffffff }
+                    }
+                }
+            }
+            text "scroll {round(lst.scroll)}" { at: width - 8, 95; anchor: right center; size: 8; color: #88ccff }
+        }
+    }
+}

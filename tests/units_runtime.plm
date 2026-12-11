@@ -1,8 +1,8 @@
 // expect: ok
 language 0.14
-// Instances of units mounted at run time (`crate::units::add_instance`, `tests/units_runtime.rs`): the
-// branches of `tests/branch_stamp.plm`'s rows, made units with `PLEAMAR_UNITS_TRY=rows`, mounted and
-// let go in several orders by `step` (`units_runtime.luau`), many of one unit at once.
+// Instances of a unit mounted per row (units_runtime_ba.plm, `tests/units_runtime.rs`) beside rows'
+// branches stamped from a prototype, shown and hidden in several orders by `step`
+// (`units_runtime.luau`), many of one unit at once. Drawn as units_runtime_inline.plm made whole.
 scene UnitsRuntime {
     surface { size: 320, 520 }
     model said max 20 { id: number; n: number; kind: number; sub: number; hits: number }
@@ -18,24 +18,8 @@ scene UnitsRuntime {
                     text "row {m.n, 0}" { at: 6, 8; anchor: left center; size: 10; color: #ffffff }
                 }
                 column { gap: 0
-                    column ba { gap: 2; padding: 4; fill: #203040; show: m.kind == 1
-                        on press hitb { emit hit(m.id) }
-                        text "A {m.n, 0} · hits {m.hits, 0}" { size: 10; color: #ffffff }
-                        column { gap: 1; show: m.sub == 1
-                            group { size: 200, 10
-                                box { from: 0, 0; size: 200, 10; corner: 2; color: #ff8800 }
-                            }
-                        }
-                        group { size: 120, 20
-                            zone box hitb { from: 0, 0; size: 120, 20; cursor: pointer }
-                            box { from: 0, 0; size: 120, 20; corner: 4; color: mix(#335577, #66aaee, hitb.hover) }
-                        }
-                        repeat k in 0..12 {
-                            group { size: 280, 3
-                                box { from: 0, 0; size: 280 * (k + 1) / 12, 2; color: rgb(0.2, 0.4 + mod(k, 3) * 0.15, 0.8) }
-                            }
-                        }
-                    }
+                    mount "units_runtime_ba.plm" Ba(n: m.n, hits: m.hits, sub: m.sub) while m.kind == 1 as ua
+                    on ua.hit { emit hit(m.id) }
                     column bb { gap: 2; padding: 4; fill: #302020; show: m.kind == 2
                         group { size: 280, 76
                             column lst { at: 0, 14; view: 280, 60; gap: 1

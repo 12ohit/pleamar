@@ -880,14 +880,7 @@ fn read_again(path: String, what: &'static str, said: Vec<String>, to_render: Se
 
 fn compile(path: &str) -> Result<Scene, String> {
     // What reading it left free goes back to the system (`alloc_report::collect`).
-    let (mut e, files) = read_on_scenes_thread(path)?;
-    // A test of units mounted at run time (track B of `docs/design-units.md`), until `mount` is read.
-    if crate::units::mount::try_rows() {
-        match crate::units::mount::rows_as_instances(&mut e) {
-            Ok(n) => println!("units  · {n} branches of rows mounted as instances of units (PLEAMAR_UNITS_TRY=rows)"),
-            Err(w) => eprintln!("units  · rows not mounted as units: {w}"),
-        }
-    }
+    let (e, files) = read_on_scenes_thread(path)?;
     let peak = crate::alloc_report::peak_take().map_or(String::new(), |b| format!(", {:.1} MB at most while reading", b as f64 / (1024.0 * 1024.0)));
     crate::alloc_report::say(&format!("the scene read ({} properties, {} instructions{peak})", e.props.len(), e.instrs.len()), &[]);
     *FILES.lock().unwrap() = Some((path.to_owned(), files));

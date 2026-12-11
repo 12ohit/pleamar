@@ -10,7 +10,7 @@ pub const STATEMENTS: &[&str] = &[
     "body", "ellipse", "box", "arc", "line", "path", "input", "clip", "group", "popup",
     "component", "children", "repeat", "for", "row", "column", "grid", "pages", "space", "between",
     "layer", "on", "every", "blink", "wave", "spin", "follow", "look", "gesture", "posture",
-    "translations", "windows", "window", "terminal", "hints", "live",
+    "translations", "windows", "window", "terminal", "hints", "live", "mount",
 ];
 
 /// What a library can declare.
@@ -120,6 +120,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("gesture", "`gesture cheer { … }` — a timeline of poses: the render plays it whole."),
     ("posture", "`posture tired { … }` — a still face: where the poses rest."),
     ("import", "`import \"common/palette.plm\"` — brings in a library: its colours, components and springs. `import \"menu.plm\" as menu` calls its components `menu.Row`. `import \"lib:tide/tokens\" version \"1.2\"` brings an installed one, looked for with `--lib`, `PLEAMAR_LIB_PATH`, `lib/` next to the scene and `~/.local/share/pleamar/lib`."),
+    ("mount", "`mount \"pieces/x.plm\" Piece(room: w - 32) while open as p7` — a library's component compiled alone (a unit) and made here only while `while` holds. Its arguments are the host's; its interface (`text`, `fact`, `model`, `event` of its library) is the host's `p7.title`, `p7.count`, `on p7.tell`. Inside a `for`, one per row."),
     ("scene", "`scene Bar { … }` — everything a window shows, and what it reacts to."),
     ("library", "`library Palette { … }` — what several scenes share. With a `.luau` next to it, it is a plugin: its own frontier and its own permissions."),
     ("include", "`include \"pages/wifi.plm\"` — a piece of this scene kept in a file of its own, put right here as if it were written here: the same names, inside the same group. With `while panel == settings` it is a page that is there only while that holds; its own names are not named outside it."),

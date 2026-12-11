@@ -1,0 +1,23 @@
+// expect: ok
+language 0.14
+// What units_mount_rows.plm must draw: the piece called inline in each row, shown while its record
+// says (tests/units_mount.rs).
+import "units_mount_piece.plm"
+scene UnitsMountRows {
+    surface { size: 320, 400 }
+    model rows max 3 { id: number; on: number }
+    event step ->
+    box { from: 0, 0; size: 320, 400; color: #0b0e12 }
+    column { at: 10, 10; gap: 4
+        for r in rows key r.id {
+            column { gap: 2
+                group { size: 300, 12
+                    text "row {r.id, 0}" { at: 0, 6; anchor: left center; size: 9; color: #ffffff }
+                }
+                column { show: r.on == 1
+                    Piece(width: 300)
+                }
+            }
+        }
+    }
+}

@@ -121,6 +121,21 @@ worktree/branch from `units` and merges back into `units` (done by the integrato
 **After F1 (integrator):** the `mount` statement in the compiler (section 3) wiring A + B + C, and a
 film: a piece unfolded with `include`/`import` against the same piece mounted as a unit, frames identical.
 
+**After F1, done (track D, 2026-12-11):** `src/language/mount_statement.rs`. The units a scene mounts
+are loaded (`units::load`) before it is compiled, never in the middle (a unit is compiled by the same
+compiler). At the site the compiler emits a row branch's slot (`emit_lazy_slot`: size properties, splice
+point, what is around it) with a placeholder proto; once the rules are compiled, `finish_mounts` makes
+it the unit's instance in place (`add_instance`). Arguments: hidden host properties bound to their
+expressions (three for a colour), or a text (words in quotes, or a host text named). The interface
+declarations of the unit's library are declared again in the host under the instance's name (`as NAME`,
+else `mountK`), per row inside a `for`; its events are mapped per instance (`LazySlot::row_signals`), and
+its own names carried to the instance's (`units::instance_marks`: `#unit__0` → `#@NAME[@ROW]`). A
+mount's `while` is its `show:` for the layout around it. A unit's error is said in the unit, then
+`mounted at HOST:line:col`. The unit's files are the host's too (watched, in the scene cache's check).
+Not yet: a unit mounting another; images in a unit's interface; defaults of text/colour parameters
+(they must be given); reading `NAME.x` above the mount in the file (it is declared at the mount).
+Films: `tests/units_mount.rs`, `tests/units_runtime.rs`.
+
 Later phases (not now): F2 hot reload of one unit and its Luau logic (a unit's `NAME.luau` beside it);
 F3 ola mounts its pieces and faces and checks only the changed unit; F4 themes as `theme.*` values;
 F5 rows of a list as unit instances, only those in sight.

@@ -1,0 +1,536 @@
+//! `mount "PATH" Component(name: expr, …) [while EXPR] [as NAME]` (track D of
+//! `docs/design-units.md`, section 3): a unit compiled alone (`units::load`) mounted at the place
+//! the statement is written, as an instance (`units::add_instance`) made when `while` holds.
+//!
+//! - The units are loaded before the scene is compiled (`Preload`, from `compile`): loading one
+//!   compiles it with the compiler, which must not happen in the middle of another compilation.
+//! - At the site the compiler does what it does for a row's branch made from a prototype
+//!   (`emit_lazy_slot`): two size properties the layout reads, the splice point, and what is around
+//!   it (transforms, visibility, list, `z:`), harvested as a row branch's is. The slot is a
+//!   placeholder (`proto == PENDING`) until the rules are compiled; then `finish_mounts` makes it
+//!   the unit's instance in place.
+//! - Each argument is a hidden host property bound to its expression (three for a colour), or a
+//!   text (its own, or a host text named). The unit's interface (`text`, `fact`, `model`, `event`
+//!   at the top of its library) is declared in the host under the instance's name (`as NAME`, or
+//!   `mountK` per site): `NAME.title`, `NAME.count`, `NAME.items…`, `NAME.tell`, per row inside a
+//!   `for` as any name declared there.
+
+use super::*;
+use crate::units::{Site, UnitProto};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// A slot that is a mount's placeholder until `finish_mounts`.
+pub(super) const PENDING: u32 = u32::MAX;
+
+/// What a `mount` writes, read from its head.
+struct Written<'t> {
+    path: String,
+    component: String,
+    /// `(name, its tokens, line, col)`.
+    args: Vec<(String, &'t [Token], usize, usize)>,
+    when: Option<&'t [Token]>,
+    name: Option<String>,
+}
+
+fn word(t: Option<&Token>) -> Option<&str> {
+    match t.map(|t| &t.kind) {
+        Some(TokenKind::Id(w)) => Some(w.as_str()),
+        _ => None,
+    }
+}
+
+fn is_mount(n: &Node) -> bool {
+    word(n.head.first()) == Some("mount")
+}
+
+const SAY: &str = "a mount is written `mount \"piece.plm\" Piece(room: w - 32) while open as p7` (`while` and `as` may go)";
+
+fn written(n: &Node) -> R<Written<'_>> {
+    let h = &n.head;
+    let at = |k: usize| h.get(k).map_or((n.line, n.col), |t| (t.line, t.col));
+    let bad = |k: usize, m: &str| {
+        let (l, c) = at(k);
+        Err(CompileError::at(l, c, format!("{m}: {SAY}")))
+    };
+    if n.body.is_some() {
+        return bad(0, "a mount has no braces");
+    }
+    let Some(TokenKind::Str(path)) = h.get(1).map(|t| &t.kind) else { return bad(1, "after `mount` goes the unit's file, in quotes") };
+    let Some(component) = word(h.get(2)) else { return bad(2, "after the file goes the component it mounts") };
+    let mut k = 3;
+    let mut args = Vec::new();
+    if matches!(h.get(k).map(|t| &t.kind), Some(TokenKind::Sym("("))) {
+        k += 1;
+        loop {
+            if matches!(h.get(k).map(|t| &t.kind), Some(TokenKind::Sym(")"))) {
+                k += 1;
+                break;
+            }
+            let Some(name) = word(h.get(k)) else { return bad(k, "an argument is `name: value`") };
+            let (l, c) = at(k);
+            if !matches!(h.get(k + 1).map(|t| &t.kind), Some(TokenKind::Sym(":"))) {
+                return bad(k + 1, "an argument is `name: value`");
+            }
+            let from = k + 2;
+            let mut depth = 0i32;
+            let mut end = from;
+            while let Some(t) = h.get(end) {
+                match &t.kind {
+                    TokenKind::Sym("(" | "[") => depth += 1,
+                    TokenKind::Sym(")" | "]") if depth == 0 => break,
+                    TokenKind::Sym(")" | "]") => depth -= 1,
+                    TokenKind::Sym(",") if depth == 0 => break,
+                    _ => {}
+                }
+                end += 1;
+            }
+            if end == from || end >= h.len() {
+                return bad(end.min(h.len()), "an argument has a value, and the list ends with `)`");
+            }
+            if args.iter().any(|(a, ..): &(String, &[Token], usize, usize)| a == name) {
+                return Err(CompileError::at(l, c, format!("'{name}' is given twice")));
+            }
+            args.push((name.to_owned(), &h[from..end], l, c));
+            k = end;
+            if matches!(h.get(k).map(|t| &t.kind), Some(TokenKind::Sym(","))) {
+                k += 1;
+            }
+        }
+    }
+    // `as NAME` at the end; `while EXPR` before it.
+    let mut end = h.len();
+    let mut name = None;
+    if end >= k + 2 && word(h.get(end - 2)) == Some("as") {
+        let Some(w) = word(h.get(end - 1)) else { return bad(end - 1, "after `as` goes a name") };
+        if w.contains('.') {
+            return bad(end - 1, "the name after `as` is one word");
+        }
+        name = Some(w.to_owned());
+        end -= 2;
+    }
+    let mut when = None;
+    if k < end {
+        if word(h.get(k)) != Some("while") || k + 1 >= end {
+            return bad(k, "after the component go `while` and a condition, or `as` and a name");
+        }
+        when = Some(&h[k + 1..end]);
+    }
+    Ok(Written { path: path.clone(), component: component.to_owned(), args, when, name })
+}
+
+/// The unit's file a mount names, relative to the file that writes it.
+fn unit_path(dirs: &[PathBuf], n: &Node, path: &str) -> PathBuf {
+    let written = Path::new(path);
+    let whole = match dirs.get(n.line / super::super::PER_FILE) {
+        Some(d) if written.is_relative() => d.join(written),
+        _ => written.to_owned(),
+    };
+    super::super::inputs::canonical(&whole).unwrap_or(whole)
+}
+
+/// A unit loaded for the compilation: the compiled unit (or why not), and its library's
+/// interface declarations as written (declared again in the host under each instance's name).
+pub(super) struct Loaded {
+    unit: Result<Arc<UnitProto>, String>,
+    decls: Vec<Node>,
+}
+
+type Key = (PathBuf, String);
+
+thread_local! {
+    static PRELOADED: RefCell<Option<Arc<HashMap<Key, Loaded>>>> = const { RefCell::new(None) };
+    /// The files of the units the last compilation mounted: what the scene is made of too (watched,
+    /// and part of the scene cache's check). Taken by `mounted_files`.
+    static MOUNTED_FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The files the units mounted by the compilation that just ended are made of.
+pub(crate) fn mounted_files() -> Vec<PathBuf> {
+    MOUNTED_FILES.with(|m| std::mem::take(&mut *m.borrow_mut()))
+}
+
+/// The units a tree mounts, loaded for its compilation (and let go when this is dropped).
+pub(super) struct Preload(Option<Arc<HashMap<Key, Loaded>>>);
+
+impl Drop for Preload {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        PRELOADED.with(|p| *p.borrow_mut() = before);
+    }
+}
+
+/// Every interface declaration at the top of a library file: `text`, `fact`, `model`, `event`.
+fn interface_of(path: &Path) -> Vec<Node> {
+    let Ok(source) = super::super::inputs::read_to_string(path) else { return Vec::new() };
+    let Ok(tokens) = super::super::tokens::tokenize(&source) else { return Vec::new() };
+    let Ok(entries) = super::super::tree::parse(&tokens) else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in &entries {
+        let Entry::Node(lib) = e else { continue };
+        if word(lib.head.first()) != Some("library") {
+            continue;
+        }
+        for d in lib.body.as_deref().unwrap_or(&[]) {
+            if let Entry::Node(d) = d {
+                if matches!(word(d.head.first()), Some("text" | "fact" | "model" | "event")) && word(d.head.get(1)).is_some() {
+                    out.push(d.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
+    let mut found: Vec<(&Node, Key)> = Vec::new();
+    fn walk<'t>(entries: &'t [Entry], dirs: &[PathBuf], out: &mut Vec<(&'t Node, Key)>) {
+        for e in entries {
+            let Entry::Node(n) = e else { continue };
+            if is_mount(n) {
+                if let Ok(w) = written(n) {
+                    out.push((n, (unit_path(dirs, n, &w.path), w.component)));
+                }
+            }
+            if let Some(b) = &n.body {
+                walk(b, dirs, out);
+            }
+        }
+    }
+    walk(tree, dirs, &mut found);
+    if found.is_empty() {
+        let before = PRELOADED.with(|p| p.borrow_mut().take());
+        return Preload(before);
+    }
+    // A unit compiled alone that mounts another: not yet (its compilation would undo this one's).
+    let inside_unit = UNIT_HOST.with(|u| u.borrow().is_some());
+    let mut map: HashMap<Key, Loaded> = HashMap::default();
+    let mut files = Vec::new();
+    for (_, key) in found {
+        if map.contains_key(&key) {
+            continue;
+        }
+        let unit = if inside_unit {
+            Err("a unit cannot mount another unit yet: import it and call its component".to_owned())
+        } else {
+            crate::units::load(&key.0, Some(&key.1))
+        };
+        if let Ok(f) = super::super::unit_files::unit_files(&key.0) {
+            files.extend(f.into_iter().map(|(p, _)| p).filter(|p| !p.to_string_lossy().starts_with("pleamar:")));
+        }
+        let decls = interface_of(&key.0);
+        map.insert(key, Loaded { unit, decls });
+    }
+    MOUNTED_FILES.with(|m| {
+        let mut m = m.borrow_mut();
+        for f in files {
+            if !m.contains(&f) {
+                m.push(f);
+            }
+        }
+    });
+    let before = PRELOADED.with(|p| p.borrow_mut().replace(Arc::new(map)));
+    Preload(before)
+}
+
+/// What a mount leaves to be done once the rules are compiled (`finish_mounts`).
+pub(super) struct Pending {
+    slot: usize,
+    unit: Arc<UnitProto>,
+    name: String,
+    row: Option<usize>,
+    facts: Vec<(String, FactId)>,
+    texts: Vec<(String, TextId)>,
+    params: Vec<(String, PropId)>,
+    signals: Vec<(u32, u32)>,
+    line: usize,
+    col: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Mounts {
+    pending: Vec<Pending>,
+    /// Sites read so far: the hidden name of one without `as` (`mount3`).
+    sites: usize,
+}
+
+/// A unit's error said where it is, then where it is mounted (`CompileError::with_source`).
+pub(crate) const MOUNTED_MARK: &str = "\u{1}mounted\u{1}";
+
+impl<'a> Compiler<'a> {
+    pub(super) fn mount(&mut self, n: &'a Node) -> R<()> {
+        let w = written(n)?;
+        // Inside a branch being made a prototype: it is not one (a unit is mounted by the host).
+        if self.lazy.in_proto {
+            stamp::refuse("it mounts a unit");
+            self.last_size = Some((Expr::K(0.0), Expr::K(0.0)));
+            return Ok(());
+        }
+        // A row that mounts a unit is read, not stamped from another row: each has its own instance.
+        stamp::refuse("it mounts a unit");
+        let key = (unit_path(self.dirs, n, &w.path), w.component.clone());
+        let found = PRELOADED.with(|p| p.borrow().clone());
+        let Some(loaded) = found.as_ref().and_then(|m| m.get(&key)) else {
+            return Err(CompileError::at(n.line, n.col, format!("'{}' was not loaded to be mounted", key.0.display())));
+        };
+        let unit = match &loaded.unit {
+            Ok(u) => u.clone(),
+            Err(e) => return Err(CompileError::at(n.line, n.col, format!("{MOUNTED_MARK}{e}"))),
+        };
+        let iface = &unit.iface;
+        let p = &unit.proto;
+
+        // Its name: `as NAME`, or one of its own per site.
+        let name = match &w.name {
+            Some(x) => x.clone(),
+            None => format!("mount{}", self.mounts.sites),
+        };
+        self.mounts.sites += 1;
+
+        // The arguments: each a hidden property bound to it (a colour, three), or a text.
+        let reads = |list: &[(u32, String)], n: &str| list.iter().any(|(_, x)| x == n);
+        let ext_props: Vec<(u32, String)> = p.ext_props.iter().map(|(i, x)| (i.0, x.clone())).collect();
+        let ext_texts: Vec<(u32, String)> = p.ext_texts.iter().map(|(i, x)| (i.0, x.clone())).collect();
+        let mut params: Vec<(String, PropId)> = Vec::new();
+        let mut texts: Vec<(String, TextId)> = Vec::new();
+        for (arg, tokens, l, c) in &w.args {
+            if !iface.params.iter().any(|q| &q.name == arg) {
+                let has: Vec<&str> = iface.params.iter().map(|q| q.name.as_str()).collect();
+                let hint = closest_match(arg, iface.params.iter().map(|q| &q.name)).map_or(String::new(), |m| format!(" Did you mean '{m}'?"));
+                return Err(CompileError::at(*l, *c, format!(
+                    "'{}' has no parameter '{arg}': it has {}.{hint}",
+                    iface.component,
+                    if has.is_empty() { "none".to_owned() } else { has.join(", ") }
+                )));
+            }
+            let at = tokens.first().map_or((*l, *c), |t| (t.line, t.col));
+            if reads(&ext_texts, &format!("param.{arg}")) {
+                let t = match tokens {
+                    [Token { kind: TokenKind::Str(s), .. }] if !s.contains('{') => {
+                        self.copies += 1;
+                        self.e.live_text(interned(&self.counted("·mtext")), s)
+                    }
+                    [Token { kind: TokenKind::Id(x), .. }] if self.texts.contains_key(&self.global(x)) => self.texts[&self.global(x)],
+                    _ => return Err(CompileError::at(at.0, at.1, format!("'{arg}' is a text: give it words in quotes (with no `{{…}}`), or the name of a text"))),
+                };
+                texts.push((arg.clone(), t));
+                continue;
+            }
+            let mut cur = Cur::new(tokens, at.0, at.1);
+            let colour = ["r", "g", "b"].iter().any(|k| reads(&ext_props, &format!("param.{arg}.{k}")));
+            if colour {
+                let rgb = self.ecolor(&mut cur)?;
+                cur.expect_end()?;
+                for (k, e) in ["r", "g", "b"].iter().zip(rgb) {
+                    let q = self.bound_arg(e);
+                    params.push((format!("{arg}.{k}"), q));
+                }
+            } else {
+                let e = self.expr(&mut cur)?;
+                cur.expect_end()?;
+                let q = self.bound_arg(e);
+                params.push((arg.clone(), q));
+            }
+        }
+        // Parameters not given: their default, if they have one; else they are asked for.
+        for q in &iface.params {
+            if w.args.iter().any(|(a, ..)| a == &q.name) {
+                continue;
+            }
+            let read_number = reads(&ext_props, &format!("param.{}", q.name));
+            let read_other = reads(&ext_texts, &format!("param.{}", q.name)) || ["r", "g", "b"].iter().any(|k| reads(&ext_props, &format!("param.{}.{k}", q.name)));
+            match q.default {
+                Some(v) if read_number => {
+                    self.copies += 1;
+                    let id = self.e.prop_with(interned(&self.counted("·marg")), v, Spring::INSTANT);
+                    params.push((q.name.clone(), id));
+                }
+                _ if !read_number && !read_other => {}
+                _ => {
+                    return Err(CompileError::at(n.line, n.col, format!(
+                        "'{}' needs '{}': give it (`{}({}: …)`){}",
+                        iface.component,
+                        q.name,
+                        iface.component,
+                        q.name,
+                        if read_other { "; a text or a colour has no default a mounted unit can take yet" } else { "" }
+                    )));
+                }
+            }
+        }
+
+        // Its interface, declared in the host under its name (per row inside a `for`).
+        for d in &loaded.decls {
+            let mut node = d.clone();
+            let bare = word(node.head.get(1)).unwrap_or_default().to_owned();
+            node.head[1].kind = TokenKind::Id(format!("{name}.{bare}"));
+            relocate(&mut node, n.line, n.col);
+            let node: &'a Node = self.generated.alloc(node);
+            let mut no_clips = 0;
+            let class = std::mem::take(&mut self.current_class);
+            let r = self.statement(node, &mut no_clips);
+            self.current_class = class;
+            r.map_err(|f| CompileError::at(n.line, n.col, format!("the interface of '{}' cannot be declared here as '{name}': {}", iface.component, f.message)))?;
+        }
+        let mut facts = Vec::new();
+        for (_, x) in &p.ext_facts {
+            if let Some(bare) = x.strip_prefix("iface.") {
+                if let Some(&f) = self.facts.get(&self.iface_host(&name, bare)) {
+                    facts.push((bare.to_owned(), f));
+                }
+            }
+        }
+        for (_, x) in &p.ext_texts {
+            if let Some(bare) = x.strip_prefix("iface.") {
+                if let Some(&t) = self.texts.get(&self.iface_host(&name, bare)) {
+                    texts.push((bare.to_owned(), t));
+                }
+            }
+        }
+        // Its events: its interface's under its name; any other, the host's of that name.
+        let mut signals = Vec::new();
+        for (s, x) in &unit.ext_signals {
+            let host = match x.strip_prefix("iface.") {
+                Some(bare) => self.signals.get(&self.iface_host(&name, bare)).copied(),
+                None => Some(match self.signals.get(x) {
+                    Some(&h) => h,
+                    None => {
+                        let h = self.e.signal(interned(x));
+                        self.signals.insert(x.clone(), h);
+                        h
+                    }
+                }),
+            };
+            match host {
+                Some(h) => signals.push((*s, h.0)),
+                None => return Err(CompileError::at(n.line, n.col, format!("the event '{x}' of '{}' has no place in the host", iface.component))),
+            }
+        }
+        signals.sort_unstable();
+
+        // When it is there: its `while`, and its row's presence (what reads only facts).
+        let mut when = match w.when {
+            Some(tokens) => {
+                let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
+                let mut cur = Cur::new(tokens, l, c);
+                let e = self.expr(&mut cur)?;
+                cur.expect_end()?;
+                e.clamp(0.0, 1.0)
+            }
+            None => Expr::K(1.0),
+        };
+        let row_idx = self.scopes.iter().rposition(|s| s.row_of.is_some());
+        if let Some(r) = row_idx {
+            for s in &self.scopes[..=r] {
+                if let Some(v) = &s.visible {
+                    when = v.clone() * when;
+                }
+            }
+        }
+        let (mut w_ps, mut w_fs) = (Vec::new(), Vec::new());
+        when.inputs(&mut w_ps, &mut w_fs);
+        if !w_ps.is_empty() || !when.only_inputs() {
+            let (l, c) = w.when.and_then(|t| t.first()).map_or((n.line, n.col), |t| (t.line, t.col));
+            return Err(CompileError::at(l, c, "a mount's `while` reads facts (and its row's record), not properties: it says when the unit is made"));
+        }
+        let row = row_idx.and_then(|r| self.scopes[r].row_of.as_ref().map(|r| r.k));
+
+        let slot = self.emit_lazy_slot(n, PENDING, when);
+        self.mounts.pending.push(Pending { slot, unit, name, row, facts, texts, params, signals, line: n.line, col: n.col });
+        Ok(())
+    }
+
+    /// A mount's `while`, for the layout it is a child of: there (taking room, with its gap) only
+    /// while it holds, as a child with `show:`.
+    pub(super) fn mount_while(&self, n: &Node) -> R<Option<Expr>> {
+        if !is_mount(n) {
+            return Ok(None);
+        }
+        let Some(tokens) = written(n)?.when else { return Ok(None) };
+        let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
+        let mut cur = Cur::new(tokens, l, c);
+        let e = self.expr(&mut cur)?;
+        cur.expect_end()?;
+        Ok(Some(e))
+    }
+
+    /// The host's name of the instance `name`'s interface name `bare` (`count`, `items.3.v`): as
+    /// declared here, in a row with its row's mark (`Pc.items#r0.3.v`).
+    fn iface_host(&self, name: &str, bare: &str) -> String {
+        let whole = format!("{name}.{bare}");
+        let known = |g: &str| self.facts.contains_key(g) || self.texts.contains_key(g) || self.signals.contains_key(g);
+        let g = self.global(&whole);
+        if known(&g) {
+            return g;
+        }
+        // A model's record: the model as declared, then the rest.
+        let mut until = whole.len();
+        while let Some(k) = whole[..until].rfind('.') {
+            until = k;
+            if until <= name.len() {
+                break;
+            }
+            let base = self.global(&whole[..until]);
+            let g = format!("{base}{}", &whole[until..]);
+            if known(&g) {
+                return g;
+            }
+        }
+        g
+    }
+
+    /// A hidden property of the host, bound to an argument's expression.
+    fn bound_arg(&mut self, e: Expr) -> PropId {
+        self.copies += 1;
+        let q = self.e.prop_with(interned(&self.counted("·marg")), e.constant().unwrap_or(0.0), Spring::INSTANT);
+        if e.constant().is_none() {
+            self.e.behaviors.push(Behavior::Bind { prop: q, to: e });
+        }
+        q
+    }
+
+    /// Once the rules are compiled and the scene's sizes noted (`finish_lazy_slots_after_rules`):
+    /// each mount's placeholder made the unit's instance, in its place.
+    pub(super) fn finish_mounts(&mut self) {
+        for m in std::mem::take(&mut self.mounts.pending) {
+            let placeholder = &self.e.lazy.slots[m.slot];
+            let mut site = Site::of_slot(placeholder, m.name);
+            site.row = m.row;
+            site.facts = m.facts;
+            site.texts = m.texts;
+            site.params = m.params;
+            match crate::units::add_instance(&mut self.e, &m.unit, site) {
+                Ok(_) => {
+                    let mut made = self.e.lazy.slots.pop().unwrap();
+                    made.row_signals = m.signals;
+                    self.e.lazy.slots[m.slot] = made;
+                }
+                Err(e) => self.push_error(CompileError::at(m.line, m.col, format!("'{}' cannot be mounted here: {e}", m.unit.iface.component))),
+            }
+        }
+    }
+}
+
+/// A unit's declaration declared in the host: said at the mount.
+fn relocate(n: &mut Node, line: usize, col: usize) {
+    n.line = line;
+    n.col = col;
+    for t in &mut n.head {
+        t.line = line;
+        t.col = col;
+    }
+    for e in n.body.iter_mut().flatten() {
+        match e {
+            Entry::Node(x) => relocate(x, line, col),
+            Entry::Prop { value, line: l, col: c, .. } => {
+                *l = line;
+                *c = col;
+                for t in value {
+                    t.line = line;
+                    t.col = col;
+                }
+            }
+        }
+    }
+}

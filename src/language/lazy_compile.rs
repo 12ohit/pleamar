@@ -148,7 +148,7 @@ impl<'a> Compiler<'a> {
     /// its size (0 until an instance is attached), two instructions that mark where it goes in the
     /// walking order, and a zone-less candidate that learns what is around it (transforms, presence,
     /// the list it scrolls in) when the zones are made.
-    pub(super) fn emit_lazy_slot(&mut self, child: &'a Node, proto_idx: u32, when: Expr) {
+    pub(super) fn emit_lazy_slot(&mut self, child: &'a Node, proto_idx: u32, when: Expr) -> usize {
         let row_k = self.scopes.iter().rev().find_map(|s| s.row_of.as_ref()).map_or(0, |r| r.k);
         self.copies += 1;
         let size_w = self.e.prop_with(interned(&self.counted("·lbw")), 0.0, Spring::INSTANT);
@@ -200,10 +200,12 @@ impl<'a> Compiler<'a> {
             row_texts: Vec::new(),
             row_props: Vec::new(),
             row_images: Vec::new(),
+            row_signals: Vec::new(),
             instance: None,
         });
         self.lazy.slot_rule_nodes.push((slot_idx, at_rule_node));
         self.last_size = Some((size_w.e(), size_h.e()));
+        slot_idx
     }
 
     /// Compiles the branch `n` once in isolation, as the layout around it reads a child (any
@@ -713,6 +715,10 @@ impl<'a> Compiler<'a> {
         }
         let empty_counters: HashMap<String, (String, usize)> = HashMap::default();
         for slot in &mut self.e.lazy.slots {
+            // A unit's mount: made its instance below (`finish_mounts`).
+            if slot.proto == super::mount_statement::PENDING {
+                continue;
+            }
             let proto = &self.e.lazy.protos[slot.proto as usize];
             let marks = [
                 format!("#{}{}", proto.row_var, proto.row_k),
@@ -758,6 +764,7 @@ impl<'a> Compiler<'a> {
         self.e.lazy.base_facts = self.e.facts.len();
         self.e.lazy.base_zone_springs = self.e.zone_springs.len();
         self.e.lazy.next_zparent = self.next_zparent;
+        self.finish_mounts();
     }
 }
 

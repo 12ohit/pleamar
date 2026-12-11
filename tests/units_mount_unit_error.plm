@@ -1,0 +1,10 @@
+// expect: error «mounted at»
+language 0.14
+// A mount of a unit that does not compile alone: its error is said where it is in the unit, then
+// where it is mounted (tests/units_mount.rs).
+scene UnitsMountUnitError {
+    surface { size: 320, 200 }
+    column { at: 10, 10
+        mount "units/reads-unknown.plm" Lost(h: 20)
+    }
+}

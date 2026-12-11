@@ -1,0 +1,22 @@
+// expect: ok
+language 0.14
+// The piece of units_mount_piece.plm mounted in each row of a `for`, while its record says
+// (`while r.on == 1`): one instance per row, each with its own interface (`Pc.title`, `Pc.count`… of
+// its row). Drawn as units_mount_rows_inline.plm, the piece called inline in a `show:` column
+// (tests/units_mount.rs).
+scene UnitsMountRows {
+    surface { size: 320, 400 }
+    model rows max 3 { id: number; on: number }
+    event step ->
+    box { from: 0, 0; size: 320, 400; color: #0b0e12 }
+    column { at: 10, 10; gap: 4
+        for r in rows key r.id {
+            column { gap: 2
+                group { size: 300, 12
+                    text "row {r.id, 0}" { at: 0, 6; anchor: left center; size: 9; color: #ffffff }
+                }
+                mount "units_mount_piece.plm" Piece(width: 300) while r.on == 1 as Pc
+            }
+        }
+    }
+}
