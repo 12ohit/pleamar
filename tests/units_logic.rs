@@ -93,10 +93,22 @@ fn changed(f: &[image::RgbaImage], a: usize, b: usize, xs: std::ops::Range<u32>,
     ys.into_iter().any(|y| xs.clone().any(|x| f[a].get_pixel(x, y) != f[b].get_pixel(x, y)))
 }
 
+/// Every frame the same from the third on: in the first two, a logic's first writes (a plugin's as
+/// much as a mounted one's) race the first frame, and either may show them or not yet.
 fn same_frames(on: &[image::RgbaImage], off: &[image::RgbaImage]) {
     assert_eq!(on.len(), off.len());
-    let differ: Vec<usize> = (0..on.len()).filter(|&k| on[k] != off[k]).collect();
-    assert!(differ.is_empty(), "frames that differ mounted vs imported: {differ:?} (of {})", on.len());
+    let differ: Vec<usize> = (2..on.len()).filter(|&k| on[k] != off[k]).collect();
+    let boxes: Vec<String> = differ
+        .iter()
+        .take(3)
+        .map(|&k| {
+            let (w, h) = on[k].dimensions();
+            let xs = (0..w).filter(|&x| (0..h).any(|y| on[k].get_pixel(x, y) != off[k].get_pixel(x, y)));
+            let ys = (0..h).filter(|&y| (0..w).any(|x| on[k].get_pixel(x, y) != off[k].get_pixel(x, y)));
+            format!("frame {k}: x {:?}..{:?}, y {:?}..{:?}", xs.clone().next(), xs.last(), ys.clone().next(), ys.last())
+        })
+        .collect();
+    assert!(differ.is_empty(), "frames that differ mounted vs imported: {differ:?} (of {}): {boxes:?}", on.len());
 }
 
 #[test]
@@ -215,6 +227,9 @@ type Step = (Box<dyn FnOnce(&Path)>, &'static [&'static str]);
 /// Films the scratch copy in real time; once its unit is attached, each step writes its files in turn
 /// (the next once the one before is done with); then it is stopped by its own PID.
 fn film_with_steps(dir: &Path, steps: Vec<Step>) -> (String, image::RgbaImage) {
+    // (Frames of an earlier film in this folder would be taken for these.)
+    let _ = std::fs::remove_dir_all(dir.join("frames"));
+    std::fs::create_dir_all(dir.join("frames")).unwrap();
     let mut c = command(dir);
     c.arg("--scene").arg(dir.join("host.plm")).arg("--film").arg(dir.join("frames")).args(["--no-hud", "--seconds", "20000", "--fps", "4"]);
     let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("pleamar runs");
