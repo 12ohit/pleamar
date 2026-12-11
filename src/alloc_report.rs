@@ -330,7 +330,82 @@ pub fn collect() {
         }
         // SAFETY: mimalloc's own, linked with it; it only frees what is free.
         unsafe { mi_collect(true) };
+        #[cfg(target_os = "linux")]
+        huge_pages::at_rest();
     }
+}
+
+/// Transparent huge pages for the heap only while a scene is read (Linux, mimalloc). Where the
+/// system makes them for everyone (`transparent_hugepage/enabled` at `always`, as some
+/// distributions have it), the heap's arenas are filled 2 MB at a time, and the kernel's
+/// `khugepaged` puts back together, as the window lives on, every 2 MB that a purge had freed in
+/// parts: ola's window on the owner's design held 504 of its 887 MB of heap in huge pages. Without
+/// them it settles some 65 MB lower, but a reading takes 6 % more CPU (the compiler's walks miss the
+/// TLB more): so they are on while a scene is read (`reading`, before it) and off at rest
+/// (`collect`, after it), see `docs/design-scene-parts.md` §8.7. Only the heap's own mappings
+/// (`[anon:mimalloc]`) are told, not the process: `PR_SET_THP_DISABLE` would go on to every
+/// program the window starts. `PLEAMAR_HUGE_PAGES`: `on` as the system has them, `off` never
+/// while the window is at rest nor reading after the first; `reading` (the default) as said.
+#[cfg(all(target_os = "linux", feature = "mimalloc"))]
+mod huge_pages {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    #[derive(PartialEq, Clone, Copy)]
+    enum Mode {
+        On,
+        Off,
+        Reading,
+    }
+
+    fn mode() -> Mode {
+        static M: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        *M.get_or_init(|| {
+            // Only where the system makes them by itself; told nothing, a mapping is as the system has it.
+            if !std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").is_ok_and(|s| s.contains("[always]")) {
+                return Mode::On;
+            }
+            match std::env::var("PLEAMAR_HUGE_PAGES").as_deref().map(str::trim) {
+                Ok("on" | "1") => Mode::On,
+                Ok("off" | "0") => Mode::Off,
+                _ => Mode::Reading,
+            }
+        })
+    }
+
+    /// What the heap's mappings were told last: 0 nothing (as the system has it), 1 huge, 2 not.
+    static TOLD: AtomicU8 = AtomicU8::new(0);
+
+    fn tell(huge: bool) {
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return };
+        let advice = if huge { libc::MADV_HUGEPAGE } else { libc::MADV_NOHUGEPAGE };
+        for line in maps.lines().filter(|l| l.ends_with("[anon:mimalloc]")) {
+            let Some((a, b)) = line.split_whitespace().next().and_then(|r| r.split_once('-')) else { continue };
+            let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else { continue };
+            // SAFETY: an advice on mappings of this process, which changes no byte in them.
+            unsafe { libc::madvise(a as *mut libc::c_void, b - a, advice) };
+        }
+        TOLD.store(if huge { 1 } else { 2 }, Relaxed);
+    }
+
+    /// A scene is about to be read: huge pages again, if they were taken away.
+    pub fn reading() {
+        if mode() == Mode::Reading && TOLD.load(Relaxed) == 2 {
+            tell(true);
+        }
+    }
+
+    /// At rest: no huge pages in the heap.
+    pub fn at_rest() {
+        if mode() != Mode::On {
+            tell(false);
+        }
+    }
+}
+
+/// A scene is about to be read (see `huge_pages`).
+pub fn reading() {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    huge_pages::reading();
 }
 
 /// «memory · WHEN: N MB live in the heap» (with the feature), and the parts given.
@@ -380,6 +455,8 @@ fn resident() -> Option<String> {
         }
         out.push(format!("mimalloc committed {:.0} MB (at most {:.0} MB)", mb(v[5]), mb(v[6])));
     }
+    #[cfg(feature = "mimalloc")]
+    out.push(pages());
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         // SAFETY: glibc's; it only reads its own counters.
@@ -393,4 +470,55 @@ fn resident() -> Option<String> {
 pub fn vec<T>(v: &[T], capacity: usize) -> usize {
     let _ = v;
     capacity * std::mem::size_of::<T>()
+}
+
+/// What mimalloc's pages hold (`PLEAMAR_MEMORY`): pages, bytes made ready in them (`committed`),
+/// bytes of blocks in use, and the size classes that waste most (committed and not in use).
+/// Visits the main heap's pages without stopping other threads: only to measure, at rest.
+#[cfg(feature = "mimalloc")]
+fn pages() -> String {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Area {
+        blocks: *mut c_void,
+        reserved: usize,
+        committed: usize,
+        used: usize,
+        block_size: usize,
+        full_block_size: usize,
+        reserved1: *mut c_void,
+    }
+    unsafe extern "C" {
+        fn mi_heap_visit_blocks(heap: *mut c_void, visit_blocks: bool, visitor: extern "C" fn(*const c_void, *const Area, *mut c_void, usize, *mut c_void) -> bool, arg: *mut c_void) -> bool;
+    }
+    #[derive(Default)]
+    struct Sum {
+        // by full block size: (pages, committed, used bytes, pages under a quarter used)
+        by: std::collections::BTreeMap<usize, (usize, usize, usize, usize)>,
+    }
+    extern "C" fn visit(_h: *const c_void, a: *const Area, block: *mut c_void, _size: usize, arg: *mut c_void) -> bool {
+        if !block.is_null() {
+            return true;
+        }
+        // SAFETY: given by mimalloc, and `arg` is the `Sum` below.
+        let (a, s) = unsafe { (&*a, &mut *(arg as *mut Sum)) };
+        let e = s.by.entry(a.full_block_size).or_default();
+        let used = a.used * a.full_block_size;
+        e.0 += 1;
+        e.1 += a.committed;
+        e.2 += used;
+        if used * 4 < a.committed {
+            e.3 += 1;
+        }
+        true
+    }
+    let mut s = Sum::default();
+    // SAFETY: the main heap (null), visited by areas only; mimalloc's own.
+    unsafe { mi_heap_visit_blocks(std::ptr::null_mut(), false, visit, &mut s as *mut Sum as *mut c_void) };
+    let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
+    let (p, c, u, q) = s.by.values().fold((0, 0, 0, 0), |t, e| (t.0 + e.0, t.1 + e.1, t.2 + e.2, t.3 + e.3));
+    let mut worst: Vec<_> = s.by.iter().map(|(b, e)| (e.1 - e.2.min(e.1), *b, *e)).collect();
+    worst.sort_by(|x, y| y.0.cmp(&x.0));
+    let top: Vec<String> = worst.iter().take(12).map(|(w, b, e)| format!("{b} B: {} pages {:.1}/{:.1} MB used, {:.1} free, {} under 1/4", e.0, mb(e.2), mb(e.1), mb(*w), e.3)).collect();
+    format!("mimalloc pages {p}: {:.0} MB ready, {:.0} MB in blocks used, {:.0} MB free in them ({q} pages under a quarter used)\nmemory ·     {}", mb(c), mb(u), mb(c.saturating_sub(u)), top.join("\nmemory ·     "))
 }

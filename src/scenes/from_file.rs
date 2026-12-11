@@ -266,6 +266,7 @@ fn heap_key(e: &Scene) -> Option<usize> {
 /// scene until it is let go, `drop_scene`), its lists made exact and what it left free given back.
 fn read_on_scenes_thread(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
     let at = path.to_owned();
+    crate::alloc_report::reading();
     on_scenes_thread(move || {
         let heap = if ON_SCENES_THREAD.with(std::cell::Cell::get) { crate::alloc_report::Arena::new() } else { None };
         let read = || {

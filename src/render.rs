@@ -7747,7 +7747,10 @@ pub fn run(
             first_frame = false;
             println!("render · first frame {} ms after starting", crate::clock::since(op.start_time).as_millis());
             if crate::alloc_report::on() {
-                memory_again_at = Some(crate::clock::now() + Duration::from_secs(3));
+                // `PLEAMAR_MEMORY_AT=s`: said that long after the first frame instead (3): a window
+                // whose scene is read again as it starts (more rows) settles later.
+                let at = std::env::var("PLEAMAR_MEMORY_AT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s >= 0.0).unwrap_or(3.0);
+                memory_again_at = Some(crate::clock::now() + Duration::from_secs_f64(at));
                 crate::alloc_report::say("the first frame", &memory_parts(&draw, &props, &facts, &texts, compose_memo.as_ref(), &zone_memo));
             }
         }
