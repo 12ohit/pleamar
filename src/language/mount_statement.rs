@@ -505,6 +505,18 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // And what it is inside of (`show: tab == 0`, a panel shown while it opens): a unit in a
+        // hidden page or tab is not made, nor running, while it is hidden. Added after the check
+        // of the `while` below, which is the writer's and reads facts only.
+        let mut inside: Option<Expr> = None;
+        for s in &self.scopes[row_idx.map_or(0, |r| r + 1)..] {
+            if let Some(v) = &s.visible {
+                inside = Some(match inside {
+                    Some(i) => v.clone() * i,
+                    None => v.clone(),
+                });
+            }
+        }
         let (mut w_ps, mut w_fs) = (Vec::new(), Vec::new());
         when.inputs(&mut w_ps, &mut w_fs);
         if !w_ps.is_empty() || !when.only_inputs() {
@@ -512,6 +524,9 @@ impl<'a> Compiler<'a> {
             return Err(CompileError::at(l, c, "a mount's `while` reads facts (and its row's record), not properties: it says when the unit is made"));
         }
         let row = row_idx.and_then(|r| self.scopes[r].row_of.as_ref().map(|r| r.k));
+        if let Some(i) = inside {
+            when = (i.clamp(0.0, 1.0) * when).clamp(0.0, 1.0);
+        }
 
         let slot = self.emit_lazy_slot(n, PENDING, when);
         self.mounts.pending.push(Pending { slot, unit, name, row, facts, texts, images, params, signals, line: n.line, col: n.col, source: key });
