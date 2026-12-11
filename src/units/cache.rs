@@ -157,7 +157,18 @@ impl UnitCache {
     /// The unit of `key` kept on disk, if there is a whole one. One that is not is removed.
     fn read(&self, key: UnitKey) -> Option<UnitProto> {
         let file = self.file_for(key)?;
-        let bytes = std::fs::read(&file).ok()?;
+        let bytes = match std::fs::read(&file) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                // There and unreadable: it goes (if it can), and the unit is compiled again.
+                if log() {
+                    println!("units  · {}: let go ({e})", file.display());
+                }
+                let _ = std::fs::remove_file(&file);
+                return None;
+            }
+        };
         match parse(&bytes, key) {
             Ok(u) => {
                 // Read: it is the newest (the oldest go first).
