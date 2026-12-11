@@ -1,0 +1,17 @@
+// expect: ok
+language 0.14
+// A piece mounted inside a page (`include "…" while shown == 1`): while the page is closed the unit is
+// neither made nor attached; it is when the page opens and let go (with the grace) after it closes
+// (tests/units_mount.rs, `a_mount_in_a_closed_page_waits_for_it`).
+scene UnitsMountPage {
+    surface { size: 320, 200 }
+    fact shown = 0
+    event step ->
+    box { from: 0, 0; size: 320, 200; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        group { size: 300, 14
+            text "page {shown, 0}" { at: 0, 7; anchor: left center; size: 10; color: #ffffff }
+        }
+        include "units_mount_page_part.plm" while shown == 1
+    }
+}

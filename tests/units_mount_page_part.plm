@@ -1,0 +1,4 @@
+// The page of units_mount_page.plm: the piece mounted in it.
+part Gallery {
+    mount "units_mount_piece.plm" Piece(width: 300) as Pc
+}

@@ -517,6 +517,17 @@ impl<'a> Compiler<'a> {
                 });
             }
         }
+        // And the pages it is in (`include "…" while …`): a page's content is not left out of the
+        // reading when pages are only put to sleep (`PLEAMAR_LET_GO=rows`), and the unit in a closed
+        // page must not be made, nor attached, until the page opens (and is let go, with the usual
+        // grace, after it closes). Their condition is the page's, read where its `include` is.
+        for open in &self.open_pages {
+            let page = self.e.pages[open.k].when.clone();
+            inside = Some(match inside {
+                Some(i) => page * i,
+                None => page,
+            });
+        }
         let (mut w_ps, mut w_fs) = (Vec::new(), Vec::new());
         when.inputs(&mut w_ps, &mut w_fs);
         if !w_ps.is_empty() || !when.only_inputs() {

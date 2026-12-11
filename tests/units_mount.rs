@@ -59,10 +59,15 @@ fn command(home: &Path) -> Command {
 }
 
 fn film(plm: &str, script: &str, seconds: &str) -> (String, Vec<image::RgbaImage>) {
+    film_with(plm, script, seconds, &[])
+}
+
+fn film_with(plm: &str, script: &str, seconds: &str, env: &[(&str, &str)]) -> (String, Vec<image::RgbaImage>) {
     let dir = home(plm);
     let frames = dir.join("frames");
     std::fs::create_dir_all(&frames).unwrap();
     let mut c = command(&dir.join("home"));
+    c.envs(env.iter().copied());
     c.arg("--scene").arg(tests().join(plm)).arg("--film").arg(&frames).args(["--no-hud", "--seconds", seconds, "--fps", &FPS.to_string(), "--mouse", script]);
     let done = c.output().expect("pleamar runs");
     let out = String::from_utf8_lossy(&done.stdout).into_owned();
@@ -143,6 +148,34 @@ fn mounted_is_drawn_as_inline() {
     assert!(changed(&on, 18, 25, 10..310, 60..130), "the wheel over its list moved nothing");
     assert!(changed(&on, 10, 15, 10..310, 136..150), "the host did not read its count");
     same_frames(&on, &off);
+}
+
+/// A mount in a page (`include … while`) closed: not attached until the page opens, let go after it
+/// closes; with the pages only put to sleep (`PLEAMAR_LET_GO=rows`, ola's own) and with the closed ones
+/// left out of the reading.
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_mount_in_a_closed_page_waits_for_it() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    for go in ["rows", "all"] {
+        let env = [("PLEAMAR_LET_GO", go)];
+        let (shut, a) = film_with("units_mount_page.plm", "out@100", "1", &env);
+        assert!(lines(&shut, "lazy   · attach").is_empty(), "attached with the page closed (let go {go}): {shut}");
+        assert!(lines(&shut, "lazy   · consistent").is_empty() || lines(&shut, "lazy   · consistent").iter().all(|l| l.contains(": 0 attached")), "{shut}");
+        // Opened at 0.3 s, closed at 2.3 s.
+        let (said, b) = film_with("units_mount_page.plm", "emit:step@300 emit:step@2300", "4", &env);
+        let attached = lines(&said, "lazy   · attach");
+        let detached = lines(&said, "lazy   · detach");
+        assert_eq!(attached.len(), 1, "attached (let go {go}): {attached:?}\n{said}");
+        assert!(attached[0].contains("instance Pc"), "not the instance Pc: {attached:?}");
+        assert_eq!(detached.len(), 1, "let go (let go {go}): {detached:?}\n{said}");
+        let checks = lines(&said, "lazy   · consistent");
+        assert!(checks.last().is_some_and(|l| l.contains(": 0 attached")), "something is still attached: {checks:?}");
+        assert!(a.first() != b.get(10), "the page showed nothing");
+    }
 }
 
 #[test]
