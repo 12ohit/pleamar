@@ -87,6 +87,7 @@ fn units_now(path: &str, changed: &[std::path::PathBuf], to_render: &Sender<ToRe
             UnitsDid::Whole
         }
         Plan::Broken(e) => {
+            println!("reload · {path}: a unit does not compile: the one running stays");
             eprintln!("reload · a unit does not compile: the one running stays:\n{e}");
             let _ = to_render.send(ToRender::ReloadError(Some(e)));
             UnitsDid::Done

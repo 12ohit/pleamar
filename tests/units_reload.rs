@@ -87,10 +87,12 @@ fn command(dir: &Path, seconds: &str) -> Command {
     c
 }
 
-fn frames(dir: &Path) -> Vec<image::RgbaImage> {
+/// The frame `back` places from the last one written.
+fn frame_back(dir: &Path, back: usize) -> image::RgbaImage {
     let mut names: Vec<PathBuf> = std::fs::read_dir(dir.join("frames")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
     names.sort();
-    names.iter().map(|p| image::open(p).unwrap().to_rgba8()).collect()
+    let p = &names[names.len().checked_sub(1 + back).expect("a frame")];
+    image::open(p).unwrap().to_rgba8()
 }
 
 /// A short film of the scratch copy as its files are now: its last frame.
@@ -99,7 +101,7 @@ fn fresh(dir: &Path) -> image::RgbaImage {
     std::fs::create_dir_all(dir.join("frames")).unwrap();
     let done = command(dir, "1").output().expect("pleamar runs");
     assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
-    frames(dir).pop().expect("a frame")
+    frame_back(dir, 0)
 }
 
 /// A change of the scratch copy's files, and what is printed once it is done with.
@@ -109,7 +111,7 @@ type Step = (Box<dyn FnOnce(&Path)>, &'static [&'static str]);
 /// once the one before is done with); the film goes on a moment after the last, then it is stopped.
 /// What it said, and its last frame.
 fn film_with_steps(dir: &Path, steps: Vec<Step>) -> (String, image::RgbaImage) {
-    let mut child = command(dir, "1000").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("pleamar runs");
+    let mut child = command(dir, "20000").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("pleamar runs");
     let err = child.stderr.take().unwrap();
     let errs = std::thread::spawn(move || std::io::read_to_string(err).unwrap_or_default());
     let mut said = String::new();
@@ -148,9 +150,7 @@ fn film_with_steps(dir: &Path, steps: Vec<Step>) -> (String, image::RgbaImage) {
     said.push_str(&errs.join().unwrap());
     assert!(done_at.is_some(), "the changes were not done with: {said}");
     // The one before the last: the last may have been cut short by the stop.
-    let mut all = frames(dir);
-    all.pop();
-    let last = all.pop().expect("a frame");
+    let last = frame_back(dir, 1);
     (said, last)
 }
 
