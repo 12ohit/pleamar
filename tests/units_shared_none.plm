@@ -1,0 +1,7 @@
+// expect: error
+language 0.14
+// Mounts a unit that reads shared names, and shares nothing (tests/units_compile.rs).
+scene UnitsSharedNone {
+    surface { size: 320, 140 }
+    mount "units/themed.plm" Piece()
+}

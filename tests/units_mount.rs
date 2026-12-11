@@ -186,3 +186,49 @@ fn two_instances_are_apart() {
         assert!(!changed(&f, 4, k, 0..320, 112..240), "frame {k}: b changed with what was done to a");
     }
 }
+
+/// Track G: a unit reading what its host shares (`card`, `ink`, `bw`, `bh`, `dark`), mounted twice,
+/// drawn as the same piece inline, while the host's theme value animates (`go`: a spring to 1).
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn shared_names_are_drawn_as_inline() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    let script = "emit:go@400";
+    let (said, on) = film("units_shared.plm", script, "2");
+    let (said_inline, off) = film("units_shared_inline.plm", script, "2");
+    let attached = lines(&said, "lazy   · attach");
+    assert_eq!(attached.len(), 2, "{said}");
+    assert!(!said_inline.contains("lazy   ·"), "inline made something at run time: {said_inline}");
+    // Its colour and width move with the host's spring: before, during and after differ.
+    assert!(!changed(&on, 2, 7, 0..320, 0..140), "something moved before `go`");
+    assert!(changed(&on, 7, 12, 10..290, 10..130), "nothing moved after `go`");
+    assert!(changed(&on, 12, 39, 10..290, 10..130), "it did not keep moving");
+    same_frames(&on, &off);
+}
+
+/// Track G: one `as T` in three rows of a `for` is one interface: the host reads `T.count` above
+/// the mount and writes it once, and every row shows it, as the piece inline does.
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn one_name_is_one_interface() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    let script = "emit:go@500";
+    let (said, on) = film("units_mount_one_iface.plm", script, "1.5");
+    let (_, off) = film("units_mount_one_iface_inline.plm", script, "1.5");
+    let attached = lines(&said, "lazy   · attach");
+    assert_eq!(attached.len(), 3, "{said}");
+    assert!(attached.iter().all(|l| l.contains("instance T in row")), "{attached:?}");
+    let last = on.len() - 1;
+    assert!(changed(&on, 5, last, 10..310, 4..18), "the host did not read T.count");
+    for row in 0..3u32 {
+        let y = 24 + row * 24;
+        assert!(changed(&on, 5, last, 10..310, y..y + 20), "row {row} did not see T.count");
+    }
+    same_frames(&on, &off);
+}

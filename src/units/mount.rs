@@ -46,6 +46,12 @@ pub struct Site {
     pub params: Vec<(String, PropId)>,
     /// Host images for its `iface.NAME` images (or any image name it reads).
     pub images: Vec<(String, ImageId)>,
+    /// Track G: what its host shares (`share "…"`), for its `shared.NAME`, by bare name: a colour's
+    /// channels (`card.r`, `.g`, `.b`, `.a`) and a number (`bw`) are hidden host properties bound to
+    /// the host's own; a bool is the host's fact, a text the host's text.
+    pub shared_props: Vec<(String, PropId)>,
+    pub shared_facts: Vec<(String, FactId)>,
+    pub shared_texts: Vec<(String, TextId)>,
 }
 
 impl Site {
@@ -69,6 +75,9 @@ impl Site {
             texts: Vec::new(),
             params: Vec::new(),
             images: Vec::new(),
+            shared_props: Vec::new(),
+            shared_facts: Vec::new(),
+            shared_texts: Vec::new(),
         }
     }
 }
@@ -86,6 +95,8 @@ impl Site {
 ///   `SITE.NAME` (`SITE`: `site.name`); else, for a text or fact the unit declares, one made so,
 ///   starting as declared (`UnitIface::text_values`, `fact_values`). An event `iface.NAME` is the
 ///   host's signal `SITE.NAME`, made when the host has none (it reaches the logic);
+/// - `shared.NAME` (`shared.NAME.r`… for a colour): what the host shares, `site.shared_props`,
+///   `shared_facts`, `shared_texts` under `NAME` (track G);
 /// - an image of its own is drawn as `site.images` gives it under its name, if it does;
 /// - any other name: the host's (its first fact, text, property or signal so named; a signal is
 ///   made when it has none).
@@ -133,6 +144,9 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
     let site_texts: Vec<(String, u32)> = site.texts.iter().map(|(n, t)| (n.clone(), t.0)).collect();
     let site_params: Vec<(String, u32)> = site.params.iter().map(|(n, q)| (n.clone(), q.0)).collect();
     let site_images: Vec<(String, u32)> = site.images.iter().map(|(n, i)| (n.clone(), i.0)).collect();
+    let shared_props: Vec<(String, u32)> = site.shared_props.iter().map(|(n, q)| (n.clone(), q.0)).collect();
+    let shared_facts: Vec<(String, u32)> = site.shared_facts.iter().map(|(n, f)| (n.clone(), f.0)).collect();
+    let shared_texts: Vec<(String, u32)> = site.shared_texts.iter().map(|(n, t)| (n.clone(), t.0)).collect();
 
     let mut row_facts = Vec::with_capacity(p.ext_facts.len());
     for (id, name) in &p.ext_facts {
@@ -143,7 +157,10 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
                 Some(fact_at + new_facts.len() as u32 - 1)
             }),
             (_, Some(_)) => None,
-            _ => names.facts.get(name.as_str()).copied(),
+            _ => match name.strip_prefix("shared.") {
+                Some(bare) => given(&shared_facts, bare),
+                None => names.facts.get(name.as_str()).copied(),
+            },
         };
         match to {
             Some(t) => row_facts.push((id.0, t)),
@@ -168,7 +185,10 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
                 let v = unit.iface.params.iter().find(|q| q.name == bare && q.kind == "text").map(|q| q.text.clone().unwrap_or_default());
                 made(bare, v, &mut new_texts)
             }),
-            _ => names.texts.get(name.as_str()).copied(),
+            _ => match name.strip_prefix("shared.") {
+                Some(bare) => given(&shared_texts, bare),
+                None => names.texts.get(name.as_str()).copied(),
+            },
         };
         match to {
             Some(t) => row_texts.push((id.0, t)),
@@ -180,7 +200,10 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
         let to = match (name.strip_prefix("param."), name.strip_prefix("iface.")) {
             (Some(bare), _) => given(&site_params, bare),
             (_, Some(_)) => None,
-            _ => names.props.get(name.as_str()).copied(),
+            _ => match name.strip_prefix("shared.") {
+                Some(bare) => given(&shared_props, bare),
+                None => names.props.get(name.as_str()).copied(),
+            },
         };
         match to {
             Some(t) => row_props.push((id.0, t)),

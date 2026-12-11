@@ -1,0 +1,17 @@
+// expect: ok
+language 0.14
+// One `as T` in three rows of a `for`: one interface. The host reads `T.count` above the mount and
+// writes it once (`on go`); every row shows it (tests/units_mount.rs). As units_mount_one_iface_inline.plm.
+scene UnitsMountOneIface {
+    surface { size: 320, 140 }
+    model rows max 3 { id: number }
+    event go ->
+    on go { T.count = 7 }
+    box { from: 0, 0; size: 320, 140; color: #0b0e12 }
+    text "host {T.count, 0}" { at: 10, 10; anchor: left center; size: 10; color: #ffffff }
+    column { at: 10, 24; gap: 4
+        for r in rows key r.id {
+            mount "units/counted.plm" Piece(width: 300) as T
+        }
+    }
+}

@@ -368,7 +368,8 @@ const HELP: &str = "pleamar [options]
   --scene FILE        the scene to open (.plm); it reloads itself when you save it. The test
                       benches written in Rust also work: marea, island, face, showcase, swarm
   --check FILE        reads a scene, says whether it is fine (and which installed libraries
-                      it uses, from where), and exits
+                      it uses, from where), and exits; a unit (a library with its component) is
+                      checked alone, with `--share SHARED.plm` for the names a host shares with it
   --lib DIR           looks for installed libraries (`import \"lib:name/file\"`) in DIR first;
                       it can be said several times, anywhere, also as --lib=DIR. Then PLEAMAR_LIB_PATH, lib/ next to the scene,
                       ~/.local/share/pleamar/lib and $XDG_DATA_DIRS/pleamar/lib
@@ -479,6 +480,17 @@ fn args(given: Vec<String>) -> Args {
             std::process::exit(2)
         }
     };
+    // `--share FILE` (with `--check` of a unit): the names a host would share with it (units, track G).
+    let mut given = given;
+    let mut share: Option<String> = None;
+    if let Some(k) = given.iter().position(|a| a == "--share") {
+        if k + 1 >= given.len() {
+            eprintln!("--share takes a shared file: `pleamar --check piece.plm --share shared.plm`");
+            std::process::exit(2);
+        }
+        share = Some(given.remove(k + 1));
+        given.remove(k);
+    }
     let mut it = given.into_iter();
     while let Some(op) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| { eprintln!("{HELP}"); std::process::exit(2) });
@@ -569,7 +581,11 @@ fn args(given: Vec<String>) -> Args {
                 // A library with components is a unit: checked alone (`docs/design-units.md` §5).
                 if units::is_unit_file(std::path::Path::new(&path)) {
                     // Through the units' cache: kept, and read back while it does not change.
-                    std::process::exit(units::check::check(&path));
+                    std::process::exit(units::check::check_shared(&path, share.as_deref()));
+                }
+                if share.is_some() {
+                    eprintln!("{path}: --share is for checking a unit (a library with its component), not a scene: a scene says `share \"…\"` itself");
+                    std::process::exit(2);
                 }
                 let read = scenes::from_file::read(&path);
                 // A scene just compiled is kept on disk before the process ends (`scene_cache`).

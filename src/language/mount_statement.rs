@@ -16,7 +16,7 @@
 //!   `for` as any name declared there.
 
 use super::*;
-use crate::units::{Site, UnitProto};
+use crate::units::{Shared, SharedKind, Site, UnitProto};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -183,7 +183,38 @@ fn interface_of(path: &Path) -> Vec<Node> {
     out
 }
 
+fn is_share(n: &Node) -> bool {
+    word(n.head.first()) == Some("share")
+}
+
+/// The file the first `share "…"` of a tree names, resolved from the file that says it.
+fn shared_path(tree: &[Entry], dirs: &[PathBuf]) -> Option<PathBuf> {
+    for e in tree {
+        let Entry::Node(n) = e else { continue };
+        if is_share(n) {
+            if let Some(TokenKind::Str(p)) = n.head.get(1).map(|t| &t.kind) {
+                return Some(unit_path(dirs, n, p));
+            }
+        }
+        if let Some(found) = n.body.as_deref().and_then(|b| shared_path(b, dirs)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
+    // What the host shares with every unit it mounts (`share "…"`): they are compiled with it.
+    let shared_at = shared_path(tree, dirs);
+    if let Some(p) = &shared_at {
+        MOUNTED_FILES.with(|m| {
+            let mut m = m.borrow_mut();
+            if !m.contains(p) {
+                m.push(p.clone());
+            }
+        });
+    }
+    let shared: Option<Shared> = shared_at.as_deref().and_then(|p| crate::units::read_shared(p).ok());
     let mut found: Vec<(&Node, Key)> = Vec::new();
     fn walk<'t>(entries: &'t [Entry], dirs: &[PathBuf], out: &mut Vec<(&'t Node, Key)>) {
         for e in entries {
@@ -214,7 +245,7 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
         let unit = if inside_unit {
             Err("a unit cannot mount another unit yet: import it and call its component".to_owned())
         } else {
-            crate::units::load(&key.0, Some(&key.1))
+            crate::units::load_shared(&key.0, Some(&key.1), shared.as_ref())
         };
         if let Ok(f) = super::super::unit_files::unit_files(&key.0) {
             files.extend(f.into_iter().map(|(p, _)| p).filter(|p| !p.to_string_lossy().starts_with("pleamar:")));
@@ -253,6 +284,22 @@ pub(super) struct Mounts {
     pending: Vec<Pending>,
     /// Sites read so far: the hidden name of one without `as` (`mount3`).
     sites: usize,
+    /// The names given with `as`, each declared once before the scene's body is read
+    /// (`declare_mount_interfaces`): the unit it is the interface of.
+    named: HashMap<String, Key>,
+    /// What the scene shares with the units it mounts (`share "…"`), once its line is read.
+    shared: Option<SharedHost>,
+    /// A `share` line was read, whether it could be made or not (its error is said there).
+    share_said: bool,
+}
+
+/// The host's side of `share "…"`: a hidden value per shared name, bound to the host's own.
+pub(super) struct SharedHost {
+    path: PathBuf,
+    line: usize,
+    props: Vec<(String, PropId)>,
+    facts: Vec<(String, FactId)>,
+    texts: Vec<(String, TextId)>,
 }
 
 /// A unit's error said where it is, then where it is mounted (`CompileError::with_source`).
@@ -360,8 +407,17 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Its interface, declared in the host under its name (per row inside a `for`).
-        for d in &loaded.decls {
+        // Its interface, declared in the host under its name (per row inside a `for`); one named
+        // with `as` was declared once before the body (`declare_mount_interfaces`), for every
+        // mount that names it.
+        let declared = match w.name.as_ref().and_then(|x| self.mounts.named.get(x)) {
+            Some(k) if *k == key => true,
+            Some(k) => {
+                return Err(CompileError::at(n.line, n.col, format!("'{name}' is already the name of a mount of '{}' ({}): one name is one unit's interface", k.1, k.0.display())));
+            }
+            None => false,
+        };
+        for d in loaded.decls.iter().filter(|_| !declared) {
             let mut node = d.clone();
             let bare = word(node.head.get(1)).unwrap_or_default().to_owned();
             node.head[1].kind = TokenKind::Id(format!("{name}.{bare}"));
@@ -480,6 +536,152 @@ impl<'a> Compiler<'a> {
         g
     }
 
+    /// Before the scene's body is read: the interface of every mount named with `as`, declared once
+    /// in the host as `NAME.title`, `NAME.count`…: the mounts that say the same name (also every
+    /// row of a `for`) are one interface, and it can be read above the mount.
+    pub(super) fn declare_mount_interfaces(&mut self, body: &'a [Entry]) {
+        let found = PRELOADED.with(|p| p.borrow().clone());
+        let Some(found) = found else { return };
+        let mut sites: Vec<(&'a Node, String, Key)> = Vec::new();
+        fn walk<'t>(entries: &'t [Entry], dirs: &[PathBuf], out: &mut Vec<(&'t Node, String, Key)>) {
+            for e in entries {
+                let Entry::Node(n) = e else { continue };
+                if is_mount(n) {
+                    if let Ok(Written { path, component, name: Some(name), .. }) = written(n) {
+                        out.push((n, name, (unit_path(dirs, n, &path), component)));
+                    }
+                }
+                if let Some(b) = &n.body {
+                    walk(b, dirs, out);
+                }
+            }
+        }
+        walk(body, self.dirs, &mut sites);
+        for (n, name, key) in sites {
+            if self.mounts.named.contains_key(&name) {
+                continue;
+            }
+            let Some(loaded) = found.get(&key) else { continue };
+            self.mounts.named.insert(name.clone(), key.clone());
+            let component = key.1.clone();
+            for d in &loaded.decls {
+                let mut node = d.clone();
+                let bare = word(node.head.get(1)).unwrap_or_default().to_owned();
+                node.head[1].kind = TokenKind::Id(format!("{name}.{bare}"));
+                relocate(&mut node, n.line, n.col);
+                let node: &'a Node = self.generated.alloc(node);
+                let mut no_clips = 0;
+                let class = std::mem::take(&mut self.current_class);
+                let r = self.statement(node, &mut no_clips);
+                self.current_class = class;
+                if let Err(f) = r {
+                    self.push_error(CompileError::at(n.line, n.col, format!("the interface of '{component}' cannot be declared here as '{name}': {}", f.message)));
+                }
+            }
+        }
+    }
+
+    /// `share "shared.plm"`: the names the file lists, each bound to the scene's own of that name
+    /// (a colour: its four channels; a number: a hidden property; a bool: the fact; a text: the
+    /// text), given to every unit the scene mounts (`finish_mounts`).
+    pub(super) fn share(&mut self, n: &'a Node) -> R<()> {
+        const SAY: &str = "a scene shares with the units it mounts as `share \"shared.plm\"` (the file lists the names: `shared { colour card · number bw · bool dark }`)";
+        let Some(TokenKind::Str(written)) = n.head.get(1).map(|t| &t.kind) else {
+            return Err(CompileError::at(n.line, n.col, format!("after `share` goes the shared file, in quotes: {SAY}")));
+        };
+        if n.head.len() != 2 || n.body.is_some() {
+            return Err(CompileError::at(n.line, n.col, format!("`share` takes one file and nothing else: {SAY}")));
+        }
+        if !self.scopes.iter().all(|e| e.suffix.starts_with("#screen")) {
+            return Err(CompileError::at(n.line, n.col, "`share` is said at the scene's level, not inside a component, a `for` or a `repeat`"));
+        }
+        let path = unit_path(self.dirs, n, written);
+        self.mounts.share_said = true;
+        if let Some(sh) = &self.mounts.shared {
+            if sh.path == path {
+                return Ok(());
+            }
+            let before = self.files.get(sh.line / super::super::PER_FILE).map_or(String::new(), |f| format!("{f}:{}", sh.line % super::super::PER_FILE));
+            return Err(CompileError::at(n.line, n.col, format!("this scene already shares '{}' ({before}): a scene shares one file", sh.path.display())));
+        }
+        let shared = crate::units::read_shared(&path).map_err(|e| CompileError::at(n.line, n.col, format!("'{written}' cannot be shared: {e}")))?;
+        let mut host = SharedHost { path, line: n.line, props: Vec::new(), facts: Vec::new(), texts: Vec::new() };
+        let at = |m: String| CompileError::at(n.line, n.col, m);
+        for (name, kind) in &shared.names {
+            let token = [Token { kind: TokenKind::Id(name.clone()), line: n.line, col: n.col }];
+            let is_colour = self.colors.contains_key(&self.colored(name)) || self.scopes.iter().any(|e| e.colors.contains_key(name));
+            let g = self.global(name);
+            let what = || {
+                if is_colour {
+                    "a colour"
+                } else if self.texts.contains_key(&g) {
+                    "a text"
+                } else if self.facts.contains_key(&g) {
+                    "a fact"
+                } else {
+                    "a number"
+                }
+            };
+            let file = shared.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            match kind {
+                SharedKind::Colour => {
+                    if !is_colour {
+                        let has = Cur::new(&token, n.line, n.col);
+                        let known = self.expr(&mut { has }).is_ok() || self.texts.contains_key(&g);
+                        return Err(at(if known {
+                            format!("'{name}' is a colour in {file}, and here it is {}: share it as what it is, or make the scene's '{name}' a colour (`let {name} = #…`)", what())
+                        } else {
+                            format!("'{name}' is shared ({file}) as a colour, and this scene has none called so: give it one (`let {name} = #…`)")
+                        }));
+                    }
+                    let mut cur = Cur::new(&token, n.line, n.col);
+                    let rgb = self.ecolor(&mut cur)?;
+                    let alpha = self.take_alpha();
+                    for (c, e) in ["r", "g", "b", "a"].iter().zip(rgb.into_iter().chain([alpha])) {
+                        let q = self.bound_arg(e);
+                        host.props.push((format!("{name}.{c}"), q));
+                    }
+                }
+                SharedKind::Number => {
+                    if is_colour || self.texts.contains_key(&g) {
+                        return Err(at(format!("'{name}' is a number in {file}, and here it is {}: share it as what it is", what())));
+                    }
+                    let mut cur = Cur::new(&token, n.line, n.col);
+                    let e = self.expr(&mut cur).map_err(|_| at(format!("'{name}' is shared ({file}) as a number, and this scene has none called so: give it one (a `let`, `prop` or `fact {name}`)")))?;
+                    let q = self.bound_arg(e);
+                    host.props.push((name.clone(), q));
+                }
+                SharedKind::Bool => {
+                    let f = match self.facts.get(&g) {
+                        Some(&f) => f,
+                        None => {
+                            let mut cur = Cur::new(&token, n.line, n.col);
+                            match self.expr(&mut cur) {
+                                Ok(Expr::H(f)) => f,
+                                Ok(_) => return Err(at(format!("'{name}' is a yes/no in {file}: the scene shares it from a `fact {name}`, and here it is {}", what()))),
+                                Err(_) => return Err(at(format!("'{name}' is shared ({file}) as a yes/no, and this scene has none called so: give it one (`fact {name} = 0`)"))),
+                            }
+                        }
+                    };
+                    host.facts.push((name.clone(), f));
+                }
+                SharedKind::Text => match self.texts.get(&g) {
+                    Some(&t) => host.texts.push((name.clone(), t)),
+                    None => {
+                        let known = is_colour || self.facts.contains_key(&g) || self.expr(&mut Cur::new(&token, n.line, n.col)).is_ok();
+                        return Err(at(if known {
+                            format!("'{name}' is a text in {file}, and here it is {}: share it as what it is", what())
+                        } else {
+                            format!("'{name}' is shared ({file}) as a text, and this scene has none called so: give it one (`text {name} = \"…\"`)")
+                        }));
+                    }
+                },
+            }
+        }
+        self.mounts.shared = Some(host);
+        Ok(())
+    }
+
     /// A hidden property of the host, bound to an argument's expression.
     fn bound_arg(&mut self, e: Expr) -> PropId {
         self.copies += 1;
@@ -500,6 +702,24 @@ impl<'a> Compiler<'a> {
             site.facts = m.facts;
             site.texts = m.texts;
             site.params = m.params;
+            // What the host shares, if the unit reads any of it.
+            let p = &m.unit.proto;
+            let reads_shared = p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1)).find(|x| x.starts_with("shared."));
+            if let Some(x) = reads_shared {
+                let bare = x["shared.".len()..].split('.').next().unwrap_or_default();
+                match &self.mounts.shared {
+                    Some(sh) => {
+                        site.shared_props = sh.props.clone();
+                        site.shared_facts = sh.facts.clone();
+                        site.shared_texts = sh.texts.clone();
+                    }
+                    None if self.mounts.share_said => continue,
+                    None => {
+                        self.push_error(CompileError::at(m.line, m.col, format!("'{}' reads '{bare}', a name its host shares, and this scene shares nothing: say `share \"…\"` at the top of the scene, with a shared file that has '{bare}'", m.unit.iface.component)));
+                        continue;
+                    }
+                }
+            }
             match crate::units::add_instance(&mut self.e, &m.unit, site) {
                 Ok(_) => {
                     let mut made = self.e.lazy.slots.pop().unwrap();

@@ -1,0 +1,12 @@
+// expect: error
+language 0.14
+// Shares a colour it does not have (`ink`): said at the `share` line (tests/units_compile.rs).
+scene UnitsSharedMissing {
+    surface { size: 320, 140 }
+    fact dark = 0
+    let card = #203040
+    let bw = 160
+    let bh = 50
+    share "units/shared.plm"
+    mount "units/themed.plm" Piece()
+}

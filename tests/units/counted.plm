@@ -1,0 +1,10 @@
+// A unit with an interface fact, mounted in every row of a `for` under one name (`as T`): one
+// interface for all of them (tests/units_mount.rs).
+library Counted {
+    fact count = 0
+    component Piece(width: number = 200) {
+        size: width, 20
+        box { from: 0, 0; size: width, 20; corner: 4; color: mix(#334455, #ddaa33, count / 7) }
+        text "count {count, 0}" { at: 8, 10; anchor: left center; size: 10; color: #ffffff }
+    }
+}

@@ -14,7 +14,7 @@ use super::tokens::{Token, TokenKind};
 use super::{inputs, tree, CompileError, PER_FILE};
 use crate::lazy::{IdCollector, SIZE_H_PLACEHOLDER, SIZE_W_PLACEHOLDER};
 use crate::scene::*;
-use crate::units::{Param, UnitIface, UnitKey, UnitProto};
+use crate::units::{Param, Shared, SharedKind, UnitIface, UnitKey, UnitProto};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 const ROWS: &str = "unit__rows";
 const ROW_VAR: &str = "unit__";
 const PARAM: &str = "unit__p__";
+/// A shared colour's four channels in the host written for a unit (`unit__s__card__r`…): the
+/// colour itself is a `let` of its bare name over them.
+const SHARED: &str = "unit__s__";
 
 /// The row variable and the model the host written for a unit draws it in (`units::instance_marks`).
 pub(crate) fn row_names() -> (&'static str, &'static str) {
@@ -251,9 +254,73 @@ fn formatted(errors: &[CompileError], files: &[(PathBuf, String)]) -> String {
 fn unseen(name: &str, component: &str, kind: &str) -> String {
     // (A dotted name, `panel.width`, is passed or declared under a plain one.)
     let short = name.replace('.', "_");
-    format!(
-        "'{name}' is not something this unit can see: a unit sees its own file, what it imports, its parameters, its interface (text/fact/model/event) and the global facts. Pass it as a parameter (`{component}({short}: …)`) or declare it (`{kind} {short}`)"
-    )
+    let seen = "a unit sees its own file, what it imports, its parameters, its interface (text/fact/model/event), the global facts and what its host shares";
+    let shared = match kind {
+        "colour" => "colour",
+        "text" => "text",
+        "fact" => "number",
+        _ => "",
+    };
+    let share = if shared.is_empty() {
+        String::new()
+    } else {
+        format!("; or, if the host has it for every piece it mounts (a theme's colour, a size), share it: `{shared} {short}` in a shared file the host names with `share \"shared.plm\"` (and the unit with its own `share` to be checked alone)")
+    };
+    if kind == "colour" {
+        format!("'{name}' is not something this unit can see: {seen}. Pass it as a colour parameter (`{component}({short}: color)`){share}")
+    } else {
+        format!("'{name}' is not something this unit can see: {seen}. Pass it as a parameter (`{component}({short}: …)`) or declare it (`{kind} {short}`){share}")
+    }
+}
+
+/// The word written at `line`:`col` (1-based) of `source`, if a name starts there.
+fn word_at(source: &str, line: usize, col: usize) -> Option<String> {
+    let l = source.lines().nth(line.checked_sub(1)?)?;
+    let rest: String = l.chars().skip(col.checked_sub(1)?).take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.').collect();
+    (!rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_digit())).then_some(rest)
+}
+
+/// The `let` the line declares, if it is one.
+fn let_on_line(source: &str, line: usize) -> Option<String> {
+    let l = source.lines().nth(line.checked_sub(1)?)?.trim_start();
+    let rest = l.strip_prefix("let ")?;
+    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether the file declares `name` as a colour: `let name = #…` (or `rgb(…)`, `mix(#…`), or a
+/// `name: color` parameter.
+fn declares_colour(source: &str, name: &str) -> bool {
+    source.lines().any(|l| {
+        let t = l.trim_start();
+        let lets = t.strip_prefix("let ").and_then(|r| r.strip_prefix(name)).and_then(|r| r.trim_start().strip_prefix('=')).map(str::trim_start);
+        lets.is_some_and(|v| v.starts_with('#') || v.starts_with("rgb(") || v.starts_with("mix(#"))
+            || t.contains(&format!("({name}: color")) || t.contains(&format!(", {name}: color"))
+    })
+}
+
+/// Whether the file declares `name` (a `let`, `prop`, `fact`, `text` or a parameter).
+fn declared_in(source: &str, name: &str) -> bool {
+    source.lines().any(|l| {
+        let t = l.trim_start();
+        ["let ", "prop ", "pose ", "fact ", "text "].iter().any(|k| t.strip_prefix(k).and_then(|r| r.strip_prefix(name)).is_some_and(|r| r.starts_with([' ', '=']) || r.is_empty()))
+            || t.contains(&format!("({name}:")) || t.contains(&format!(", {name}:"))
+    })
+}
+
+/// Whether `name` is read where a colour goes: after `color:`, or beside a colour written
+/// (`mix(name, #fff, …)`, `if(c, name, #000)`).
+fn used_as_colour(source: &str, name: &str) -> bool {
+    let Ok(tokens) = super::tokens::tokenize(source) else { return false };
+    let is_colour = |t: Option<&Token>| matches!(t.map(|t| &t.kind), Some(TokenKind::Color(_)));
+    (0..tokens.len()).any(|i| {
+        if !matches!(&tokens[i].kind, TokenKind::Id(w) if w == name) {
+            return false;
+        }
+        let at = |k: isize| usize::try_from(i as isize + k).ok().and_then(|k| tokens.get(k));
+        let after_color = matches!(at(-1).map(|t| &t.kind), Some(TokenKind::Sym(":"))) && matches!(at(-2).map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "color" || w == "colour");
+        after_color || is_colour(at(2)) || is_colour(at(-2))
+    })
 }
 
 /// The name a "there is no … called 'x'" error of the compiler is about, and what it would be
@@ -288,8 +355,14 @@ impl Drop for HostGuard {
     }
 }
 
-pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitProto, String> {
+pub(crate) fn compile_unit(path: &Path, component: Option<&str>, shared: Option<&Shared>) -> Result<UnitProto, String> {
     let whole = inputs::canonical(path).map_err(|e| format!("{}: cannot read it: {e}", path.display()))?;
+    // The names its host shares; alone, the ones its own `share "…"` names.
+    let own_shared = match shared {
+        Some(_) => None,
+        None => crate::units::own_shared(&whole).transpose()?,
+    };
+    let shared = shared.or(own_shared.as_ref());
     let source = inputs::read_to_string(&whole).map_err(|e| format!("{}: cannot read it: {e}", path.display()))?;
     let alone = [(path.to_owned(), source.clone())];
     let mine = declared(&whole, &source, 0).map_err(|f| f.with_source(&alone))?;
@@ -393,6 +466,27 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
             Passed::Spring => {}
         }
     }
+    // The shared names, as the host has them for the unit: by their bare names (a name the unit
+    // declares itself is its own).
+    let mut shared_names: Vec<(String, SharedKind)> = Vec::new();
+    for (name, kind) in shared.map(|s| s.names.as_slice()).unwrap_or(&[]) {
+        let own = mine.texts.contains(name) || mine.facts.contains(name) || mine.models.contains(name) || mine.events.contains(name) || mine.images.contains(name) || mine.props.iter().any(|p| &p.0 == name);
+        if own || passed.iter().any(|(p, _)| p == name) {
+            continue;
+        }
+        shared_names.push((name.clone(), *kind));
+        match kind {
+            SharedKind::Colour => {
+                for c in ["r", "g", "b", "a"] {
+                    lines.push(format!("    prop {SHARED}{name}__{c} = 0"));
+                }
+                lines.push(format!("    let {name} = rgb({SHARED}{name}__r, {SHARED}{name}__g, {SHARED}{name}__b, {SHARED}{name}__a)"));
+            }
+            SharedKind::Number => lines.push(format!("    prop {name} = 0")),
+            SharedKind::Bool => lines.push(format!("    fact {name} = 0")),
+            SharedKind::Text => lines.push(format!("    text {name} = \"\"")),
+        }
+    }
     lines.push("    column {".into());
     lines.push(format!("        for {ROW_VAR} in {ROWS} {{"));
     lines.push(format!("            {comp}({})", args.join(", ")));
@@ -410,17 +504,45 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
     let (scene, files) = match read {
         Ok(r) => r,
         Err((mut errors, files)) => {
-            for f in &mut errors {
+            let mut failed_lets: Vec<String> = Vec::new();
+            let mut kept = Vec::new();
+            for mut f in std::mem::take(&mut errors) {
+                // Where the unit is used in the host written for it: that file is not the unit's.
+                if let Some(k) = f.message.find(" (inside '").filter(|&k| f.message[k..].contains(".unit-host.plm")) {
+                    f.message.truncate(k);
+                }
+                let text = files.get(f.line / PER_FILE).map_or("", |x| x.1.as_str());
+                let here = word_at(text, f.line % PER_FILE, f.col);
                 if f.line / PER_FILE == 0 {
                     // The host's own line: what the unit is, said where its component is (the unit is file 1).
                     f.message = format!("'{comp}' cannot be mounted as a unit: {}", f.message);
                     f.line = comp_line + PER_FILE;
                     f.col = comp_col;
                 } else if let Some((name, kind)) = unknown_name(&f.message) {
-                    f.message = unseen(name, &comp, kind);
+                    let name = name.to_owned();
+                    if let Some(l) = let_on_line(text, f.line % PER_FILE) {
+                        failed_lets.push(l);
+                    }
+                    f.message = if declares_colour(text, &name) {
+                        format!("'{name}' is a colour, read here where a number goes: in a `mix`, an `if` or a `pick` the first choice says whether it chooses colours or numbers (`mix(#a, #b, how much)`, `if(condition, #a, #b)`)")
+                    } else if used_as_colour(text, &name) {
+                        unseen(&name, &comp, "colour")
+                    } else {
+                        unseen(&name, &comp, kind)
+                    };
+                } else if f.message.starts_with("expected a colour here") {
+                    match here {
+                        // A `let` that could not be read before: its error is the one to say.
+                        Some(w) if failed_lets.contains(&w) => continue,
+                        Some(w) if declares_colour(text, &w) => {}
+                        Some(w) if declared_in(text, &w) => f.message = format!("'{w}' is not a colour: {}", f.message),
+                        Some(w) if w != "mix" && w != "if" && w != "pick" && w != "rgb" => f.message = unseen(&w, &comp, "colour"),
+                        _ => {}
+                    }
                 }
+                kept.push(f);
             }
-            return Err(formatted(&errors, &files));
+            return Err(formatted(&kept, &files));
         }
     };
     let comp_at = |m: String| at(comp_line, comp_col, m);
@@ -548,9 +670,19 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
             _ => format!("param.{rest}"),
         })
     };
+    let shared_name = |n: &str| -> Option<String> {
+        if let Some(rest) = n.strip_prefix(SHARED) {
+            let (p, c) = rest.rsplit_once("__")?;
+            return Some(format!("shared.{p}.{c}"));
+        }
+        shared_names.iter().any(|(x, k)| x == n && *k != SharedKind::Colour).then(|| format!("shared.{n}"))
+    };
     let bad = std::cell::RefCell::new(None::<String>);
     let name_of = |n: &str| -> Option<String> {
         if let Some(p) = param_name(n) {
+            return Some(p);
+        }
+        if let Some(p) = shared_name(n) {
             return Some(p);
         }
         if let Some(i) = iface_of(n) {
@@ -797,6 +929,7 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>) -> Result<UnitP
         imports: unit_files.iter().skip(1).filter(|f| !f.to_string_lossy().starts_with("pleamar:")).cloned().collect(),
         text_values,
         fact_values,
+        shared: shared.map(|s| s.names.clone()).unwrap_or_default(),
     };
     Ok(UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals, own_texts, own_images, shaders: own_shaders, fonts: scene.fonts.clone() })
 }
@@ -837,7 +970,7 @@ pub(crate) fn check(path: &str) -> i32 {
     let mut errors = 0;
     let mut said = Vec::new();
     for c in &components {
-        match compile_unit(file, Some(c)) {
+        match compile_unit(file, Some(c), None) {
             Ok(u) => {
                 let i = &u.iface;
                 let params: Vec<String> = i.params.iter().map(|p| match p.default {
