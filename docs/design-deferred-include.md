@@ -285,3 +285,69 @@ A branch made is the same child of the same layout, read the same way: its lengt
 ### 13.7 Towards parts
 
 What this adds is what the prototype route of `design-scene-parts.md` needs, without the language changing: a branch has a stable identity (`branch:MODEL:K:SITE`), its condition is compiled apart from its body and kept in the scene, and what is made is chosen per copy. Replacing the reading again by compiling each branch once as a relocatable unit (stamp's `Unit`/`Reloc`) and putting it in a row at run time needs what step 3–4 of that design need (the walking order spliced, parts at the tail of the lists, a slot per row whose length the stack reads). Until then a branch costs a reading of the scene: 1–2 s from the disk cache on ola, against an estimated few ms carried.
+
+## 14. Rows as instances of one row compiled once (prototype, 2026-12-10, branch `row-instances`)
+
+**State: prototype behind `PLEAMAR_LAZY_ROWS=1`, off by default** (off, nothing changes: no slot is made, the scene is byte for byte the one before). The step after §13: not a branch of a row, the **whole row** of a `for` is compiled once as a relocatable prototype (§13's `LazyProto`, `stamp`'s relocation) and each row of the list keeps only a slot; an instance is attached to a slot while its row is near what the list shows, detached when it is far. A list of 160 records no longer makes 48 (or 160) unrolled copies of its row: it makes 160 slots and the ~25 instances the view and a screen around it need.
+
+### 14.1 What a row's slot keeps while detached
+
+- **Its size**: the slot's two properties (`·lbw`/`·lbh`) are what the list's layout reads for the row's length, as for a branch (§13.4). Detached, they keep **what the row last measured** (a branch's go to 0: a hidden branch takes no room; a far row does). So the list's extent, `count`, the places of the rows after it, the scroll's range and `stick: end` are what they are with every row made.
+- **Its key**: the slot is copy `K` of its `for`; with `key`, a record keeps its copy (`__there`/`__place`), so a slot follows its record when records are added or moved, and its place along the list is the copy's `·placed` (`Behavior::Places`), as when unrolled.
+- **Its record's facts as they were when it measured** (`SlotState::record`): when one changes while it is detached, the row is measured again.
+- Nothing else: no instruction but its two edges, no zone, no rule, no behaviour.
+
+**Measured without being drawn.** A row never attached (or whose record changed while detached) is stamped into a block of its prototype, its own `Bind`s, `follow`s and places settled, its size read into the slot, and the block given back at once (`measure_row_slot`: no draw, no zone, nothing else learns of it). At a scene's first round every present row is measured so, and the lists placed, before what is near is asked (or every row would be near at 0).
+
+### 14.2 When a row is attached and detached
+
+`when` = the row's presence (its `count`, as §13) × **near**: the row's span `[at, at + length]` overlaps `[s − seen, s + 2·seen]`, where `s` is the list's scroll kept within its range and `seen` what the list shows along (one screen of margin before, two after). It is an expression of the scene (properties of the list and the slot), evaluated each round with the branches' (`sync_lazy_branches`); the frame that attaches a row settles its size binds at once, so its first frame is complete. A row far for `PLEAMAR_LAZY_ROWS_SECS` (1 s) while nothing is held or dragged is detached; its block goes to its prototype's free list (every instance of a prototype has the same sizes: no compaction) and the next row attached reuses it.
+
+**Only a row directly in a list that scrolls itself** (`column … { view: …; for … }`) is a candidate: `near` needs the list's own scroll and view. A list inside another that scrolls, a list in a row of another list, a row with its own `show:` and a row inside an `include … while` page are read as before (14.6).
+
+### 14.3 Inside a row
+
+What a branch prototype carries (§13, `compile_lazy_proto`): its zones (with hover/press springs, gestures), rules written in the row (`on press hit …`, relocated to the instance's zones), inner lists that scroll (their wheel/drag/stick rules), texts, measures (`Instr::Text` measure properties are the instance's own), springs, `z:` blocks inside it, and the record's facts and texts relocated per instance (`row_facts`/`row_texts`/`row_props`: the slot's own table of `(id in the prototype's row, id in this row)`). A rule outside naming something inside a row refuses the prototype (the row is read as before), as for branches.
+
+### 14.4 Records moving, hot reload, the disk cache
+
+- Records added at the top of a keyed list: their copies are new slots (measured the round they are present), the other rows keep their copies and move with their `·placed` springs, exactly as unrolled.
+- A reload (hot or a reading again) is a new scene: the runtime is reset (`LazyRuntime::reset`) and the first round measures again. A scene let go is let go as read (`lazy::back_to_base`).
+- The disk cache key has `PLEAMAR_LAZY_ROWS` (`scene_cache::ENV`); `Scene::lazy` (prototypes and slots, with the two new `serde(default)` fields `row`, `present`) is in the cache file.
+
+### 14.5 Measured (debug build, this machine)
+
+| scene | every row made | rows as instances (base) | one instance |
+| --- | --- | --- | --- |
+| `tests/row_instances.plm` (a zone, a box, a text), `PLEAMAR_ROWS=all` | 2 407 instructions, 1 807 properties, 401 zones | 2 407 instructions, 1 806 properties, 1 zone (400 slots) | 2 instructions, 2 properties, 1 zone |
+| a heavier row (a box, 2 texts, 10 chips with a zone each), 400 records, `PLEAMAR_ROWS=all` | 11 207 instructions, 9 807 properties, 4 401 zones | 2 407 instructions, 1 806 properties, 1 zone | 24 instructions, 22 properties, 11 zones |
+
+The heavier row, filmed in a release build (`--film`, 4.5 s, the wheel down 80 notches, `PLEAMAR_ROWS=all`): **90 frames identical** on and off; the process's peak resident memory **317 → 212 MB**; 37 attaches (median 0.22 ms), 19 detaches, 400 rows measured at the first round (median 0.12 ms each, ~0.5 s in all on this loaded machine: load average 12 on 3 cores, a few outliers of 0.4–0.9 s are the machine).
+
+A slot costs 6 instructions and 4.5 properties (its edges, the stack's child wrapper, `·placed`, its size pair): rows lighter than that gain nothing; ola's chat row (thousands of instructions) gains almost all. Attaching a row: 0.2–0.5 ms in a debug build (stamp, relocation, readers/onlookers in O(row)); measuring one detached: 0.15–0.4 ms. The film (`tests/row_instances.rs`): 130 frames identical with the switch on and off while the wheel goes down 60 notches and back up 70, 5 records are added at the top and one record grows while its row is detached (93 attaches, 70 detaches, 31 blocks reused).
+
+### 14.5b On ola's designs (`--check ola.plm`, release, `PLEAMAR_LET_GO=rows`, live values)
+
+| design | off | on (chat row as an instance, carrying its branches) | on (as committed: a row whose inner branches weigh ≥ 4000 is not an instance) |
+| --- | --- | --- | --- |
+| factory (`pre81c`) | 329 667 instructions, 100 260 properties; `--check` 4.2 s, peak 353 MB | **122 777, 34 053; 2.2 s, 179 MB** (the chat's row: a prototype of 4 426 instructions; 76 rows of 4 lists) | the same (its row's inner branches are light) |
+| owner's (`deskpieces/base`) | 637 900, 113 470; 13.4 s, 491 MB | 522 972, 82 050; 6.2 s, 428 MB — but the chat row's prototype is **81 145 instructions** (every piece in it): each row attached would cost that | 630 684, 113 181 (85 small rows of 7 lists; the chat is read as before) |
+
+(The counts are the scene as read: an instance attached adds its prototype's size. The factory's chat at 25 rows attached: ~122 777 + 25 × 4 426 ≈ 233 k against 329 667.)
+
+**Why ola's chat (`model said`, `thread.py`'s `thread.plm`) is not an instance yet, by how much it blocks:**
+
+1. **Its pieces are branches inside the row** (`column pz19 { show: m.piece == 19 … }`, 32–34 k instructions each, 13 branches weighing 76 k together): a branch inside a row being compiled as a prototype is made with it, so every instance would carry all of them. Needs **nested slots**: a branch slot inside a row prototype, relocated with each instance and attached inside it (the walking orders spliced recursively, slots made and dropped with their row). Until then such a row is refused (`PLEAMAR_LAZY_ROWS_INNER`).
+2. **Its bubbles' heights are their texts, measured as drawn**: a row never attached measures by its binds alone (14.1), so the rows above what was seen would be short until seen (and the frames differ there). Needs the text engine to measure a row's texts without drawing them.
+3. **Its rules emitted an event declared further down** (`src_menu`, in `chat/memmenus.plm`, included in a group drawn later): fixed in the prototype by declaring events written in plain groups before the drawing pass (`declare_events_early`). The lasting fix is to compile a prototype's rules with the scene's rules.
+4. **The 48-row cut** still reads the scene again to grow the chat (48 → 96 → 160 rows, 1–3 s each): with rows as instances every record should have its slot from the start, for those lists only.
+5. The other big lists: 64 sites in lists that do not scroll themselves (a list inside a column that scrolls, lists inside rows), 106 rows with their own `show:`, and rows inside `include … while` pages (settings, models, approvals, diffs) are read as before.
+
+### 14.6 Not covered by the prototype
+
+- **A height that comes from a text measured as it is drawn** (a bubble whose height is its wrapped text): a row never attached is measured by its binds alone, and its text's measure is 0 until it is drawn. Kept rows keep their real height; never-seen ones would be short until seen (the frames differ there). Needs the text engine to measure a row's texts without drawing (the shaping is there; the measure properties are written by the render).
+- **Branches inside a row instance** (nested slots, 14.5b 1).
+- **Rules compiled with the prototype**: they are compiled when the row is (§13's way), so a rule naming a fact or zone declared further down the scene fails and the row is read as before (events: declared early, 14.5b 3).
+- Lists that do not scroll themselves (a list inside a scrolling column, nested lists), rows with their own `show:`, rows inside an `include … while` page, `windowed` lists (a window the layout works out), grids (`wrap`), separators (`between`), a row with a `z:` around it.
+- `PLEAMAR_ROWS`' cut (48 rows, more by reading again) still applies: rows as instances should make every record's slot from the start, but only for the lists whose rows are instances (decided after the row compiled; the switch turning the cut off for every list tripled the factory scene).
+- Detaching while the wheel turns (detach waits for quiet, so a long scroll holds what it passed until it stops); `--say`/the screen reader see only attached rows.

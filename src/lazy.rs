@@ -37,6 +37,25 @@ pub fn keep_secs() -> f32 {
     crate::language::rows::branch_keep()
 }
 
+/// Rows as instances (prototype, `PLEAMAR_LAZY_ROWS=1`, off by default): a `for`'s row directly in a
+/// list that scrolls is compiled once as a prototype and attached only while it is near what the list
+/// shows (`docs/design-deferred-include.md` §14). Off: nothing changes.
+pub fn rows_enabled() -> bool {
+    std::env::var("PLEAMAR_LAZY_ROWS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "yes")) && enabled()
+}
+
+/// What the branches inside a row that would be made only where shown may weigh together (`Compiler::weight`)
+/// for the row to be an instance (`PLEAMAR_LAZY_ROWS_INNER`, 4000): an instance carries them all, while
+/// nested slots are not done (ola's pieces, 32–34 k instructions each, would be in every instance).
+pub fn row_inner_max() -> usize {
+    std::env::var("PLEAMAR_LAZY_ROWS_INNER").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4000)
+}
+
+/// How long a row instance far from the view is kept before it is detached (`PLEAMAR_LAZY_ROWS_SECS`, 1 s).
+pub fn row_keep_secs() -> f32 {
+    std::env::var("PLEAMAR_LAZY_ROWS_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v >= 0.0).unwrap_or(1.0)
+}
+
 /// All lazy branch prototypes and per-row slots attached to a compiled `Scene`.
 /// Empty when no branch is stamped (`PLEAMAR_BRANCHES=reread` or `off`).
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
@@ -229,6 +248,12 @@ pub struct LazySlot {
     pub row_texts: Vec<(u32, u32)>,
     pub row_props: Vec<(u32, u32)>,
     pub row_images: Vec<(u32, u32)>,
+    /// A whole row as an instance (§14): detached, its size stays what it measured; `present` is its
+    /// row's presence alone (`when` is that times «near what its list shows»).
+    #[serde(default)]
+    pub row: bool,
+    #[serde(default)]
+    pub present: Option<Expr>,
     /// What the slot is: `None`, a row's branch (made from its row's template: names carried from
     /// the prototype's row to `row_k`, its row presence read for `row_k`); `Some`, an instance of a
     /// unit mounted at a site (`crate::units::add_instance`), which may itself be inside a row. An
@@ -308,6 +333,7 @@ impl LazySlot {
 
     pub fn at_choice(&self) -> Self {
         Self {
+            row: false, present: None,
             proto: self.proto, row_k: self.row_k, when: self.when.clone(),
             at_instr: self.at_instr, at_behavior: self.at_behavior, at_rule: self.at_rule,
             size_w: self.size_w, size_h: self.size_h, under: self.under.clone(),
@@ -1015,6 +1041,7 @@ pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
         v
     };
     let slot = LazySlot {
+        row: false, present: None,
         proto: 0,
         row_k: proto.row_k,
         when: Expr::K(1.0),
@@ -1791,6 +1818,10 @@ pub struct SlotState {
     pub reader_props: Vec<u32>,
     /// Edges added to `Onlookers::extra_feeds` for this slot (for O(part) detach).
     pub onlooker_edges: Vec<(u32, u32)>,
+    /// A row instance (§14): whether its size was measured, and the values of its record's facts then
+    /// (measured again when they change while it is detached).
+    pub measured: bool,
+    pub record: Vec<f32>,
 }
 
 #[derive(Default)]
@@ -1813,6 +1844,9 @@ pub struct LazyRuntime {
     pub total_attaches: usize,
     pub total_reuses: usize,
     pub total_detaches: usize,
+    pub total_measures: usize,
+    /// Whether the lists with rows as instances were placed once, after the first rows were measured (§14).
+    pub rows_placed: bool,
     /// Added by track H: slots of a unit swapped for a new compile of it (`crate::units::reload::swap_in`),
     /// with the proto their block (if attached) is of: detached on the next pass whatever their
     /// grace, and attached again from their new proto in the same pass.
@@ -1857,6 +1891,8 @@ impl LazyRuntime {
         self.total_attaches = 0;
         self.total_reuses = 0;
         self.total_detaches = 0;
+        self.total_measures = 0;
+        self.rows_placed = false;
         self.swap_now.clear();
         self.carry.clear();
         self.reads = None;
