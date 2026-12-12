@@ -13057,7 +13057,7 @@ fn sync_lazy_branches(
             }
 
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let what = scene.lazy.slots[slot_idx].what();
+            let what = use_slot.what();
             println!(
                 "lazy   · attach slot {slot_idx} ({what}, {}) in {elapsed_ms:.3} ms ({} instrs, {} props)",
                 if reused { "reused" } else { "tail" },

@@ -114,7 +114,7 @@ fn the_value_picks_the_candidate_and_lets_go_of_the_old_one() {
     let detached = lines(&said, "lazy   · detach slot 0");
     assert_eq!(attached.len(), 2, "the two candidates were not attached in the one slot: {attached:?}\n{said}");
     assert!(detached.len() >= 1, "the first candidate was not let go: {said}");
-    assert!(attached.iter().any(|l| l.contains("chosen by a value")), "{attached:?}");
+    assert!(attached.iter().any(|l| l.contains("instance")), "the attach does not name the candidate: {attached:?}");
     assert!(changed(&f, 4, f.len() - 1, 10..290, 10..60), "the shown candidate did not change");
 }
 
@@ -129,7 +129,7 @@ fn inside_a_for_one_slot_per_row_and_its_events_reach_the_host() {
     let (said, f) = film("units_value_rows.plm", "40,25@500 click@800 out@1200", "1.6");
     let attached = lines(&said, "lazy   · attach slot");
     assert_eq!(attached.len(), 2, "not one instance per row: {attached:?}\n{said}");
-    assert!(attached.iter().all(|l| l.contains("chosen by a value")), "{attached:?}");
+    assert!(attached.iter().all(|l| l.contains("instance")), "an attach does not name its candidate: {attached:?}");
     assert!(said.contains("Signal(\"one.tell\""), "the press did not reach the candidate's event: {said}");
     assert!(said.contains("Signal(\"got\"") && said.contains("Fact(\"got_n\", 1.0)"), "the row's handler did not reach the host: {said}");
     assert!(changed(&f, 2, 10, 10..170, 10..50), "the row's piece was not drawn");
