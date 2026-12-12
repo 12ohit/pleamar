@@ -35,8 +35,10 @@ emit("tell")
         fixture.write("host.plm", r##"scene Test {
     surface { size: 330, 100 }
     fact selection = 0
+    event before ->
     event first ->
     event second ->
+    on before { emit good.tell }
     on first { selection = 1 }
     on second { selection = 2 }
     box { from: 0, 0; size: 330, 100; color: #101010 }
@@ -130,13 +132,13 @@ fn first_selection_loads_one_unit_and_keeps_the_live_interface() {
     assert!(!hidden_log.contains("piece starts"), "{hidden_log}");
     let shown = fixture.pleamar().args([
         "--scene", "host.plm", "--film", "shown", "--no-hud", "--seconds", "2",
-        "--fps", "30", "--mouse", "emit:first@100 emit:second@1000",
+        "--fps", "30", "--mouse", "emit:before@30 emit:first@100 emit:second@1000",
     ]).output().unwrap();
     let said = output(&shown);
     assert!(shown.status.success(), "{said}");
     assert_eq!(fixture.entries("unit"), 1, "{said}");
     assert_eq!(said.matches("piece starts with set by host / true / host row").count(), 1, "{said}");
-    assert!(said.contains("host heard good.tell"), "{said}");
+    assert_eq!(said.matches("host heard good.tell").count(), 2, "{said}");
     assert_eq!(said.matches("bad.plm:4:").count(), 1, "{said}");
     assert!(said.contains("instance good") && said.contains("instance bad"), "{said}");
 
