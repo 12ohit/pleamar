@@ -158,7 +158,7 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
             return Err(format!("unit {}: an instance is added to a scene as read, not to one running (something is stamped in it)", site.name));
         }
     }
-    let (instrs, behaviors, rules) = if l.slots.is_empty() { (scene.instrs.len(), scene.behaviors.len(), scene.rules.len()) } else { (l.base_instrs, l.base_behaviors, l.base_rules) };
+    let (instrs, behaviors, rules) = if l.slots.is_empty() || late_signals.is_some() { (scene.instrs.len(), scene.behaviors.len(), scene.rules.len()) } else { (l.base_instrs, l.base_behaviors, l.base_rules) };
     if site.at_instr > instrs || site.at_behavior > behaviors || site.at_rule > rules {
         return Err(format!("unit {}: its site is past the scene ({}/{instrs} instructions, {}/{behaviors} behaviors, {}/{rules} rules)", site.name, site.at_instr, site.at_behavior, site.at_rule));
     }
@@ -392,9 +392,8 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
 }
 
 /// Complete the name maps of the selected site with a unit returned by the worker.
-pub(crate) fn prepare_deferred(scene: &mut Scene, unit: &UnitProto, slot: &LazySlot, mount: DeferredMount) -> Result<Prepared, String> {
+pub(crate) fn prepare_deferred(scene: &mut Scene, unit: &UnitProto, slot: &LazySlot, bindings: Bindings) -> Result<Prepared, String> {
     let instance = slot.instance.as_ref().expect("deferred mount has an instance");
-    let bindings = scene.lazy.deferred_bindings[mount.bindings as usize].clone();
     let mut site = Site::of_slot(slot, instance.name.clone());
     site.row = instance.row;
     site.facts = bindings.facts;

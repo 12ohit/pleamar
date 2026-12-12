@@ -63,6 +63,11 @@ pub fn row_keep_secs() -> f32 {
 pub struct LazyBranches {
     pub protos: Vec<LazyProto>,
     pub slots: Vec<LazySlot>,
+    /// Sites written inside each row prototype. Their splice points are relative to the row.
+    pub nested: HashMap<u32, Vec<LazySlot>>,
+    pub base_slots: usize,
+    pub row_notes: std::collections::BTreeSet<String>,
+    pub public_events: HashMap<u32, SignalId>,
     pub base_instrs: usize,
     pub base_behaviors: usize,
     pub base_rules: usize,
@@ -159,6 +164,7 @@ pub fn back_to_base(scene: &mut Scene) {
     }
     let l = &scene.lazy;
     let (i, p, b, z, r, zb, zs, f) = (l.base_instrs, l.base_props, l.base_behaviors, l.base_zones, l.base_rules, l.base_zblocks, l.base_zone_springs, l.base_facts);
+    if l.base_slots > 0 { scene.lazy.slots.truncate(l.base_slots); }
     scene.instrs.truncate(i);
     scene.props.truncate(p);
     scene.behaviors.truncate(b);
@@ -987,6 +993,29 @@ impl<'a> ProtoReloc<'a> {
         }
     }
 
+    fn child(&mut self, template: &LazySlot) -> LazySlot {
+        let mut s = template.clone();
+        s.row_k = self.slot.row_k;
+        s.at_instr += self.block.instrs.start;
+        s.at_behavior += self.block.behaviors.start;
+        s.at_rule += self.block.rules.start;
+        s.size_w = self.prop(s.size_w);
+        s.size_h = self.prop(s.size_h);
+        s.when = self.expr(&s.when);
+        s.selector = self.opt(&s.selector);
+        s.text_selector = s.text_selector.map(|t| self.text(t));
+        s.under = self.slot.under.iter().cloned().chain(template.under.iter().map(|t| self.transform(t))).collect();
+        s.visible = match (self.slot.visible.clone(), self.opt(&s.visible)) {
+            (Some(a), Some(b)) => Some(a * b),
+            (a, b) => a.or(b),
+        };
+        s.within = s.within.map(|z| self.local_zone(z)).or(self.slot.within);
+        s.zblock = s.zblock.map(|z| self.local_zblock(z)).or(self.slot.zblock);
+        if let Some(i) = &mut s.instance { i.row = Some(s.row_k); }
+        for c in &mut s.choices { c.row = Some(s.row_k); }
+        s
+    }
+
     fn stamp(mut self) -> Stamped {
         let instrs = self.proto.instrs.iter().map(|i| self.instr(i)).collect();
         let props = self.proto.props.iter().map(|(n, v, s)| (self.sname(n), *v, *s)).collect();
@@ -1382,7 +1411,7 @@ impl IdCollector {
             }
         }
     }
-    fn content(&mut self, c: &Content) {
+    pub(crate) fn content(&mut self, c: &Content) {
         match c {
             Content::Literal(_) => {}
             Content::Number(e, _, _) => self.expr(e),
@@ -1806,6 +1835,8 @@ impl IdCollector {
 
 #[derive(Default)]
 pub struct SlotState {
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
     pub block: Option<SlotBlock>,
     /// The proto the block (when attached) was stamped from: a value mount's candidate is picked
     /// per instance and can change, so it is not always `LazySlot::proto` (`docs/design-units.md` 8).
@@ -1820,13 +1851,14 @@ pub struct SlotState {
     pub onlooker_edges: Vec<(u32, u32)>,
     /// A row instance (§14): whether its size was measured, and the values of its record's facts then
     /// (measured again when they change while it is detached).
-    pub measured: bool,
-    pub record: Vec<f32>,
+    pub measured: Option<u64>,
+    pub has_piece: bool,
 }
 
 #[derive(Default)]
 pub struct LazyRuntime {
     pub slots: Vec<SlotState>,
+    free_sites: Vec<usize>,
     /// Per-prototype free list of identically sized `SlotBlock`s (no compaction needed).
     pub free_lists: Vec<Vec<SlotBlock>>,
     pub next_zparent: u32,
@@ -1846,7 +1878,7 @@ pub struct LazyRuntime {
     pub total_detaches: usize,
     pub total_measures: usize,
     /// Whether the lists with rows as instances were placed once, after the first rows were measured (§14).
-    pub rows_placed: bool,
+    pub(crate) plans: HashMap<u32, crate::render::row_size::Plan>,
     /// Added by track H: slots of a unit swapped for a new compile of it (`crate::units::reload::swap_in`),
     /// with the proto their block (if attached) is of: detached on the next pass whatever their
     /// grace, and attached again from their new proto in the same pass.
@@ -1878,6 +1910,7 @@ pub struct Carried {
 
 impl LazyRuntime {
     pub fn reset(&mut self, scene: &Scene) {
+        self.free_sites.clear();
         self.slots = (0..scene.lazy.slots.len()).map(|_| SlotState::default()).collect();
         self.free_lists = (0..scene.lazy.protos.len()).map(|_| Vec::new()).collect();
         self.next_zparent = scene.lazy.next_zparent;
@@ -1892,7 +1925,7 @@ impl LazyRuntime {
         self.total_reuses = 0;
         self.total_detaches = 0;
         self.total_measures = 0;
-        self.rows_placed = false;
+        self.plans.clear();
         self.swap_now.clear();
         self.carry.clear();
         self.reads = None;
@@ -1952,6 +1985,79 @@ impl LazyRuntime {
         self.idle = None;
     }
 
+    pub fn make_sites(&mut self, scene: &mut Scene, parent: usize) {
+        let l = &mut scene.lazy;
+        let row = &l.slots[parent];
+        let Some(sites) = l.nested.get(&row.proto) else { return };
+        let mut reloc = ProtoReloc::new(&l.protos[row.proto as usize], row, self.slots[parent].block.as_ref().unwrap());
+        let made: Vec<_> = sites.iter().map(|s| reloc.child(s)).collect();
+        for site in made {
+            let i = if let Some(i) = self.free_sites.pop() {
+                l.slots[i] = site;
+                i
+            } else {
+                l.slots.push(site);
+                self.slots.push(SlotState::default());
+                self.slots.len() - 1
+            };
+            self.slots[i].parent = Some(parent);
+            self.slots[parent].children.push(i);
+        }
+        self.reads = None;
+    }
+
+    pub fn drop_sites(&mut self, scene: &mut Scene, parent: usize) {
+        for i in std::mem::take(&mut self.slots[parent].children) {
+            debug_assert!(self.slots[i].block.is_none());
+            self.slots[i] = SlotState::default();
+            let site = &mut scene.lazy.slots[i];
+            site.when = Expr::K(0.0);
+            site.selector = None;
+            site.text_selector = None;
+            site.choices.clear();
+            site.instance = None;
+            self.free_sites.push(i);
+            self.reads = None;
+        }
+    }
+
+    pub fn relocate_bindings(&self, scene: &Scene, i: usize, b: &mut crate::units::mount::Bindings) {
+        let Some(parent) = self.slots[i].parent else { return };
+        let row = &scene.lazy.slots[parent];
+        let r = ProtoReloc::new(&scene.lazy.protos[row.proto as usize], row, self.slots[parent].block.as_ref().unwrap());
+        for (_, p) in &mut b.params { *p = r.prop(*p); }
+        for (_, f) in &mut b.facts { *f = r.fact(*f); }
+        for (_, t) in &mut b.texts { *t = r.text(*t); }
+        for (_, t) in &mut b.images { *t = r.image(*t); }
+        for (_, s) in &mut b.signals { *s = r.signal(*s); }
+    }
+
+    /// Splice a row's children within its range, including the boundary after its last rule.
+    fn order(&self, scene: &Scene, base: usize, at: fn(&LazySlot) -> usize, range: fn(&SlotBlock) -> Range<usize>) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        let mut roots: Vec<_> = self.slots.iter().enumerate().filter(|(_, s)| s.block.is_some() && s.parent.is_none()).collect();
+        roots.sort_by_key(|&(i, _)| at(&scene.lazy.slots[i]));
+        for (i, state) in roots {
+            let place = at(&scene.lazy.slots[i]);
+            out.extend(start..place);
+            start = place;
+            let block = range(state.block.as_ref().unwrap());
+            let mut k = block.start;
+            for &j in &state.children {
+                if let Some(child) = &self.slots[j].block {
+                    let before = at(&scene.lazy.slots[j]);
+                    out.extend(k..before);
+                    out.extend(range(child));
+                    k = before;
+                }
+            }
+            out.extend(k..block.end);
+        }
+        out.extend(start..base);
+        out
+    }
+
     pub fn active(&self) -> bool {
         !self.slots.is_empty()
     }
@@ -1978,53 +2084,10 @@ impl LazyRuntime {
                 }
             }
         }
-        // Spliced behavior order: base behaviors `0..base_behaviors` with each attached slot's
-        // behaviors spliced BEFORE `slot.at_behavior`.
-        let mut att_beh: Vec<(usize, Range<usize>)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, st)| st.block.as_ref().map(|b| (scene.lazy.slots[i].at_behavior, b.behaviors.clone())))
-            .collect();
-        att_beh.sort_by_key(|(at, _)| *at);
-        let mut b_ord = Vec::with_capacity(scene.behaviors.len());
-        let mut ai = 0;
-        for i in 0..=scene.lazy.base_behaviors {
-            while ai < att_beh.len() && att_beh[ai].0 == i {
-                for k in att_beh[ai].1.clone() {
-                    b_ord.push(k as u32);
-                }
-                ai += 1;
-            }
-            if i < scene.lazy.base_behaviors {
-                b_ord.push(i as u32);
-            }
-        }
-        self.behavior_order = Some(b_ord);
-
-        // Spliced rule order: base rules `0..base_rules` with each attached slot's rules spliced
-        // BEFORE `slot.at_rule`.
-        let mut att_rul: Vec<(usize, Range<usize>)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, st)| st.block.as_ref().map(|b| (scene.lazy.slots[i].at_rule, b.rules.clone())))
-            .collect();
-        att_rul.sort_by_key(|(at, _)| *at);
-        let mut r_ord = Vec::with_capacity(scene.rules.len());
-        let mut ri = 0;
-        for i in 0..=scene.lazy.base_rules {
-            while ri < att_rul.len() && att_rul[ri].0 == i {
-                for k in att_rul[ri].1.clone() {
-                    r_ord.push(k as u32);
-                }
-                ri += 1;
-            }
-            if i < scene.lazy.base_rules {
-                r_ord.push(i as u32);
-            }
-        }
-        self.rule_order = Some(r_ord);
+        let behaviors = self.order(scene, scene.lazy.base_behaviors, |s| s.at_behavior, |b| b.behaviors.clone());
+        let rules = self.order(scene, scene.lazy.base_rules, |s| s.at_rule, |b| b.rules.clone());
+        self.behavior_order = Some(behaviors.into_iter().map(|i| i as u32).collect());
+        self.rule_order = Some(rules.into_iter().map(|i| i as u32).collect());
         self.generation += 1;
     }
 
@@ -2034,26 +2097,7 @@ impl LazyRuntime {
         if !self.has_tail_parts(scene) {
             return scene.z_arrange(c);
         }
-        let base_n = scene.lazy.base_instrs;
-        let mut attached: Vec<(usize, Range<usize>)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, st)| st.block.as_ref().map(|b| (scene.lazy.slots[i].at_instr, b.instrs.clone())))
-            .collect();
-        attached.sort_by_key(|(at, _)| *at);
-        let total: usize = base_n + attached.iter().map(|(_, r)| r.len()).sum::<usize>();
-        let mut raw_order = Vec::with_capacity(total);
-        let mut ai = 0;
-        for i in 0..=base_n {
-            while ai < attached.len() && attached[ai].0 == i {
-                raw_order.extend(attached[ai].1.clone());
-                ai += 1;
-            }
-            if i < base_n {
-                raw_order.push(i);
-            }
-        }
+        let raw_order = self.order(scene, scene.lazy.base_instrs, |s| s.at_instr, |b| b.instrs.clone());
 
         // Map each instruction index to its position in `raw_order` (usize::MAX if detached).
         let mut raw_pos = vec![usize::MAX; scene.instrs.len()];

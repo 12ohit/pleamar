@@ -8621,6 +8621,7 @@ impl<'a> Compiler<'a> {
         }
         let body_entries: Vec<&'a Entry> = n.body.as_deref().unwrap_or(&[]).iter().collect();
         let pushed_outer_rules = self.push_outer_rule_words(&body_entries);
+        let already_cut = self.e.rows.cut.len();
         let unrolled = self.unroll(body_entries, &mut Vec::new(), &mut children);
         let window = std::mem::replace(&mut self.auto_window, outer_window);
         if let Err(e) = unrolled {
@@ -8725,6 +8726,14 @@ impl<'a> Compiler<'a> {
                 ([], _) => return Err(CompileError::at(x.line, x.col, "an empty `between` separates nothing: `between { box { size: 200, 1; color: ink } }`")),
                 _ => return Err(CompileError::at(x.line, x.col, "a `between` with several things has to say how much room it takes: `between { size: 200, 9; … }`")),
             });
+        }
+        // A whole row must be the one child of its for. Only extend a cut once that
+        // child compiled successfully. A refused list keeps exactly its usual copies.
+        let mut single = std::collections::HashSet::new();
+        for e in n.body.as_deref().unwrap_or(&[]) {
+            if let Entry::Node(f) = e && matches!(f.body.as_deref(), Some([Entry::Node(_)])) {
+                single.insert(f as *const Node as usize);
+            }
         }
         // The children come out of a queue: after each one (except the first) its separator slips in,
         // which is seen if that child is there and some of the earlier ones too.
@@ -8903,8 +8912,7 @@ impl<'a> Compiler<'a> {
             // once, attached while it is near what the list shows (`PLEAMAR_LAZY_ROWS=1`, §14 of
             // `docs/design-deferred-include.md`). What cannot be is read as before.
             let mut row_slot: Option<usize> = None;
-            if std::env::var_os("PLEAMAR_LAZY_ROWS_LOG").is_some()
-                && extra > 0
+            if extra > 0
                 && self.pass == 2
                 && crate::lazy::rows_enabled()
                 && self.scopes.last().and_then(|s| s.row_of.as_ref()).is_some_and(|r| r.k == 0)
@@ -8915,8 +8923,10 @@ impl<'a> Compiler<'a> {
                     "the row has its own show:"
                 } else if scroller.is_none() {
                     "its list does not scroll itself (no view:)"
-                } else if forced.is_some() {
+                } else if forced.is_some() || separator.is_some() {
                     "a separator"
+                } else if !self.scopes.last().and_then(|s| s.row_of.as_ref()).is_some_and(|r| single.contains(&r.site)) {
+                    "more than one statement in the row"
                 } else if inside.is_some() {
                     "written from outside a component (slot)"
                 } else if self.hoisting.is_some() {
@@ -8926,7 +8936,10 @@ impl<'a> Compiler<'a> {
                 } else {
                     "candidate"
                 };
-                eprintln!("rowinst · {}: {why}", super::location(self.files, child.line));
+                if why != "candidate" {
+                    let r = self.scopes.last().unwrap().row_of.as_ref().unwrap();
+                    self.e.lazy.row_notes.insert(format!("{} at {}: {why}", r.model, super::location(self.files, child.line)));
+                }
             }
             if lazy_slot.is_none()
                 && shown_by.is_none()
@@ -8937,13 +8950,23 @@ impl<'a> Compiler<'a> {
                 && self.pass == 2
                 && self.hoisting.is_none()
                 && !self.lazy.in_proto
-                && self.scopes.last().is_some_and(|s| s.row_of.is_some())
+                && separator.is_none() && extra == 1
+                && self.scopes.last().and_then(|s| s.row_of.as_ref()).is_some_and(|r| single.contains(&r.site))
                 && crate::lazy::rows_enabled()
             {
                 self.lazy.row_proto = true;
                 lazy_slot = self.branch_proto(child, &Expr::K(1.0));
                 self.lazy.row_proto = false;
                 if lazy_slot.is_some() {
+                    let row = self.scopes.last().unwrap().row_of.as_ref().unwrap();
+                    if row.k == 0 && let Some(i) = self.e.rows.cut.iter().position(|c| c.model == row.model) && i >= already_cut {
+                        let cut = self.e.rows.cut.remove(i);
+                        for k in (cut.made..cut.capacity).rev() {
+                            let mut it = self.for_iteration(&row.var, &row.model, k, &row.from, row.keyed);
+                            it.row_of = Some(stamp::RowOf { k, ..row.clone() });
+                            queue.insert(cut.made - 1, (child, vec![Rc::new(it)], None));
+                        }
+                    }
                     stamp::refuse("its rows are instances");
                     row_slot = Some(self.e.lazy.slots.len());
                 }
@@ -10709,7 +10732,7 @@ impl<'a> Compiler<'a> {
     /// `for` makes the ones its list has reached so far (`rows`), and the scene says so.
     /// One that starts further on (`from`) is a window over its list: all of them.
     fn rows_made(&mut self, model: &str, capacity: usize, from: &Expr) -> usize {
-        if from.literal_value() != Some(0.0) {
+        if self.lazy.row_proto || from.literal_value() != Some(0.0) {
             return capacity;
         }
         if !self.e.models.iter().any(|m| m.name == model) {
@@ -10956,7 +10979,17 @@ impl<'a> Compiler<'a> {
 
     fn rule(&mut self, n: &Node, word: &str, c: &mut Cur) -> R<()> {
         let mut payload_name: Option<String> = None;
+        let first = self.e.rules.len();
         let r = self.rule_inner(n, word, c, &mut payload_name);
+        if let Some(row) = self.scopes.iter().rev().find_map(|s| s.row_of.as_ref()) {
+            for rule in &mut self.e.rules[first..] {
+                if let Trigger::On(id) = &mut rule.when
+                    && let Some(local) = self.mounts.row_events.get(&(row.site, row.k, id.0))
+                {
+                    *id = *local;
+                }
+            }
+        }
         if payload_name.is_some() {
             self.scopes.pop();
         }

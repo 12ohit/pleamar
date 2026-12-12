@@ -39,6 +39,10 @@ pub(super) struct LazyCompile<'a> {
     /// that would be made only where shown: such a row is not an instance yet (nested slots are not done).
     pub row_proto: bool,
     pub heavy_inside: usize,
+    pub mount_texts: Vec<u32>,
+    pub mount_images: Vec<u32>,
+    nested: Vec<(usize, u32)>,
+    signals: HashMap<u32, Vec<u32>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -113,6 +117,9 @@ impl<'a> Compiler<'a> {
             None
         };
         if let Some(why) = why {
+            if self.lazy.row_proto && row.k == 0 {
+                self.e.lazy.row_notes.insert(format!("{} at {}: {why}", row.model, crate::language::location(files, child.line)));
+            }
             refused(why);
             return None;
         }
@@ -143,6 +150,9 @@ impl<'a> Compiler<'a> {
                     Some((idx, when))
                 }
                 Err(why) => {
+                    if self.lazy.row_proto {
+                        self.e.lazy.row_notes.insert(format!("{} at {}: {why}", row.model, crate::language::location(files, child.line)));
+                    }
                     refused(&why);
                     self.lazy.protos_by_key.insert(key, u32::MAX);
                     None
@@ -233,6 +243,11 @@ impl<'a> Compiler<'a> {
         let outer_ptrs: Vec<*const Scope> = self.scopes[..row_idx].iter().map(Rc::as_ptr).collect();
         let cap_guard = stamp::ProtoCapture::begin(outer_ptrs, row.clone());
 
+        let at_signals = self.e.signals.len();
+        let at_slots = self.e.lazy.slots.len();
+        let at_pending = self.mounts.pending.len();
+        self.lazy.mount_texts.clear();
+        self.lazy.mount_images.clear();
         let at_instrs = self.e.instrs.len();
         let at_props = self.e.props.len();
         let at_behaviors = self.e.behaviors.len();
@@ -299,7 +314,7 @@ impl<'a> Compiler<'a> {
             fail = Some("declares texts, images or types inside branch".to_owned());
         } else if self.e.rows.cut.len() > at_rows_cut || self.inner_cut.len() > at_inner_cut {
             fail = Some("contains a row-cut inner list".to_owned());
-        } else if self.starts_others().iter().zip(&at_others).enumerate().any(|(k, (a, b))| a != b && !OTHERS_NOTED.contains(&k)) {
+        } else if self.starts_others().iter().zip(&at_others).enumerate().any(|(k, (a, b))| a != b && !(self.lazy.row_proto && k == 8) && !OTHERS_NOTED.contains(&k)) {
             const NAMES: [&str; 59] = [
                 "brought", "scenes", "libraries", "zones", "sources", "hints", "zone_springs", "fonts", "signals", "layers", "gestures", "pose", "postures", "rules",
                 "surfaces", "attachments", "shaders", "blur_values", "popups", "models", "translations", "text_versions", "plugins", "services", "spans",
@@ -339,7 +354,16 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        let rollback = |o: &mut Self, temp_zone_keys: &[String]| {
+        let rollback = |o: &mut Self, temp_zone_keys: &[String], success: bool| {
+            if !success {
+                o.e.signals.truncate(at_signals);
+                o.signals.0.retain(|_, s| (s.0 as usize) < at_signals);
+                o.mounts.row_events.retain(|_, s| (s.0 as usize) < at_signals);
+                o.e.lazy.public_events.retain(|&s, _| (s as usize) < at_signals);
+                o.e.lazy.slots.truncate(at_slots);
+                o.mounts.pending.truncate(at_pending);
+                o.lazy.slot_rule_nodes.retain(|&(i, _)| i < at_slots);
+            }
             for k in temp_zone_keys {
                 o.zones.remove(k);
             }
@@ -394,7 +418,7 @@ impl<'a> Compiler<'a> {
         };
 
         if let Some(why) = fail {
-            rollback(self, &[]);
+            rollback(self, &[], false);
             return Err(why);
         }
 
@@ -428,11 +452,21 @@ impl<'a> Compiler<'a> {
         let mut temp_zone_keys: Vec<String> = Vec::new();
         let proto_candidates: Vec<Candidate> = self.candidates.drain(at_candidates..).collect();
         for k in proto_candidates {
+            if let Some(i) = k.name.strip_prefix("·lbslot").and_then(|n| n.parse::<usize>().ok()) {
+                let slot = &mut self.e.lazy.slots[i];
+                slot.under = k.under.into_iter().skip(at_under_len).collect();
+                slot.visible = k.visible;
+                slot.zblock = k.zblock.map(|b| b - at_zblocks as u32);
+                slot.within = k.within.as_ref().and_then(|w| proto_zone_map.get(w).copied());
+                slot.at_instr -= at_instrs;
+                slot.at_behavior -= at_behaviors;
+                continue;
+            }
             if !(k.forced || k.active.is_some() || named.contains(&k.name)) {
                 continue;
             }
             if k.at < at_instrs || self.zones.contains_key(&k.name) {
-                rollback(self, &temp_zone_keys);
+                rollback(self, &temp_zone_keys, false);
                 return Err("zone position or name conflict".to_owned());
             }
             let local_z = ZoneId(proto_zones.len() as u32);
@@ -445,7 +479,7 @@ impl<'a> Compiler<'a> {
                 Some(w) => match proto_zone_map.get(&w).copied() {
                     Some(z) => Some(z),
                     None => {
-                        rollback(self, &temp_zone_keys);
+                        rollback(self, &temp_zone_keys, false);
                         return Err(format!("zone references external scroll container '{w}'"));
                     }
                 },
@@ -454,7 +488,7 @@ impl<'a> Compiler<'a> {
             let zblock = match k.zblock {
                 Some(b) if (b as usize) >= at_zblocks => Some(b - at_zblocks as u32),
                 Some(_) => {
-                    rollback(self, &temp_zone_keys);
+                    rollback(self, &temp_zone_keys, false);
                     return Err("zone belongs to external zblock".to_owned());
                 }
                 None => None,
@@ -535,7 +569,9 @@ impl<'a> Compiler<'a> {
         // Compile prototype's rules now.
         let saved_scopes = std::mem::take(&mut self.scopes);
         let mut rule_err: Option<String> = None;
+        let mut starts = Vec::new();
         for (rn, rscopes) in proto_rule_nodes {
+            starts.push(scroll_rules.len() + self.e.rules.len() - at_rules_e);
             self.scopes = rscopes;
             let mut c = Cur::new(&rn.head, rn.line, rn.col);
             let word = c.id("on or every").unwrap_or_default();
@@ -546,13 +582,14 @@ impl<'a> Compiler<'a> {
         }
         self.scopes = saved_scopes;
         if let Some(why) = rule_err {
-            rollback(self, &temp_zone_keys);
+            rollback(self, &temp_zone_keys, false);
             return Err(format!("rule compile error: {why}"));
         }
+        starts.push(scroll_rules.len() + self.e.rules.len() - at_rules_e);
         let mut proto_rules: Vec<Rule> = self.e.rules.drain(at_rules_e..).collect();
         for r in &mut proto_rules {
             if let Err(why) = remap_rule_zones(r, at_zones) {
-                rollback(self, &temp_zone_keys);
+                rollback(self, &temp_zone_keys, false);
                 return Err(why);
             }
         }
@@ -576,6 +613,21 @@ impl<'a> Compiler<'a> {
 
         // Discover row-dependent external (base) IDs referenced by this prototype.
         let mut ids = IdCollector::default();
+        self.lazy.slot_rule_nodes.retain(|&(i, node)| {
+            if i < at_slots { return true; }
+            self.e.lazy.slots[i].at_rule = starts[node - at_rules];
+            false
+        });
+        ids.texts.extend(self.lazy.mount_texts.drain(..));
+        ids.images.extend(self.lazy.mount_images.drain(..));
+        for (i, slot) in self.e.lazy.slots.iter().enumerate().skip(at_slots) {
+            self.lazy.nested.push((i, self.e.lazy.protos.len() as u32));
+            ids.expr(&slot.when);
+            ids.opt(&slot.selector);
+            ids.opt(&slot.visible);
+            if let Some(t) = slot.text_selector { ids.texts.insert(t.0); }
+            for t in &slot.under { ids.transform(t); }
+        }
         for i in &proto_instrs { ids.instr(i); }
         for b in &proto_behaviors { ids.behavior(b); }
         for z in &proto_zones { ids.zone(z); }
@@ -645,7 +697,7 @@ impl<'a> Compiler<'a> {
         let zparent_span = self.next_zparent.saturating_sub(at_next_zparent);
 
         // Clean up compiler tables and restore state to before prototype compilation.
-        rollback(self, &temp_zone_keys);
+        rollback(self, &temp_zone_keys, true);
 
         let proto = LazyProto {
             row_var: row.var.clone(),
@@ -679,6 +731,9 @@ impl<'a> Compiler<'a> {
             ext_images,
         };
         let idx = self.e.lazy.protos.len() as u32;
+        if self.e.signals.len() > at_signals {
+            self.lazy.signals.insert(idx, (at_signals as u32..self.e.signals.len() as u32).collect());
+        }
         self.e.lazy.protos.push(proto);
         Ok(idx)
     }
@@ -744,6 +799,19 @@ impl<'a> Compiler<'a> {
                 format!("#{}{}", proto.row_var, slot.row_k),
                 format!("{}.{}", proto.row_model, slot.row_k),
             ];
+            if slot.row_k != proto.row_k && let Some(ids) = self.lazy.signals.get(&slot.proto) {
+                for &id in ids {
+                    let (name, outgoing) = self.e.signals[id as usize];
+                    let carried = stamp::carry_name(name, &marks, &empty_counters, 0, 0);
+                    if name == carried { continue; }
+                    let local = self.e.signals.len() as u32;
+                    self.e.signals.push((interned(&carried), outgoing));
+                    if let Some(&public) = self.e.lazy.public_events.get(&id) {
+                        self.e.lazy.public_events.insert(local, public);
+                    }
+                    slot.row_signals.push((id, local));
+                }
+            }
             for (fid, name) in &proto.ext_facts {
                 let carried = stamp::carry_name(name, &marks, &empty_counters, 0, 0);
                 if let Some(&target) = self.facts.get(&carried) {
@@ -783,6 +851,17 @@ impl<'a> Compiler<'a> {
         self.e.lazy.base_zone_springs = self.e.zone_springs.len();
         self.e.lazy.next_zparent = self.next_zparent;
         self.finish_mounts();
+        // The mount pass needs stable site indices. Only now separate the templates.
+        let l = &mut self.e.lazy;
+        let mut nested = self.lazy.nested.drain(..).peekable();
+        for (i, slot) in std::mem::take(&mut l.slots).into_iter().enumerate() {
+            if let Some((_, proto)) = nested.next_if(|&(k, _)| k == i) {
+                l.nested.entry(proto).or_default().push(slot);
+            } else {
+                l.slots.push(slot);
+            }
+        }
+        l.base_slots = l.slots.len();
     }
 }
 

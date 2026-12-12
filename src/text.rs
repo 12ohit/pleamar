@@ -2061,6 +2061,15 @@ impl Texts {
 
     /// A text's layout, if it is ready; if not, it is ordered and the last one
     /// seen at that place is returned. `place` is the position in the draw list.
+    /// A measurement has no drawing place. Never return another record's last layout.
+    pub(crate) fn measure(&mut self, key: LayoutKey) -> Option<(f32, f32)> {
+        if let Some(m) = self.layouts.get(&key) { return Some(m.size); }
+        if !self.rebuilding && self.requested.insert(key.clone()) {
+            let _ = self.to_workshop_send(Job::Layout(key, self.generation));
+        }
+        None
+    }
+
     pub fn layout(&mut self, place: usize, key: LayoutKey) -> Option<Arc<Layout>> {
         if let Some(r) = &mut self.recording {
             r.push(WorkingKey::Layout(key.clone()));

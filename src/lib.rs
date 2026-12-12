@@ -646,6 +646,7 @@ fn args(given: Vec<String>) -> Args {
                                 println!("pages  · always made (inside another page, or declaring a fact, model, event or live text below its own level): {}", made.join(", "));
                             }
                         }
+                        for note in &e.lazy.row_notes { println!("rows   · read as before: {note}"); }
                         if !e.lazy.is_empty() {
                             let proto_instrs: usize = e.lazy.protos.iter().map(|p| p.instrs.len()).sum();
                             let proto_props: usize = e.lazy.protos.iter().map(|p| p.props.len()).sum();
@@ -653,6 +654,11 @@ fn args(given: Vec<String>) -> Args {
                             let rows = e.lazy.slots.iter().filter(|s| s.row).count();
                             if rows > 0 {
                                 let protos: std::collections::BTreeSet<u32> = e.lazy.slots.iter().filter(|s| s.row).map(|s| s.proto).collect();
+                                for &id in &protos {
+                                    let p = &e.lazy.protos[id as usize];
+                                    let count = e.lazy.slots.iter().filter(|s| s.row && s.proto == id).count();
+                                    println!("rows   · {}: {count} slots, rows as instances ({} instructions each)", p.row_model, p.instrs.len());
+                                }
                                 println!("lazy   · rows as instances (PLEAMAR_LAZY_ROWS): {rows} rows of {} list(s)", protos.len());
                             }
                         }

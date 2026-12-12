@@ -1020,6 +1020,90 @@ fn texts_named(i: &Instr, tip: &Texts, out: &mut Vec<u32>) {
     }
 }
 
+fn markdown_options(style: &Style) -> crate::markdown::Options {
+    let picture_lines = style.images.map_or(0, |h| (h / (style.px * style.line_height)).ceil().max(1.0) as u32);
+    crate::markdown::Options { picture_lines, boxed: style.code_block.is_some(), paragraph: style.paragraph.is_some(), list_indent: style.list_indent }
+}
+
+type TextMark = (u32, u32, Option<[f32; 3]>, u8);
+
+fn text_marks(text: &str, style: &Style, c: Ctx) -> Vec<TextMark> {
+    let color = |col: &Color| [col[0].eval(c), col[1].eval(c), col[2].eval(c)];
+    // `mark from..to, …`: its bytes as they are now, on whole letters.
+    let marks: Vec<(u32, u32, Option<[f32; 3]>, u8)> = style
+        .marks
+        .iter()
+        .filter_map(|m| {
+            let edge = |e: &crate::scene::Expr| {
+                let mut k = (e.eval(c).max(0.0) as usize).min(text.len());
+                while !text.is_char_boundary(k) {
+                    k -= 1;
+                }
+                k as u32
+            };
+            let (a, b) = (edge(&m.from), edge(&m.to));
+            (a < b).then(|| (a, b, m.color.as_ref().map(color), m.look))
+        })
+        .collect();
+    marks
+}
+
+/// Drawing and a detached row ask the workshop for precisely the same layout.
+fn text_layout_key(text: &str, style: &Style, width: &Option<Kid>, c: Ctx, texts: &[String], marks: &[TextMark],
+                   md_marks: &[(u32, u32, u8)], md_blocks: &[crate::markdown::Block], md_inline: &[crate::markdown::InlinePicture]) -> LayoutKey {
+    // The marks that change how it is laid out: the markdown's and the scene's.
+    let looks: Vec<(u32, u32, u8)> = marks.iter().filter(|m| m.3 != 0).map(|m| (m.0, m.1, m.3)).collect();
+    let laid: Vec<(u32, u32, u8)> = md_marks.iter().filter(|m| m.2 & crate::markdown::LOOKS != 0).map(|m| (m.0, m.1, m.2 & crate::markdown::LOOKS)).collect();
+    let laid = crate::markdown::merged(text.len(), &laid, &looks);
+    let key = if laid.is_empty() {
+        LayoutKey::new(text, style, width.as_ref().map(|w| w.eval(c)))
+    } else {
+        LayoutKey::marked(text.to_string(), laid, style, width.as_ref().map(|w| w.eval(c)))
+    };
+    let key = key.paragraphed(style.paragraph.filter(|_| style.markdown)).blocked(md_blocks.to_vec()).pictured(md_inline);
+    // A size that changes, at the value it has now (whole quarter
+    // pixels: a size that glides does not shape a new layout each frame).
+    let key = match &style.size {
+        // (Only numbers written, with `live values`: exactly, as a constant size is.)
+        Some(e) if style.size_exact => key.sized(e.eval(c)),
+        Some(e) => key.sized((e.eval(c) * 4.0).round().max(4.0) / 4.0),
+        None => key,
+    };
+    // A family from a text (`family: face`), as it says now.
+    let key = match style.family_from {
+        Some(t) => key.familied(texts.get(t.0 as usize).map(|f| f.trim()).filter(|f| !f.is_empty()).map(crate::scene::intern)),
+        None => key,
+    };
+    let key = match &style.weight_of {
+        Some(e) if style.weight_exact => key.weighted(e.eval(c) as u16),
+        Some(e) => key.weighted((e.eval(c) / 100.0).round().clamp(1.0, 9.0) as u16 * 100),
+        None => key,
+    };
+    // How many lines, if it changes (`lines: if(open, 12, 2)`): whole ones, and
+    // none or fewer is as many as it has.
+    let key = match &style.lines_of {
+        Some(e) => key.lined(Some(e.eval(c).round()).filter(|n| *n >= 1.0).map(|n| n.min(10_000.0) as usize)),
+        None => key,
+    };
+    key
+}
+
+pub(crate) fn measured_key(instr: &Instr, c: Ctx, texts: &[String]) -> LayoutKey {
+    let Instr::Text { content, style, width, .. } = instr else { unreachable!() };
+    let source = content_text(content, c, texts);
+    let key = |text: &str, marks: &[_], blocks: &[_], inline: &[_]| {
+        text_layout_key(text, style, width, c, texts, &text_marks(text, style, c), marks, blocks, inline)
+    };
+    if style.markdown {
+        let md = crate::markdown::read(&source, markdown_options(style));
+        key(&md.text, &md.marks, &md.blocks, &md.inline)
+    } else if let Some((text, pics)) = crate::markdown::plain_pictures(&source) {
+        key(&text, &[], &[], &pics)
+    } else {
+        key(&source, &[], &[], &[])
+    }
+}
+
 pub fn content_text<'t>(content: &'t Content, c: Ctx, texts: &'t [String]) -> std::borrow::Cow<'t, str> {
     use std::borrow::Cow;
     match content {
@@ -4110,10 +4194,7 @@ impl DrawList {
                     let text = content_text(content, c, texts);
                     // With `markdown:`, its marks go; everything from here on reads it without them.
                     // With `images:`, a picture alone on its line takes as many lines as it is tall.
-                    let picture_lines = style.images.map_or(0, |h| (h / (style.px * style.line_height)).ceil().max(1.0) as u32);
-                    // Pictures among its words (`![alt](where){…}`), markdown or not: each a letter of it.
-                    // (Read once while it says the same: see `md_memo`.)
-                    let md_read = style.markdown.then(|| self.md_read(idx, &text, crate::markdown::Options { picture_lines, boxed: style.code_block.is_some(), paragraph: style.paragraph.is_some(), list_indent: style.list_indent }));
+                    let md_read = style.markdown.then(|| self.md_read(idx, &text, markdown_options(style)));
                     let no_inline: Vec<crate::markdown::InlinePicture>;
                     let (text, md_marks, md_links, md_pictures, md_code, md_blocks, md_inline): (std::borrow::Cow<str>, &[(u32, u32, u8)], &[(u32, u32, String)], &[crate::markdown::Picture], &[crate::markdown::CodeBlock], &[crate::markdown::Block], &[crate::markdown::InlinePicture]) = if let Some(r) = &md_read {
                         (std::borrow::Cow::Borrowed(r.text.as_str()), &r.marks, &r.links, &r.pictures, &r.code, &r.blocks, &r.inline)
@@ -4123,32 +4204,8 @@ impl DrawList {
                     } else {
                         (text, &[], &[], &[], &[], &[], &[])
                     };
-                    // `mark from..to, …`: its bytes as they are now, on whole letters.
-                    let marks: Vec<(u32, u32, Option<[f32; 3]>, u8)> = style
-                        .marks
-                        .iter()
-                        .filter_map(|m| {
-                            let edge = |e: &crate::scene::Expr| {
-                                let mut k = (e.eval(c).max(0.0) as usize).min(text.len());
-                                while !text.is_char_boundary(k) {
-                                    k -= 1;
-                                }
-                                k as u32
-                            };
-                            let (a, b) = (edge(&m.from), edge(&m.to));
-                            (a < b).then(|| (a, b, m.color.as_ref().map(color), m.look))
-                        })
-                        .collect();
-                    // The marks that change how it is laid out: the markdown's and the scene's.
-                    let looks: Vec<(u32, u32, u8)> = marks.iter().filter(|m| m.3 != 0).map(|m| (m.0, m.1, m.3)).collect();
-                    let laid: Vec<(u32, u32, u8)> = md_marks.iter().filter(|m| m.2 & crate::markdown::LOOKS != 0).map(|m| (m.0, m.1, m.2 & crate::markdown::LOOKS)).collect();
-                    let laid = crate::markdown::merged(text.len(), &laid, &looks);
-                    let key = if laid.is_empty() {
-                        LayoutKey::new(&text, style, width.as_ref().map(|w| w.eval(c)))
-                    } else {
-                        LayoutKey::marked(text.to_string(), laid, style, width.as_ref().map(|w| w.eval(c)))
-                    };
-                    let key = key.paragraphed(style.paragraph.filter(|_| style.markdown)).blocked(md_blocks.to_vec()).pictured(md_inline);
+                    let marks = text_marks(&text, style, c);
+                    let key = text_layout_key(&text, style, width, c, texts, &marks, md_marks, md_blocks, md_inline);
                     // And what is in a colour of its own: what the markdown marks, in the
                     // colours the text gives it, then each mark; where they meet, the last.
                     let mut paints: Vec<(u32, u32, [f32; 3])> = Vec::new();
@@ -4162,30 +4219,6 @@ impl DrawList {
                         }
                     }
                     paints.extend(marks.iter().filter_map(|m| m.2.map(|col| (m.0, m.1, col))));
-                    // A size that changes, at the value it has now (whole quarter
-                    // pixels: a size that glides does not shape a new layout each frame).
-                    let key = match &style.size {
-                        // (Only numbers written, with `live values`: exactly, as a constant size is.)
-                        Some(e) if style.size_exact => key.sized(e.eval(c)),
-                        Some(e) => key.sized((e.eval(c) * 4.0).round().max(4.0) / 4.0),
-                        None => key,
-                    };
-                    // A family from a text (`family: face`), as it says now.
-                    let key = match style.family_from {
-                        Some(t) => key.familied(texts.get(t.0 as usize).map(|f| f.trim()).filter(|f| !f.is_empty()).map(crate::scene::intern)),
-                        None => key,
-                    };
-                    let key = match &style.weight_of {
-                        Some(e) if style.weight_exact => key.weighted(e.eval(c) as u16),
-                        Some(e) => key.weighted((e.eval(c) / 100.0).round().clamp(1.0, 9.0) as u16 * 100),
-                        None => key,
-                    };
-                    // How many lines, if it changes (`lines: if(open, 12, 2)`): whole ones, and
-                    // none or fewer is as many as it has.
-                    let key = match &style.lines_of {
-                        Some(e) => key.lined(Some(e.eval(c).round()).filter(|n| *n >= 1.0).map(|n| n.min(10_000.0) as usize)),
-                        None => key,
-                    };
                     let text: &str = &text;
                     let (most_lines, left_aligned) = (key.max_lines(), key.left_aligned());
                     // It is ordered even if not visible: so that when it appears, it is already there.

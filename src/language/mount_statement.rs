@@ -815,7 +815,8 @@ pub(super) enum Waiting {
 #[derive(Default)]
 pub(super) struct Mounts<'a> {
     written: HashMap<*const Node, Rc<Written<'a>>>,
-    pending: Vec<Waiting>,
+    pub(super) pending: Vec<Waiting>,
+    pub(super) row_events: HashMap<(usize, usize, u32), SignalId>,
     /// Sites read so far: the hidden name of one without `as` (`mount3`).
     sites: usize,
     /// The names given with `as`, each declared once before the scene's body is read
@@ -876,7 +877,7 @@ impl<'a> Compiler<'a> {
         }
         // Inside a unit being compiled: the inner unit is spliced into the outer one where the mount
         // is written (7.2). Inside any other prototype a mount is not made, as before.
-        if self.lazy.in_proto {
+        if self.lazy.in_proto && !self.lazy.row_proto {
             if UNIT_HOST.with(|u| u.borrow().is_some()) {
                 return self.mount_inner(n, &w);
             }
@@ -885,7 +886,7 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         // A row that mounts a unit is read, not stamped from another row: each has its own instance.
-        stamp::refuse("it mounts a unit");
+        if !self.lazy.row_proto { stamp::refuse("it mounts a unit"); }
         let key = (unit_path(self.dirs, n, &w.path), w.component.clone());
         let found = PRELOADED.with(|p| p.borrow().clone());
         let Some(loaded) = found.as_ref().and_then(|m| m.get(&key)) else {
@@ -930,18 +931,18 @@ impl<'a> Compiler<'a> {
         if UNIT_HOST.with(|u| u.borrow().is_some()) {
             return Err(CompileError::at(n.line, n.col, "a unit mounting another cannot be a mount chosen by a value: mount one of its candidates there"));
         }
-        if self.lazy.in_proto {
+        if self.lazy.in_proto && !self.lazy.row_proto {
             stamp::refuse("it mounts a unit");
             self.last_size = Some((Expr::K(0.0), Expr::K(0.0)));
             return Ok(());
         }
-        stamp::refuse("it mounts a unit");
+        if !self.lazy.row_proto { stamp::refuse("it mounts a unit"); }
         let (when, row) = self.mount_condition(n, w.when)?;
         let (selector, text_selector) = self.selector(value.selector, n)?;
         let found = PRELOADED.with(|p| p.borrow().clone());
         // A value mount with no row-specific arguments uses the same candidate table in
         // every row. Each row still owns its selector, geometry and selected instance.
-        let choice_set = (!crate::units::CHECK_MOUNTS.load(std::sync::atomic::Ordering::Relaxed)
+        let choice_set = (!self.in_row() && !crate::units::CHECK_MOUNTS.load(std::sync::atomic::Ordering::Relaxed)
             && value.candidates.iter().all(|c| c.args.is_empty())).then_some((n.line, n.col));
         if let Some(at) = choice_set && !self.mounts.seen_choice_sets.insert(at) {
             let slot = self.emit_lazy_slot(n, PENDING, when);
@@ -963,6 +964,9 @@ impl<'a> Compiler<'a> {
             choices.push(Choice { key: c.key.clone(), unit, bound: b, row, source: key });
         }
         let slot = self.emit_lazy_slot(n, PENDING, when);
+        // The row collects the selector's inputs before mounts are finished.
+        self.e.lazy.slots[slot].selector = selector.clone();
+        self.e.lazy.slots[slot].text_selector = text_selector;
         self.mounts.pending.push(Waiting::Value { slot, selector, text_selector, choices: Some(choices), choice_set, line: n.line, col: n.col });
         Ok(())
     }
@@ -1263,6 +1267,24 @@ impl<'a> Compiler<'a> {
             }
         }
         signals.sort_unstable();
+        // A value mount has one public interface, but a handler inside its row
+        // hears only that copy. The public event still reaches the host and logic.
+        if !declare && let Some(row) = self.scopes.iter().rev().find_map(|s| s.row_of.as_ref()) {
+            for (_, id) in &mut named_signals {
+                let key = (row.site, row.k, id.0);
+                let name = self.e.signals[id.0 as usize].0;
+                let local = *self.mounts.row_events.entry(key).or_insert_with(|| {
+                    let local = self.e.signal(interned(&format!("{name}#{}{}", row.var, row.k)));
+                    self.e.lazy.public_events.insert(local.0, *id);
+                    local
+                });
+                *id = local;
+            }
+        }
+        if self.lazy.row_proto {
+            self.lazy.mount_texts.extend(texts.iter().map(|(_, t)| t.0));
+            self.lazy.mount_images.extend(images.iter().map(|(_, i)| i.0));
+        }
         Ok(Bound { name, bindings: crate::units::mount::Bindings { facts, texts, images, params, signals: named_signals }, signals })
     }
 

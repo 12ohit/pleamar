@@ -178,7 +178,9 @@ impl Loader {
             // A resolved site already has its maps and has started this plugin name.
             return Some(selected);
         };
-        let p = match super::mount::prepare_deferred(scene, &unit, &selected, mount) {
+        let mut bindings = scene.lazy.deferred_bindings[mount.bindings as usize].clone();
+        rt.relocate_bindings(scene, slot_idx, &mut bindings);
+        let p = match super::mount::prepare_deferred(scene, &unit, &selected, bindings) {
             Ok(p) => p,
             Err(error) => {
                 let proto = unit_error(scene, rt, mount.source, &error);
