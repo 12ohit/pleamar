@@ -123,9 +123,11 @@ fn first_selection_loads_one_unit_and_keeps_the_live_interface() {
     let checked = fixture.pleamar().args(["--check", "host.plm", "--host-only"]).output().unwrap();
     assert!(checked.status.success(), "{}", output(&checked));
     let hidden = fixture.pleamar().args(["--scene", "host.plm", "--film", "hidden", "--seconds", "0.5", "--fps", "30"]).output().unwrap();
-    assert!(hidden.status.success(), "{}", output(&hidden));
-    assert_eq!(fixture.entries("unit"), 0, "{}", output(&hidden));
-    assert!(!output(&hidden).contains("piece starts"));
+    let hidden_log = output(&hidden);
+    assert!(hidden.status.success(), "{hidden_log}");
+    assert!(hidden_log.contains("cache  · host.plm: read from"), "{hidden_log}");
+    assert_eq!(fixture.entries("unit"), 0, "{hidden_log}");
+    assert!(!hidden_log.contains("piece starts"), "{hidden_log}");
     let shown = fixture.pleamar().args([
         "--scene", "host.plm", "--film", "shown", "--no-hud", "--seconds", "2",
         "--fps", "30", "--mouse", "emit:first@100 emit:second@1000",
