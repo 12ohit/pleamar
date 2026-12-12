@@ -1,0 +1,13 @@
+// A unit mounting another (tests/units_nested.rs, 7.2): the inner one is written where the mount
+// is, and its interface (`F.label`, `F.n`) is read here.
+library Panel {
+    text title = "outer"
+    component Body() {
+        size: 300, 90
+        column { at: 10, 10; gap: 4
+            text title { at: 0, 0; size: 10; color: #ffffff }
+            mount "inner.plm" Card() as F
+            text "inner says {F.n, 0}" { at: 0, 0; size: 9; color: #aaffaa }
+        }
+    }
+}

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The units' own format: a change in how units are compiled or written makes every key another.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 const MAGIC: &[u8; 8] = b"PLMUNIT\0";
 /// Magic, format, build, key, the body's length, its checksum.
 const HEADER: usize = 8 + 4 + 8 + 16 + 8 + 8;
@@ -65,13 +65,32 @@ pub fn key_of(files: &[(PathBuf, String)], component: Option<&str>) -> Option<Un
 
 /// The key of the unit at `path` as its files say now; `None` when one cannot be read.
 pub fn key_for(path: &Path, component: Option<&str>) -> Option<UnitKey> {
-    key_of(&crate::language::unit_files::unit_files(path).ok()?, component)
+    key_of(&with_mounts(path, crate::language::unit_files::unit_files(path).ok()?), component)
+}
+
+/// The unit's files with those of the units it mounts inside itself (7.2): a change in an inner
+/// unit is the outer one compiled again (the inner's prototype is spliced into it).
+fn with_mounts(path: &Path, mut files: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> {
+    for m in crate::language::unit_files::unit_mounts(path) {
+        if files.iter().any(|(p, _)| *p == m) {
+            continue;
+        }
+        if let Ok(mf) = crate::language::unit_files::unit_files(&m) {
+            for (p, t) in mf {
+                if !files.iter().any(|(q, _)| *q == p) {
+                    files.push((p, t));
+                }
+            }
+        }
+    }
+    files
 }
 
 /// Track G: the key of the unit at `path` compiled with the shared file `shared` (its bytes are
 /// part of it, after the unit's files); `key_for` when there is none.
 pub fn key_for_shared(path: &Path, component: Option<&str>, shared: Option<&super::Shared>) -> Option<UnitKey> {
-    let mut files = crate::language::unit_files::unit_files(path).ok()?;
+    let files = crate::language::unit_files::unit_files(path).ok()?;
+    let mut files = with_mounts(path, files);
     if let Some(s) = shared {
         files.push((s.path.clone(), format!("\0shared\0{}", s.text)));
     }

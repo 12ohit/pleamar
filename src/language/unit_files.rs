@@ -31,6 +31,40 @@ pub(crate) fn unit_files(path: &Path) -> Result<Vec<(PathBuf, String)>, String> 
     }
 }
 
+/// The files a unit mounts inside itself (`mount "inner.plm" Card()` in its component), one level,
+/// resolved from its folder: they are part of its key and of what is watched with it (7.2).
+pub(crate) fn unit_mounts(path: &Path) -> Vec<PathBuf> {
+    use super::tokens::TokenKind;
+    use super::tree::Entry;
+    let Ok(source) = inputs::read_to_string(path) else { return Vec::new() };
+    let Ok(tokens) = super::tokens::tokenize(&source) else { return Vec::new() };
+    let Ok(entries) = super::tree::parse(&tokens) else { return Vec::new() };
+    let mut out = Vec::new();
+    fn walk(path: &Path, entries: &[Entry], out: &mut Vec<PathBuf>) {
+        for e in entries {
+            let Entry::Node(n) = e else { continue };
+            let is_mount = matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "mount");
+            if is_mount
+                && let Some(TokenKind::Str(p)) = n.head.get(1).map(|t| &t.kind)
+            {
+                let whole = match Path::new(p).is_relative() {
+                    true => path.parent().unwrap_or(Path::new(".")).join(p),
+                    false => PathBuf::from(p),
+                };
+                let whole = inputs::canonical(&whole).unwrap_or(whole);
+                if !out.contains(&whole) {
+                    out.push(whole);
+                }
+            }
+            if let Some(b) = &n.body {
+                walk(path, b, out);
+            }
+        }
+    }
+    walk(path, &entries, &mut out);
+    out
+}
+
 /// A component a library offers: its name, and the first parameter a unit cannot take (its name
 /// and kind, e.g. `r: record`), if any: such a component is a helper of the others, not a unit.
 pub(crate) struct Offered {

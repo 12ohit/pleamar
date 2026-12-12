@@ -1,0 +1,13 @@
+// What outer.plm is with its inner unit unfolded (tests/units_nested.rs).
+import "inner.plm"
+library Panel {
+    text title = "outer"
+    component Body() {
+        size: 300, 90
+        column { at: 10, 10; gap: 4
+            text title { at: 0, 0; size: 10; color: #ffffff }
+            Card()
+            text "inner says {Face.n, 0}" { at: 0, 0; size: 9; color: #aaffaa }
+        }
+    }
+}

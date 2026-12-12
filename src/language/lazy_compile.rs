@@ -26,6 +26,9 @@ pub(super) struct LazyCompile<'a> {
     /// While a prototype is compiled: where its properties start, and the springs it gives to
     /// properties of its row declared before it (a named list's `.scroll`, declared early).
     pub proto_at_props: usize,
+    /// While a prototype is compiled: where its instructions start, so a unit mounted inside it
+    /// says where its own instructions go (`mount_statement`).
+    pub proto_at_instrs: usize,
     pub springs: Vec<(PropId, Spring)>,
     /// What the tree says of the names of a row's branches (`branch_names`), made at the first one.
     pub outside: Option<super::branch_names::Outside<'a>>,
@@ -247,6 +250,7 @@ impl<'a> Compiler<'a> {
 
         self.lazy.in_proto = true;
         self.lazy.proto_at_props = at_props;
+        self.lazy.proto_at_instrs = at_instrs;
         self.lazy.springs.clear();
         // As the layout reads its child (`stack`): in a slot of it, its size what it says.
         self.in_slot = true;

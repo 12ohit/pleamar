@@ -151,7 +151,7 @@ mod lazy_compile;
 #[path = "stamp.rs"]
 mod stamp;
 #[path = "mount_statement.rs"]
-mod mount_statement;
+pub(crate) mod mount_statement;
 pub(crate) use mount_statement::{mounted_files, MOUNTED_MARK};
 
 /// Whether stamping is forced on this thread (`stamp::forced_here`).
@@ -176,6 +176,8 @@ pub(crate) struct UnitHost {
     pub refused: Option<String>,
     /// The scene's images by name, kept at the end of the reading (the scene keeps none).
     pub images: Vec<(String, u32)>,
+    /// What the unit's host shares with it (`share "…"`), for the units it mounts itself too.
+    pub shared: Option<crate::units::Shared>,
 }
 
 thread_local! {

@@ -1,0 +1,14 @@
+// A unit mounted inside another (tests/units_nested.rs, 7.2): its interface is `F.label`, `F.n`
+// in the outer one, its drawing spliced where the mount is written.
+library Face {
+    text label = "inner"
+    fact n = 0
+    component Card() {
+        size: 260, 40
+        group { size: 260, 40
+            box { from: 0, 0; size: 260, 40; corner: 4; color: #224466 }
+            text label { at: 8, 12; anchor: left center; size: 11; color: #ffffff }
+            text "n {n, 0}" { at: 252, 12; anchor: right center; size: 10; color: #ffcc00 }
+        }
+    }
+}

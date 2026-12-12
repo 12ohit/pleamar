@@ -1,0 +1,14 @@
+// expect: ok
+language 0.14
+// A unit mounting another (tests/units_nested.rs): units/outer.plm mounts units/inner.plm; drawn as
+// the same piece unfolded inline (units_nested_inline.plm).
+scene UnitsNested {
+    surface { size: 320, 140 }
+    box { from: 0, 0; size: 320, 140; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        mount "units/outer.plm" Body() as P
+        group { size: 300, 14
+            text "host reads {P.F.n, 0}" { at: 0, 7; anchor: left center; size: 10; color: #aaffaa }
+        }
+    }
+}
