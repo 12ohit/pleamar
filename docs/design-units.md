@@ -362,10 +362,12 @@ rewrite), `mount_statement.rs` (the transparent mount), `reload.rs` (the swap). 
 - Includes at the scene's level or in a `group` of it; one inside a `for` row, a component or another kind of
   node stays inline (a row's would need the row's names bound).
 - A part that includes another (`picker` → `stickerpick`, `thread` → `appline`, `built` → `builtstate`) stays inline.
-- A part that calls a component (its own file's or the scene's) stays inline: the unit would need its source in its
-  key. Next step: compile the component's source into the library (the source goes in the key).
-- A part that includes pages, or is a page of its own with `while`, has not been tried against a page's names
-  (8.3 shows where it breaks).
+- A part that calls a component of the *host*'s carries its source into the library (8.4). A component of its own file
+  would need that file in the key; not yet.
+- A part that draws a *live* host image (`image pic = from path`), or uses a host text as an `input` (`input name`,
+  `focus name`), still stays inline or fails its unit compile (8.4: `bview`, `launcher`, `memory`, `agentpage`).
+- A part that includes pages, or is a page of its own with `while`, works against a page's names (8.3: the marks and
+  the mount no longer make the host's file the page's).
 - A change in what the part declares for the host (a new `fact`, a `let`) reads the whole scene again. Next step:
   those few statements are the host's first passes and could be re-read alone.
 - Rows made (stretch 3): a list that grows past its rows inside an include still reads the whole scene again; the
@@ -374,26 +376,54 @@ rewrite), `mount_statement.rs` (the transparent mount), `reload.rs` (the swap). 
 
 ### 8.3 On ola's real scene (a private copy of the design; release build; `--check ola.plm`, `PLEAMAR_LIVE_VALUES=1 PLEAMAR_LET_GO=rows`)
 
-The design's 13 `include`s of `ola.plm` (and the ones inside the parts) sit inside one `group`, not at the scene's
-level: the first version (scene level only) made 1 unit (`frame.plm`) out of 16 includes met at the top. With
-groups, **13 of 16 become units** at the first reading; 3 stay inline with their reason (`bview` reads a host
-image, `steps` reads from the host what it declares inside, `launcher` calls the component `WsIcon`).
-But the scene with units **does not compile**: after the units that fail alone are sent back inline
-(`screens` mounts a unit, `memory` and `agentpage` read names of their rows, `newversion` shares a name the host
-only has through a `let` it takes again, `prmenu` has no size to mount in a layout), 8 errors are left in the host:
-names declared in the page `chat/changes.plm` (`bw`, `cv_x`, `chat_y`, `cv_in`, `cv_w`, `chat_h`) and the
-component `WsIcon` (declared in that page) read from outside it. Where they are read from has not been found (the
-errors point to a file of the reading's list, by number); the likely cause is a unit whose shared table
-finds the page's name instead of the one it reads inline. So the scene is read again inline, as ever.
+The design's 16 scene-level `include`s of `ola.plm` sit inside one `group` (plus the ones inside the parts, which stay
+inline). With groups, the first reading makes **14 units, 2 inline** (`bview` reads a live host image, `steps` reads from
+the host what it declares inside). Then the units that do not compile alone or cannot be mounted are sent back inline
+one try, and the rest stay units: `screens` (mounts a unit), `memory` and `agentpage` (read names of their own rows),
+`newversion` (shares a name the host only has through another include's `let`), `prmenu` (no size to mount in a layout)
+and `launcher` (see 8.4). **8 includes are units and 8 stay inline; the scene is not read again inline.**
 
-| run (cache) | inline (`=0`) | units (`=1`, falls back) |
+The 8 host errors of the previous state are gone. Their cause was `find_pages`: an include made a unit writes its marks
+(`include·unit`/`include·end`) and its `mount` at the host's line, and `find_pages` took that line's *file* (`ola.plm`)
+as belonging to the page. So every name declared in `ola.plm` (`bw`, `cv_x`, `chat_y`…, all `let`s above the page, and
+the component `WsIcon`) became a page's, and reading it from `thread.plm`'s `share` or from `launcher.plm` failed.
+`find_pages` now skips the marks and the transparent mounts (they are the include's file, not the host's). The log
+(`PLEAMAR_INCLUDE_LOG`) now says the error's file name, not its number.
+
+| run (cache) | inline (`=0`) | units (`=1`) |
 |---|---|---|
-| cold | 4.8 s, 567 MB peak | 18.8 s, 605 MB peak |
-| warm | 0.5 s, 360 MB peak | 0.6 s, 372 MB peak |
+| cold | 4.4 s, 557 MB peak | 11.5 s, 594 MB peak |
+| warm | 0.57 s, 358 MB peak | 0.56 s, 420 MB peak |
 
-Instructions, properties, rules and zones are the same in both (360851 instructions, 110116 properties, 16739 rules,
-15127 zones, 27 prototypes in 3905 slots: it is the inline scene). So today units cost the cold read (the
-reading with units, 3 readings after the blame, the inline one) and gain nothing on this scene: hence the default
-**off**. What would turn it on: find who reads the page's names (log which file, `PLEAMAR_INCLUDE_LOG`), deny the
-include that does it, and mount the ones that remain; then measure the swap of `chat/launcher.plm` (it calls
-`WsIcon`, so it needs the component-in-the-library step first).
+The cold cost is the first reading (compiling the 14 units, 6 of which are then denied) plus the one retry's host
+compile (8 units are already in the process' cache); there is no third reading and no inline fallback. The printed
+counts differ by construction once includes are units: their bodies are prototypes, not the scene's instructions
+(`ola.plm: ok · 104373 properties, 339351 instructions, 15684 rules, 14109 zones` with 35 prototypes against
+`110116 / 360851 / 16739 / 15127` with 27 inline), so `--check` cannot say the same numbers as inline; the equivalence
+is the film (the include-unit films compare frames) and the units' own `--check`.
+
+### 8.4 Host components and figures in an include (done)
+
+A part that calls a component of the host's (`launcher` calls `WsIcon`) no longer stays inline: `scan_host` keeps the
+host's `component`s and its `figure`/`image` declarations (a figure's `file "…"` path made whole), and `build` copies
+the called component's source into the library — recursively, and with the figures it draws and the names it reads
+(shared like the part's own). The source is part of the library's text and so of the unit's key; the figures' files are
+`assets` (keyed and watched). An image of a *live* text (`image pic = from path`, a stream of the host's) is still not
+carried: a shared text is declared after the import that reads it. `bview` stays inline for this.
+
+`launcher` still stays inline for another reason, found here: `lcq` is a host *text* that the part uses as an `input`
+(`input lcq`, `focus lcq`). Inside the unit's synthetic host the component is drawn in a `for`, so the input's text is
+read with an instance mark (`lcq#unit__0#Piece1`) that the unit's scene does not have, and the nested compile fails.
+`memory`/`agentpage` fail the same way (`mcb.0`, `ap_name#unit__0#Piece1`). This is the next step: the unit host's row
+should not mark a text the scene declares (a narrow compiler change was tried and reverted: it moved the name to the
+library's boundary `IncUnit.lcq`, still not the scene's).
+
+### 8.5 Hot reload on the real scene
+
+Not measured: in a headless `--film` of the copy (`--seconds 90`, 1 fps, a `corner:` bumped in `ola.plm` and in
+`frame.plm` at 45 s and 60 s) the watcher reported no change at all, although the same procedure on
+`tests/units_include.plm` swaps the unit (`reload · … only units changed: … (1 instance) swapped in 0.05 ms
+(loaded in 3.3 ms), the scene not read again`, the scene on screen 46 ms after it was put in place). So the swap path
+works; why the real copy's watcher does not fire is open (its file list or a settle loop; `tests/units_include_reload`
+covers the path on a small scene). The default stays **off** until the cold read is closer to inline and `launcher`,
+`memory` and `agentpage` can be units.

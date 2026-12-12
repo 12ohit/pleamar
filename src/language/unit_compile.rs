@@ -854,12 +854,19 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
             }
         }
     }
-    // Signals: every one by its name (`iface.NAME`, or a global), numbered in order.
+    // Signals: every one by its name (`iface.NAME`, or a global), numbered in order. A signal of its
+    // own that carries an instance's marks (`lcq#unit__0#Piece1`: an `input`'s `submit`, raised inside
+    // the unit) is the host's under a name of its own, so it is closed and two units do not share it.
+    let unit_tag: String = whole.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     let (signals, shaders) = crate::lazy::signals_and_shaders(&proto);
     let mut ext_signals = Vec::new();
     for s in signals {
         let n = scene.signals.get(s as usize).map_or("", |x| x.0);
-        if let Some(named) = name_of(n) {
+        let named = name_of(n).or_else(|| {
+            let base = n.split('#').next().unwrap_or(n);
+            (!base.is_empty()).then(|| format!("unit.{unit_tag}.{base}"))
+        });
+        if let Some(named) = named {
             r.signals.push((s, ext_signals.len() as u32));
             ext_signals.push((ext_signals.len() as u32, named));
         }

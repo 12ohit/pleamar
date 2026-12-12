@@ -1966,7 +1966,8 @@ impl<'a> Compiler<'a> {
         let mut v = self.page_reach.borrow_mut();
         if !v.iter().any(|f| f.line == line && f.col == col) {
             let file = &self.page_defs[page].0;
-            v.push(CompileError::at(line, col, format!("'{n}' lives in the page `{file}`, which is there only while its `while` holds: tell it with a fact, or listen to one of its events")));
+            let here = self.files.get(line / super::PER_FILE).map_or("?", |x| x.as_str());
+            v.push(CompileError::at(line, col, format!("'{n}' lives in the page `{file}`, which is there only while its `while` holds: tell it with a fact, or listen to one of its events (read in {here}:{})", line % super::PER_FILE)));
         }
     }
 
@@ -1977,7 +1978,20 @@ impl<'a> Compiler<'a> {
         let mut stack: Vec<Option<usize>> = Vec::new();
         for e in entries {
             let Entry::Node(n) = e else { continue };
-            if matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "include") {
+            let head = n.head.first().and_then(|t| match &t.kind { TokenKind::Id(w) => Some(w.as_str()), _ => None }).unwrap_or("");
+            // A mark or a mount written by `include_units` for an include made a unit: it stands in
+            // the host's file, but it is not a statement of the host's body (a page's file, not
+            // `ola.plm`'s). Counting it as one would make every name of the host's file the page's.
+            if head.starts_with("include·") {
+                continue;
+            }
+            if head == "mount"
+                && let Some(TokenKind::Str(p)) = n.head.get(1).map(|t| &t.kind)
+                && p.ends_with(".include-unit.plm")
+            {
+                continue;
+            }
+            if head == "include" {
                 if n.head.len() == 1 {
                     if let Some(up) = stack.pop() {
                         inside = up;
@@ -7792,7 +7806,8 @@ impl<'a> Compiler<'a> {
         if let Some(&k) = self.page_names.get(&name).filter(|_| self.components.contains_key(&name)) {
             let here = self.scopes.iter().find_map(|e| e.instance.as_ref().map(|(_, l)| *l)).unwrap_or(n.line);
             if !self.within(self.page_of_file.get(here / super::PER_FILE).copied().flatten(), k) {
-                return Err(CompileError::at(n.line, n.col, format!("the component '{name}' lives in the page `{}`, which is there only while its `while` holds: it is used inside it, or declared outside it", self.page_defs[k].0)));
+                let file = self.files.get(n.line / super::PER_FILE).map_or("?", |x| x.as_str());
+                return Err(CompileError::at(n.line, n.col, format!("the component '{name}' lives in the page `{}`, which is there only while its `while` holds: it is used inside it, or declared outside it (used in {file}:{})", self.page_defs[k].0, n.line % super::PER_FILE)));
             }
         }
         let (params, body) = {

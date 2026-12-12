@@ -769,7 +769,7 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
     // units; else —the host reads a name only inline shows— every include is read inline, so its
     // mistakes are told as they always were.
     let mut tries = 0;
-    while let (Err((errors, _)), true) = (&first.0, made > 0 && tries < 6) {
+    while let (Err((errors, files)), true) = (&first.0, made > 0 && tries < 6) {
         tries += 1;
         let said: Vec<(usize, String)> = errors.iter().map(|f| (f.line, f.message.clone())).collect();
         let blamed = include_units::blame(&said);
@@ -777,7 +777,8 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
             eprintln!("includes · {path}: {} errors, {blamed} in units' mounts, try {tries}", said.len());
             for (line, message) in &said {
                 let first_line = message.lines().next().unwrap_or_default();
-                eprintln!("includes ·   file {} line {}: {}", line / PER_FILE, line % PER_FILE, first_line.chars().take(170).collect::<String>());
+                let file = files.get(line / PER_FILE).map_or_else(|| "?".to_owned(), |(p, _)| p.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                eprintln!("includes ·   file {file} line {}: {}", line % PER_FILE, first_line.chars().take(170).collect::<String>());
             }
         }
         if blamed == 0 {

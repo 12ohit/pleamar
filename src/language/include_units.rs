@@ -37,9 +37,10 @@ pub(crate) const END: &str = "include·end";
 pub(crate) const AS_PREFIX: &str = "inc·";
 
 /// Whether includes may become units by default. Off: on ola's real scene, with its includes inside a
-/// `group`, 13 of 16 became units but the scene as a whole did not compile with them (names of a page, a
-/// unit mounting a unit) and is read again inline, which costs more than it saves (docs/design-units.md,
-/// 8.3). `PLEAMAR_INCLUDE_UNITS=1` turns it on.
+/// `group`, 8 of 16 become units and the scene now compiles with them, but the first cold read costs
+/// 11.5 s against 4.4 s inline (the units that are then denied are compiled in the first reading) and a
+/// few parts still cannot be units (`launcher`, `memory`, `agentpage`, `bview`; docs/design-units.md,
+/// 8.3–8.4). `PLEAMAR_INCLUDE_UNITS=1` turns it on.
 const DEFAULT: bool = false;
 
 thread_local! {
@@ -146,6 +147,9 @@ pub(crate) struct Spec {
     host_springs: BTreeMap<String, String>,
     /// See `Built::host_part`.
     host_part: String,
+    /// The host's components and figures as written, kept to write the library anew (`rebuild`).
+    host_components: BTreeMap<String, String>,
+    host_graphics: BTreeMap<String, String>,
 }
 
 static VIRTUAL: Mutex<Option<HashMap<PathBuf, Arc<Spec>>>> = Mutex::new(None);
@@ -235,17 +239,19 @@ fn classify(e: &Entry) -> Class {
     }
 }
 
-/// A component call anywhere in a statement (`Card(…)`, `ui.Button(…)`): the unit would need its source.
-fn calls_component(n: &Node) -> Option<String> {
-    let first = word(n.head.first())?;
-    let last = first.rsplit('.').next().unwrap_or(first);
-    if last.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && matches!(n.head.get(1).map(|t| &t.kind), Some(TokenKind::Sym("(")) | None) {
-        return Some(first.to_owned());
+/// Every component call in a statement (`Card(…)`, `ui.Button(…)`): the unit carries their source.
+fn called_components(n: &Node, out: &mut Vec<String>) {
+    if let Some(first) = word(n.head.first()) {
+        let last = first.rsplit('.').next().unwrap_or(first);
+        if last.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && matches!(n.head.get(1).map(|t| &t.kind), Some(TokenKind::Sym("(")) | None) {
+            out.push(first.to_owned());
+        }
     }
-    n.body.as_deref().unwrap_or(&[]).iter().find_map(|e| match e {
-        Entry::Node(x) => calls_component(x),
-        Entry::Prop { .. } => None,
-    })
+    for e in n.body.as_deref().unwrap_or(&[]) {
+        if let Entry::Node(x) = e {
+            called_components(x, out);
+        }
+    }
 }
 
 /// First and last line (1-based, in the file) of the statement that starts at `line:col`.
@@ -360,6 +366,29 @@ struct Host {
     /// Names the scene declares more than once (a `let` taken again further on): a unit cannot tell which
     /// one it reads at its place, so what reads them stays inline.
     dups: BTreeSet<String>,
+    /// The host's components as written: a part that calls one carries its source into the unit.
+    components: BTreeMap<String, String>,
+    /// The host's figures and images as written (a figure's path made whole): a part that draws one
+    /// carries it, unless it is the part's own.
+    graphics: BTreeMap<String, String>,
+}
+
+/// A figure's `file "…"` path made whole from the file that declares it, so the copy reads it
+/// from anywhere.
+fn whole_paths(text: &str, tokens: &[Token], line: usize, col: usize, dir: &Path) -> String {
+    let Some(i) = tokens.iter().position(|t| t.line == line && t.col == col) else { return text.to_owned() };
+    let mut out = text.to_owned();
+    for (k, t) in tokens.iter().enumerate().skip(i) {
+        if let TokenKind::Id(w) = &t.kind
+            && w == "file"
+            && let Some(TokenKind::Str(rel)) = tokens.get(k + 1).map(|x| &x.kind)
+        {
+            let whole = inputs::canonical(&dir.join(rel)).unwrap_or_else(|_| dir.join(rel));
+            out = out.replace(&format!("\"{rel}\""), &format!("\"{}\"", whole.to_string_lossy()));
+            break;
+        }
+    }
+    out
 }
 
 fn scan_host(body: &[Entry], files: &[(PathBuf, String)]) -> Host {
@@ -391,7 +420,7 @@ fn scan_host(body: &[Entry], files: &[(PathBuf, String)]) -> Host {
                 "prop" | "pose" => Kind::Prop,
                 "fact" => Kind::Fact,
                 "text" if is_assignment(n) => Kind::Text,
-                "image" if is_assignment(n) => Kind::Image,
+                "image" | "figure" if is_assignment(n) => Kind::Image,
                 "model" => Kind::Model,
                 "event" => Kind::Event,
                 "let" => {
@@ -433,7 +462,43 @@ fn scan_host(body: &[Entry], files: &[(PathBuf, String)]) -> Host {
         }
     }
     let dups = counts.into_iter().filter(|(_, n)| *n > 1).map(|(w, _)| w).collect();
-    Host { kinds, decls, springs, dups }
+    // The components and the figures of the scene, as written: what a part calls or draws of them is
+    // carried into its unit (a call to a component is only its source; a figure comes from a file).
+    let mut components = BTreeMap::new();
+    let mut graphics = BTreeMap::new();
+    for &e in &flat {
+        let Entry::Node(n) = e else { continue };
+        let which = head_word(n);
+        let name = word(n.head.get(1)).unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let copying = which == "component" || (matches!(which, "figure" | "image") && is_assignment(n));
+        if !copying {
+            continue;
+        }
+        let k = n.line / PER_FILE;
+        let Some((path, text)) = files.get(k) else { continue };
+        let tokens = cache.entry(k).or_insert_with(|| tokens::tokenize(text).unwrap_or_default());
+        let Some((a, b)) = lines_of(tokens, n.line % PER_FILE, n.col) else { continue };
+        let mut chunk = slice(text, a, b);
+        if which != "component" {
+            // An image of a live text (`image pic = from path`, a stream of the host's) cannot be
+            // carried: a shared text is declared after the import, and its declaration reads it first.
+            if tokens.iter().any(|t| t.line >= n.line && t.line <= n.line - n.line % PER_FILE + b && matches!(&t.kind, TokenKind::Id(w) if w == "from")) {
+                continue;
+            }
+            let dir = path.parent().unwrap_or(Path::new("/")).to_owned();
+            let local: Vec<Token> = tokens.iter().map(|t| Token { line: t.line.saturating_sub(k * PER_FILE), ..t.clone() }).collect();
+            chunk = whole_paths(&chunk, &local, n.line % PER_FILE, n.col, &dir);
+        }
+        if which == "component" {
+            components.insert(name.to_owned(), chunk);
+        } else {
+            graphics.insert(name.to_owned(), chunk);
+        }
+    }
+    Host { kinds, decls, springs, dups, components, graphics }
 }
 
 /// The library written for a part's text, and what it shares with the host (`names`).
@@ -484,11 +549,6 @@ fn build(text: &str, host: &Host) -> Result<Built, String> {
             return Err(why);
         }
         let Entry::Node(n) = e else { continue };
-        if class == Class::Unit {
-            if let Some(c) = calls_component(n) {
-                return Err(format!("it calls the component {c}"));
-            }
-        }
         let end = body.get(i + 1).map_or(last_close, start_of) - 1;
         let (a, _) = lines_of(&toks, n.line, n.col).ok_or("a statement could not be placed")?;
         let chunk = slice(text, a, end.max(a));
@@ -538,6 +598,68 @@ fn build(text: &str, host: &Host) -> Result<Built, String> {
     for e in &unit_entries {
         mentions(e, &mut said);
     }
+    // A component of the host's it calls (`launcher` calls `WsIcon`): its source comes into the
+    // library, and with it whatever components and names it reads, until nothing is missing.
+    let mut component_src: Vec<String> = Vec::new();
+    let mut pulled: BTreeSet<String> = BTreeSet::new();
+    let mut pending: Vec<String> = Vec::new();
+    for e in &unit_entries {
+        if let Entry::Node(n) = e {
+            called_components(n, &mut pending);
+        }
+    }
+    while let Some(c) = pending.pop() {
+        if !pulled.insert(c.clone()) {
+            continue;
+        }
+        let src = host.components.get(&c).ok_or_else(|| format!("it calls the component {c}, which the scene does not declare"))?;
+        let toks = tokens::tokenize(src).map_err(|f| f.message)?;
+        let entries = tree::parse(&toks).map_err(|f| f.message)?;
+        if let Some(Entry::Node(node)) = entries.first() {
+            // What the component's own body reads (not its name or its parameters).
+            let mut mine = BTreeSet::new();
+            for b in node.body.as_deref().unwrap_or(&[]) {
+                mentions(b, &mut mine);
+            }
+            let mut locals = BTreeSet::new();
+            declared_inside(&Entry::Node(node.clone()), &mut locals);
+            for l in locals {
+                mine.remove(&l);
+            }
+            said.extend(mine);
+            called_components(node, &mut pending);
+        }
+        component_src.push(src.clone());
+    }
+    // A figure or an image it draws of the host's (`image bvpic = from bv_path`): carried, and what
+    // that declaration reads is said too (it may name a text or a colour of the host's).
+    let mut drawn: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut more = Vec::new();
+        for name in &said {
+            if own_kinds.contains_key(name) || drawn.contains(name) {
+                continue;
+            }
+            if host.kinds.get(name) == Some(&Kind::Image)
+                && let Some(d) = host.graphics.get(name)
+            {
+                more.push((name.clone(), d.clone()));
+            }
+        }
+        if more.is_empty() {
+            break;
+        }
+        for (name, d) in more {
+            drawn.insert(name);
+            if let Ok(toks) = tokens::tokenize(&d)
+                && let Ok(entries) = tree::parse(&toks)
+            {
+                for e in &entries {
+                    mentions(e, &mut said);
+                }
+            }
+        }
+    }
     let mut names: Vec<(String, SharedKind)> = Vec::new();
     let mut decls: BTreeMap<String, String> = BTreeMap::new();
     let mut kinds: BTreeMap<String, Kind> = BTreeMap::new();
@@ -561,7 +683,7 @@ fn build(text: &str, host: &Host) -> Result<Built, String> {
                 decls.insert(name.clone(), decl.clone());
             }
             Kind::Image => {
-                if !own_kinds.contains_key(name) {
+                if !own_kinds.contains_key(name) && !drawn.contains(name) {
                     return Err(format!("it reads the host's image '{name}'"));
                 }
             }
@@ -570,6 +692,15 @@ fn build(text: &str, host: &Host) -> Result<Built, String> {
     // A model's fields are declared with it, and an event too: nothing else of theirs is needed.
     for d in decls.values() {
         library.push(d.clone());
+    }
+    // The figures and images of the host's it draws, then the components it calls.
+    for name in &drawn {
+        if let Some(d) = host.graphics.get(name) {
+            library.push(d.clone());
+        }
+    }
+    for c in &component_src {
+        library.push(c.clone());
     }
     let mut source = String::from("library IncUnit {\n");
     for l in &library {
@@ -597,13 +728,13 @@ fn shared_text(names: &[(String, SharedKind)]) -> String {
 pub(crate) fn rebuild(at: &Path) -> Result<(), String> {
     let old = spec(at).ok_or("not an include unit")?;
     let text = inputs::read_to_string(&old.real).map_err(|e| format!("{}: {e}", old.real.display()))?;
-    let host = Host { kinds: old.host_kinds.clone(), decls: old.host_decls.clone(), springs: old.host_springs.clone(), dups: BTreeSet::new() };
+    let host = Host { kinds: old.host_kinds.clone(), decls: old.host_decls.clone(), springs: old.host_springs.clone(), dups: BTreeSet::new(), components: old.host_components.clone(), graphics: old.host_graphics.clone() };
     let built = build(&text, &host).map_err(|why| format!("{}: it cannot be a unit now: {why}", old.real.display()))?;
     if built.host_part != old.host_part {
         return Err(format!("{}: what it declares for the host (props, facts, texts, models, events, lets) changed", old.real.display()));
     }
     let shared = Shared { path: at.to_owned(), text: shared_text(&built.names), names: built.names };
-    register(at.to_owned(), Spec { real: old.real.clone(), source: built.source, shared, host_decls: built.decls.into_iter().chain(old.host_decls.clone()).collect(), host_kinds: old.host_kinds.clone(), host_springs: old.host_springs.clone(), host_part: old.host_part.clone() });
+    register(at.to_owned(), Spec { real: old.real.clone(), source: built.source, shared, host_decls: built.decls.into_iter().chain(old.host_decls.clone()).collect(), host_kinds: old.host_kinds.clone(), host_springs: old.host_springs.clone(), host_part: old.host_part.clone(), host_components: old.host_components.clone(), host_graphics: old.host_graphics.clone() });
     Ok(())
 }
 
@@ -733,7 +864,7 @@ fn apply_body(body: &mut Vec<Entry>, files: &[(PathBuf, String)], host: &Host, t
                     col: begin.col,
                 };
                 *k += 1;
-                register(at, Spec { real: real.clone(), source: built.source, shared, host_decls: built.decls, host_kinds: built.kinds, host_springs: host.springs.clone(), host_part: built.host_part });
+                register(at, Spec { real: real.clone(), source: built.source, shared, host_decls: built.decls, host_kinds: built.kinds, host_springs: host.springs.clone(), host_part: built.host_part, host_components: host.components.clone(), host_graphics: host.graphics.clone() });
                 out.extend(kept);
                 out.push(Entry::Node(mount));
                 made += 1;
