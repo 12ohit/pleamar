@@ -260,8 +260,11 @@ in the host for every instance of that name (also across the rows of a `for`), t
 - **Without `as`**: the hidden name of the site (`mount0`, …): one logic per site, the same rules.
 - **Events from a row**: an event is each row's own in a `for` (`NAME.tell#r0`, `#r1`, …). The logic of
   `NAME` hears `tell` for each of them (`logic_luau::LuauScript::unmarked`), with the row's mark as a second
-  argument (`on("tell", function(payload, row) … end)`, `row` is `"r0"`; nil outside a row). The logic's
-  own `emit("tell")` goes to the host's `NAME.tell`, which exists when the mount is not in a row.
+  argument (`on("tell", function(payload, row) … end)`, `row` is `"r0"`; nil outside a row). `emit` takes
+  the row the handler received: `emit("tell", payload, row)` reaches `NAME.tell#<row>` (that instance
+  alone). An `emit("tell")` **without** a row reaches `NAME.tell`, which exists when the mount is not in a
+  row; from a row-mounted unit the event is each row's, so it is an error that says to give the row (the
+  handler's second argument). Built (track Q).
 - **Permissions and approval**: `UnitIface::permissions` is the `permissions { … }` of the unit's library
   (read from the plugin its compile makes). The approval is the library's plugin's (`permissions::key` is
   the canonical path of the `.luau`, the fingerprint is its code and what it asks for), so one already
@@ -282,19 +285,51 @@ in the host for every instance of that name (also across the rows of a `for`), t
 - **`--check`**: of a scene with mounts, the logic is read as a plugin's (a name it writes that the unit
   does not declare is a warning with its line: `there is no text 'titel' in the boundary of plugin 'M'`);
   of the unit alone, `unit · Piece: its logic is …/pad.luau (run once for each name it is mounted as)`.
-- Not done: a logic of a library the unit itself imports does not run when it is mounted (only the
-  unit's own); the row's identity beyond the mark (`r0` is the row's place, not its key); a mount in a
-  `for` has no `NAME.tell` of its own for the logic to `emit` to.
+- **The logic of a library the unit imports** (built, track Q): a library with a `.luau` beside it that
+  the unit imports is a plugin of the host too, named `NAME__LIB` (`NAME` the mount's name, `LIB` the
+  library's), started once per mount name, with the library's `text`/`fact`/`event` declared in the host as
+  `NAME__LIB.x` and the same approval as when the library is imported (by the canonical `.luau` path).
+  Its boundary is that plugin's, not the unit's instances: two instances of the unit do not share it (a
+  later step).
+- **The row's mark**: it is the `for` copy's (`#r0`, `#r1`…: the variable's name and the copy's place),
+  also with `key`; a keyed row keeps its record in a copy but the mark still follows the place, not the
+  record's key. Design for it: the mark of a keyed row should be the record's key (what the logic gets as
+  `row` and what `emit(…, row)` names), read by the render from the row's key field when it dispatches.
 
 Tests: `tests/units_logic.rs` (frames equal to the imported plugin's, once started, restarts, approval).
 
-### 7.2 Design (not built): a unit mounting another
+### 7.2 A unit mounting another (built, track Q, 2026-12-12)
 
-- Today `mount_statement::preload` refuses it inside a unit's compile (`UNIT_HOST`). Nested: the inner
-  unit is loaded first (its own key), the outer one's proto carries an inner **site** (a `LazySlot`
-  template with the outer proto's local ids: `when`, size props, splice points inside the outer proto),
-  and its key includes the inner unit's key.
-- At run time, attaching an outer instance makes its inner slots (relocated with the outer block, as a
-  row's branch is with its row) and adds them to `scene.lazy.slots` / `LazyRuntime::slots`; detaching
-  the outer one lets them go first. A change in the inner unit swaps only the inner protos (`swap_in` over
-  the inner key), the outer ones untouched; a change in the outer one re-makes its inner sites.
+```plm
+library Panel {
+    component Body() {
+        mount "inner.plm" Card() as F      // F.label, F.n are readable here
+    }
+}
+```
+
+- Inside a unit's compile (`mount_statement::mount_inner`), the inner unit is loaded first (its own key,
+  through the same cache), its interface is declared in the outer synthetic scene as `NAME.x` (before the
+  component, so `NAME.count` is readable anywhere in it), and its **prototype is spliced into the outer
+  one** where the mount is written (`unit_compile::splice_inner`): instructions at that place, own
+  properties/facts/texts/images/shaders after the outer's, external ids after both, zones/springs/rules
+  shifted and named `·inK·…` so two instances never share them, and the measured-size properties of the
+  mount bound to the inner's size. So the inner is drawn exactly as `import "inner.plm"` + `Card()` would
+  draw it, and it is attached and detached with the outer instance (in rows too, since there is only one
+  instance). Two levels are enough: a unit mounted inside a unit that mounts another is refused, as is a
+  cycle (`a unit cannot mount itself: a.plm → b.plm → a.plm`).
+- **Interface**: the inner one's `text`/`fact`/`model`/`event` are part of the outer unit's interface under
+  `NAME.x` (`UnitIface::texts`/`facts`/`models`/`events`, with their starting values). A host that mounts
+  the outer one as `P` sees `P.NAME.x`; the outer's own code reads `NAME.x`.
+- **Not yet**: the inner unit takes no parameters (its arguments would read the outer instance's own
+  properties: refused with its reason), no `while`, no `for` inside the inner unit, no `z:` groups; the
+  inner's own logic is not collected (only its drawing and interface), and an inner's assets (an image
+  file) are not carried.
+- **Cache and hot reload**: the inner's `.plm` files are part of the outer's key (`cache::with_mounts`) and
+  are watched with it (`iface.imports`). A change in the inner file recompiles the outer unit (the inner's
+  proto is spliced into it) and swaps the outer's instances; the whole scene is not read again
+  (`reload · …: only units changed: outer.plm (N instances) swapped…`). So it is not the inner unit swapped
+  alone, as §7.2's first design wanted: the inlined form needs the outer compiled again. A change in the
+  inner's interface fails `reload::fits` and reads the scene again whole. `cache::FORMAT` 4.
+- Films: `tests/units_nested.rs` (`nested_is_drawn_as_unfolded`, `a_change_in_the_inner_unit_swaps_the_outer_alone`);
+  the imported-library logic: `an_imported_librarys_logic_runs_when_the_unit_is_mounted`.

@@ -1,0 +1,12 @@
+// expect: ok
+language 0.14
+// A unit importing a library with a `.luau` (tests/units_nested.rs): its logic runs once per mount
+// name (`A__Beat`, `B__Beat`), as the imported library's plugin does.
+scene UnitsImportedLogic {
+    surface { size: 320, 80 }
+    box { from: 0, 0; size: 320, 80; color: #0b0e12 }
+    column { at: 10, 10; gap: 4
+        mount "units/music.plm" Box() as A
+        mount "units/music.plm" Box() as B
+    }
+}

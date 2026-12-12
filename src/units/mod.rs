@@ -89,6 +89,28 @@ pub struct UnitIface {
     /// proto's `ext_*` as `shared.NAME` (a colour: `shared.NAME.r`/`.g`/`.b`/`.a`).
     #[serde(default)]
     pub shared: Vec<(String, SharedKind)>,
+    /// Added for 7.2: the logics of the libraries this unit imports (a `.luau` beside each), run
+    /// when it is mounted, one plugin per mount name and library. Same approval as imported.
+    #[serde(default)]
+    pub imported_logics: Vec<ImportedLogic>,
+}
+
+/// The logic of a library a unit imports (`docs/design-units.md` 7.2): it runs when the unit is
+/// mounted, as it does when a scene imports the library, under `NAME__LIB` (once per mount name).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct ImportedLogic {
+    /// The library's own name (`library Beat`).
+    pub library: String,
+    pub logic: PathBuf,
+    pub permissions: crate::scene::Permissions,
+    /// What it declares (`text`, `fact`, `model`, `event`), and what its texts and facts start with.
+    pub texts: Vec<String>,
+    pub facts: Vec<String>,
+    pub models: Vec<String>,
+    pub events: Vec<String>,
+    pub text_values: Vec<(String, String)>,
+    pub fact_values: Vec<(String, f32)>,
 }
 
 /// Track G: the type of a name a host shares with the units it mounts (`shared { colour card … }`).
