@@ -16,13 +16,14 @@ impl Fixture {
     text title = "initial"
     fact lit = false
     event tell ->
+    model items max 2 { label: text }
     component Piece() {
         size: 240, 32
         box { from: 0, 0; size: 240, 32; color: if(lit, #11ee44, #bb1122) }
         text title { at: 4, 16; size: 12; color: #000000 }
     }
 }"##);
-        fixture.write("good.luau", r#"print("piece starts with " .. text.title .. " / " .. tostring(fact.lit))
+        fixture.write("good.luau", r#"print("piece starts with " .. text.title .. " / " .. tostring(fact.lit) .. " / " .. model.items[1].label)
 emit("tell")
 "#);
         fixture.write("bad.plm", r#"library Bad {
@@ -48,6 +49,7 @@ emit("tell")
 }"##);
         fixture.write("host.luau", r#"text["good.title"] = "set by host"
 fact["good.lit"] = true
+model["good.items"] = {{ label = "host row" }}
 on("good.tell", function() print("host heard good.tell") end)
 "#);
         fixture
@@ -131,7 +133,7 @@ fn first_selection_loads_one_unit_and_keeps_the_live_interface() {
     let said = output(&shown);
     assert!(shown.status.success(), "{said}");
     assert_eq!(fixture.entries("unit"), 1, "{said}");
-    assert_eq!(said.matches("piece starts with set by host / true").count(), 1, "{said}");
+    assert_eq!(said.matches("piece starts with set by host / true / host row").count(), 1, "{said}");
     assert!(said.contains("host heard good.tell"), "{said}");
     assert_eq!(said.matches("bad.plm:4:").count(), 1, "{said}");
     assert!(said.contains("instance good") && said.contains("instance bad"), "{said}");
