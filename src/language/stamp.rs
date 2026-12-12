@@ -480,7 +480,7 @@ impl<'a> Compiler<'a> {
 
     fn inputs(&self, row: usize) -> Inputs {
         let Compiler {
-            e: _, live: _, live_used: _, auto_window, group_depth, hint_names: _, hint_at: _, type_index: _, generated: _, scrolls: _, row_scrolls: _, pending_surfaces: _,
+            e: _, live: _, live_used: _, auto_window, group_depth, hint_names: _, hint_at: _, hint_of: _, type_index: _, generated: _, scrolls: _, row_scrolls: _, pending_surfaces: _,
             hover_mentions: _, declaring_zone, last_alpha: _, color_alpha: _, zone_springs: _, zone_springs_named: _, pending_levels: _, pending_reserves: _,
             pending_zooms: _, pending_margins: _, pending_keyboards: _, pending_rates: _, pending_anchors: _, pending_screens: _, files: _, strict_files: _,
             libraries: _, brought_scenes: _, event_fields: _, dirs: _, boundary_of: _, permissions_of: _, pass, next_origin, values: _, ambiguous: _,

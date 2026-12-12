@@ -716,13 +716,12 @@ fn read_with(path: &str, unsaved: Vec<(PathBuf, String)>) -> Result<(Scene, Vec<
     r
 }
 
-/// The same, and also the names the scene declares with their location: the editor
-/// needs them even when the file is half-written and does not compile.
-fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) -> (Result<(Scene, Vec<PathBuf>), (Vec<CompileError>, Vec<(PathBuf, String)>)>, Vec<compiler::Symbol>) {
+/// The scene at `path`, read and put together but not compiled: its files tokenized and grouped,
+/// its `include`s and `import`s resolved, and the scenes it brings in at the end of its body.
+fn load_entries(path: &str, unsaved: Vec<(PathBuf, String)>) -> Result<(Reader, Vec<tree::Entry>), (Vec<CompileError>, Vec<(PathBuf, String)>)> {
     let mut l = Reader { unsaved, ..Default::default() };
     let main = inputs::canonical(Path::new(path)).unwrap_or_else(|_| PathBuf::from(path));
-    let mut symbols = Vec::new();
-    let compiled = (|| {
+    let loaded = (|| {
         l.open_stack.push(main.clone());
         let mut entries = l.open(Path::new(path)).map_err(|f| vec![f])?;
         l.files[0].0 = main.clone();
@@ -742,12 +741,69 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
                 *body = brought;
             }
         }
-        let names: Vec<String> = l.files.iter().map(|(r, _)| r.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
-        let dirs: Vec<PathBuf> = l.files.iter().map(|(r, _)| r.parent().map_or_else(PathBuf::new, Path::to_owned)).collect();
-        let (r, s) = compiler::compile(&rest, &names, &dirs, &l.strict, &l.libraries, &l.brought_scenes, wanted);
-        symbols = s;
-        r
+        Ok(rest)
     })();
+    match loaded {
+        Ok(rest) => Ok((l, rest)),
+        Err(errors) => {
+            // When showing an error, the main file with the path given by whoever opened it.
+            if let Some(f) = l.files.first_mut() {
+                f.0 = PathBuf::from(path);
+            }
+            Err((errors, l.files))
+        }
+    }
+}
+
+/// Whether the scene at `path` declares `name` anywhere, in any file and under any `for`, `show:`
+/// or page left out of a reading: what decides whether reading it again with more of them could
+/// ever find it. `true` when it cannot be read, so that a reading keeps its usual ways.
+pub fn declares_anywhere(path: &str, name: &str) -> bool {
+    let base = name.split(['.', '#']).next().unwrap_or(name);
+    let Ok((_, rest)) = load_entries(path, Vec::new()) else { return true };
+    fn walk(entries: &[tree::Entry], base: &str) -> bool {
+        entries.iter().any(|e| match e {
+            tree::Entry::Node(n) => declares_name(n, base) || n.body.as_deref().is_some_and(|b| walk(b, base)),
+            _ => false,
+        })
+    }
+    walk(&rest, base)
+}
+
+/// The name a statement declares, if it declares one, for `declares_anywhere`. Generous on
+/// purpose: a name counted here only saves a reading the work of looking for it.
+fn declares_name(n: &tree::Node, base: &str) -> bool {
+    let w = |k: usize| match n.head.get(k).map(|t| &t.kind) {
+        Some(tokens::TokenKind::Id(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let declared = match w(0) {
+        Some("zone") => w(2).or_else(|| w(1)),
+        Some("prop" | "fact" | "measure" | "let" | "row" | "column" | "grid" | "group" | "pose" | "window" | "hints" | "model" | "event" | "signal" | "font" | "shader" | "image" | "terminal" | "component" | "text" | "surface" | "layer" | "gesture" | "service") => w(1),
+        Some("mount" | "import") => {
+            let at = match n.head.iter().position(|t| matches!(&t.kind, tokens::TokenKind::Id(x) if x == "as")) {
+                Some(at) => at,
+                None => return false,
+            };
+            return matches!(n.head.get(at + 1).map(|t| &t.kind), Some(tokens::TokenKind::Id(x)) if x.split(['.', '#']).next().unwrap_or(x) == base);
+        }
+        _ => None,
+    };
+    declared.is_some_and(|d| d.split(['.', '#']).next().unwrap_or(d) == base)
+}
+
+/// The same, and also the names the scene declares with their location: the editor
+/// needs them even when the file is half-written and does not compile.
+fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) -> (Result<(Scene, Vec<PathBuf>), (Vec<CompileError>, Vec<(PathBuf, String)>)>, Vec<compiler::Symbol>) {
+    let mut symbols = Vec::new();
+    let (mut l, rest) = match load_entries(path, unsaved) {
+        Ok(x) => x,
+        Err(e) => return (Err(e), symbols),
+    };
+    let names: Vec<String> = l.files.iter().map(|(r, _)| r.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    let dirs: Vec<PathBuf> = l.files.iter().map(|(r, _)| r.parent().map_or_else(PathBuf::new, Path::to_owned)).collect();
+    let (compiled, s) = compiler::compile(&rest, &names, &dirs, &l.strict, &l.libraries, &l.brought_scenes, wanted);
+    symbols = s;
     // When showing an error, the main file with the path given by whoever opened it.
     if let Some(f) = l.files.first_mut() {
         f.0 = PathBuf::from(path);

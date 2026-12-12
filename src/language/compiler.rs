@@ -599,6 +599,10 @@ struct Compiler<'a> {
     /// Where each `hints` was written (line, column), by its place in `e.hints`: an `except:`
     /// naming no zone of its group is said there once the group is read.
     hint_at: Vec<(usize, usize)>,
+    /// The "Did you mean…?" already worked out for each unknown name and what was looked for: a
+    /// mistake inside a `for` is read once per row, and searching thousands of names each time
+    /// took most of the compile of a big scene that does not compile.
+    hint_of: std::cell::RefCell<HashMap<(String, String), Option<String>>>,
     /// Where each fact's type is in `e.types`, by its name: the first one, as a search
     /// from the start finds it. Brought up to date as it is asked (`e.types` only grows).
     /// Every bare name in a sum or a comparison asks whether it is an enum, and searching
@@ -978,6 +982,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         group_depth: 0,
         hint_names: Default::default(),
         hint_at: Vec::new(),
+        hint_of: Default::default(),
         generated: &generated,
         translations: Vec::new(), untranslated: Default::default(), live: Default::default(), live_used: Default::default(),
         props: Default::default(), facts: Default::default(), signals: Default::default(), texts: Default::default(), images: Default::default(), figures: Default::default(), shaders: Default::default(), models: Default::default(),
@@ -2551,7 +2556,11 @@ impl<'a> Compiler<'a> {
             let of_type = match what { "no text" => " of type text", _ => "" };
             return Err(CompileError::at(l, col, format!("records of '{}' have no field{of_type} called '{field}'.{hint} Its fields are: {}.", m.name, fields.join(", "))));
         }
-        let hint = closest_match(name, known.into_iter()).map_or(String::new(), |p| format!(" Did you mean '{p}'?"));
+        let hint = {
+            let mut cache = self.hint_of.borrow_mut();
+            let found = cache.entry((what.to_owned(), name.to_owned())).or_insert_with(|| closest_match(name, known.into_iter()).map(|p| p.to_owned()));
+            found.as_deref().map_or(String::new(), |p| format!(" Did you mean '{p}'?"))
+        };
         Err(CompileError::at(l, col, format!("there is {what} called '{name}'.{hint} A `let` has to come before whatever uses it; everything else can go anywhere.")))
     }
 

@@ -1,0 +1,20 @@
+// expect: error «row.hover»
+// A library's component reads `row.hover`, a zone only the scene that includes it could have:
+// none here declares `row`, so it is said at once instead of reading the scene again and again
+// with more rows and branches (a big scene's --check never ended).
+import "common/reads-the-row.plm" as reads
+scene RowOfTheHost {
+    surface { size: 300, 200 }
+    model said max 200 { id: number; lk: number }
+    fact tab = 0
+    column chat { at: 8, 8; view: 280, 180; gap: 2; stick: end
+        for m in said key m.lk {
+            group { size: 280, 20
+                group { show: tab == m.index - m.index + 1;  row { gap: 2
+                    box { size: 4, 4; color: #223344 }
+                } }
+                reads.Piece(4)
+            }
+        }
+    }
+}
