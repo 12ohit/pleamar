@@ -2525,7 +2525,7 @@ So as not to look for it here: `import { Row } from …`, a line break in the la
 
 **A mount chosen by a value.** A row that may show one of many units writes them as one site:
 
-```plm
+```text
 mount m.piece of {
     21: "../pieces/beat/beat.plm" Piece(room: w - 32) as piece21
     22: "../pieces/fixed/fixed.plm" Piece() as piece22
