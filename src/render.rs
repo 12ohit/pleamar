@@ -549,6 +549,7 @@ pub fn run(
     let mut let_go_wake: Option<Instant>;
     // Lazy conditional branches (`crate::lazy`, §13 of design-deferred-include.md): per-slot runtime state & free lists.
     let mut lazy_rt = crate::lazy::LazyRuntime::default();
+    let mut unit_loader = crate::units::deferred::Loader::default();
     let mut lazy_wake: Option<Instant>;
     let mut rule_index = RuleIndex::default();
     // Facts and texts by their name, for what the logic and the outside say.
@@ -1432,6 +1433,7 @@ pub fn run(
                     own_screens = OwnScreens::of(&scene);
                     card_wants = crate::gpu::Wants::of(&scene);
                     lazy_rt.reset(&scene);
+                    unit_loader.reset(scene.lazy.deferred_units.len());
                     z_memo = None;
                     window_instrs = None;
                     sleepers = Sleepers::default();
@@ -1747,6 +1749,22 @@ pub fn run(
                     }
                     None => eprintln!("render · I don't know the text '{name}'"),
                 },
+                ToRender::UnitsLoaded => unit_loader.take(&mut scene, &mut lazy_rt),
+                ToRender::RefreshUnits(units) => {
+                    for fresh in units {
+                        if let Some((i, source)) = scene.lazy.deferred_units.iter_mut().enumerate().find(|(_, s)| s.path == fresh.path && s.component == fresh.component && s.shared == fresh.shared && s.interface == fresh.interface) {
+                            *source = fresh;
+                            if let Some(proto) = unit_loader.refresh(i) {
+                                for (slot, state) in lazy_rt.slots.iter().enumerate() {
+                                    if state.proto == Some(proto) {
+                                        lazy_rt.swap_now.push((slot, proto as usize));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    lazy_rt.recheck();
+                }
                 ToRender::Units(swaps, reply) => {
                     // Only units changed (`units::reload`): their instances swapped in place, attached
                     // again from the new proto by `sync_lazy_branches` in this same frame.
@@ -1755,7 +1773,10 @@ pub fn run(
                     let mut failed = None;
                     for w in &swaps {
                         match crate::units::reload::swap_in(&mut scene, &mut lazy_rt, &w.old, &w.new) {
-                            Ok(n) => said.push(format!("{} ({n} instance{})", w.path.display(), if n == 1 { "" } else { "s" })),
+                            Ok(n) => {
+                                unit_loader.swap(w.old.key, &w.new);
+                                said.push(format!("{} ({n} instance{})", w.path.display(), if n == 1 { "" } else { "s" }));
+                            }
                             Err(why) => {
                                 failed = Some(format!("{}: {why}", w.path.display()));
                                 break;
@@ -2604,15 +2625,23 @@ pub fn run(
         // Lazy conditional branches (`crate::lazy`, §13 of design-deferred-include.md): attach newly visible instances from
         // their compiled prototype in place, and detach hidden ones after their grace time.
         lazy_wake = None;
+        let mut unit_measured = false;
         if lazy_rt.active() {
             let wheel_active = wheel_latch.is_some_and(|l| crate::clock::now().saturating_duration_since(l.at) < WHEEL_LATCH);
             if !wheel_active {
                 wheel_latch = None;
             }
             let quiet = drag.is_none() && handle_held.is_none() && !wheel_active && mouse_buttons == 0 && !finger_down;
+            let resources = (scene.texts.len(), scene.signals.len(), scene.images.len(), scene.fonts.len(), scene.shaders.len(), scene.lazy.protos.len());
+            let mut start_plugins = Vec::new();
+            unit_loader.begin_frame();
             let (changed, wake) = sync_lazy_branches(
                 &mut scene,
                 &mut lazy_rt,
+                &mut unit_loader,
+                &op.to_self,
+                &mut start_plugins,
+                &mut unit_measured,
                 &mut props,
                 &mut facts,
                 &texts,
@@ -2633,6 +2662,38 @@ pub fn run(
                 &mut zone_memo,
                 quiet,
             );
+            texts.extend(scene.texts[resources.0..].iter().map(|(_, v)| v.clone()));
+            if scene.signals.len() != resources.1 {
+                crate::scene::LOGIC_HEARS.lock().unwrap().extend(scene.signals[resources.1..].iter().filter(|s| s.1).map(|s| s.0));
+            }
+            atlas_stale |= resources.2 != scene.images.len() || resources.3 != scene.fonts.len();
+            if resources.4 != scene.shaders.len() || scene.lazy.protos[resources.5..].iter().flat_map(|p| &p.instrs).any(|i| matches!(i,
+                Instr::Fill { glass_spec: Some(_), .. } | Instr::Solid { glass_spec: Some(_), .. }))
+            {
+                card_wants = crate::gpu::Wants::of(&scene);
+                if let Some(g) = gpu.as_mut() {
+                    g.set_shaders(&card_wants);
+                }
+            }
+            if changed && !scene.lazy.deferred_units.is_empty() {
+                if let Some(banner) = &warning {
+                    with_warning.clear();
+                    with_warning.extend(scene.instrs.iter().cloned());
+                    with_warning.extend(banner.iter().cloned());
+                }
+            }
+            if !start_plugins.is_empty()
+                && let Event::NewScene(mut fs, mut ts, ps, ms, types, plugins, signals, services, translations) = crate::scenes::from_file::new_scene(&scene)
+            {
+                for (entry, &live) in fs.iter_mut().zip(facts.iter()) {
+                    entry.1 = live;
+                }
+                for (entry, live) in ts.iter_mut().zip(&texts) {
+                    entry.1.clone_from(live);
+                }
+                let plugins: Vec<_> = plugins.into_iter().filter(|p| start_plugins.contains(&p.name)).collect();
+                let _ = to_logic.send(Event::MountPlugins(Box::new(Event::NewScene(fs, ts, ps, ms, types, plugins, signals, services, translations))));
+            }
             lazy_wake = wake;
             if changed {
                 z_memo = None;
@@ -5694,7 +5755,7 @@ pub fn run(
                         alive_by.push("a list that starts at its end".to_owned());
                     }
                 }
-            } else if is_pinned && is_shown && stuck_resting.contains(&k) && (u < was_until || (u > was_until && u - was_until <= STICK_FOLLOWS_AT_ONCE)) {
+            } else if is_pinned && is_shown && stuck_resting.contains(&k) && (u < was_until || (u > was_until && (unit_measured || u - was_until <= STICK_FOLLOWS_AT_ONCE))) {
                 // At rest at its end, it grew a line or two (a reply streaming): there it goes in this frame. With
                 // the spring, each line was ~35 frames of travel, and a reply that grows a line every few hundred
                 // milliseconds kept the list moving the whole time (P15: ~28 rounds a second). Where it ends is the same.
@@ -12819,6 +12880,7 @@ fn detach_slot(
     st.hidden_since = None;
     st.attached_at = None;
     st.proto = None;
+    st.choice = None;
 
     crate::lazy::LazyRuntime::clear_in_scene(scene, &block);
     props.reset_still(block.props.clone());
@@ -12854,16 +12916,15 @@ fn detach_slot(
 
 /// The candidate a value mount shows: the one whose key the selector reads (`m.piece == 21`), or a
 /// text's words. `None`: no candidate matches, so nothing is mounted (as `when` false).
-fn picked_choice(slot: &crate::lazy::LazySlot, c: Ctx, texts: &[String]) -> Option<(usize, u32)> {
-    let at = |i: usize| (i, slot.choices[i].proto);
+fn picked_choice(slot: &crate::lazy::LazySlot, choices: &[crate::lazy::SlotChoice], c: Ctx, texts: &[String]) -> Option<usize> {
     if let Some(sel) = &slot.selector {
         let v = sel.eval(c);
-        return slot.choices.iter().position(|x| matches!(&x.key, crate::units::mount::KeyValue::Number(k) if *k == v)).map(at);
+        return choices.iter().position(|x| matches!(&x.key, crate::units::mount::KeyValue::Number(k) if *k == v));
     }
     if let Some(t) = slot.text_selector {
         // The live text (the logic writes it), not the declaration in `scene.texts`.
         let s = texts.get(t.0 as usize)?.as_str();
-        return slot.choices.iter().position(|x| matches!(&x.key, crate::units::mount::KeyValue::Text(k) if k == s)).map(at);
+        return choices.iter().position(|x| matches!(&x.key, crate::units::mount::KeyValue::Text(k) if k == s));
     }
     None
 }
@@ -12871,6 +12932,10 @@ fn picked_choice(slot: &crate::lazy::LazySlot, c: Ctx, texts: &[String]) -> Opti
 fn sync_lazy_branches(
     scene: &mut Scene,
     rt: &mut crate::lazy::LazyRuntime,
+    loader: &mut crate::units::deferred::Loader,
+    to_self: &Sender<ToRender>,
+    start_plugins: &mut Vec<String>,
+    unit_measured: &mut bool,
     props: &mut Props,
     facts: &mut Facts,
     live_texts: &[String],
@@ -12912,16 +12977,11 @@ fn sync_lazy_branches(
             carried.facts.insert(scene.facts[k].0, facts[k]);
         }
         rt.carry.insert(slot_idx, carried);
-        let new_proto = scene.lazy.slots[slot_idx].proto as usize;
-        // A value mount's block is the candidate that was shown, which swap_in has pointed at its
-        // new proto: it goes to that proto's free list when the sizes fit (else the old one's).
-        let to = if rt.slots[slot_idx].proto.is_some() {
-            rt.slots[slot_idx].proto.unwrap() as usize
-        } else if crate::units::reload::same_blocks(&scene.lazy.protos[old_proto], &scene.lazy.protos[new_proto]) {
-            new_proto
-        } else {
-            old_proto
-        };
+        let slot = &scene.lazy.slots[slot_idx];
+        let new_proto = rt.slots[slot_idx].choice.and_then(|i| slot.choices.get(i)).map_or(slot.proto, |c| c.proto) as usize;
+        let to = scene.lazy.protos.get(new_proto).filter(|new| {
+            crate::units::reload::same_blocks(&scene.lazy.protos[old_proto], new)
+        }).map_or(old_proto, |_| new_proto);
         detach_slot(slot_idx, to, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);
         changed = true;
     }
@@ -12937,33 +12997,28 @@ fn sync_lazy_branches(
     for slot_idx in 0..n_slots {
         // What is shown: its `when` and, for a mount chosen by a value, the candidate the value
         // picks (none: nothing, like `when` false).
-        let (holds, chosen) = {
+        let (holds, choice) = {
             let slot = &scene.lazy.slots[slot_idx];
             let c = Ctx { props, facts, seen: None };
             let when = slot.when.is_true(c);
-            let chosen = if slot.choices.is_empty() { Some((usize::MAX, slot.proto)) } else { picked_choice(slot, c, live_texts) };
-            (when && chosen.is_some(), chosen)
+            let choices = scene.lazy.choices(slot);
+            let choice = if choices.is_empty() { Some(usize::MAX) } else { picked_choice(slot, choices, c, live_texts) };
+            (when && choice.is_some(), choice)
         };
         let attached = rt.slots[slot_idx].block.is_some();
         // The value picked another candidate (or none): let go of the one shown, now.
-        if attached && chosen.map(|(_, p)| p) != rt.slots[slot_idx].proto {
-            let old = rt.slots[slot_idx].proto.unwrap_or(scene.lazy.slots[slot_idx].proto);
+        if attached && choice != rt.slots[slot_idx].choice {
+            let old = rt.slots[slot_idx].proto.expect("attached slot has a prototype");
             detach_slot(slot_idx, old as usize, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);
             changed = true;
         }
         let attached = rt.slots[slot_idx].block.is_some();
         if holds && !attached {
-            // Ensure base Readers and Onlookers are initialized from PREPARED_* before the first
-            // incremental attach so we never re-prepare the whole scene.
+            let t0 = std::time::Instant::now();
+            let Some(use_slot) = loader.resolve(scene, rt, slot_idx, choice, to_self, start_plugins) else { continue };
+            // Incremental attach creates the runtime's parallel vectors and read indices.
             readers.ensure_base(&scene.behaviors, facts.len(), props.len());
             onlookers.begin(scene);
-
-            let t0 = std::time::Instant::now();
-            // The slot as the picked candidate sees it: its proto and the names it maps here.
-            let use_slot = match chosen.and_then(|(i, _)| scene.lazy.slots[slot_idx].choices.get(i)) {
-                Some(c) => scene.lazy.slots[slot_idx].for_choice(c),
-                None => scene.lazy.slots[slot_idx].clone(),
-            };
             let proto_idx = use_slot.proto as usize;
             let (block, reused) = rt.alloc_block(scene, proto_idx);
             let stamped = crate::lazy::stamp_instance(&scene.lazy.protos[proto_idx], &use_slot, &block);
@@ -13067,6 +13122,7 @@ fn sync_lazy_branches(
 
             let st = &mut rt.slots[slot_idx];
             st.proto = Some(proto_idx as u32);
+            st.choice = choice;
             st.block = Some(block);
             st.hidden_since = None;
             st.attached_at = Some(now);
@@ -13074,6 +13130,7 @@ fn sync_lazy_branches(
             st.reader_props = reader_props;
             st.onlooker_edges = onlooker_edges;
             rt.total_attaches += 1;
+            *unit_measured |= use_slot.deferred.is_some();
             changed = true;
         } else if !holds && attached {
             let st = &mut rt.slots[slot_idx];

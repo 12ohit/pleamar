@@ -356,7 +356,7 @@ impl UnitCache {
     /// Past the cap (scenes and units together), the units read longest ago go (never `keep`,
     /// the one just written); so do parts left by a process that ended while writing one, an
     /// hour later. Scenes are the scene cache's to let go.
-    fn evict(&self, dir: &Path, keep: &Path) {
+    pub(crate) fn evict(&self, dir: &Path, keep: &Path) {
         let now = std::time::SystemTime::now();
         let mut units: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -367,7 +367,7 @@ impl UnitCache {
                 if now.duration_since(at).is_ok_and(|d| d.as_secs() > 3600) {
                     let _ = std::fs::remove_file(e.path());
                 }
-            } else if name.ends_with(&format!(".{EXT}")) {
+            } else if name.ends_with(&format!(".{EXT}")) || name.ends_with(".iface") {
                 units.push((at, m.len(), e.path()));
             }
         }

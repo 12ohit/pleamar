@@ -81,7 +81,7 @@ cat tests/*.plm tests/common/*.plm examples/*.plm examples/common/*.plm "$exampl
 unused=""
 while IFS= read -r line; do
     list=${line%%:*}
-    case "$list" in language|units|documented) continue ;; esac
+    case "$list" in language|units|documented|check_options) continue ;; esac
     for word in ${line#*: }; do
         grep -qw -- "$word" "$examples/all.txt" || unused="$unused $list/$word"
     done

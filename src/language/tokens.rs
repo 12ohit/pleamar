@@ -2,7 +2,7 @@
 
 use super::CompileError;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TokenKind {
     Id(String),
     Num(f32),
@@ -14,11 +14,12 @@ pub enum TokenKind {
     /// Red, green, blue and how much of it shows (1 if it says nothing).
     Color([f32; 4]),
     Str(String),
-    Sym(&'static str),
+    Sym(#[serde(deserialize_with = "read_symbol")] &'static str),
     Line,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Token {
     pub kind: TokenKind,
     pub line: usize,
@@ -26,6 +27,12 @@ pub struct Token {
 }
 
 const SYMBOLS: [&str; 25] = ["->", "..", "<=", ">=", "==", "!=", "{", "}", "(", ")", "[", "]", ",", ":", ";", "=", "~", "+", "-", "*", "/", "<", ">", "%", "|"];
+
+fn read_symbol<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+    let written = <String as serde::Deserialize>::deserialize(d)?;
+    SYMBOLS.iter().copied().find(|symbol| *symbol == written)
+        .ok_or_else(|| serde::de::Error::custom("unknown punctuation in the interface cache"))
+}
 
 pub fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
     let mut tokens = Vec::new();

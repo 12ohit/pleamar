@@ -758,6 +758,9 @@ pub struct LuauScript {
     /// A mounted unit's logic: the names of its interface (under its name) as the last scene said
     /// them: another set means its interface changed, and it starts again.
     interface: Vec<String>,
+    /// Model tables the owner filled before this mounted plugin first ran.
+    initial_models: Vec<(String, crate::platform::SysValue)>,
+
 }
 
 /// Who hears what a logic writes on a plugin's boundary. A plugin's logic, the
@@ -874,7 +877,7 @@ fn interface_names<'a>(prefix: &str, names: impl Iterator<Item = &'a str>, model
 
 impl LuauScript {
     pub fn new(scene: &str, logic: &str, tx: Sender<ToRender>, to_logic: Sender<Event>, blocked: Arc<AtomicBool>) -> Self {
-        LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false, shown_told: 0, interface: Vec::new() }
+        LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false, shown_told: 0, interface: Vec::new(), initial_models: Vec::new() }
     }
 
     /// A plugin's logic. The number is so that its timers and processes are not
@@ -882,7 +885,7 @@ impl LuauScript {
     fn for_plugin(&self, p: &crate::scene::Plugin, number: usize) -> Self {
         // A scene brought in is a scene, not a library's plugin: its permissions are a scene's.
         let c = Shared { next: (number as u32 + 1) * 1_000_000, plugin: (!p.brought).then(|| p.name.clone()), ..Default::default() };
-        LuauScript { scene: self.scene.clone(), logic: p.logic.to_string_lossy().into_owned(), tx: self.tx.clone(), to_logic: self.to_logic.clone(), blocked: self.blocked.clone(), lua: None, c: Arc::new(Mutex::new(c)), prefix: Some(p.name.clone()), wants_frames: Arc::default(), plugins: Vec::new(), definition: Some(p.clone()), frontier: Frontier { owner: Some(self.to_logic.clone()), plugins: Arc::default(), sender: p.brought.then(|| p.name.clone()) }, mailbox: None, stale: false, shown_told: 0, interface: Vec::new() }
+        LuauScript { scene: self.scene.clone(), logic: p.logic.to_string_lossy().into_owned(), tx: self.tx.clone(), to_logic: self.to_logic.clone(), blocked: self.blocked.clone(), lua: None, c: Arc::new(Mutex::new(c)), prefix: Some(p.name.clone()), wants_frames: Arc::default(), plugins: Vec::new(), definition: Some(p.clone()), frontier: Frontier { owner: Some(self.to_logic.clone()), plugins: Arc::default(), sender: p.brought.then(|| p.name.clone()) }, mailbox: None, stale: false, shown_told: 0, interface: Vec::new(), initial_models: Vec::new() }
     }
 
     /// Sets a plugin running on its thread. From there it tends its mailbox and its timers.
@@ -1186,6 +1189,7 @@ impl LuauScript {
                 self.release();
                 self.c = new;
                 self.lua = Some(lua);
+                self.initial_models.clear();
                 self.stale = false;
                 let c = self.c.lock().unwrap();
                 println!("logic  · {} running in {:.1} ms · {} handlers, {} timers", self.logic, t0.elapsed().as_secs_f32() * 1000.0, c.handlers.values().map(Vec::len).sum::<usize>(), c.timers.len());
@@ -1312,6 +1316,9 @@ impl LuauScript {
         // Each field of each record is on the inside a text or a fact; here they are spread out,
         // and only what has changed travels.
         let stored = lua.create_table()?;
+        for (name, value) in &self.initial_models {
+            stored.raw_set(name.as_str(), value_to_lua(&lua, value)?)?;
+        }
         // (Kept where a model that crosses a plugin's boundary is put: see `Event::Boundary`.)
         lua.set_named_registry_value(MODELS, stored.clone())?;
         let (tx, c, store) = (self.tx.clone(), self.c.clone(), stored.clone());
@@ -2265,7 +2272,7 @@ impl Script for LuauScript {
         });
         // What the scene takes as true at birth is what the logic believes until someone says otherwise.
         self.learn(&e, e.permissions.clone());
-        self.plugins = e.plugins.iter().enumerate().map(|(k, p)| {
+        self.plugins = e.plugins.iter().enumerate().filter(|(_, p)| !p.deferred).map(|(k, p)| {
             let mut plugin = self.for_plugin(p, k);
             plugin.learn(&e, crate::permissions::effective(p));
             if p.mounted {
@@ -2316,7 +2323,7 @@ impl Script for LuauScript {
             }
             other => other,
         };
-        if !matches!(e, Event::NewScene(..) | Event::Boundary(_)) {
+        if !matches!(e, Event::NewScene(..) | Event::MountPlugins(_) | Event::Boundary(_)) {
             // A frame, only to the ones that listen to them: the rest would be
             // woken sixty times a second for nothing.
             let frame = matches!(e, Event::Frame(..));
@@ -2500,6 +2507,31 @@ impl Script for LuauScript {
                     self.dispatch(&format!("layer:{layer}"), Value::String(s));
                 }
             }
+            Event::MountPlugins(snapshot) => {
+                let Event::NewScene(facts, texts, _, models, types, plugins, signals, services, translations) = *snapshot else { return };
+                let first = self.plugins.len();
+                for p in plugins {
+                    if self.plugins.iter().any(|live| live.definition.name == p.name) {
+                        continue;
+                    }
+                    let mut plugin = self.for_plugin(&p, self.plugins.len() + 100);
+                    if let Some(lua) = &self.lua && let Ok(stored) = lua.named_registry_value::<Table>(MODELS) {
+                        let prefix = format!("{}.", p.name);
+                        plugin.initial_models = models.iter().filter(|m| m.name.starts_with(&prefix)).filter_map(|m| {
+                            let table = stored.raw_get::<Table>(m.name.as_str()).ok()?;
+                            Some((m.name.clone(), lua_to_value(&Value::Table(table), 0)))
+                        }).collect();
+                    }
+                    let live = Self::start(plugin);
+                    let learned = Event::NewScene(facts.clone(), texts.clone(), crate::permissions::effective(&p), models.clone(), types.clone(), vec![p], signals.clone(), services.clone(), translations.clone());
+                    let _ = live.mailbox.send(learned);
+                    self.plugins.push(live);
+                }
+                self.tell_frontier();
+                for live in &self.plugins[first..] {
+                    let _ = live.mailbox.send(Event::Alarm("start"));
+                }
+            }
             // The scene was reloaded: whatever it has that is new can now be named; whatever
             // was already known, is still known.
             Event::NewScene(facts, texts, permissions, models, types, plugins, signals, services, translations) => {
@@ -2523,6 +2555,9 @@ impl Script for LuauScript {
                 if self.prefix.is_none() {
                     let mut staying: Vec<LivePlugin> = Vec::new();
                     for (k, p) in plugins.iter().enumerate() {
+                        if p.deferred && !self.plugins.iter().any(|x| x.definition.name == p.name) {
+                            continue;
+                        }
                         let fresh = Event::NewScene(facts.clone(), texts.clone(), crate::permissions::effective(p), models.clone(), types.clone(), vec![p.clone()], signals.clone(), services.clone(), translations.clone());
                         let (live, arrives) = match self.plugins.iter().position(|x| x.definition.name == p.name && x.definition.logic == p.logic) {
                             Some(i) => {
@@ -2742,7 +2777,7 @@ pub fn check_logic(scene: &Scene, scene_path: &str) -> (Vec<String>, Vec<String>
         files.push((own, None));
     }
     for p in &scene.plugins {
-        if p.logic.is_file() {
+        if !p.deferred && p.logic.is_file() {
             files.push((p.logic.clone(), Some(p.name.as_str())));
         }
     }

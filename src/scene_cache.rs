@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 type Body = (Scene, Option<Prepared>);
 
 /// The format's version: a change in how scenes are written makes every kept one another key.
-const FORMAT: u32 = 7;
+const FORMAT: u32 = 8;
 const MAGIC: &[u8; 8] = b"PLMSCENE";
 
 /// The variables a compilation reads (the language's, the libraries' search path, the system's
@@ -134,6 +134,9 @@ fn key(path: &str, rows: &str) -> Option<[u64; 2]> {
         let _ = write!(words, "{v}={:?}\n", std::env::var_os(v));
     }
     let _ = write!(words, "lib={:?}\n", crate::language::libs::command_line_dirs());
+    if crate::units::CHECK_MOUNTS.load(std::sync::atomic::Ordering::Relaxed) {
+        words.push_str("check=all mounts\n");
+    }
     let b = build_id()?;
     Some([quick_hash(b, words.as_bytes()), quick_hash(b ^ 0x5555_5555_5555_5555, words.as_bytes())])
 }

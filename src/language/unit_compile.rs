@@ -73,6 +73,10 @@ fn declared(path: &Path, source: &str, k: usize) -> Result<Declared, CompileErro
         t.line += k * PER_FILE;
     }
     let entries = super::check_version(tree::parse(&tokens).map_err(|f| if f.line < PER_FILE { here(f) } else { f })?)?;
+    declared_tree(path, &entries, k)
+}
+
+fn declared_tree(path: &Path, entries: &[tree::Entry], k: usize) -> Result<Declared, CompileError> {
     let mut d = Declared::default();
     let is = |e: &tree::Entry, w: &str| matches!(e, tree::Entry::Node(x) if word(x.head.first()) == Some(w));
     let Some(tree::Entry::Node(lib)) = entries.iter().find(|e| is(e, "library")) else {
@@ -244,6 +248,18 @@ enum Passed {
     Spring,
 }
 
+impl Passed {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Number => "number",
+            Self::Color => "color",
+            Self::Text => "text",
+            Self::Image => "image",
+            Self::Spring => "spring",
+        }
+    }
+}
+
 fn formatted(errors: &[CompileError], files: &[(PathBuf, String)]) -> String {
     let text: Vec<String> = errors.iter().map(|f| f.with_source(files)).collect();
     text.join("\n\n")
@@ -384,6 +400,99 @@ impl Drop for HostGuard {
     }
 }
 
+/// Read the exported signature and defaults without compiling the component.
+fn signature(
+    mine: &Declared,
+    component: Option<&str>,
+    at: impl Fn(usize, usize, String) -> String,
+) -> Result<(String, usize, usize, Vec<(String, Passed)>, Vec<Option<Value>>), String> {
+    let names = || mine.components.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ");
+    let chosen = match component {
+        Some(want) => mine.components.iter().find(|c| c.0 == want).ok_or_else(|| {
+            at(mine.library_at.0, mine.library_at.1, format!("this library has no component '{want}' to mount: it has {}", if mine.components.is_empty() { "none".to_owned() } else { names() }))
+        })?,
+        None => match mine.components.as_slice() {
+            [one] => one,
+            [] => return Err(at(mine.library_at.0, mine.library_at.1, "this library has no component: a unit is the component it offers (`component Piece(…) { … }`)".to_owned())),
+            _ => return Err(at(mine.library_at.0, mine.library_at.1, format!("this library has several components ({}): say which one is mounted", names()))),
+        },
+    };
+    let (comp, params, comp_line, comp_col) = chosen;
+    // Each parameter: how the host passes it, and its default.
+    let mut passed = Vec::new();
+    let mut values: Vec<(String, Value)> = Vec::new();
+    let mut defaults: Vec<Option<Value>> = Vec::new();
+    for (name, kind, fallback) in params {
+        let p = match kind.as_deref() {
+            None | Some("number") | Some("bool") => Passed::Number,
+            Some("color") => Passed::Color,
+            Some("text") => Passed::Text,
+            Some("image") => Passed::Image,
+            Some("spring") => Passed::Spring,
+            Some(other) => {
+                let instead = match other {
+                    "event" => "declare the event in the library (`event NAME ->`): it is its interface, mapped per instance",
+                    "record" => "pass the record's fields one by one (numbers, texts), or declare a `model` in the library",
+                    "gesture" => "gestures are the scene's own: a unit cannot play one",
+                    _ => "what else it needs comes through its interface (`text`, `fact`, `model`, `event` declared in the library)",
+                };
+                return Err(at(*comp_line, *comp_col, format!("parameter '{name}' of '{comp}' is {other}: a unit's parameters are numbers, yes/no, colours, texts, images or springs; {instead}")));
+            }
+        };
+        let default = match fallback {
+            // A spring's default is read by the compiler (`~quick`): it is not passed.
+            None | Some(_) if matches!(p, Passed::Spring) => None,
+            None => None,
+            Some(tokens) => Some(constant(tokens, &values, &mine.images).map_err(|why| {
+                at(*comp_line, *comp_col, format!("the default of '{name}' of '{comp}' is not a constant ({why} is not): a unit is compiled alone, so a default is a number, yes/no, a colour (`#9ed6bd`, `#9ed6bd80`), a text (`\"…\"`), an image of the library, or `+ - * / ( )` over numbers and the parameters before it"))
+            })?),
+        };
+        let fits = match (&p, &default) {
+            (_, None) | (Passed::Spring, _) => true,
+            (Passed::Number, Some(Value::Number(_))) | (Passed::Color, Some(Value::Color(_))) | (Passed::Text, Some(Value::Text(_))) => true,
+            (Passed::Image, Some(Value::Image(_) | Value::Text(_))) => true,
+            _ => false,
+        };
+        if !fits {
+            return Err(at(*comp_line, *comp_col, format!("the default of '{name}' of '{comp}' is not {}", match p {
+                Passed::Number => "a number",
+                Passed::Color => "a colour",
+                Passed::Text => "a text",
+                Passed::Image => "an image of the library or a path (`\"pic.png\"`)",
+                Passed::Spring => "a spring",
+            })));
+        }
+        if matches!(p, Passed::Spring) && fallback.is_none() {
+            return Err(at(*comp_line, *comp_col, format!("parameter '{name}' of '{comp}' is a spring without a default: a unit is compiled once, and its springs with it; give it one (`{name}: spring = quick`) and it is that spring in every instance")));
+        }
+        if let Some(v) = &default {
+            values.push((name.clone(), v.clone()));
+        }
+        defaults.push(if matches!(p, Passed::Spring) { None } else { default });
+        passed.push((name.clone(), p));
+    }
+
+    Ok((comp.clone(), *comp_line, *comp_col, passed, defaults))
+}
+
+pub(crate) fn interface_params(path: &Path, entries: &[tree::Entry], source: &str, component: &str) -> Result<Vec<Param>, String> {
+    let at = |l, c, m| CompileError::at(l, c, m).with_source(&[(path.to_owned(), source.to_owned())]);
+    let mine = declared_tree(path, entries, 0).map_err(|e| at(e.line, e.col, e.message))?;
+    let (_, _, _, passed, defaults) = signature(&mine, Some(component), at)?;
+    Ok(passed.into_iter().zip(defaults).map(|((name, kind), value)| {
+        let mut p = Param { name, kind: kind.word().into(), ..Default::default() };
+        match value {
+            Some(Value::Number(v)) => p.default = Some(v),
+            Some(Value::Color(v)) => p.color = Some(v),
+            Some(Value::Text(v)) if matches!(kind, Passed::Image) => p.image = Some(v),
+            Some(Value::Text(v)) => p.text = Some(v),
+            Some(Value::Image(v)) => p.image = Some(v),
+            None => {}
+        }
+        p
+    }).collect())
+}
+
 pub(crate) fn compile_unit(path: &Path, component: Option<&str>, shared: Option<&Shared>) -> Result<UnitProto, String> {
     // Alone: not inside the reading of the host that mounts it (its rows cut, pages left out).
     super::rows::outside(|| compile_unit_alone(path, component, shared))
@@ -411,74 +520,9 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     let alone = [(path.to_owned(), source.clone())];
     let mine = declared(&whole, &source, 0).map_err(|f| f.with_source(&alone))?;
     let at = |l: usize, c: usize, m: String| CompileError::at(l, c, m).with_source(&alone);
-    let names = || mine.components.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ");
-    let chosen = match component {
-        Some(want) => mine.components.iter().find(|c| c.0 == want).ok_or_else(|| {
-            at(mine.library_at.0, mine.library_at.1, format!("this library has no component '{want}' to mount: it has {}", if mine.components.is_empty() { "none".to_owned() } else { names() }))
-        })?,
-        None => match mine.components.as_slice() {
-            [one] => one,
-            [] => return Err(at(mine.library_at.0, mine.library_at.1, "this library has no component: a unit is the component it offers (`component Piece(…) { … }`)".to_owned())),
-            _ => return Err(at(mine.library_at.0, mine.library_at.1, format!("this library has several components ({}): say which one is mounted", names()))),
-        },
-    };
-    let (comp, params, comp_line, comp_col) = chosen.clone();
+    let (comp, comp_line, comp_col, passed, defaults) = signature(&mine, component, &at)?;
     if let Some((what, name, l, c)) = mine.moving.first() {
         return Err(at(*l, *c, format!("'{name}' is a {what} of the library: gestures and layers are the scene's own (one pose, one player of gestures), and a unit cannot carry them yet. Move what it does into `{comp}` (rules, `prop`s with springs), or keep this library imported by the scene")));
-    }
-
-    // Each parameter: how the host passes it, and its default.
-    let mut passed = Vec::new();
-    let mut values: Vec<(String, Value)> = Vec::new();
-    let mut defaults: Vec<Option<Value>> = Vec::new();
-    for (name, kind, fallback) in &params {
-        let p = match kind.as_deref() {
-            None | Some("number") | Some("bool") => Passed::Number,
-            Some("color") => Passed::Color,
-            Some("text") => Passed::Text,
-            Some("image") => Passed::Image,
-            Some("spring") => Passed::Spring,
-            Some(other) => {
-                let instead = match other {
-                    "event" => "declare the event in the library (`event NAME ->`): it is its interface, mapped per instance",
-                    "record" => "pass the record's fields one by one (numbers, texts), or declare a `model` in the library",
-                    "gesture" => "gestures are the scene's own: a unit cannot play one",
-                    _ => "what else it needs comes through its interface (`text`, `fact`, `model`, `event` declared in the library)",
-                };
-                return Err(at(comp_line, comp_col, format!("parameter '{name}' of '{comp}' is {other}: a unit's parameters are numbers, yes/no, colours, texts, images or springs; {instead}")));
-            }
-        };
-        let default = match fallback {
-            // A spring's default is read by the compiler (`~quick`): it is not passed.
-            None | Some(_) if matches!(p, Passed::Spring) => None,
-            None => None,
-            Some(tokens) => Some(constant(tokens, &values, &mine.images).map_err(|why| {
-                at(comp_line, comp_col, format!("the default of '{name}' of '{comp}' is not a constant ({why} is not): a unit is compiled alone, so a default is a number, yes/no, a colour (`#9ed6bd`, `#9ed6bd80`), a text (`\"…\"`), an image of the library, or `+ - * / ( )` over numbers and the parameters before it"))
-            })?),
-        };
-        let fits = match (&p, &default) {
-            (_, None) | (Passed::Spring, _) => true,
-            (Passed::Number, Some(Value::Number(_))) | (Passed::Color, Some(Value::Color(_))) | (Passed::Text, Some(Value::Text(_))) => true,
-            (Passed::Image, Some(Value::Image(_) | Value::Text(_))) => true,
-            _ => false,
-        };
-        if !fits {
-            return Err(at(comp_line, comp_col, format!("the default of '{name}' of '{comp}' is not {}", match p {
-                Passed::Number => "a number",
-                Passed::Color => "a colour",
-                Passed::Text => "a text",
-                Passed::Image => "an image of the library or a path (`\"pic.png\"`)",
-                Passed::Spring => "a spring",
-            })));
-        }
-        if matches!(p, Passed::Spring) && fallback.is_none() {
-            return Err(at(comp_line, comp_col, format!("parameter '{name}' of '{comp}' is a spring without a default: a unit is compiled once, and its springs with it; give it one (`{name}: spring = quick`) and it is that spring in every instance")));
-        }
-        if let Some(v) = &default {
-            values.push((name.clone(), v.clone()));
-        }
-        defaults.push(if matches!(p, Passed::Spring) { None } else { default });
-        passed.push((name.clone(), p));
     }
 
     // The host, written beside the unit (its relative paths are the unit's).
@@ -597,7 +641,7 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
         let why = state.refused.unwrap_or_else(|| "it is not drawn where a unit is mounted".to_owned());
         return Err(comp_at(format!("'{comp}' cannot be compiled as a unit: {why}")));
     }
-    let mut proto = scene.lazy.protos[0].clone();
+    let proto = scene.lazy.protos[0].clone();
     // The units mounted inside this one (7.2), spliced into its prototype below.
     let inner = super::compiler::mount_statement::take_inner_drafts();
 
@@ -864,14 +908,7 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     let mut params_out = Vec::new();
     for ((name, p), default) in passed.iter().zip(defaults) {
         let mut q = Param { name: name.clone(), ..Default::default() };
-        q.kind = match p {
-            Passed::Number => "number",
-            Passed::Color => "color",
-            Passed::Text => "text",
-            Passed::Image => "image",
-            Passed::Spring => "spring",
-        }
-        .to_owned();
+        q.kind = p.word().to_owned();
         match default {
             Some(Value::Number(v)) => q.default = Some(v),
             Some(Value::Color(k)) => q.color = Some(k),

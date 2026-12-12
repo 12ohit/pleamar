@@ -5,7 +5,8 @@
 use super::tokens::{Token, TokenKind};
 use super::CompileError;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct Node {
     /// What goes before the brace: `layer card ~calm`, `on hover orb for 320ms`.
     pub head: Vec<Token>,
@@ -14,7 +15,8 @@ pub struct Node {
     pub col: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub enum Entry {
     Prop { name: String, value: Vec<Token>, line: usize, col: usize },
     Node(Node),

@@ -5,40 +5,46 @@
 use super::{Reader, inputs};
 use std::path::{Path, PathBuf};
 
-/// Each file of the unit at `path` with its text, the unit's first; or why it cannot be read
-/// (a file missing, or one that does not parse far enough to know what it imports).
+/// Each file of the unit at `path` with its text, the unit's first; or why it cannot be read.
 pub(crate) fn unit_files(path: &Path) -> Result<Vec<(PathBuf, String)>, String> {
-    let mut l = Reader::default();
+    let mut reader = Reader::default();
     let main = inputs::canonical(path).unwrap_or_else(|_| path.to_owned());
-    l.open_stack.push(main.clone());
+    reader.open_stack.push(main.clone());
+    let entries = reader.open(path).map_err(|e| e.with_source(&reader.files))?;
+    reader.files[0].0 = main.clone();
+    dependencies(reader, &main, entries)
+}
+
+pub(crate) fn interface_files(path: &Path, text: String, entries: Vec<super::tree::Entry>) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut reader = Reader::default();
+    reader.open_stack.push(path.to_owned());
+    reader.files.push((path.to_owned(), text));
+    dependencies(reader, path, entries)
+}
+
+fn dependencies(mut reader: Reader, main: &Path, mut entries: Vec<super::tree::Entry>) -> Result<Vec<(PathBuf, String)>, String> {
     let read = (|| {
-        let mut entries = l.open(path)?;
-        l.files[0].0 = main.clone();
-        l.resolve_includes(&main, &mut entries)?;
-        let hoisted = std::mem::take(&mut l.hoisted);
-        entries.splice(0..0, hoisted);
-        let mut brought = Vec::new();
-        l.resolve_imports(&main, entries, &mut brought)?;
-        Ok(())
+        reader.resolve_includes(main, &mut entries)?;
+        entries.splice(0..0, std::mem::take(&mut reader.hoisted));
+        reader.resolve_imports(main, entries, &mut Vec::new())?;
+        Ok::<(), super::CompileError>(())
     })();
-    match read {
-        // `pleamar:ui` and the like come inside the program: their text is read from it (`open`).
-        Ok(()) => Ok(l.files),
-        Err(e) => {
-            let e: super::CompileError = e;
-            Err(e.with_source(&l.files))
-        }
-    }
+    read.map_err(|e| e.with_source(&reader.files))?;
+    Ok(reader.files)
 }
 
 /// The files a unit mounts inside itself (`mount "inner.plm" Card()` in its component), one level,
 /// resolved from its folder: they are part of its key and of what is watched with it (7.2).
 pub(crate) fn unit_mounts(path: &Path) -> Vec<PathBuf> {
-    use super::tokens::TokenKind;
-    use super::tree::Entry;
     let Ok(source) = inputs::read_to_string(path) else { return Vec::new() };
     let Ok(tokens) = super::tokens::tokenize(&source) else { return Vec::new() };
     let Ok(entries) = super::tree::parse(&tokens) else { return Vec::new() };
+    mounts_in(path, &entries)
+}
+
+pub(crate) fn mounts_in(path: &Path, entries: &[super::tree::Entry]) -> Vec<PathBuf> {
+    use super::tokens::TokenKind;
+    use super::tree::Entry;
     let mut out = Vec::new();
     fn walk(path: &Path, entries: &[Entry], out: &mut Vec<PathBuf>) {
         for e in entries {
@@ -61,7 +67,7 @@ pub(crate) fn unit_mounts(path: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    walk(path, &entries, &mut out);
+    walk(path, entries, &mut out);
     out
 }
 

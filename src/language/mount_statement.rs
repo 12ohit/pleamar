@@ -16,7 +16,7 @@
 //!   `for` as any name declared there.
 
 use super::*;
-use crate::units::{KeyValue, Shared, SharedKind, Site, UnitProto};
+use crate::units::{DeferredUnit, UnitIface, KeyValue, Shared, SharedKind, Site, UnitProto};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -217,15 +217,20 @@ fn written<'t>(n: &'t Node) -> R<Written<'t>> {
         if candidates.is_empty() {
             return Err(CompileError::at(n.line, n.col, format!("a mount chosen by a value lists at least one candidate: {SAY}")));
         }
-        let mut seen = Vec::new();
+        let mut numbers = std::collections::HashSet::new();
+        let mut texts = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
         for c in &candidates {
-            if seen.iter().any(|k: &KeyValue| *k == c.key) {
+            let unique = match &c.key {
+                KeyValue::Number(n) => numbers.insert(if *n == 0.0 { 0 } else { n.to_bits() }),
+                KeyValue::Text(s) => texts.insert(s),
+            };
+            if !unique {
                 return Err(CompileError::at(c.line, c.col, "two candidates have the same value: one value picks one unit"));
             }
-            if candidates.iter().filter(|o| o.name == c.name).count() > 1 {
+            if !names.insert(&c.name) {
                 return Err(CompileError::at(c.line, c.col, format!("two candidates are named '{}': one name is one unit's interface", c.name)));
             }
-            seen.push(c.key.clone());
         }
         return Ok(Written { path: String::new(), component, args, when, name, value: Some(ValueMount { selector: &h[1..of], candidates }) });
     }
@@ -250,8 +255,14 @@ fn unit_path(dirs: &[PathBuf], n: &Node, path: &str) -> PathBuf {
 /// A unit loaded for the compilation: the compiled unit (or why not), and its library's
 /// interface declarations as written (declared again in the host under each instance's name).
 pub(super) struct Loaded {
-    unit: Result<Arc<UnitProto>, String>,
+    unit: Result<Arc<MountUnit>, String>,
     decls: Vec<Node>,
+}
+
+struct MountUnit {
+    iface: UnitIface,
+    eager: Option<Arc<UnitProto>>,
+    deferred: Option<DeferredUnit>,
 }
 
 type Key = (PathBuf, String);
@@ -312,21 +323,275 @@ fn top_interface(path: &Path) -> Vec<Node> {
     let Ok(source) = super::super::inputs::read_to_string(path) else { return Vec::new() };
     let Ok(tokens) = super::super::tokens::tokenize(&source) else { return Vec::new() };
     let Ok(entries) = super::super::tree::parse(&tokens) else { return Vec::new() };
-    let mut out = Vec::new();
-    for e in &entries {
-        let Entry::Node(lib) = e else { continue };
-        if word(lib.head.first()) != Some("library") {
-            continue;
+    interface_nodes(&entries).cloned().collect()
+}
+
+fn library(entries: &[Entry]) -> Option<&Node> {
+    entries.iter().find_map(|e| match e {
+        Entry::Node(n) if word(n.head.first()) == Some("library") => Some(n),
+        _ => None,
+    })
+}
+
+fn interface_nodes(entries: &[Entry]) -> impl Iterator<Item = &Node> {
+    library(entries).and_then(|n| n.body.as_deref()).unwrap_or_default().iter().filter_map(|e| match e {
+        Entry::Node(n) if matches!(word(n.head.first()), Some("text" | "fact" | "model" | "event"))
+            && word(n.head.get(1)).is_some() => Some(n),
+        _ => None,
+    })
+}
+
+fn permissions(entries: &[Entry]) -> R<Permissions> {
+    let mut result = Permissions::default();
+    for entry in library(entries).and_then(|n| n.body.as_deref()).unwrap_or_default() {
+        if let Entry::Node(n) = entry && word(n.head.first()) == Some("permissions") {
+            apply_permissions(&mut result, read_permissions(n)?, n);
         }
-        for d in lib.body.as_deref().unwrap_or(&[]) {
-            if let Entry::Node(d) = d {
-                if matches!(word(d.head.first()), Some("text" | "fact" | "model" | "event")) && word(d.head.get(1)).is_some() {
-                    out.push(d.clone());
+    }
+    Ok(result)
+}
+
+pub(crate) fn deferred_source(path: &Path, component: &str, shared: Option<PathBuf>) -> DeferredUnit {
+    read_interface(path, component, shared).0
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(bound(deserialize = "'de: 'static"))]
+struct CachedInterface {
+    source: DeferredUnit,
+    iface: UnitIface,
+    decls: Vec<Node>,
+    noted: super::super::inputs::Noted,
+}
+
+/// Use a separate format version because these are syntax and paths without engine-specific ids.
+const INTERFACE_FORMAT: u64 = 2;
+
+fn read_interface(path: &Path, component: &str, shared: Option<PathBuf>) -> (DeferredUnit, UnitIface, Vec<Node>) {
+    use super::super::inputs;
+    let entry = crate::scene_cache::dir().map(|dir| {
+        let context = format!("{path:?} {component:?} {shared:?} {:?}", super::super::libs::command_line_dirs());
+        let hash = crate::scene_cache::quick_hash(INTERFACE_FORMAT, context.as_bytes());
+        dir.join("units").join(format!("{hash:016x}.iface"))
+    });
+    if let Some(entry) = &entry
+        && let Ok(bytes) = std::fs::read(entry)
+        && let Some((header, body)) = bytes.split_at_checked(16)
+        && header[..8] == INTERFACE_FORMAT.to_le_bytes()
+        && header[8..] == crate::scene_cache::quick_hash(0, body).to_le_bytes()
+        && let Ok(cached) = crate::scene_disk::from_bytes::<CachedInterface>(body)
+        && cached.source.path == path && cached.source.component == component && cached.source.shared == shared
+        && cached.noted.same_now()
+    {
+        inputs::note_inputs(cached.noted.inputs);
+        return (cached.source, cached.iface, cached.decls);
+    }
+    let ((source, iface, decls), noted) = inputs::noting(|| parse_interface(path, component, shared));
+    if source.error.is_none()
+        && let Some(entry) = entry
+        && let Some(dir) = entry.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        let cached = CachedInterface { source: source.clone(), iface: iface.clone(), decls: decls.clone(), noted: noted.clone() };
+        if let Ok(body) = crate::scene_disk::to_bytes(&cached) {
+            use std::io::Write;
+            static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let serial = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = entry.with_extension(format!("iface-{}-{serial}.part", std::process::id()));
+            if let Ok(mut file) = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp) {
+                let written = file.write_all(&INTERFACE_FORMAT.to_le_bytes())
+                    .and_then(|_| file.write_all(&crate::scene_cache::quick_hash(0, &body).to_le_bytes()))
+                    .and_then(|_| file.write_all(&body));
+                drop(file);
+                if written.is_err() || std::fs::rename(&tmp, &entry).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                } else if serial % 64 == 0 {
+                    crate::units::cache::UnitCache::global().evict(dir, &entry);
                 }
             }
         }
     }
-    out
+    inputs::note_inputs(noted.inputs);
+    (source, iface, decls)
+}
+
+/// A parse-only interface. The declarations are emitted by the host's normal passes, so typed
+/// facts, model fields and initial values are available before the unit has a drawing.
+fn parse_interface(path: &Path, component: &str, shared: Option<PathBuf>) -> (DeferredUnit, UnitIface, Vec<Node>) {
+    use super::super::{inputs, tokens, tree, unit_compile, unit_files};
+
+    let mut source = DeferredUnit {
+        path: path.to_owned(), component: component.to_owned(), shared,
+        files: vec![path.to_owned()], logic: Vec::new(), interface: 0, error: None,
+    };
+    let mut iface = UnitIface { component: component.to_owned(), ..Default::default() };
+    let mut decls = Vec::new();
+    let mut imported_decls = Vec::new();
+    let read = (|| {
+        let written = inputs::read_to_string(path).map_err(|e| format!("{}:1:1: cannot read the unit: {e}", path.display()))?;
+        let parse = |file: &Path, text: &str| {
+            let at = |e: CompileError| e.with_source(&[(file.to_owned(), text.to_owned())]);
+            let tokens = tokens::tokenize(text).map_err(at)?;
+            tree::parse(&tokens).map_err(at)
+        };
+        let shell = component_shell(&written);
+        let tokens = tokens::tokenize(&shell).map_err(|e| e.with_source(&[(path.to_owned(), written.clone())]))?;
+        let entries = super::super::check_version(tree::parse(&tokens).map_err(|e| e.with_source(&[(path.to_owned(), written.clone())]))?)
+            .map_err(|e| e.with_source(&[(path.to_owned(), written.clone())]))?;
+        decls.extend(interface_nodes(&entries).cloned());
+        nested_interface_in(path, &entries, &mut decls, 0);
+        let logic = path.with_extension("luau");
+        source.files.push(logic.clone());
+        iface.logic = inputs::is_file(&logic).then_some(logic);
+        iface.permissions = permissions(&entries).map_err(|e| e.with_source(&[(path.to_owned(), written.clone())]))?;
+        iface.params = unit_compile::interface_params(path, &entries, &written, component)?;
+        for node in &decls {
+            let n = word(node.head.get(1)).unwrap_or_default().to_owned();
+            match word(node.head.first()) {
+                Some("text") => iface.texts.push(n),
+                Some("fact") => iface.facts.push(n),
+                Some("model") => iface.models.push(n),
+                Some("event") => iface.events.push(n),
+                _ => {}
+            }
+        }
+        for nested in unit_files::mounts_in(path, &entries) {
+            source.files.push(nested.clone());
+            if let Ok(files) = unit_files::unit_files(&nested) {
+                source.files.extend(files.into_iter().map(|(p, _)| p));
+            }
+        }
+        let modules = if written.contains("import") || written.contains("include") {
+            unit_files::interface_files(path, written, entries)?
+        } else {
+            Vec::new()
+        };
+        for (file, text) in modules.into_iter().skip(1) {
+            if file.to_string_lossy().starts_with("pleamar:") {
+                continue;
+            }
+            source.files.push(file.clone());
+            let logic = file.with_extension("luau");
+            source.files.push(logic.clone());
+            if inputs::is_file(&logic) {
+                let entries = parse(&file, &text)?;
+                let name = library(&entries).and_then(|n| word(n.head.get(1))).unwrap_or_default();
+                let permissions = permissions(&entries).map_err(|e| e.with_source(&[(file.clone(), text.clone())]))?;
+                iface.imported_logics.push(crate::units::ImportedLogic {
+                    library: name.to_owned(), logic, permissions, ..Default::default()
+                });
+                imported_decls.push((name.to_owned(), interface_nodes(&entries).cloned().collect::<Vec<_>>()));
+            }
+        }
+        Ok(())
+    })();
+    source.error = read.err();
+    source.logic.extend(iface.logic.iter().map(|p| (String::new(), p.clone())));
+    source.logic.extend(iface.imported_logics.iter().map(|l| (format!("__{}", l.library), l.logic.clone())));
+    source.files.retain(|p| !p.to_string_lossy().starts_with("pleamar:"));
+    source.files.sort();
+    source.files.dedup();
+    for d in decls.iter_mut().chain(imported_decls.iter_mut().flat_map(|(_, d)| d)) {
+        relocate(d, 1, 1);
+    }
+    // Compare the declarations the host consumes, including types and defaults inside model blocks.
+    let fingerprint = format!("{iface:?}{decls:?}{imported_decls:?}");
+    source.interface = crate::scene_cache::quick_hash(0, fingerprint.as_bytes());
+    for (name, nodes) in imported_decls {
+        // Imported logic has a separate plugin prefix (NAME__LIB), like the eager mount.
+        for mut d in nodes {
+            let bare = word(d.head.get(1)).unwrap_or_default();
+            d.head[1].kind = TokenKind::Id(format!("·{name}.{bare}"));
+            decls.push(d);
+        }
+    }
+    (source, iface, decls)
+}
+
+/// Skip drawing bodies while looking for an interface. Nested mounts and includes
+/// still need the ordinary tree to discover the interfaces and files they bring.
+fn component_shell(source: &str) -> std::borrow::Cow<'_, str> {
+    if source.contains("mount") || source.contains("include") || !source.contains("component") {
+        return source.into();
+    }
+    let bytes = source.as_bytes();
+    let mut shell = Vec::new();
+    let (mut depth, mut at, mut copied) = (0usize, 0usize, 0usize);
+    let mut component = false;
+    let mut in_drawing = false;
+    let mut head = true;
+    while let Some(&c) = bytes.get(at) {
+        match c {
+            b'"' => {
+                // Same escape and newline rules as the tokenizer.
+                at += 1;
+                while let Some(&ch) = bytes.get(at) {
+                    if ch == b'\n' || ch == b'"' {
+                        break;
+                    }
+                    at += if ch == b'\\' && matches!(bytes.get(at + 1), Some(b'"' | b'\\')) { 2 } else { 1 };
+                }
+                if bytes.get(at) != Some(&b'"') {
+                    continue;
+                }
+                head = false;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                while bytes.get(at).is_some_and(|c| *c != b'\n') {
+                    at += 1;
+                }
+                continue;
+            }
+            b'{' => {
+                depth += 1;
+                if depth == 2 && component {
+                    shell.extend_from_slice(&bytes[copied..=at]);
+                    in_drawing = true;
+                }
+                component = false;
+                head = true;
+            }
+            b'}' => {
+                if depth == 2 && in_drawing {
+                    copied = at;
+                    in_drawing = false;
+                }
+                depth = depth.saturating_sub(1);
+                head = true;
+            }
+            b'\n' => {
+                if in_drawing {
+                    shell.push(b'\n');
+                }
+                head = true;
+            }
+            b';' => head = true,
+            c if !c.is_ascii_whitespace() => {
+                if depth == 1 && head && bytes[at..].starts_with(b"component")
+                    && bytes.get(at + "component".len()).is_some_and(u8::is_ascii_whitespace)
+                {
+                    component = true;
+                }
+                head = false;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    if in_drawing {
+        // The worker will diagnose the unclosed drawing. Keep declarations
+        // above it readable so the host can still open.
+        shell.extend_from_slice(b"\n}\n}\n");
+    } else {
+        if copied == 0 {
+            return source.into();
+        }
+        shell.extend_from_slice(&bytes[copied..]);
+        if depth == 1 {
+            shell.extend_from_slice(b"\n}\n");
+        }
+    }
+    String::from_utf8(shell).expect("component boundaries are ASCII").into()
 }
 
 /// The name a library file gives itself (`library Panel`): what its declarations are prefixed with
@@ -353,6 +618,10 @@ fn nested_interface(path: &Path, out: &mut Vec<Node>, depth: usize) {
     let Ok(source) = super::super::inputs::read_to_string(path) else { return };
     let Ok(tokens) = super::super::tokens::tokenize(&source) else { return };
     let Ok(entries) = super::super::tree::parse(&tokens) else { return };
+    nested_interface_in(path, &entries, out, depth);
+}
+
+fn nested_interface_in(path: &Path, entries: &[Entry], out: &mut Vec<Node>, depth: usize) {
     fn walk(path: &Path, entries: &[Entry], out: &mut Vec<Node>, depth: usize) {
         for e in entries {
             let Entry::Node(n) = e else { continue };
@@ -380,7 +649,7 @@ fn nested_interface(path: &Path, out: &mut Vec<Node>, depth: usize) {
             }
         }
     }
-    walk(path, &entries, out, depth);
+    walk(path, entries, out, depth);
 }
 
 fn is_share(n: &Node) -> bool {
@@ -453,6 +722,14 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
         }
         // The library written for an include (`include_units`): compiled with the names it reads.
         let virt = super::super::include_units::spec(&key.0);
+        let eager = inside_unit || virt.is_some() || crate::units::CHECK_MOUNTS.load(std::sync::atomic::Ordering::Relaxed);
+        if !eager {
+            let (deferred, iface, decls) = read_interface(&key.0, &key.1, shared_at.clone());
+            files.extend(deferred.files.iter().cloned());
+            let unit = Ok(Arc::new(MountUnit { iface, deferred: Some(deferred), eager: None }));
+            map.insert(key, Loaded { unit, decls });
+            continue;
+        }
         let unit = if inside_unit {
             if super::super::unit_compile::unit_stack_has(&key.0) {
                 Err(format!("a unit cannot mount itself: {}", super::super::unit_compile::unit_stack().join(" → ") + " → " + &key.0.file_name().unwrap_or_default().to_string_lossy()))
@@ -479,6 +756,7 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
             files.extend(u.iface.imports.iter().cloned());
         }
         let decls = interface_of(&key.0);
+        let unit = unit.map(|eager| Arc::new(MountUnit { iface: eager.iface.clone(), eager: Some(eager), deferred: None }));
         map.insert(key, Loaded { unit, decls });
     }
     MOUNTED_FILES.with(|m| {
@@ -496,44 +774,27 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
 /// What a mount leaves to be done once the rules are compiled (`finish_mounts`).
 pub(super) struct Pending {
     slot: usize,
-    unit: Arc<UnitProto>,
-    name: String,
+    unit: Arc<MountUnit>,
+    bound: Bound,
     row: Option<usize>,
-    facts: Vec<(String, FactId)>,
-    texts: Vec<(String, TextId)>,
-    images: Vec<(String, ImageId)>,
-    params: Vec<(String, PropId)>,
-    signals: Vec<(u32, u32)>,
     line: usize,
     col: usize,
-    /// Where the unit comes from (track H: `LazyBranches::unit_sources`).
     source: Key,
-    /// An include made a unit: the host names it reads (`include_units`), each given to it.
     include_shared: Option<SharedHost>,
 }
 
-/// One candidate's side of a mount, after `bind`: what it maps at this site.
 struct Bound {
     name: String,
-    facts: Vec<(String, FactId)>,
-    texts: Vec<(String, TextId)>,
-    images: Vec<(String, ImageId)>,
-    params: Vec<(String, PropId)>,
+    bindings: crate::units::mount::Bindings,
     signals: Vec<(u32, u32)>,
 }
 
-/// What a mount chose holds before `finish_mounts` makes its one slot (`docs/design-units.md` 8).
 pub(super) struct Choice {
-    pub key: KeyValue,
-    pub unit: Arc<UnitProto>,
-    pub name: String,
-    pub row: Option<usize>,
-    pub facts: Vec<(String, FactId)>,
-    pub texts: Vec<(String, TextId)>,
-    pub images: Vec<(String, ImageId)>,
-    pub params: Vec<(String, PropId)>,
-    pub signals: Vec<(u32, u32)>,
-    pub source: Key,
+    key: KeyValue,
+    unit: Arc<MountUnit>,
+    bound: Bound,
+    row: Option<usize>,
+    source: Key,
 }
 
 /// What a mount leaves to `finish_mounts`: one instance (`One`) or one slot whose unit a value picks
@@ -544,14 +805,16 @@ pub(super) enum Waiting {
         slot: usize,
         selector: Option<Expr>,
         text_selector: Option<TextId>,
-        choices: Vec<Choice>,
+        choices: Option<Vec<Choice>>,
+        choice_set: Option<(usize, usize)>,
         line: usize,
         col: usize,
     },
 }
 
 #[derive(Default)]
-pub(super) struct Mounts {
+pub(super) struct Mounts<'a> {
+    written: HashMap<*const Node, Rc<Written<'a>>>,
     pending: Vec<Waiting>,
     /// Sites read so far: the hidden name of one without `as` (`mount3`).
     sites: usize,
@@ -562,6 +825,13 @@ pub(super) struct Mounts {
     shared: Option<SharedHost>,
     /// A `share` line was read, whether it could be made or not (its error is said there).
     share_said: bool,
+    deferred_sources: HashMap<Key, u32>,
+    deferred_bindings: HashMap<crate::units::mount::Bindings, u32>,
+    deferred_plugins: std::collections::HashSet<String>,
+    seen_choice_sets: std::collections::HashSet<(usize, usize)>,
+    choice_sets: HashMap<(usize, usize), u32>,
+
+
 }
 
 /// The host's side of `share "…"`: a hidden value per shared name, bound to the host's own.
@@ -577,8 +847,18 @@ pub(super) struct SharedHost {
 pub(crate) const MOUNTED_MARK: &str = "\u{1}mounted\u{1}";
 
 impl<'a> Compiler<'a> {
+    fn written_mount(&mut self, n: &'a Node) -> R<Rc<Written<'a>>> {
+        let key = n as *const Node;
+        if let Some(parsed) = self.mounts.written.get(&key) {
+            return Ok(parsed.clone());
+        }
+        let parsed = Rc::new(written(n)?);
+        self.mounts.written.insert(key, parsed.clone());
+        Ok(parsed)
+    }
+
     pub(super) fn mount(&mut self, n: &'a Node) -> R<()> {
-        let w = written(n)?;
+        let w = self.written_mount(n)?;
         if w.value.is_some() {
             return self.mount_value(n, &w);
         }
@@ -633,13 +913,8 @@ impl<'a> Compiler<'a> {
         self.mounts.pending.push(Waiting::One(Pending {
             slot,
             unit,
-            name: b.name,
+            bound: b,
             row,
-            facts: b.facts,
-            texts: b.texts,
-            images: b.images,
-            params: b.params,
-            signals: b.signals,
             line: n.line,
             col: n.col,
             source: key,
@@ -664,6 +939,15 @@ impl<'a> Compiler<'a> {
         let (when, row) = self.mount_condition(n, w.when)?;
         let (selector, text_selector) = self.selector(value.selector, n)?;
         let found = PRELOADED.with(|p| p.borrow().clone());
+        // A value mount with no row-specific arguments uses the same candidate table in
+        // every row. Each row still owns its selector, geometry and selected instance.
+        let choice_set = (!crate::units::CHECK_MOUNTS.load(std::sync::atomic::Ordering::Relaxed)
+            && value.candidates.iter().all(|c| c.args.is_empty())).then_some((n.line, n.col));
+        if let Some(at) = choice_set && !self.mounts.seen_choice_sets.insert(at) {
+            let slot = self.emit_lazy_slot(n, PENDING, when);
+            self.mounts.pending.push(Waiting::Value { slot, selector, text_selector, choices: None, choice_set, line: n.line, col: n.col });
+            return Ok(());
+        }
         let mut choices = Vec::with_capacity(value.candidates.len());
         for c in &value.candidates {
             let key = (unit_path(self.dirs, n, &c.path), c.component.clone());
@@ -676,10 +960,10 @@ impl<'a> Compiler<'a> {
                 Err(e) => return Err(CompileError::at(c.line, c.col, format!("{e}"))),
             };
             let b = self.bind(n, &c.args, c.name.clone(), &key, &unit, false)?;
-            choices.push(Choice { key: c.key.clone(), unit, name: b.name, row, facts: b.facts, texts: b.texts, images: b.images, params: b.params, signals: b.signals, source: key });
+            choices.push(Choice { key: c.key.clone(), unit, bound: b, row, source: key });
         }
         let slot = self.emit_lazy_slot(n, PENDING, when);
-        self.mounts.pending.push(Waiting::Value { slot, selector, text_selector, choices, line: n.line, col: n.col });
+        self.mounts.pending.push(Waiting::Value { slot, selector, text_selector, choices: Some(choices), choice_set, line: n.line, col: n.col });
         Ok(())
     }
 
@@ -763,17 +1047,21 @@ impl<'a> Compiler<'a> {
     /// One candidate's side of a mount: its arguments, the interface names it maps at this site and
     /// its events. `declare` says whether its interface is declared here (a plain mount that is not
     /// named once above) or was declared already (a value candidate, one interface per `as NAME`).
-    fn bind(&mut self, n: &'a Node, args: &[(String, &'a [Token], usize, usize)], name: String, key: &Key, unit: &Arc<UnitProto>, declare: bool) -> R<Bound> {
+    fn bind(&mut self, n: &'a Node, args: &[(String, &'a [Token], usize, usize)], name: String, key: &Key, unit: &MountUnit, declare: bool) -> R<Bound> {
         let iface = &unit.iface;
-        let p = &unit.proto;
+        let eager = unit.eager.as_deref();
         let transparent = name.starts_with(super::super::include_units::AS_PREFIX);
         let reads = |list: &[(u32, String)], n: &str| list.iter().any(|(_, x)| x == n);
-        let ext_props: Vec<(u32, String)> = p.ext_props.iter().map(|(i, x)| (i.0, x.clone())).collect();
-        let ext_texts: Vec<(u32, String)> = p.ext_texts.iter().map(|(i, x)| (i.0, x.clone())).collect();
+        let ext_props: Vec<(u32, String)> = eager.into_iter().flat_map(|u| &u.proto.ext_props).map(|(i, x)| (i.0, x.clone())).collect();
+        let ext_texts: Vec<(u32, String)> = eager.into_iter().flat_map(|u| &u.proto.ext_texts).map(|(i, x)| (i.0, x.clone())).collect();
         let mut params: Vec<(String, PropId)> = Vec::new();
         let mut texts: Vec<(String, TextId)> = Vec::new();
+        let mut images = Vec::new();
         for (arg, tokens, l, c) in args {
-            if !iface.params.iter().any(|q| &q.name == arg) {
+            let Some(param) = iface.params.iter().find(|q| &q.name == arg) else {
+                if unit.deferred.as_ref().is_some_and(|s| s.error.is_some()) {
+                    continue;
+                }
                 let has: Vec<&str> = iface.params.iter().map(|q| q.name.as_str()).collect();
                 let hint = closest_match(arg, iface.params.iter().map(|q| &q.name)).map_or(String::new(), |m| format!(" Did you mean '{m}'?"));
                 return Err(CompileError::at(*l, *c, format!(
@@ -781,9 +1069,19 @@ impl<'a> Compiler<'a> {
                     iface.component,
                     if has.is_empty() { "none".to_owned() } else { has.join(", ") }
                 )));
-            }
+            };
             let at = tokens.first().map_or((*l, *c), |t| (t.line, t.col));
-            if reads(&ext_texts, &format!("param.{arg}")) {
+            if param.kind == "image" {
+                let [Token { kind: TokenKind::Id(x), .. }] = tokens else {
+                    return Err(CompileError::at(at.0, at.1, format!("'{arg}' needs the name of an image")));
+                };
+                let Some(&image) = self.images.get(&self.global(x)) else {
+                    return Err(CompileError::at(at.0, at.1, format!("there is nothing called '{x}' (an image)")));
+                };
+                images.push((arg.clone(), image));
+                continue;
+            }
+            if param.kind == "text" {
                 let t = match tokens {
                     [Token { kind: TokenKind::Str(s), .. }] if !s.contains('{') => {
                         self.copies += 1;
@@ -796,11 +1094,12 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             let mut cur = Cur::new(tokens, at.0, at.1);
-            let colour = ["r", "g", "b"].iter().any(|k| reads(&ext_props, &format!("param.{arg}.{k}")));
+            let colour = param.kind == "color";
             if colour {
                 let rgb = self.ecolor(&mut cur)?;
                 cur.expect_end()?;
-                for (k, e) in ["r", "g", "b"].iter().zip(rgb) {
+                let alpha = self.last_alpha.borrow().clone();
+                for (k, e) in ["r", "g", "b", "a"].into_iter().zip(rgb.into_iter().chain([alpha])) {
                     let q = self.bound_arg(e);
                     params.push((format!("{arg}.{k}"), q));
                 }
@@ -816,7 +1115,21 @@ impl<'a> Compiler<'a> {
             if args.iter().any(|(a, ..)| a == &q.name) {
                 continue;
             }
-            let read_number = reads(&ext_props, &format!("param.{}", q.name));
+            if q.color.is_some() || q.text.is_some() {
+                if let Some(value) = q.color {
+                    for (channel, v) in ["r", "g", "b", "a"].into_iter().zip(value) {
+                        let id = self.bound_arg(Expr::K(v));
+                        params.push((format!("{}.{channel}", q.name), id));
+                    }
+                }
+                if let Some(v) = &q.text {
+                    self.copies += 1;
+                    let id = self.e.live_text(interned(&self.counted("·mtext")), v);
+                    texts.push((q.name.clone(), id));
+                }
+                continue;
+            }
+            let read_number = (eager.is_none() && q.kind == "number" && q.default.is_some()) || reads(&ext_props, &format!("param.{}", q.name));
             let read_other = reads(&ext_texts, &format!("param.{}", q.name)) || ["r", "g", "b"].iter().any(|k| reads(&ext_props, &format!("param.{}.{k}", q.name)));
             match q.default {
                 Some(v) if read_number => {
@@ -832,7 +1145,7 @@ impl<'a> Compiler<'a> {
                         q.name,
                         iface.component,
                         q.name,
-                        if read_other { "; a text or a colour has no default a mounted unit can take yet" } else { "" }
+                        if read_other { "; alternatively, give it a default in the component declaration" } else { "" }
                     )));
                 }
             }
@@ -853,10 +1166,10 @@ impl<'a> Compiler<'a> {
             for d in decls.iter().filter(|d| !declared || is_event(d)) {
                 let mut node = d.clone();
                 let bare = word(node.head.get(1)).unwrap_or_default().to_owned();
-                if declared && !self.in_row() && self.signals.contains_key(&self.global(&format!("{name}.{bare}"))) {
+                if declared && !self.in_row() && self.signals.contains_key(&self.global(&interface_name(&name, &bare))) {
                     continue;
                 }
-                node.head[1].kind = TokenKind::Id(format!("{name}.{bare}"));
+                node.head[1].kind = TokenKind::Id(interface_name(&name, &bare));
                 relocate(&mut node, n.line, n.col);
                 let node: &'a Node = self.generated.alloc(node);
                 let mut no_clips = 0;
@@ -868,14 +1181,54 @@ impl<'a> Compiler<'a> {
         }
         let iname = if transparent { String::new() } else { name.clone() };
         let mut facts = Vec::new();
-        for (_, x) in &p.ext_facts {
+        let mut named_signals = Vec::new();
+        if eager.is_none() {
+            for bare in &iface.facts {
+                if let Some(&id) = self.facts.get(&self.iface_host(&iname, bare)) {
+                    facts.push((bare.clone(), id));
+                }
+            }
+            for bare in &iface.texts {
+                if let Some(&id) = self.texts.get(&self.iface_host(&iname, bare)) {
+                    texts.push((bare.clone(), id));
+                }
+            }
+            for bare in &iface.events {
+                if let Some(&id) = self.signals.get(&self.iface_host(&iname, bare)) {
+                    named_signals.push((bare.clone(), id));
+                }
+            }
+            for model in &iface.models {
+                let prefix = format!("{model}.");
+                let host = format!("{}.", self.global(&format!("{iname}.{model}")));
+                for (n, &id) in self.facts.iter() {
+                    if let Some(field) = n.strip_prefix(&host) {
+                        facts.push((format!("{prefix}{field}"), id));
+                    }
+                }
+                for (n, &id) in self.texts.iter() {
+                    if let Some(field) = n.strip_prefix(&host) {
+                        texts.push((format!("{prefix}{field}"), id));
+                    }
+                }
+                for (n, &id) in self.images.iter() {
+                    if let Some(field) = n.strip_prefix(&host) {
+                        images.push((format!("{prefix}{field}"), id));
+                    }
+                }
+            }
+            facts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            texts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            images.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        for (_, x) in eager.into_iter().flat_map(|u| &u.proto.ext_facts) {
             if let Some(bare) = x.strip_prefix("iface.") {
                 if let Some(&f) = self.facts.get(&self.iface_host(&iname, bare)) {
                     facts.push((bare.to_owned(), f));
                 }
             }
         }
-        for (_, x) in &p.ext_texts {
+        for (_, x) in eager.into_iter().flat_map(|u| &u.proto.ext_texts) {
             if let Some(bare) = x.strip_prefix("iface.") {
                 if let Some(&t) = self.texts.get(&self.iface_host(&iname, bare)) {
                     texts.push((bare.to_owned(), t));
@@ -883,8 +1236,7 @@ impl<'a> Compiler<'a> {
             }
         }
         // Its interface's pictures (a model's `image` fields): the host's of its name.
-        let mut images = Vec::new();
-        for (_, x) in &p.ext_images {
+        for (_, x) in eager.into_iter().flat_map(|u| &u.proto.ext_images) {
             if let Some(bare) = x.strip_prefix("iface.") {
                 if let Some(&i) = self.images.get(&self.iface_host(&iname, bare)) {
                     images.push((bare.to_owned(), i));
@@ -893,7 +1245,7 @@ impl<'a> Compiler<'a> {
         }
         // Its events: its interface's under its name; any other, the host's of that name.
         let mut signals = Vec::new();
-        for (s, x) in &unit.ext_signals {
+        for (s, x) in eager.into_iter().flat_map(|u| &u.ext_signals) {
             let host = match x.strip_prefix("iface.") {
                 Some(bare) => self.signals.get(&self.iface_host(&iname, bare)).copied(),
                 None => Some(match self.signals.get(x) {
@@ -911,7 +1263,7 @@ impl<'a> Compiler<'a> {
             }
         }
         signals.sort_unstable();
-        Ok(Bound { name, facts, texts, images, params, signals })
+        Ok(Bound { name, bindings: crate::units::mount::Bindings { facts, texts, images, params, signals: named_signals }, signals })
     }
 
     /// A mount inside a unit being compiled (`docs/design-units.md` 7.2): the inner unit's proto is
@@ -940,7 +1292,7 @@ impl<'a> Compiler<'a> {
             return Err(CompileError::at(n.line, n.col, format!("'{}' was not loaded to be mounted", key.0.display())));
         };
         let unit = match &loaded.unit {
-            Ok(u) => u.clone(),
+            Ok(u) => u.eager.as_ref().expect("inner units are compiled eagerly").clone(),
             Err(e) => return Err(CompileError::at(n.line, n.col, format!("{MOUNTED_MARK}{e}"))),
         };
         if unit.proto.ext_props.iter().any(|(_, x)| x.starts_with("param.")) {
@@ -1007,7 +1359,7 @@ impl<'a> Compiler<'a> {
                 ];
                 self.declare_synth(head, at);
             }
-            self.e.plugins.push(crate::scene::Plugin { name: plugin, logic: l.logic.clone(), permissions: l.permissions.clone(), brought: false, mounted: true });
+            self.e.plugins.push(crate::scene::Plugin { name: plugin, logic: l.logic.clone(), permissions: l.permissions.clone(), brought: false, mounted: true, deferred: false });
         }
     }
 
@@ -1021,11 +1373,11 @@ impl<'a> Compiler<'a> {
 
     /// A mount's `while`, for the layout it is a child of: there (taking room, with its gap) only
     /// while it holds, as a child with `show:`.
-    pub(super) fn mount_while(&self, n: &Node) -> R<Option<Expr>> {
+    pub(super) fn mount_while(&mut self, n: &'a Node) -> R<Option<Expr>> {
         if !is_mount(n) {
             return Ok(None);
         }
-        let Some(tokens) = written(n)?.when else { return Ok(None) };
+        let Some(tokens) = self.written_mount(n)?.when else { return Ok(None) };
         let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
         let mut cur = Cur::new(tokens, l, c);
         let e = self.expr(&mut cur)?;
@@ -1110,7 +1462,7 @@ impl<'a> Compiler<'a> {
             for d in loaded.decls.iter().filter(|d| value || !is_event(d) || unit) {
                 let mut node = d.clone();
                 let bare = word(node.head.get(1)).unwrap_or_default().to_owned();
-                node.head[1].kind = TokenKind::Id(format!("{name}.{bare}"));
+                node.head[1].kind = TokenKind::Id(interface_name(&name, &bare));
                 relocate(&mut node, n.line, n.col);
                 let node: &'a Node = self.generated.alloc(node);
                 let mut no_clips = 0;
@@ -1252,62 +1604,118 @@ impl<'a> Compiler<'a> {
     /// Once the rules are compiled and the scene's sizes noted (`finish_lazy_slots_after_rules`):
     /// each mount's placeholder made the unit's instance, in its place.
     pub(super) fn finish_mounts(&mut self) {
-        for w in std::mem::take(&mut self.mounts.pending) {
-            match w {
+        if let Some(shared) = &self.mounts.shared {
+            self.e.lazy.deferred_shared = crate::units::mount::Bindings {
+                facts: shared.facts.clone(), texts: shared.texts.clone(), params: shared.props.clone(),
+                ..Default::default()
+            };
+        }
+        for waiting in std::mem::take(&mut self.mounts.pending) {
+            match waiting {
                 Waiting::One(m) => {
-                    let placeholder = &self.e.lazy.slots[m.slot];
-                    let mut site = Site::of_slot(placeholder, m.name.clone());
-                    site.row = m.row;
-                    site.facts = m.facts;
-                    site.texts = m.texts;
-                    site.images = m.images;
-                    site.params = m.params;
-                    if !self.shared_for(&mut site, &m.unit, m.include_shared.as_ref(), m.line, m.col) {
-                        continue;
-                    }
-                    match crate::units::add_instance(&mut self.e, &m.unit, site) {
-                        Ok(_) => {
-                            let mut made = self.e.lazy.slots.pop().unwrap();
-                            made.row_signals = m.signals.clone();
-                            self.e.lazy.slots[m.slot] = made;
-                            self.note_unit(&m.unit, &m.name, &m.source, m.line, m.col);
-                        }
-                        Err(e) => self.push_error(CompileError::at(m.line, m.col, format!("'{}' cannot be mounted here: {e}", m.unit.iface.component))),
-                    }
-                }
-                Waiting::Value { slot, selector, text_selector, choices, line, col } => {
-                    let placeholder = self.e.lazy.slots[slot].clone();
-                    let mut made = Vec::with_capacity(choices.len());
-                    let mut notes = Vec::with_capacity(choices.len());
-                    for c in choices {
-                        let mut site = Site::of_slot(&placeholder, c.name.clone());
-                        site.row = c.row;
-                        site.facts = c.facts;
-                        site.texts = c.texts;
-                        site.images = c.images;
-                        site.params = c.params;
-                        if !self.shared_for(&mut site, &c.unit, None, line, col) {
+                    let name = m.bound.name.clone();
+                    if let Some(unit) = &m.unit.eager {
+                        let signals = m.bound.signals.clone();
+                        let mut site = m.bound.site(&self.e.lazy.slots[m.slot], m.row);
+                        if !self.shared_for(&mut site, unit, m.include_shared.as_ref(), m.line, m.col) {
                             continue;
                         }
-                        notes.push((c.unit.clone(), c.name.clone(), c.source.clone(), c.signals.clone()));
-                        made.push(crate::units::ValueChoice { key: c.key, unit: c.unit, site });
+                        match crate::units::add_instance(&mut self.e, unit, site) {
+                            Ok(_) => {
+                                let mut made = self.e.lazy.slots.pop().unwrap();
+                                made.row_signals = signals;
+                                self.e.lazy.slots[m.slot] = made;
+                                self.note_unit(unit, &name, &m.source, m.line, m.col);
+                            }
+                            Err(e) => self.push_error(CompileError::at(m.line, m.col, format!("'{}' cannot be mounted here: {e}", unit.iface.component))),
+                        }
+                    } else {
+                        let deferred = self.defer_mount(&m.unit, &m.source, &name, m.bound.bindings);
+                        let slot = &mut self.e.lazy.slots[m.slot];
+                        slot.instance = Some(Box::new(crate::lazy::InstanceOf { unit: crate::units::UnitKey([0; 2]), name, row: m.row }));
+                        slot.deferred = Some(deferred);
                     }
-                    if made.is_empty() {
+                }
+                Waiting::Value { slot, selector, text_selector, choices, choice_set, line, col } => {
+                    let Some(choices) = choices else {
+                        let slot = &mut self.e.lazy.slots[slot];
+                        slot.selector = selector;
+                        slot.text_selector = text_selector;
+                        slot.choice_set = choice_set.and_then(|at| self.mounts.choice_sets.get(&at).copied());
                         continue;
-                    }
-                    match crate::units::add_value_instance(&mut self.e, slot, selector.clone(), text_selector, made) {
-                        Ok(()) => {
-                            // Each candidate's own events are in its `SlotChoice`
-                            // (`row_signals`), and its logic is one per `as NAME`.
-                            for (unit, name, source, _signals) in notes {
-                                self.note_unit(&unit, &name, &source, line, col);
+                    };
+                    if choices.first().is_some_and(|c| c.unit.deferred.is_some()) {
+                        let choices = choices.into_iter().map(|c| {
+                            let name = c.bound.name;
+                            let deferred = self.defer_mount(&c.unit, &c.source, &name, c.bound.bindings);
+                            crate::lazy::SlotChoice {
+                                key: c.key, name, row: c.row, deferred: Some(deferred),
+                                unit: crate::units::UnitKey([0; 2]), proto: PENDING,
+                                row_facts: Vec::new(), row_texts: Vec::new(), row_props: Vec::new(),
+                                row_images: Vec::new(), row_signals: Vec::new(),
+                            }
+                        }).collect();
+                        let slot = &mut self.e.lazy.slots[slot];
+                        slot.selector = selector;
+                        slot.text_selector = text_selector;
+                        if let Some(at) = choice_set {
+                            let set = self.e.lazy.choice_sets.len() as u32;
+                            self.e.lazy.choice_sets.push(choices);
+                            self.mounts.choice_sets.insert(at, set);
+                            slot.choice_set = Some(set);
+                        } else {
+                            slot.choices = choices;
+                        }
+                    } else {
+                        let mut made = Vec::with_capacity(choices.len());
+                        for c in choices {
+                            let unit = c.unit.eager.as_ref().expect("full check loads all candidates");
+                            let mut site = c.bound.site(&self.e.lazy.slots[slot], c.row);
+                            if self.shared_for(&mut site, unit, None, line, col) {
+                                self.note_unit(unit, &site.name, &c.source, line, col);
+                                made.push(crate::units::ValueChoice { key: c.key, unit: unit.clone(), site });
                             }
                         }
-                        Err(e) => self.push_error(CompileError::at(line, col, format!("this mount chosen by a value cannot be made: {e}"))),
+                        if !made.is_empty()
+                            && let Err(e) = crate::units::add_value_instance(&mut self.e, slot, selector, text_selector, made)
+                        {
+                            self.push_error(CompileError::at(line, col, format!("this mount chosen by a value cannot be made: {e}")));
+                        }
                     }
                 }
             }
         }
+    }
+
+    fn defer_mount(&mut self, unit: &MountUnit, key: &Key, name: &str, bindings: crate::units::mount::Bindings) -> crate::units::mount::DeferredMount {
+        let source = if let Some(&i) = self.mounts.deferred_sources.get(key) {
+            i
+        } else {
+            let i = self.e.lazy.deferred_units.len() as u32;
+            self.e.lazy.deferred_units.push(unit.deferred.as_ref().unwrap().clone());
+            self.mounts.deferred_sources.insert(key.clone(), i);
+            i
+        };
+        let bindings = if let Some(&i) = self.mounts.deferred_bindings.get(&bindings) {
+            i
+        } else {
+            let i = self.e.lazy.deferred_bindings.len() as u32;
+            self.e.lazy.deferred_bindings.push(bindings.clone());
+            self.mounts.deferred_bindings.insert(bindings, i);
+            i
+        };
+        if (unit.iface.logic.is_some() || !unit.iface.imported_logics.is_empty())
+            && self.mounts.deferred_plugins.insert(name.to_owned())
+        {
+            for (name, logic, permissions) in unit.iface.logic.iter().map(|logic| (name.to_owned(), logic, &unit.iface.permissions))
+                .chain(unit.iface.imported_logics.iter().map(|l| (format!("{name}__{}", l.library), &l.logic, &l.permissions)))
+            {
+                if !self.e.plugins.iter().any(|p| p.name == name) {
+                    self.e.plugins.push(Plugin { name, logic: logic.clone(), permissions: permissions.clone(), brought: false, mounted: true, deferred: true });
+                }
+            }
+        }
+        crate::units::mount::DeferredMount { source, bindings }
     }
 
     /// What the host shares, if the unit reads any of it: gives it to `site`, or says why not.
@@ -1339,10 +1747,30 @@ impl<'a> Compiler<'a> {
         }
         if let Some(logic) = &unit.iface.logic {
             if !self.e.plugins.iter().any(|p| p.name == name) {
-                self.e.plugins.push(crate::scene::Plugin { name: name.to_owned(), logic: logic.clone(), permissions: unit.iface.permissions.clone(), brought: false, mounted: true });
+                self.e.plugins.push(crate::scene::Plugin { name: name.to_owned(), logic: logic.clone(), permissions: unit.iface.permissions.clone(), brought: false, mounted: true, deferred: false });
             }
         }
         self.mount_imported_logics(&unit.iface, name, line, col);
+    }
+}
+
+impl Bound {
+    fn site(self, slot: &crate::lazy::LazySlot, row: Option<usize>) -> Site {
+        let mut site = Site::of_slot(slot, self.name);
+        site.row = row;
+        site.facts = self.bindings.facts;
+        site.texts = self.bindings.texts;
+        site.params = self.bindings.params;
+        site.images = self.bindings.images;
+        site
+    }
+}
+
+fn interface_name(mount: &str, bare: &str) -> String {
+    if let Some(bare) = bare.strip_prefix('·') {
+        format!("{mount}__{bare}")
+    } else {
+        format!("{mount}.{bare}")
     }
 }
 

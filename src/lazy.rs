@@ -72,6 +72,16 @@ pub struct LazyBranches {
     pub unit_sources: Vec<crate::units::UnitSource>,
     #[serde(default)]
     pub host_files: Vec<std::path::PathBuf>,
+    #[serde(default)]
+    pub deferred_units: Vec<crate::units::DeferredUnit>,
+    #[serde(default)]
+    pub deferred_bindings: Vec<crate::units::mount::Bindings>,
+    #[serde(default)]
+    pub deferred_shared: crate::units::mount::Bindings,
+    #[serde(default)]
+    pub choice_sets: Vec<Vec<SlotChoice>>,
+    #[serde(skip)]
+    pub deferred_touched: bool,
 }
 
 /// The first fact, text, property and signal of a scene with each name (`LazyBranches::names`).
@@ -112,6 +122,10 @@ impl LazyBranches {
         self.slots.is_empty()
     }
 
+    pub fn choices<'a>(&'a self, slot: &'a LazySlot) -> &'a [SlotChoice] {
+        slot.choice_set.map_or(&slot.choices, |set| &self.choice_sets[set as usize])
+    }
+
     /// The proto of the unit `key` in this scene, if it was added already.
     pub fn unit_proto(&self, key: crate::units::UnitKey) -> Option<u32> {
         self.units.iter().find(|(k, _)| *k == key).map(|&(_, p)| p)
@@ -138,7 +152,7 @@ pub fn back_to_base(scene: &mut Scene) {
 
 /// A conditional branch compiled once for one template row (`row_k`), ready to be stamped
 /// into any row's slot at run time.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct LazyProto {
     pub row_var: String,
@@ -238,6 +252,11 @@ pub struct LazySlot {
     /// it maps at this instance. Empty for any other slot (`proto` is then the one it shows).
     #[serde(default)]
     pub choices: Vec<SlotChoice>,
+    #[serde(default)]
+    pub choice_set: Option<u32>,
+    #[serde(default)]
+    pub deferred: Option<crate::units::mount::DeferredMount>,
+
 }
 
 /// One candidate of a mount chosen by a value (`LazySlot::choices`): the value that picks it, its
@@ -258,6 +277,9 @@ pub struct SlotChoice {
     pub row_props: Vec<(u32, u32)>,
     pub row_images: Vec<(u32, u32)>,
     pub row_signals: Vec<(u32, u32)>,
+    #[serde(default)]
+    pub deferred: Option<crate::units::mount::DeferredMount>,
+
 }
 
 /// The instance of a unit a slot is (`LazySlot::instance`).
@@ -284,11 +306,24 @@ impl LazySlot {
         }
     }
 
+    pub fn at_choice(&self) -> Self {
+        Self {
+            proto: self.proto, row_k: self.row_k, when: self.when.clone(),
+            at_instr: self.at_instr, at_behavior: self.at_behavior, at_rule: self.at_rule,
+            size_w: self.size_w, size_h: self.size_h, under: self.under.clone(),
+            visible: self.visible.clone(), within: self.within, zblock: self.zblock,
+            row_facts: Vec::new(), row_texts: Vec::new(), row_props: Vec::new(), row_images: Vec::new(),
+            row_signals: Vec::new(), instance: None, selector: None, text_selector: None,
+            choices: Vec::new(), choice_set: None, deferred: None,
+        }
+    }
+
     /// The slot as one candidate of a value mount sees it: its proto and the names it maps at this
     /// instance (`LazySlot::choices`). What `stamp_instance` reads, and what its logs call it.
     pub fn for_choice(&self, c: &SlotChoice) -> LazySlot {
-        let mut s = self.clone();
+        let mut s = self.at_choice();
         s.proto = c.proto;
+        s.deferred = c.deferred;
         s.row_facts = c.row_facts.clone();
         s.row_texts = c.row_texts.clone();
         s.row_props = c.row_props.clone();
@@ -1001,6 +1036,8 @@ pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
         selector: None,
         text_selector: None,
         choices: Vec::new(),
+        choice_set: None,
+        deferred: None,
     };
     let block = SlotBlock {
         instrs: 0..proto.instrs.len(),
@@ -1746,6 +1783,7 @@ pub struct SlotState {
     /// The proto the block (when attached) was stamped from: a value mount's candidate is picked
     /// per instance and can change, so it is not always `LazySlot::proto` (`docs/design-units.md` 8).
     pub proto: Option<u32>,
+    pub choice: Option<usize>,
     pub hidden_since: Option<Instant>,
     pub attached_at: Option<Instant>,
     /// Facts and properties whose `Readers` lists we appended this slot's behaviors to (for O(part) detach).
@@ -1872,6 +1910,10 @@ impl LazyRuntime {
     /// A look at the slots that changed nothing (`looked_already`), or one that did.
     pub fn looked(&mut self, scene: &Scene, props: &[crate::scene::Animated], facts: &[f32], quiet: bool, changed: bool, wake: Option<Instant>) {
         self.idle = if changed { None } else { Some(IdleLook { seen: self.conditions_read(scene, props, facts), quiet, wake }) };
+    }
+
+    pub fn recheck(&mut self) {
+        self.idle = None;
     }
 
     pub fn active(&self) -> bool {
