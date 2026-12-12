@@ -747,10 +747,18 @@ fn read_with(path: &str, unsaved: Vec<(PathBuf, String)>) -> Result<(Scene, Vec<
 /// The same, and also the names the scene declares with their location: the editor
 /// needs them even when the file is half-written and does not compile.
 fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) -> (Result<(Scene, Vec<PathBuf>), (Vec<CompileError>, Vec<(PathBuf, String)>)>, Vec<compiler::Symbol>) {
+    // A unit's own reading (inside the host's) is only read.
+    let reading = include_units::Reading::begin();
+    if !reading.outermost {
+        return read_once(path, unsaved, wanted);
+    }
     include_units::take_counts();
     include_units::forget_denied();
     let mut first = read_once(path, unsaved.clone(), wanted);
-    let (made, _) = include_units::take_counts();
+    let (made, left) = include_units::take_counts();
+    if std::env::var_os("PLEAMAR_INCLUDE_LOG").is_some() {
+        eprintln!("includes · {path}: {made} as units, {left} inline, first reading {}", if first.0.is_ok() { "compiled" } else { "did not compile" });
+    }
     // A scene whose includes became units did not compile. If the mistakes are in units (one that
     // does not compile alone, or cannot be mounted), those includes are read inline and the rest stay
     // units; else —the host reads a name only inline shows— every include is read inline, so its
@@ -759,7 +767,11 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
     while let (Err((errors, _)), true) = (&first.0, made > 0 && tries < 6) {
         tries += 1;
         let said: Vec<(usize, String)> = errors.iter().map(|f| (f.line, f.message.clone())).collect();
-        if include_units::blame(&said) == 0 {
+        let blamed = include_units::blame(&said);
+        if std::env::var_os("PLEAMAR_INCLUDE_LOG").is_some() {
+            eprintln!("includes · {path}: {} errors, {blamed} in units' mounts, try {tries}", said.len());
+        }
+        if blamed == 0 {
             break;
         }
         compiler::mounted_files();

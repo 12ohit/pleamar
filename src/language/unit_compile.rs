@@ -495,7 +495,10 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
                 }
                 lines.push(format!("    let {name} = rgb({SHARED}{name}__r, {SHARED}{name}__g, {SHARED}{name}__b, {SHARED}{name}__a)"));
             }
-            SharedKind::Number => lines.push(format!("    prop {name} = 0")),
+            SharedKind::Number => match super::include_units::host_spring(path, name) {
+                Some(spring) => lines.push(format!("    prop {name} = 0 ~{spring}")),
+                None => lines.push(format!("    prop {name} = 0")),
+            },
             SharedKind::Bool => lines.push(format!("    fact {name} = 0")),
             SharedKind::Text => lines.push(format!("    text {name} = \"\"")),
         }

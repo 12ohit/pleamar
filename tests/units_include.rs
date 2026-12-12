@@ -89,7 +89,22 @@ fn same_frames(on: &[image::RgbaImage], off: &[image::RgbaImage]) {
     assert_eq!(on.len(), off.len());
     // From the third frame on (a logic's first writes race the first frame).
     let differ: Vec<usize> = (3..on.len()).filter(|&k| on[k] != off[k]).collect();
-    assert!(differ.is_empty(), "frames that differ as units vs inline: {differ:?} (of {})", on.len());
+    let at = differ.first().map(|&k| {
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for (x, y, p) in on[k].enumerate_pixels() {
+            if *p != *off[k].get_pixel(x, y) {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+        }
+        format!("frame {k} differs inside x {x0}..{x1}, y {y0}..{y1}")
+    });
+    if let (Some(&k), Some(dir)) = (differ.first(), std::env::var_os("UNITS_DUMP")) {
+        for j in [k, k + 8, k + 19] {
+            on[j.min(on.len() - 1)].save(Path::new(&dir).join(format!("on{j}.png"))).unwrap();
+            off[j.min(on.len() - 1)].save(Path::new(&dir).join(format!("off{j}.png"))).unwrap();
+        }
+    }
+    assert!(differ.is_empty(), "frames that differ as units vs inline: {differ:?} (of {}): {at:?}", on.len());
 }
 
 fn changed(f: &[image::RgbaImage], a: usize, b: usize, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>) -> bool {

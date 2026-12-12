@@ -43,6 +43,8 @@ thread_local! {
     /// A reading that must keep every include inline (the second try after one with units failed).
     static OFF: Cell<bool> = const { Cell::new(false) };
     /// Includes made units by the reading that just ran on this thread (and the ones left inline).
+    /// How deep in readings this thread is: a unit is compiled by a reading of its own, inside the host's.
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
     static MADE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     /// The files of the includes made units by this reading: they are not the host's (`unitized`).
     static UNITIZED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -68,12 +70,31 @@ pub(crate) fn blame(errors: &[(usize, String)]) -> usize {
 
 /// Starts a series of readings of one scene: nothing denied yet.
 pub(crate) fn forget_denied() {
+    MOUNT_AT.with(|m| m.borrow_mut().clear());
     DENIED.with(|d| d.borrow_mut().clear());
 }
 
 /// The files of the includes made units by the reading that just ran on this thread; reset.
 pub(crate) fn unitized() -> Vec<PathBuf> {
     UNITIZED.with(|u| std::mem::take(&mut *u.borrow_mut()))
+}
+
+/// Held while a reading runs; `outermost` is whether it is the scene's own (not a unit's inside it).
+pub(crate) struct Reading {
+    pub outermost: bool,
+}
+
+impl Reading {
+    pub(crate) fn begin() -> Reading {
+        let d = DEPTH.with(|d| d.replace(d.get() + 1));
+        Reading { outermost: d == 0 }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        DEPTH.with(|d| d.set(d.get() - 1));
+    }
 }
 
 pub(crate) fn enabled() -> bool {
@@ -117,6 +138,9 @@ pub(crate) struct Spec {
     /// to write the library anew when the include's file changes (`rebuild`).
     host_decls: BTreeMap<String, String>,
     host_kinds: BTreeMap<String, Kind>,
+    /// The springs the host gave its props (`~calm`, as written): a rule in the unit that writes
+    /// such a prop goes with the same spring.
+    host_springs: BTreeMap<String, String>,
     /// See `Built::host_part`.
     host_part: String,
 }
@@ -131,6 +155,11 @@ pub(crate) fn virtual_path(real: &Path) -> PathBuf {
 
 pub(crate) fn spec(path: &Path) -> Option<Arc<Spec>> {
     VIRTUAL.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(path).cloned()
+}
+
+/// The spring (as written, `calm`) the host gave its prop `name`, for the unit at `path`.
+pub(crate) fn host_spring(path: &Path, name: &str) -> Option<String> {
+    spec(path)?.host_springs.get(name).cloned()
 }
 
 /// The text of the library registered at `path`, if it is one.
@@ -293,11 +322,13 @@ struct Host {
     kinds: BTreeMap<String, Kind>,
     /// The host's models and events as written (to declare them again in a library).
     decls: BTreeMap<String, String>,
+    springs: BTreeMap<String, String>,
 }
 
 fn scan_host(body: &[Entry], files: &[(PathBuf, String)]) -> Host {
     let mut kinds: BTreeMap<String, Kind> = BTreeMap::new();
     let mut decls = BTreeMap::new();
+    let mut springs = BTreeMap::new();
     let mut cache: HashMap<usize, Vec<Token>> = HashMap::new();
     // Lets can read lets: two rounds settle the colours that name colours.
     for round in 0..2 {
@@ -321,6 +352,20 @@ fn scan_host(body: &[Entry], files: &[(PathBuf, String)]) -> Host {
                 _ => continue,
             };
             kinds.insert(name.to_owned(), kind);
+            if round == 0 && kind == Kind::Prop && head_word(n) == "prop" {
+                let k = n.line / PER_FILE;
+                if let Some((_, text)) = files.get(k) {
+                    let tokens = cache.entry(k).or_insert_with(|| tokens::tokenize(text).unwrap_or_default());
+                    if let Some((a, b)) = lines_of(tokens, n.line % PER_FILE, n.col) {
+                        let line = slice(text, a, b);
+                        let line = line.lines().next().unwrap_or_default();
+                        let line = line.split("//").next().unwrap_or_default();
+                        if let Some((_, spring)) = line.split_once('~') {
+                            springs.insert(name.to_owned(), spring.trim().to_owned());
+                        }
+                    }
+                }
+            }
             if round == 0 && matches!(kind, Kind::Model | Kind::Event) {
                 let k = n.line / PER_FILE;
                 if let Some((_, text)) = files.get(k) {
@@ -332,7 +377,7 @@ fn scan_host(body: &[Entry], files: &[(PathBuf, String)]) -> Host {
             }
         }
     }
-    Host { kinds, decls }
+    Host { kinds, decls, springs }
 }
 
 /// The library written for a part's text, and what it shares with the host (`names`).
@@ -493,13 +538,13 @@ fn shared_text(names: &[(String, SharedKind)]) -> String {
 pub(crate) fn rebuild(at: &Path) -> Result<(), String> {
     let old = spec(at).ok_or("not an include unit")?;
     let text = inputs::read_to_string(&old.real).map_err(|e| format!("{}: {e}", old.real.display()))?;
-    let host = Host { kinds: old.host_kinds.clone(), decls: old.host_decls.clone() };
+    let host = Host { kinds: old.host_kinds.clone(), decls: old.host_decls.clone(), springs: old.host_springs.clone() };
     let built = build(&text, &host).map_err(|why| format!("{}: it cannot be a unit now: {why}", old.real.display()))?;
     if built.host_part != old.host_part {
         return Err(format!("{}: what it declares for the host (props, facts, texts, models, events, lets) changed", old.real.display()));
     }
     let shared = Shared { path: at.to_owned(), text: shared_text(&built.names), names: built.names };
-    register(at.to_owned(), Spec { real: old.real.clone(), source: built.source, shared, host_decls: built.decls.into_iter().chain(old.host_decls.clone()).collect(), host_kinds: old.host_kinds.clone(), host_part: old.host_part.clone() });
+    register(at.to_owned(), Spec { real: old.real.clone(), source: built.source, shared, host_decls: built.decls.into_iter().chain(old.host_decls.clone()).collect(), host_kinds: old.host_kinds.clone(), host_springs: old.host_springs.clone(), host_part: old.host_part.clone() });
     Ok(())
 }
 
@@ -513,7 +558,6 @@ fn note(file: &str, why: &str) {
 
 /// Turns the marked includes of the scene into mounts of units, or leaves them inline.
 pub(crate) fn apply(entries: &mut Vec<Entry>, files: &[(PathBuf, String)]) {
-    MOUNT_AT.with(|m| m.borrow_mut().clear());
     for e in entries.iter_mut() {
         let Entry::Node(scene) = e else { continue };
         if head_word(scene) != "scene" {
@@ -528,6 +572,7 @@ fn apply_body(body: &mut Vec<Entry>, files: &[(PathBuf, String)]) {
     if !body.iter().any(|e| is_marker(e, BEGIN)) {
         return;
     }
+    MOUNT_AT.with(|m| m.borrow_mut().clear());
     let host = scan_host(body, files);
     let mut out: Vec<Entry> = Vec::with_capacity(body.len());
     let mut k = 0usize;
@@ -588,7 +633,7 @@ fn apply_body(body: &mut Vec<Entry>, files: &[(PathBuf, String)]) {
                     col: begin.col,
                 };
                 k += 1;
-                register(at, Spec { real: real.clone(), source: built.source, shared, host_decls: built.decls, host_kinds: built.kinds, host_part: built.host_part });
+                register(at, Spec { real: real.clone(), source: built.source, shared, host_decls: built.decls, host_kinds: built.kinds, host_springs: host.springs.clone(), host_part: built.host_part });
                 out.extend(kept);
                 out.push(Entry::Node(mount));
                 made += 1;
