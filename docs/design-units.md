@@ -462,3 +462,69 @@ Not measured: in a headless `--film` of the copy (`--seconds 90`, 1 fps, a `corn
 works; why the real copy's watcher does not fire is open (its file list or a settle loop; `tests/units_include_reload`
 covers the path on a small scene). The default stays **off** until the cold read is closer to inline and `launcher`,
 `memory` and `agentpage` can be units.
+
+## 9. A mount chosen by a value (units-v, 2026-12-12)
+
+A row of ola carried one `mount` site per piece (`mount "pieces/x.plm" Piece(…) while m.piece == 21 as piece21`),
+so its template grew with the number of pieces: about 21 sites per row, each with its own placeholder slot, its
+own argument properties and its own declaration of the piece's interface. The unit machinery itself is per unit;
+what grew was the row.
+
+```plm
+mount m.piece of {
+    21: "../pieces/beat/beat.plm" Piece(room: w - 32) as piece21
+    22: "../pieces/fixed/fixed.plm" Piece() as piece22
+} while m.piece > 0
+```
+
+- **The candidates** are declared with a number (`21:`) or words in quotes (`"beat":`), then the unit's file,
+  optionally its component and arguments, and always its name (`as piece21`). The component, arguments and
+  `while` after the block are the defaults for candidates that do not give their own; a candidate that gives a
+  component uses its own arguments (empty when none are written). All candidates of one site are read in the
+  same `while`, row and page as a plain mount.
+- **One slot, one interface per candidate name.** Every `as NAME` is declared once at the scene's level, as a
+  named mount is (`declare_mount_interfaces`), including its events: `piece21.title`, `piece21.count`,
+  `on piece21.tell` are readable and usable anywhere, and the logic of the piece is the plugin `piece21`, as with
+  a separate mount. Nothing of ola's logic changes. An event a row's instance emits reaches the one
+  `piece21.tell` (a handler inside the row works; the value mount has no per-row event name, which is what
+  ola's row handlers already turn into one `piece21_tell`).
+- **The value picks per instance.** The selector (a number expression, or a text: words in quotes or one of the
+  host's texts) is read where the slot is, over the host's facts and properties as `while` is. The candidate whose
+  key equals it is shown; no match, or `while` false, and nothing is mounted. Changing the value detaches the
+  shown candidate and attaches the new one through the same `LazyRuntime` block/free-list path a row branch uses
+  (the slot's block is tracked by the proto it was stamped from, `SlotState::proto`, so a block always returns to
+  its own proto's free list).
+- **Each candidate compiled on first use.** The candidates are `units::load`ed (from the cache by their own
+  bytes) before the scene compiles, as separate mounts always were; a candidate nobody shows has a proto in the
+  scene but no instance, no blocks, no per-instance properties or facts. The slot is a single `LazySlot` with
+  `selector`/`text_selector` and `choices: Vec<SlotChoice>`; each `SlotChoice` keeps that candidate's proto and
+  its `row_*` name maps, so `stamp_instance` sees the picked candidate as a slot.
+- **Size**: the one slot measures the mounted unit's size with its own `size_w`/`size_h` bindings, as a plain
+  mount does.
+- **Hot reload (§7)**: each candidate is its own `UnitSource`; a change in one candidate's file swaps only that
+  unit (`reload::swap_in` points that choice at the new proto and leaves the other choices alone), and an
+  instance showing another candidate is untouched. A candidate that does not compile keeps its running version
+  and says so, as a unit always did; the other candidates keep working.
+- **Errors**: a bad candidate file is the unit's own error (it starts with the file), said at that candidate's
+  line, then `mounted at HOST:line:col`; the other candidates still compile and mount when the error is only in
+  the one candidate's file (the compiler reports it; a run with the scene cache keeps the old scene as any unit
+  error does).
+
+### 9.1 Measured (2026-12-12, release, headless, a synthetic scene)
+
+200 keyed rows, 21 candidate pieces (each a unit of one box and one text), one row showing exactly one piece:
+
+| | separate mounts (`mount … while r.piece == K`, 21 sites per row) | one value mount |
+|---|---|---|
+| `--check` (3 cold runs, no cache) | 0.05 s / 0.05 s / 0.05 s | 0.03 s / 0.03 s / 0.03 s |
+| compiled scene, `--check` line | 6049 properties, 6051 instructions | 1223 properties, 291 instructions |
+| slots in the scene | 4200 (21 × 200) | 200 |
+| peak RSS, a 3 s headless film (`VmHWM`) | 368 MB | 276 MB |
+
+The check time is the units' own compilation (the same 21 units in both, and these are tiny); the gain is what a
+row holds: its 21 placeholder slots, argument properties and name maps are gone. A real ola piece is much bigger
+than the synthetic box, so the row and scene-size gain scales with the piece, and the RSS gain with the slots.
+Candidates are loaded (compiled, or from the units cache) before the scene is compiled, as separate mounts always
+were: what is deferred today is the per-instance work (no block, no argument properties, no instance maps for a
+candidate no row shows), not the unit's first compile. Compiling a candidate at its first selection (a runtime
+request to the loader) is the next step (F5).

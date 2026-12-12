@@ -1,0 +1,28 @@
+// expect: ok
+language 0.14
+// A mount chosen by a value (`docs/design-units.md` section 9): one slot whose unit the value picks,
+// out of candidates that are each a unit; also inside a `for`, one slot per row, and the candidate's
+// event heard from a row (`on one.tell`). Drawn by tests/units_value.rs.
+scene UnitsValue {
+    surface { size: 300, 260 }
+    fact which = 1
+    event got ->
+    event step ->
+    model rows max 3 { id: number; which: number }
+    box { from: 0, 0; size: 300, 260; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        mount which of {
+            1: "units/value_room.plm" as one
+            2: "units/value_fixed.plm" Piece() as two
+        } Piece(room: 120) while which > 0
+        for r in rows key r.id {
+            mount r.which of {
+                1: "units/value_room.plm" Piece(room: 160) as one
+                2: "units/value_fixed.plm" Piece() as two
+            } while r.which > 0
+            on one.tell(v) { emit got(v) }
+            on two.tell(v) { emit got(v) }
+        }
+    }
+    on step { which = 2 }
+}

@@ -2615,6 +2615,7 @@ pub fn run(
                 &mut lazy_rt,
                 &mut props,
                 &mut facts,
+                &texts,
                 &mut force_binds,
                 &mut rules,
                 &mut inside,
@@ -12817,6 +12818,7 @@ fn detach_slot(
     let oe = std::mem::take(&mut st.onlooker_edges);
     st.hidden_since = None;
     st.attached_at = None;
+    st.proto = None;
 
     crate::lazy::LazyRuntime::clear_in_scene(scene, &block);
     props.reset_still(block.props.clone());
@@ -12850,11 +12852,28 @@ fn detach_slot(
     println!("lazy   · detach slot {slot_idx} ({what}) -> free list ({} free)", rt.free_lists[proto_idx].len());
 }
 
+/// The candidate a value mount shows: the one whose key the selector reads (`m.piece == 21`), or a
+/// text's words. `None`: no candidate matches, so nothing is mounted (as `when` false).
+fn picked_choice(slot: &crate::lazy::LazySlot, c: Ctx, texts: &[String]) -> Option<(usize, u32)> {
+    let at = |i: usize| (i, slot.choices[i].proto);
+    if let Some(sel) = &slot.selector {
+        let v = sel.eval(c);
+        return slot.choices.iter().position(|x| matches!(&x.key, crate::units::mount::KeyValue::Number(k) if *k == v)).map(at);
+    }
+    if let Some(t) = slot.text_selector {
+        // The live text (the logic writes it), not the declaration in `scene.texts`.
+        let s = texts.get(t.0 as usize)?.as_str();
+        return slot.choices.iter().position(|x| matches!(&x.key, crate::units::mount::KeyValue::Text(k) if k == s)).map(at);
+    }
+    None
+}
+
 fn sync_lazy_branches(
     scene: &mut Scene,
     rt: &mut crate::lazy::LazyRuntime,
     props: &mut Props,
     facts: &mut Facts,
+    live_texts: &[String],
     force_binds: &mut bool,
     rules: &mut Vec<RuleState>,
     inside: &mut Vec<bool>,
@@ -12894,7 +12913,15 @@ fn sync_lazy_branches(
         }
         rt.carry.insert(slot_idx, carried);
         let new_proto = scene.lazy.slots[slot_idx].proto as usize;
-        let to = if crate::units::reload::same_blocks(&scene.lazy.protos[old_proto], &scene.lazy.protos[new_proto]) { new_proto } else { old_proto };
+        // A value mount's block is the candidate that was shown, which swap_in has pointed at its
+        // new proto: it goes to that proto's free list when the sizes fit (else the old one's).
+        let to = if rt.slots[slot_idx].proto.is_some() {
+            rt.slots[slot_idx].proto.unwrap() as usize
+        } else if crate::units::reload::same_blocks(&scene.lazy.protos[old_proto], &scene.lazy.protos[new_proto]) {
+            new_proto
+        } else {
+            old_proto
+        };
         detach_slot(slot_idx, to, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);
         changed = true;
     }
@@ -12908,10 +12935,22 @@ fn sync_lazy_branches(
     }
 
     for slot_idx in 0..n_slots {
-        let holds = {
+        // What is shown: its `when` and, for a mount chosen by a value, the candidate the value
+        // picks (none: nothing, like `when` false).
+        let (holds, chosen) = {
+            let slot = &scene.lazy.slots[slot_idx];
             let c = Ctx { props, facts, seen: None };
-            scene.lazy.slots[slot_idx].when.is_true(c)
+            let when = slot.when.is_true(c);
+            let chosen = if slot.choices.is_empty() { Some((usize::MAX, slot.proto)) } else { picked_choice(slot, c, live_texts) };
+            (when && chosen.is_some(), chosen)
         };
+        let attached = rt.slots[slot_idx].block.is_some();
+        // The value picked another candidate (or none): let go of the one shown, now.
+        if attached && chosen.map(|(_, p)| p) != rt.slots[slot_idx].proto {
+            let old = rt.slots[slot_idx].proto.unwrap_or(scene.lazy.slots[slot_idx].proto);
+            detach_slot(slot_idx, old as usize, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);
+            changed = true;
+        }
         let attached = rt.slots[slot_idx].block.is_some();
         if holds && !attached {
             // Ensure base Readers and Onlookers are initialized from PREPARED_* before the first
@@ -12920,9 +12959,14 @@ fn sync_lazy_branches(
             onlookers.begin(scene);
 
             let t0 = std::time::Instant::now();
-            let proto_idx = scene.lazy.slots[slot_idx].proto as usize;
+            // The slot as the picked candidate sees it: its proto and the names it maps here.
+            let use_slot = match chosen.and_then(|(i, _)| scene.lazy.slots[slot_idx].choices.get(i)) {
+                Some(c) => scene.lazy.slots[slot_idx].for_choice(c),
+                None => scene.lazy.slots[slot_idx].clone(),
+            };
+            let proto_idx = use_slot.proto as usize;
             let (block, reused) = rt.alloc_block(scene, proto_idx);
-            let stamped = crate::lazy::stamp_instance(&scene.lazy.protos[proto_idx], &scene.lazy.slots[slot_idx], &block);
+            let stamped = crate::lazy::stamp_instance(&scene.lazy.protos[proto_idx], &use_slot, &block);
 
             // Extend or reset runtime parallel vectors before mutating `scene`.
             props.attach_range(block.props.clone(), &stamped.props, reused);
@@ -13022,6 +13066,7 @@ fn sync_lazy_branches(
             );
 
             let st = &mut rt.slots[slot_idx];
+            st.proto = Some(proto_idx as u32);
             st.block = Some(block);
             st.hidden_since = None;
             st.attached_at = Some(now);
@@ -13036,8 +13081,8 @@ fn sync_lazy_branches(
             let live_until = st.attached_at.unwrap_or(now) + min_live;
             let due = (since + grace).max(live_until);
             if now >= due && quiet {
-                let proto_idx = scene.lazy.slots[slot_idx].proto as usize;
-                detach_slot(slot_idx, proto_idx, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);
+                let proto_idx = rt.slots[slot_idx].proto.unwrap_or(scene.lazy.slots[slot_idx].proto);
+                detach_slot(slot_idx, proto_idx as usize, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);
                 changed = true;
             } else {
                 let at = if now >= due { now + Duration::from_secs(1) } else { due };

@@ -1,0 +1,15 @@
+// expect: ok
+language 0.14
+// A mount chosen by a text (`docs/design-units.md` section 9): the selector is one of the host's
+// texts; the candidate keys are words in quotes.
+scene UnitsValueText {
+    surface { size: 260, 120 }
+    text kind = "room"
+    event step ->
+    box { from: 0, 0; size: 260, 120; color: #0b0e12 }
+    mount kind of {
+        "room": "units/value_room.plm" Piece(room: 200) as room_one
+        "fixed": "units/value_fixed.plm" Piece() as fixed_one
+    }
+    on step { kind = "fixed" }
+}

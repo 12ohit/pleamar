@@ -204,75 +204,40 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
     let names = &scene.lazy.names;
     let own_texts = old.own_texts.len() as u32;
     let own_images = old.own_images.len() as u32;
+    let new_idx = scene.lazy.protos.len();
     let mut made: Vec<(usize, LazySlot)> = Vec::new();
     for (k, slot) in scene.lazy.slots.iter().enumerate() {
-        if slot.instance.as_ref().is_none_or(|i| i.unit != old.key) {
+        let plain = slot.instance.as_ref().is_some_and(|i| i.unit == old.key);
+        let value = slot.choices.iter().any(|c| c.unit == old.key);
+        if !plain && !value {
             continue;
         }
-        let mut missing = Vec::new();
-        let by_name = |ext: &[(u32, String)], rows: &[(u32, u32)]| -> HashMap<String, u32> {
-            ext.iter().filter_map(|(id, n)| rows.binary_search_by_key(id, |&(a, _)| a).ok().map(|i| (n.clone(), rows[i].1))).collect()
-        };
-        let ext = |v: &[(u32, String)]| v.to_vec();
-        let o = &old.proto;
-        let n = &new.proto;
-        let old_facts = by_name(&ext(&o.ext_facts.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>()), &slot.row_facts);
-        let old_texts = by_name(&o.ext_texts.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>(), &slot.row_texts);
-        let old_props = by_name(&o.ext_props.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>(), &slot.row_props);
-        let old_images = by_name(&o.ext_images.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>(), &slot.row_images);
-        let old_signals = by_name(&old.ext_signals, &slot.row_signals);
-        let local = |name: &str| !name.starts_with("iface.") && !name.starts_with("param.");
-        let mut row_facts = Vec::new();
-        for (id, name) in &n.ext_facts {
-            match old_facts.get(name).copied().or_else(|| if local(name) { names.facts.get(name.as_str()).copied() } else { None }) {
-                Some(t) => row_facts.push((id.0, t)),
-                None => missing.push(format!("'{name}' (a fact)")),
-            }
-        }
-        // Its own texts and images are where the old one's are (the same: `fits`).
-        let mut row_texts: Vec<(u32, u32)> = slot.row_texts.iter().filter(|(a, _)| *a < own_texts).copied().collect();
-        for (id, name) in &n.ext_texts {
-            match old_texts.get(name).copied().or_else(|| if local(name) { names.texts.get(name.as_str()).copied() } else { None }) {
-                Some(t) => row_texts.push((id.0, t)),
-                None => missing.push(format!("'{name}' (a text)")),
-            }
-        }
-        let mut row_props = Vec::new();
-        for (id, name) in &n.ext_props {
-            match old_props.get(name).copied().or_else(|| if local(name) { names.props.get(name.as_str()).copied() } else { None }) {
-                Some(t) => row_props.push((id.0, t)),
-                None => missing.push(format!("'{name}' (a property)")),
-            }
-        }
-        let mut row_images: Vec<(u32, u32)> = slot.row_images.iter().filter(|(a, _)| *a < own_images).copied().collect();
-        for (id, name) in &n.ext_images {
-            match old_images.get(name).copied() {
-                Some(t) => row_images.push((id.0, t)),
-                None => missing.push(format!("'{name}' (an image)")),
-            }
-        }
-        let mut row_signals = Vec::new();
-        for (id, name) in &new.ext_signals {
-            match old_signals.get(name).copied().or_else(|| if local(name) { names.signals.get(name.as_str()).copied() } else { None }) {
-                Some(t) => row_signals.push((*id, t)),
-                None => missing.push(format!("'{name}' (an event)")),
-            }
-        }
-        if !missing.is_empty() {
-            return Err(format!("instance {} reads what it did not before and the host has not: {}", slot.what(), missing.join(", ")));
-        }
-        for m in [&mut row_facts, &mut row_texts, &mut row_props, &mut row_images, &mut row_signals] {
-            m.sort_by_key(|&(a, _)| a);
-            m.dedup_by_key(|&mut (a, _)| a);
-        }
         let mut s = slot.clone();
-        s.row_facts = row_facts;
-        s.row_texts = row_texts;
-        s.row_props = row_props;
-        s.row_images = row_images;
-        s.row_signals = row_signals;
-        if let Some(i) = s.instance.as_mut() {
-            i.unit = new.key;
+        if plain {
+            let m = remap(&old.proto, &new.proto, &slot.row_facts, &slot.row_texts, &slot.row_props, &slot.row_images, &slot.row_signals, old, new, names)?;
+            s.row_facts = m.0;
+            s.row_texts = m.1;
+            s.row_props = m.2;
+            s.row_images = m.3;
+            s.row_signals = m.4;
+            if let Some(i) = s.instance.as_mut() {
+                i.unit = new.key;
+            }
+            s.proto = new_idx as u32;
+        } else {
+            for c in s.choices.iter_mut().filter(|c| c.unit == old.key) {
+                let m = remap(&old.proto, &new.proto, &c.row_facts, &c.row_texts, &c.row_props, &c.row_images, &c.row_signals, old, new, names)?;
+                c.row_facts = m.0;
+                c.row_texts = m.1;
+                c.row_props = m.2;
+                c.row_images = m.3;
+                c.row_signals = m.4;
+                c.unit = new.key;
+                c.proto = new_idx as u32;
+            }
+            if s.proto == old_idx {
+                s.proto = new_idx as u32;
+            }
         }
         made.push((k, s));
     }
@@ -283,7 +248,6 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
         crate::lazy::renumbered(&new.proto, &crate::lazy::Renumber { props_at: new.proto.src_props, facts_at: new.proto.src_facts, shaders: shader_map, ..Default::default() })
     };
     let l = &mut scene.lazy;
-    let new_idx = l.protos.len();
     l.protos.push(proto);
     rt.free_lists.push(Vec::new());
     for u in l.units.iter_mut().filter(|(k, _)| *k == old.key) {
@@ -298,12 +262,84 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
     let count = made.len();
     for (k, s) in made {
         l.slots[k] = s;
-        l.slots[k].proto = new_idx as u32;
         if rt.slots.get(k).is_some_and(|st| st.block.is_some()) {
             rt.swap_now.push((k, old_idx as usize));
         }
     }
     Ok(count)
+}
+
+/// The names an instance maps, made again from `old`'s for `new`'s (one unit hot-swapped): every
+/// `ext_*` of the new proto found by name in what the old one mapped, or in the host's names.
+#[allow(clippy::type_complexity)]
+fn remap(
+    o: &crate::lazy::LazyProto,
+    n: &crate::lazy::LazyProto,
+    row_facts: &[(u32, u32)],
+    row_texts: &[(u32, u32)],
+    row_props: &[(u32, u32)],
+    row_images: &[(u32, u32)],
+    row_signals: &[(u32, u32)],
+    old: &UnitProto,
+    new: &UnitProto,
+    names: &crate::lazy::NameIndex,
+) -> Result<(Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32)>), String> {
+    let by_name = |ext: &[(u32, String)], rows: &[(u32, u32)]| -> HashMap<String, u32> {
+        ext.iter().filter_map(|(id, name)| rows.binary_search_by_key(id, |&(a, _)| a).ok().map(|i| (name.clone(), rows[i].1))).collect()
+    };
+    let old_facts = by_name(&o.ext_facts.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>(), row_facts);
+    let old_texts = by_name(&o.ext_texts.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>(), row_texts);
+    let old_props = by_name(&o.ext_props.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>(), row_props);
+    let old_images = by_name(&o.ext_images.iter().map(|(i, s)| (i.0, s.clone())).collect::<Vec<_>>(), row_images);
+    let old_signals = by_name(&old.ext_signals, row_signals);
+    let local = |name: &str| !name.starts_with("iface.") && !name.starts_with("param.");
+    let mut missing = Vec::new();
+    let mut out_facts = Vec::new();
+    for (id, name) in &n.ext_facts {
+        match old_facts.get(name).copied().or_else(|| if local(name) { names.facts.get(name.as_str()).copied() } else { None }) {
+            Some(t) => out_facts.push((id.0, t)),
+            None => missing.push(format!("'{name}' (a fact)")),
+        }
+    }
+    // Its own texts and images are where the old one's are (the same: `fits`).
+    let own_texts = old.own_texts.len() as u32;
+    let own_images = old.own_images.len() as u32;
+    let mut out_texts: Vec<(u32, u32)> = row_texts.iter().filter(|(a, _)| *a < own_texts).copied().collect();
+    for (id, name) in &n.ext_texts {
+        match old_texts.get(name).copied().or_else(|| if local(name) { names.texts.get(name.as_str()).copied() } else { None }) {
+            Some(t) => out_texts.push((id.0, t)),
+            None => missing.push(format!("'{name}' (a text)")),
+        }
+    }
+    let mut out_props = Vec::new();
+    for (id, name) in &n.ext_props {
+        match old_props.get(name).copied().or_else(|| if local(name) { names.props.get(name.as_str()).copied() } else { None }) {
+            Some(t) => out_props.push((id.0, t)),
+            None => missing.push(format!("'{name}' (a property)")),
+        }
+    }
+    let mut out_images: Vec<(u32, u32)> = row_images.iter().filter(|(a, _)| *a < own_images).copied().collect();
+    for (id, name) in &n.ext_images {
+        match old_images.get(name).copied() {
+            Some(t) => out_images.push((id.0, t)),
+            None => missing.push(format!("'{name}' (an image)")),
+        }
+    }
+    let mut out_signals = Vec::new();
+    for (id, name) in &new.ext_signals {
+        match old_signals.get(name).copied().or_else(|| if local(name) { names.signals.get(name.as_str()).copied() } else { None }) {
+            Some(t) => out_signals.push((*id, t)),
+            None => missing.push(format!("'{name}' (an event)")),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!("it reads what it did not before and the host has not: {}", missing.join(", ")));
+    }
+    for m in [&mut out_facts, &mut out_texts, &mut out_props, &mut out_images, &mut out_signals] {
+        m.sort_by_key(|&(a, _)| a);
+        m.dedup_by_key(|&mut (a, _)| a);
+    }
+    Ok((out_facts, out_texts, out_props, out_images, out_signals))
 }
 
 /// Whether two protos' blocks are the same size in every list: a block let go of one can be used

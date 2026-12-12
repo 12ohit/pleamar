@@ -1,0 +1,13 @@
+// expect: error «has no component 'Piece' to mount»
+language 0.14
+// One candidate of a value mount does not compile alone: its own error names its file, and it is
+// said at the candidate's line (tests/units_value.rs).
+scene UnitsValueBad {
+    surface { size: 260, 120 }
+    fact which = 1
+    box { from: 0, 0; size: 260, 120; color: #0b0e12 }
+    mount which of {
+        1: "units/reads-unknown.plm" as bad
+        2: "units/value_fixed.plm" Piece() as fine
+    } Piece()
+}

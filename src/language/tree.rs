@@ -65,13 +65,23 @@ fn block(f: &[Token], i: &mut usize, inside: bool) -> Result<Vec<Entry>, Compile
         while *i < f.len() && !matches!(f[*i].kind, TokenKind::Line | TokenKind::Sym(";") | TokenKind::Sym("{") | TokenKind::Sym("}")) {
             *i += 1;
         }
-        let head = f[from..*i].to_vec();
+        let mut head = f[from..*i].to_vec();
         let body = if f.get(*i).is_some_and(|x| x.kind == TokenKind::Sym("{")) {
             *i += 1;
             Some(block(f, i, true)?)
         } else {
             None
         };
+        // A `mount … of { … }` takes what comes after its block on the same line as its own head
+        // (`mount m.piece of { … } Piece(room: w) while …`): the block lists the candidates, and the
+        // component, its arguments and its `while` follow it (docs/design-units.md, section 8).
+        let is_value_mount = head.first().is_some_and(|t| matches!(&t.kind, TokenKind::Id(w) if w == "mount")) && head.iter().any(|t| matches!(&t.kind, TokenKind::Id(w) if w == "of"));
+        if body.is_some() && is_value_mount {
+            while *i < f.len() && !matches!(f[*i].kind, TokenKind::Line | TokenKind::Sym(";") | TokenKind::Sym("}")) {
+                head.push(f[*i].clone());
+                *i += 1;
+            }
+        }
         entries.push(Entry::Node(Node { head, body, line, col }));
     }
 }

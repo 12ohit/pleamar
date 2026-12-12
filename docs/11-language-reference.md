@@ -2438,6 +2438,7 @@ This is the output of `pleamar --grammar`, copied. It is not a second list: thes
 language: 0.15
 statements: surface permissions model service spring prop pose fact event text image figure font shader blur lens particles measure let zone body ellipse box arc line path input clip group popup component children repeat for row column grid pages space between layer on every blink wave spin follow look gesture posture translations windows window terminal hints live mount share
 library: share let spring component permissions fact text model service event image figure font shader prop pose gesture posture layer translations
+mounts: value
 properties.surface: size anchor margin level reserve screens keyboard open kind title app_id decorations min_size zoom rate captures agent
 properties.permissions: run services env hosts
 properties.blur: passes values reach
@@ -2521,3 +2522,20 @@ particles.shape: dot square spark
 ## 18. What this version does not have
 
 So as not to look for it here: `import { Row } from …`, a line break in the layouts, times and plurals in the slots, and writing to the field of a record from a rule. It is all there, with its plan, in [Known limitations](08-limitations.md).
+
+**A mount chosen by a value.** A row that may show one of many units writes them as one site:
+
+```plm
+mount m.piece of {
+    21: "../pieces/beat/beat.plm" Piece(room: w - 32) as piece21
+    22: "../pieces/fixed/fixed.plm" Piece() as piece22
+} while m.piece > 0
+```
+
+The keys are numbers or words in quotes, each candidate ends with `as NAME`, and the component/arguments/`while`
+after the block are the defaults for candidates that do not give their own. One slot is made; the value of the
+selector (a number, or a text of the host) picks the candidate per instance. No match (or `while` false) mounts
+nothing; changing the value lets go of the shown candidate and mounts the new one. Each candidate is a unit of
+its own: its `as NAME` is one interface (`NAME.title`, `NAME.count`, `on NAME.tell`, its logic), compiled only when
+some instance first shows it, watched and swapped alone by hot reload. This is what ola's conversation row uses so
+that one row holds one site whatever the number of pieces.

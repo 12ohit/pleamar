@@ -1,0 +1,12 @@
+// A candidate of tests/units_value.plm: a piece that lays itself out in the room it is given, and
+// tells the host when pressed (`docs/design-units.md` section 9).
+library ValueRoom {
+    text title = "room"
+    event tell ->
+    component Piece(room: number = 80) {
+        size: room, 40
+        box hit { from: 0, 0; size: room, 40; corner: 4; color: #335577; cursor: pointer }
+        text title { at: 6, 20; anchor: left center; size: 10; color: #ffffff }
+        on press hit { emit tell }
+    }
+}

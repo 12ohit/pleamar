@@ -101,7 +101,36 @@ impl Site {
 /// - any other name: the host's (its first fact, text, property or signal so named; a signal is
 ///   made when it has none).
 /// Else an error that names each one missing, and the scene is not changed.
-pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<usize, String> {
+/// What one instance made in the scene: its proto, and the names it maps to the host's.
+pub struct Prepared {
+    pub proto: u32,
+    pub row_facts: Vec<(u32, u32)>,
+    pub row_texts: Vec<(u32, u32)>,
+    pub row_props: Vec<(u32, u32)>,
+    pub row_images: Vec<(u32, u32)>,
+    pub row_signals: Vec<(u32, u32)>,
+}
+
+/// One candidate of a value mount (`docs/design-units.md`, section 8): the value that picks it and
+/// where it is mounted.
+#[derive(Clone, Debug)]
+pub struct ValueChoice {
+    pub key: KeyValue,
+    pub unit: std::sync::Arc<UnitProto>,
+    pub site: Site,
+}
+
+/// The key of a value mount's candidate: a number or a text.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub enum KeyValue {
+    Number(f32),
+    Text(String),
+}
+
+/// Adds one instance of `unit` at `site` without pushing a slot: its proto (added once per scene),
+/// its own texts and images, and the names it maps. Used by `add_instance` (a plain mount) and by
+/// `add_value_instance` (one slot over several candidates).
+pub fn prepare(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<Prepared, String> {
     let l = &scene.lazy;
     if !l.slots.is_empty() {
         let read = (scene.instrs.len(), scene.props.len(), scene.behaviors.len(), scene.zones.len(), scene.rules.len(), scene.facts.len());
@@ -329,26 +358,102 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
             k
         }
     };
+    Ok(Prepared { proto, row_facts, row_texts, row_props, row_images, row_signals })
+}
+
+/// Adds `unit` to `scene` (once per `unit.key`: a second instance reuses its proto) and an
+/// instance slot of it at `site`. Returns the slot's index in `scene.lazy.slots`.
+pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<usize, String> {
+    let when = site.when.clone();
+    let (at_instr, at_behavior, at_rule) = (site.at_instr, site.at_behavior, site.at_rule);
+    let (size_w, size_h) = (site.size_w, site.size_h);
+    let (under, visible, within, zblock) = (site.under.clone(), site.visible.clone(), site.within, site.zblock);
+    let (name, row) = (site.name.clone(), site.row);
+    let p = prepare(scene, unit, site)?;
+    let l = &mut scene.lazy;
     let slot = LazySlot {
-        proto,
-        row_k: site.row.unwrap_or(unit.proto.row_k),
-        when: site.when,
-        at_instr: site.at_instr,
-        at_behavior: site.at_behavior,
-        at_rule: site.at_rule,
-        size_w: site.size_w,
-        size_h: site.size_h,
-        under: site.under,
-        visible: site.visible,
-        within: site.within,
-        zblock: site.zblock,
-        row_facts,
-        row_texts,
-        row_props,
-        row_images,
-        row_signals,
-        instance: Some(Box::new(InstanceOf { unit: unit.key, name: site.name, row: site.row })),
+        proto: p.proto,
+        row_k: row.unwrap_or(unit.proto.row_k),
+        when,
+        at_instr,
+        at_behavior,
+        at_rule,
+        size_w,
+        size_h,
+        under,
+        visible,
+        within,
+        zblock,
+        row_facts: p.row_facts,
+        row_texts: p.row_texts,
+        row_props: p.row_props,
+        row_images: p.row_images,
+        row_signals: p.row_signals,
+        instance: Some(Box::new(InstanceOf { unit: unit.key, name, row })),
+        selector: None,
+        text_selector: None,
+        choices: Vec::new(),
     };
     l.slots.push(slot);
     Ok(l.slots.len() - 1)
 }
+
+/// Makes the placeholder slot `slot_idx` (emitted by `emit_lazy_slot`) a value mount: one slot for
+/// every instance of the row, whose unit is the candidate the selector picks. Each candidate's
+/// proto is added to the scene (once per unit) and its names mapped per instance; the slot keeps
+/// them per candidate (`LazySlot::choices`) and attaches the picked one at run time.
+pub fn add_value_instance(
+    scene: &mut Scene,
+    slot_idx: usize,
+    selector: Option<crate::scene::Expr>,
+    text_selector: Option<crate::scene::TextId>,
+    choices: Vec<ValueChoice>,
+) -> Result<(), String> {
+    let base = scene.lazy.slots[slot_idx].clone();
+    let mut made: Vec<crate::lazy::SlotChoice> = Vec::with_capacity(choices.len());
+    let mut first = None;
+    for c in choices {
+        let p = prepare(scene, &c.unit, c.site.clone())?;
+        if first.is_none() {
+            first = Some(p.proto);
+        }
+        made.push(crate::lazy::SlotChoice {
+            key: c.key.clone(),
+            unit: c.unit.key,
+            name: c.site.name,
+            row: c.site.row,
+            proto: p.proto,
+            row_facts: p.row_facts,
+            row_texts: p.row_texts,
+            row_props: p.row_props,
+            row_images: p.row_images,
+            row_signals: p.row_signals,
+        });
+    }
+    let slot = LazySlot {
+        proto: first.unwrap_or(base.proto),
+        row_k: base.row_k,
+        when: base.when,
+        at_instr: base.at_instr,
+        at_behavior: base.at_behavior,
+        at_rule: base.at_rule,
+        size_w: base.size_w,
+        size_h: base.size_h,
+        under: base.under,
+        visible: base.visible,
+        within: base.within,
+        zblock: base.zblock,
+        row_facts: Vec::new(),
+        row_texts: Vec::new(),
+        row_props: Vec::new(),
+        row_images: Vec::new(),
+        row_signals: Vec::new(),
+        instance: None,
+        selector,
+        text_selector,
+        choices: made,
+    };
+    scene.lazy.slots[slot_idx] = slot;
+    Ok(())
+}
+

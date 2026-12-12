@@ -205,6 +205,9 @@ impl<'a> Compiler<'a> {
             row_images: Vec::new(),
             row_signals: Vec::new(),
             instance: None,
+            selector: None,
+            text_selector: None,
+            choices: Vec::new(),
         });
         self.lazy.slot_rule_nodes.push((slot_idx, at_rule_node));
         self.last_size = Some((size_w.e(), size_h.e()));

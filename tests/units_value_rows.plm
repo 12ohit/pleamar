@@ -1,0 +1,24 @@
+// expect: ok
+language 0.14
+// A mount chosen by a value inside a `for` (tests/units_value.rs): one slot per row, the row's record
+// picking the candidate, and the candidate's event heard from the row (`on one.tell`). Driven by
+// tests/units_value_rows.luau.
+scene UnitsValueRows {
+    surface { size: 300, 220 }
+    model rows max 3 { id: number; which: number }
+    fact got_n = 0
+    event got ->
+    event step ->
+    box { from: 0, 0; size: 300, 220; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        for r in rows key r.id {
+            mount r.which of {
+                1: "units/value_room.plm" Piece(room: 160) as one
+                2: "units/value_fixed.plm" Piece() as two
+            } while r.which > 0
+            on one.tell(v) { emit got }
+            on two.tell(v) { emit got }
+        }
+    }
+    on got { got_n = got_n + 1 }
+}

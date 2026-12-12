@@ -16,13 +16,34 @@
 //!   `for` as any name declared there.
 
 use super::*;
-use crate::units::{Shared, SharedKind, Site, UnitProto};
+use crate::units::{KeyValue, Shared, SharedKind, Site, UnitProto};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A slot that is a mount's placeholder until `finish_mounts`.
 pub(super) const PENDING: u32 = u32::MAX;
+
+/// One candidate of a value mount: `21: "../pieces/beat/beat.plm" Piece(room: w) as piece21`.
+#[derive(Clone, Debug)]
+pub(super) struct Candidate<'t> {
+    pub key: KeyValue,
+    pub path: String,
+    pub component: String,
+    /// `(name, its tokens, line, col)`.
+    pub args: Vec<(String, &'t [Token], usize, usize)>,
+    pub name: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+/// A mount chosen by a value (`docs/design-units.md`, section 8): `mount EXPR of { KEY: "…" as NAME
+/// … } Component(ARGS) while EXPR`.
+#[derive(Clone, Debug)]
+pub(super) struct ValueMount<'t> {
+    pub selector: &'t [Token],
+    pub candidates: Vec<Candidate<'t>>,
+}
 
 /// What a `mount` writes, read from its head.
 struct Written<'t> {
@@ -32,6 +53,8 @@ struct Written<'t> {
     args: Vec<(String, &'t [Token], usize, usize)>,
     when: Option<&'t [Token]>,
     name: Option<String>,
+    /// `Some`: a mount chosen by a value, with its candidate list; `path` is then empty.
+    value: Option<ValueMount<'t>>,
 }
 
 fn word(t: Option<&Token>) -> Option<&str> {
@@ -45,21 +68,29 @@ fn is_mount(n: &Node) -> bool {
     word(n.head.first()) == Some("mount")
 }
 
-const SAY: &str = "a mount is written `mount \"piece.plm\" Piece(room: w - 32) while open as p7` (`while` and `as` may go)";
+fn is_value_mount(n: &Node) -> bool {
+    is_mount(n) && n.head.iter().any(|t| word(Some(t)) == Some("of"))
+}
 
-fn written(n: &Node) -> R<Written<'_>> {
-    let h = &n.head;
+const SAY: &str = "a mount is written `mount \"piece.plm\" Piece(room: w - 32) while open as p7` (`while` and `as` may go), or `mount value of { 1: \"a.plm\" as a } Piece() while open`";
+
+/// Reads a component, its arguments, `while` and `as` from `from` on (a mount's head after the file,
+/// or after the candidate list of a value mount). `None` component when a value mount gives none
+/// (each candidate has its own).
+fn tail<'t>(h: &'t [Token], from: usize, n: &Node, component: Option<&str>, has_token: bool) -> R<(String, Vec<(String, &'t [Token], usize, usize)>, Option<&'t [Token]>, Option<String>)> {
     let at = |k: usize| h.get(k).map_or((n.line, n.col), |t| (t.line, t.col));
     let bad = |k: usize, m: &str| {
         let (l, c) = at(k);
         Err(CompileError::at(l, c, format!("{m}: {SAY}")))
     };
-    if n.body.is_some() {
-        return bad(0, "a mount has no braces");
-    }
-    let Some(TokenKind::Str(path)) = h.get(1).map(|t| &t.kind) else { return bad(1, "after `mount` goes the unit's file, in quotes") };
-    let Some(component) = word(h.get(2)) else { return bad(2, "after the file goes the component it mounts") };
-    let mut k = 3;
+    let component = match component {
+        Some(c) => c.to_owned(),
+        None => match word(h.get(from)) {
+            Some(c) => c.to_owned(),
+            None => return bad(from, "after the file goes the component it mounts"),
+        },
+    };
+    let mut k = if has_token { from + 1 } else { from };
     let mut args = Vec::new();
     if matches!(h.get(k).map(|t| &t.kind), Some(TokenKind::Sym("("))) {
         k += 1;
@@ -99,7 +130,6 @@ fn written(n: &Node) -> R<Written<'_>> {
             }
         }
     }
-    // `as NAME` at the end; `while EXPR` before it.
     let mut end = h.len();
     let mut name = None;
     if end >= k + 2 && word(h.get(end - 2)) == Some("as") {
@@ -117,7 +147,94 @@ fn written(n: &Node) -> R<Written<'_>> {
         }
         when = Some(&h[k + 1..end]);
     }
-    Ok(Written { path: path.clone(), component: component.to_owned(), args, when, name })
+    Ok((component, args, when, name))
+}
+
+/// A candidate's own line: `KEY: "path" [Component [(args)]] as NAME`.
+fn candidate<'t>(n: &'t Node, node: &'t Node, defaults: (&str, &[(String, &'t [Token], usize, usize)])) -> R<Candidate<'t>> {
+    let h = &node.head;
+    let at = |k: usize| h.get(k).map_or((node.line, node.col), |t| (t.line, t.col));
+    let bad = |k: usize, m: &str| {
+        let (l, c) = at(k);
+        Err(CompileError::at(l, c, format!("{m}: {SAY}")))
+    };
+    let key = match h.first().map(|t| &t.kind) {
+        Some(TokenKind::Num(v)) => KeyValue::Number(*v),
+        Some(TokenKind::Str(v)) => KeyValue::Text(v.clone()),
+        _ => return bad(0, "a candidate is `21: \"piece.plm\" as piece21` (a number or words in quotes, then `:`)"),
+    };
+    if !matches!(h.get(1).map(|t| &t.kind), Some(TokenKind::Sym(":"))) {
+        return bad(1, "a candidate is `21: \"piece.plm\" as piece21` (a number or words in quotes, then `:`)");
+    }
+    let Some(TokenKind::Str(path)) = h.get(2).map(|t| &t.kind) else { return bad(2, "after `KEY:` goes the unit's file, in quotes") };
+    let (component, args, when, name) = match word(h.get(3)) {
+        // A candidate with no component of its own: `21: "a.plm" as a`, the mount's component and
+        // arguments are its own.
+        Some("as") => tail(h, 3, node, Some(defaults.0), false)?,
+        Some(_) => tail(h, 3, node, None, true)?,
+        None => (defaults.0.to_owned(), defaults.1.to_vec(), None, None),
+    };
+    if component.is_empty() {
+        return bad(3, "this candidate names no component and the mount gives none");
+    }
+    if when.is_some() {
+        return bad(3, "a candidate does not say `while`: the mount's `while` is for every candidate");
+    }
+    let Some(name) = name else {
+        return Err(CompileError::at(node.line, node.col, format!("a candidate names its interface (`… as piece21`): each is the unit's name in the host: {SAY}")));
+    };
+    let _ = n;
+    Ok(Candidate { key, path: path.clone(), component, args, name, line: node.line, col: node.col })
+}
+
+fn written<'t>(n: &'t Node) -> R<Written<'t>> {
+    let h = &n.head;
+    let at = |k: usize| h.get(k).map_or((n.line, n.col), |t| (t.line, t.col));
+    let bad = |k: usize, m: &str| {
+        let (l, c) = at(k);
+        Err(CompileError::at(l, c, format!("{m}: {SAY}")))
+    };
+    // A mount chosen by a value: `mount EXPR of { … } Component(ARGS) while …`.
+    if let Some(of) = h.iter().position(|t| word(Some(t)) == Some("of")) {
+        if of == 1 {
+            return bad(0, "before `of` goes the value that picks the candidate");
+        }
+        let Some(body) = n.body.as_deref() else { return bad(1, "after `of` go the candidates, between braces: `of { 21: \"a.plm\" as a }`") };
+        // A value mount may have no component of its own: every candidate names its own.
+        let (component, args, when, name) = match word(h.get(of + 1)) {
+            Some("while" | "as") => tail(h, of + 1, n, Some(""), false)?,
+            Some(_) => tail(h, of + 1, n, None, true)?,
+            None => (String::new(), Vec::new(), None, None),
+        };
+        let mut candidates = Vec::new();
+        for e in body {
+            let e = match e {
+                Entry::Node(x) => x,
+                Entry::Prop { line, col, .. } => return Err(CompileError::at(*line, *col, format!("a candidate is `21: \"piece.plm\" as piece21`, not a property: {SAY}"))),
+            };
+            candidates.push(candidate(n, e, (&component, &args))?);
+        }
+        if candidates.is_empty() {
+            return Err(CompileError::at(n.line, n.col, format!("a mount chosen by a value lists at least one candidate: {SAY}")));
+        }
+        let mut seen = Vec::new();
+        for c in &candidates {
+            if seen.iter().any(|k: &KeyValue| *k == c.key) {
+                return Err(CompileError::at(c.line, c.col, "two candidates have the same value: one value picks one unit"));
+            }
+            if candidates.iter().filter(|o| o.name == c.name).count() > 1 {
+                return Err(CompileError::at(c.line, c.col, format!("two candidates are named '{}': one name is one unit's interface", c.name)));
+            }
+            seen.push(c.key.clone());
+        }
+        return Ok(Written { path: String::new(), component, args, when, name, value: Some(ValueMount { selector: &h[1..of], candidates }) });
+    }
+    if n.body.is_some() {
+        return bad(0, "a mount has no braces");
+    }
+    let Some(TokenKind::Str(path)) = h.get(1).map(|t| &t.kind) else { return bad(1, "after `mount` goes the unit's file, in quotes") };
+    let (component, args, when, name) = tail(h, 2, n, None, true)?;
+    Ok(Written { path: path.clone(), component, args, when, name, value: None })
 }
 
 /// The unit's file a mount names, relative to the file that writes it.
@@ -304,7 +421,14 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
             let Entry::Node(n) = e else { continue };
             if is_mount(n) {
                 if let Ok(w) = written(n) {
-                    out.push((n, (unit_path(dirs, n, &w.path), w.component)));
+                    match &w.value {
+                        Some(v) => {
+                            for c in &v.candidates {
+                                out.push((n, (unit_path(dirs, n, &c.path), c.component.clone())));
+                            }
+                        }
+                        None => out.push((n, (unit_path(dirs, n, &w.path), w.component.clone()))),
+                    }
                 }
             }
             if let Some(b) = &n.body {
@@ -388,9 +512,47 @@ pub(super) struct Pending {
     include_shared: Option<SharedHost>,
 }
 
+/// One candidate's side of a mount, after `bind`: what it maps at this site.
+struct Bound {
+    name: String,
+    facts: Vec<(String, FactId)>,
+    texts: Vec<(String, TextId)>,
+    images: Vec<(String, ImageId)>,
+    params: Vec<(String, PropId)>,
+    signals: Vec<(u32, u32)>,
+}
+
+/// What a mount chose holds before `finish_mounts` makes its one slot (`docs/design-units.md` 8).
+pub(super) struct Choice {
+    pub key: KeyValue,
+    pub unit: Arc<UnitProto>,
+    pub name: String,
+    pub row: Option<usize>,
+    pub facts: Vec<(String, FactId)>,
+    pub texts: Vec<(String, TextId)>,
+    pub images: Vec<(String, ImageId)>,
+    pub params: Vec<(String, PropId)>,
+    pub signals: Vec<(u32, u32)>,
+    pub source: Key,
+}
+
+/// What a mount leaves to `finish_mounts`: one instance (`One`) or one slot whose unit a value picks
+/// (`Value`).
+pub(super) enum Waiting {
+    One(Pending),
+    Value {
+        slot: usize,
+        selector: Option<Expr>,
+        text_selector: Option<TextId>,
+        choices: Vec<Choice>,
+        line: usize,
+        col: usize,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct Mounts {
-    pending: Vec<Pending>,
+    pending: Vec<Waiting>,
     /// Sites read so far: the hidden name of one without `as` (`mount3`).
     sites: usize,
     /// The names given with `as`, each declared once before the scene's body is read
@@ -417,6 +579,9 @@ pub(crate) const MOUNTED_MARK: &str = "\u{1}mounted\u{1}";
 impl<'a> Compiler<'a> {
     pub(super) fn mount(&mut self, n: &'a Node) -> R<()> {
         let w = written(n)?;
+        if w.value.is_some() {
+            return self.mount_value(n, &w);
+        }
         // A unit mounting another (7.2) has said what it cannot carry yet before either pass reads it.
         if UNIT_HOST.with(|u| u.borrow().is_some()) {
             if w.name.is_none() {
@@ -450,9 +615,6 @@ impl<'a> Compiler<'a> {
             Ok(u) => u.clone(),
             Err(e) => return Err(CompileError::at(n.line, n.col, format!("{MOUNTED_MARK}{e}"))),
         };
-        let iface = &unit.iface;
-        let p = &unit.proto;
-
         // An include made a unit (`include_units`): its names are the host's, with no prefix.
         let transparent = w.name.as_deref().is_some_and(|x| x.starts_with(super::super::include_units::AS_PREFIX));
         let include_shared = match (transparent, super::super::include_units::spec(&key.0)) {
@@ -460,20 +622,157 @@ impl<'a> Compiler<'a> {
             (true, None) => return Err(CompileError::at(n.line, n.col, "an include's unit is not there to be mounted")),
             _ => None,
         };
-        // Its name: `as NAME`, or one of its own per site.
         let name = match &w.name {
             Some(x) => x.clone(),
             None => format!("mount{}", self.mounts.sites),
         };
         self.mounts.sites += 1;
+        let (when, row) = self.mount_condition(n, w.when)?;
+        let b = self.bind(n, &w.args, name, &key, &unit, true)?;
+        let slot = self.emit_lazy_slot(n, PENDING, when);
+        self.mounts.pending.push(Waiting::One(Pending {
+            slot,
+            unit,
+            name: b.name,
+            row,
+            facts: b.facts,
+            texts: b.texts,
+            images: b.images,
+            params: b.params,
+            signals: b.signals,
+            line: n.line,
+            col: n.col,
+            source: key,
+            include_shared,
+        }));
+        Ok(())
+    }
 
-        // The arguments: each a hidden property bound to it (a colour, three), or a text.
+    /// `mount EXPR of { KEY: "…" as NAME … } Component(ARGS) while EXPR` (section 8): one slot whose
+    /// unit the value picks per instance, out of candidates that are each compiled alone.
+    fn mount_value(&mut self, n: &'a Node, w: &Written<'a>) -> R<()> {
+        let value = w.value.as_ref().expect("mount_value is called for a value mount");
+        if UNIT_HOST.with(|u| u.borrow().is_some()) {
+            return Err(CompileError::at(n.line, n.col, "a unit mounting another cannot be a mount chosen by a value: mount one of its candidates there"));
+        }
+        if self.lazy.in_proto {
+            stamp::refuse("it mounts a unit");
+            self.last_size = Some((Expr::K(0.0), Expr::K(0.0)));
+            return Ok(());
+        }
+        stamp::refuse("it mounts a unit");
+        let (when, row) = self.mount_condition(n, w.when)?;
+        let (selector, text_selector) = self.selector(value.selector, n)?;
+        let found = PRELOADED.with(|p| p.borrow().clone());
+        let mut choices = Vec::with_capacity(value.candidates.len());
+        for c in &value.candidates {
+            let key = (unit_path(self.dirs, n, &c.path), c.component.clone());
+            let Some(loaded) = found.as_ref().and_then(|m| m.get(&key)) else {
+                return Err(CompileError::at(c.line, c.col, format!("'{}' was not loaded to be mounted", key.0.display())));
+            };
+            let unit = match &loaded.unit {
+                Ok(u) => u.clone(),
+                // The unit's own error, said for that candidate: it starts with the unit's file.
+                Err(e) => return Err(CompileError::at(c.line, c.col, format!("{e}"))),
+            };
+            let b = self.bind(n, &c.args, c.name.clone(), &key, &unit, false)?;
+            choices.push(Choice { key: c.key.clone(), unit, name: b.name, row, facts: b.facts, texts: b.texts, images: b.images, params: b.params, signals: b.signals, source: key });
+        }
+        let slot = self.emit_lazy_slot(n, PENDING, when);
+        self.mounts.pending.push(Waiting::Value { slot, selector, text_selector, choices, line: n.line, col: n.col });
+        Ok(())
+    }
+
+    /// The value that picks a candidate: a number expression, or a text (a name of the host's, or
+    /// words in quotes).
+    fn selector(&mut self, tokens: &'a [Token], n: &'a Node) -> R<(Option<Expr>, Option<TextId>)> {
+        let at = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
+        match tokens {
+            [Token { kind: TokenKind::Str(s), .. }] if !s.contains('{') => {
+                self.copies += 1;
+                let t = self.e.live_text(interned(&self.counted("·msel")), s);
+                Ok((None, Some(t)))
+            }
+            [Token { kind: TokenKind::Id(x), .. }] if self.texts.contains_key(&self.global(x)) => Ok((None, Some(self.texts[&self.global(x)]))),
+            _ => {
+                let mut cur = Cur::new(tokens, at.0, at.1);
+                let e = self.expr(&mut cur)?;
+                cur.expect_end()?;
+                Ok((Some(e), None))
+            }
+        }
+    }
+
+    /// The `while` of a mount (or of a value mount) and its row: what a site is shown while, and
+    /// the row it is in (section 3; `inside` below is the pages and panels around it).
+    fn mount_condition(&mut self, n: &'a Node, when_tokens: Option<&'a [Token]>) -> R<(Expr, Option<usize>)> {
+        let mut when = match when_tokens {
+            Some(tokens) => {
+                let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
+                let mut cur = Cur::new(tokens, l, c);
+                let e = self.expr(&mut cur)?;
+                cur.expect_end()?;
+                e.clamp(0.0, 1.0)
+            }
+            None => Expr::K(1.0),
+        };
+        let row_idx = self.scopes.iter().rposition(|s| s.row_of.is_some());
+        if let Some(r) = row_idx {
+            for s in &self.scopes[..=r] {
+                if let Some(v) = &s.visible {
+                    when = v.clone() * when;
+                }
+            }
+        }
+        // And what it is inside of (`show: tab == 0`, a panel shown while it opens): a unit in a
+        // hidden page or tab is not made, nor running, while it is hidden. Added after the check
+        // of the `while` below, which is the writer's and reads facts only.
+        let mut inside: Option<Expr> = None;
+        for s in &self.scopes[row_idx.map_or(0, |r| r + 1)..] {
+            if let Some(v) = &s.visible {
+                inside = Some(match inside {
+                    Some(i) => v.clone() * i,
+                    None => v.clone(),
+                });
+            }
+        }
+        // And the pages it is in (`include "…" while …`): a page's content is not left out of the
+        // reading when pages are only put to sleep (`PLEAMAR_LET_GO=rows`), and the unit in a closed
+        // page must not be made, nor attached, until the page opens (and is let go, with the usual
+        // grace, after it closes). Their condition is the page's, read where its `include` is.
+        for open in &self.open_pages {
+            let page = self.e.pages[open.k].when.clone();
+            inside = Some(match inside {
+                Some(i) => page * i,
+                None => page,
+            });
+        }
+        let (mut w_ps, mut w_fs) = (Vec::new(), Vec::new());
+        when.inputs(&mut w_ps, &mut w_fs);
+        if !w_ps.is_empty() || !when.only_inputs() {
+            let (l, c) = when_tokens.and_then(|t| t.first()).map_or((n.line, n.col), |t| (t.line, t.col));
+            return Err(CompileError::at(l, c, "a mount's `while` reads facts (and its row's record), not properties: it says when the unit is made"));
+        }
+        let row = row_idx.and_then(|r| self.scopes[r].row_of.as_ref().map(|r| r.k));
+        if let Some(i) = inside {
+            when = (i.clamp(0.0, 1.0) * when).clamp(0.0, 1.0);
+        }
+        Ok((when, row))
+    }
+
+    /// One candidate's side of a mount: its arguments, the interface names it maps at this site and
+    /// its events. `declare` says whether its interface is declared here (a plain mount that is not
+    /// named once above) or was declared already (a value candidate, one interface per `as NAME`).
+    fn bind(&mut self, n: &'a Node, args: &[(String, &'a [Token], usize, usize)], name: String, key: &Key, unit: &Arc<UnitProto>, declare: bool) -> R<Bound> {
+        let iface = &unit.iface;
+        let p = &unit.proto;
+        let transparent = name.starts_with(super::super::include_units::AS_PREFIX);
         let reads = |list: &[(u32, String)], n: &str| list.iter().any(|(_, x)| x == n);
         let ext_props: Vec<(u32, String)> = p.ext_props.iter().map(|(i, x)| (i.0, x.clone())).collect();
         let ext_texts: Vec<(u32, String)> = p.ext_texts.iter().map(|(i, x)| (i.0, x.clone())).collect();
         let mut params: Vec<(String, PropId)> = Vec::new();
         let mut texts: Vec<(String, TextId)> = Vec::new();
-        for (arg, tokens, l, c) in &w.args {
+        for (arg, tokens, l, c) in args {
             if !iface.params.iter().any(|q| &q.name == arg) {
                 let has: Vec<&str> = iface.params.iter().map(|q| q.name.as_str()).collect();
                 let hint = closest_match(arg, iface.params.iter().map(|q| &q.name)).map_or(String::new(), |m| format!(" Did you mean '{m}'?"));
@@ -514,7 +813,7 @@ impl<'a> Compiler<'a> {
         }
         // Parameters not given: their default, if they have one; else they are asked for.
         for q in &iface.params {
-            if w.args.iter().any(|(a, ..)| a == &q.name) {
+            if args.iter().any(|(a, ..)| a == &q.name) {
                 continue;
             }
             let read_number = reads(&ext_props, &format!("param.{}", q.name));
@@ -539,32 +838,33 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Its interface, declared in the host under its name (per row inside a `for`); one named
-        // with `as` was declared once before the body (`declare_mount_interfaces`), for every
-        // mount that names it.
-        let declared = match w.name.as_ref().and_then(|x| self.mounts.named.get(x)) {
-            Some(k) if *k == key => true,
+        // Its interface: one named with `as` was declared once before the body
+        // (`declare_mount_interfaces`); a plain mount without one declares it here.
+        let declared = match self.mounts.named.get(&name) {
+            Some(k) if k == key => true,
             Some(k) => {
                 return Err(CompileError::at(n.line, n.col, format!("'{name}' is already the name of a mount of '{}' ({}): one name is one unit's interface", k.1, k.0.display())));
             }
             None => false,
         };
-        // Its events are its instance's even with one interface: a press in one row's instance is
-        // that row's `on NAME.event` (per row inside a `for`), never every row's.
-        for d in loaded.decls.iter().filter(|d| !declared || is_event(d)) {
-            let mut node = d.clone();
-            let bare = word(node.head.get(1)).unwrap_or_default().to_owned();
-            if declared && !self.in_row() && self.signals.contains_key(&self.global(&format!("{name}.{bare}"))) {
-                continue;
+        if declare {
+            let loaded = PRELOADED.with(|p| p.borrow().clone());
+            let decls = loaded.as_ref().and_then(|m| m.get(key)).map(|l| l.decls.clone()).unwrap_or_default();
+            for d in decls.iter().filter(|d| !declared || is_event(d)) {
+                let mut node = d.clone();
+                let bare = word(node.head.get(1)).unwrap_or_default().to_owned();
+                if declared && !self.in_row() && self.signals.contains_key(&self.global(&format!("{name}.{bare}"))) {
+                    continue;
+                }
+                node.head[1].kind = TokenKind::Id(format!("{name}.{bare}"));
+                relocate(&mut node, n.line, n.col);
+                let node: &'a Node = self.generated.alloc(node);
+                let mut no_clips = 0;
+                let class = std::mem::take(&mut self.current_class);
+                let r = self.statement(node, &mut no_clips);
+                self.current_class = class;
+                r.map_err(|f| CompileError::at(n.line, n.col, format!("the interface of '{}' cannot be declared here as '{name}': {}", iface.component, f.message)))?;
             }
-            node.head[1].kind = TokenKind::Id(format!("{name}.{bare}"));
-            relocate(&mut node, n.line, n.col);
-            let node: &'a Node = self.generated.alloc(node);
-            let mut no_clips = 0;
-            let class = std::mem::take(&mut self.current_class);
-            let r = self.statement(node, &mut no_clips);
-            self.current_class = class;
-            r.map_err(|f| CompileError::at(n.line, n.col, format!("the interface of '{}' cannot be declared here as '{name}': {}", iface.component, f.message)))?;
         }
         let iname = if transparent { String::new() } else { name.clone() };
         let mut facts = Vec::new();
@@ -611,63 +911,7 @@ impl<'a> Compiler<'a> {
             }
         }
         signals.sort_unstable();
-
-        // When it is there: its `while`, and its row's presence (what reads only facts).
-        let mut when = match w.when {
-            Some(tokens) => {
-                let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
-                let mut cur = Cur::new(tokens, l, c);
-                let e = self.expr(&mut cur)?;
-                cur.expect_end()?;
-                e.clamp(0.0, 1.0)
-            }
-            None => Expr::K(1.0),
-        };
-        let row_idx = self.scopes.iter().rposition(|s| s.row_of.is_some());
-        if let Some(r) = row_idx {
-            for s in &self.scopes[..=r] {
-                if let Some(v) = &s.visible {
-                    when = v.clone() * when;
-                }
-            }
-        }
-        // And what it is inside of (`show: tab == 0`, a panel shown while it opens): a unit in a
-        // hidden page or tab is not made, nor running, while it is hidden. Added after the check
-        // of the `while` below, which is the writer's and reads facts only.
-        let mut inside: Option<Expr> = None;
-        for s in &self.scopes[row_idx.map_or(0, |r| r + 1)..] {
-            if let Some(v) = &s.visible {
-                inside = Some(match inside {
-                    Some(i) => v.clone() * i,
-                    None => v.clone(),
-                });
-            }
-        }
-        // And the pages it is in (`include "…" while …`): a page's content is not left out of the
-        // reading when pages are only put to sleep (`PLEAMAR_LET_GO=rows`), and the unit in a closed
-        // page must not be made, nor attached, until the page opens (and is let go, with the usual
-        // grace, after it closes). Their condition is the page's, read where its `include` is.
-        for open in &self.open_pages {
-            let page = self.e.pages[open.k].when.clone();
-            inside = Some(match inside {
-                Some(i) => page * i,
-                None => page,
-            });
-        }
-        let (mut w_ps, mut w_fs) = (Vec::new(), Vec::new());
-        when.inputs(&mut w_ps, &mut w_fs);
-        if !w_ps.is_empty() || !when.only_inputs() {
-            let (l, c) = w.when.and_then(|t| t.first()).map_or((n.line, n.col), |t| (t.line, t.col));
-            return Err(CompileError::at(l, c, "a mount's `while` reads facts (and its row's record), not properties: it says when the unit is made"));
-        }
-        let row = row_idx.and_then(|r| self.scopes[r].row_of.as_ref().map(|r| r.k));
-        if let Some(i) = inside {
-            when = (i.clamp(0.0, 1.0) * when).clamp(0.0, 1.0);
-        }
-
-        let slot = self.emit_lazy_slot(n, PENDING, when);
-        self.mounts.pending.push(Pending { slot, unit, name, row, facts, texts, images, params, signals, line: n.line, col: n.col, source: key, include_shared });
-        Ok(())
+        Ok(Bound { name, facts, texts, images, params, signals })
     }
 
     /// A mount inside a unit being compiled (`docs/design-units.md` 7.2): the inner unit's proto is
@@ -820,30 +1064,50 @@ impl<'a> Compiler<'a> {
     pub(super) fn declare_mount_interfaces(&mut self, body: &'a [Entry]) {
         let found = PRELOADED.with(|p| p.borrow().clone());
         let Some(found) = found else { return };
-        let mut sites: Vec<(&'a Node, String, Key)> = Vec::new();
-        fn walk<'t>(entries: &'t [Entry], dirs: &[PathBuf], out: &mut Vec<(&'t Node, String, Key)>) {
+        // `(the mount, its name, its key, whether it is a candidate of a value mount)`. A candidate
+        // has its event declared once here too: one interface per `as NAME`, every row's instance
+        // reaching the same `NAME.event` (section 8).
+        let mut sites: Vec<(&'a Node, String, Key, bool)> = Vec::new();
+        fn walk<'t>(entries: &'t [Entry], dirs: &[PathBuf], out: &mut Vec<(&'t Node, String, Key, bool)>) {
             for e in entries {
                 let Entry::Node(n) = e else { continue };
                 if is_mount(n) {
-                    if let Ok(Written { path, component, name: Some(name), .. }) = written(n) {
-                        out.push((n, name, (unit_path(dirs, n, &path), component)));
+                    if let Ok(w) = written(n) {
+                        match &w.value {
+                            Some(v) => {
+                                for c in &v.candidates {
+                                    out.push((n, c.name.clone(), (unit_path(dirs, n, &c.path), c.component.clone()), true));
+                                }
+                            }
+                            None => {
+                                if let Some(name) = &w.name {
+                                    out.push((n, name.clone(), (unit_path(dirs, n, &w.path), w.component.clone()), false));
+                                }
+                            }
+                        }
                     }
                 }
-                if let Some(b) = &n.body {
-                    walk(b, dirs, out);
+                // A value mount's body is its candidate list, not a place where mounts are written.
+                if !is_value_mount(n) {
+                    if let Some(b) = &n.body {
+                        walk(b, dirs, out);
+                    }
                 }
             }
         }
         walk(body, self.dirs, &mut sites);
-        for (n, name, key) in sites {
-            if self.mounts.named.contains_key(&name) {
+        for (n, name, key, value) in sites {
+            if let Some(had) = self.mounts.named.get(&name) {
+                if *had != key {
+                    self.push_error(CompileError::at(n.line, n.col, format!("'{name}' is already the name of a mount of '{}' ({}): one name is one unit's interface", had.1, had.0.display())));
+                }
                 continue;
             }
             let Some(loaded) = found.get(&key) else { continue };
             self.mounts.named.insert(name.clone(), key.clone());
             let component = key.1.clone();
             let unit = UNIT_HOST.with(|u| u.borrow().is_some());
-            for d in loaded.decls.iter().filter(|d| !is_event(d) || unit) {
+            for d in loaded.decls.iter().filter(|d| value || !is_event(d) || unit) {
                 let mut node = d.clone();
                 let bare = word(node.head.get(1)).unwrap_or_default().to_owned();
                 node.head[1].kind = TokenKind::Id(format!("{name}.{bare}"));
@@ -988,54 +1252,97 @@ impl<'a> Compiler<'a> {
     /// Once the rules are compiled and the scene's sizes noted (`finish_lazy_slots_after_rules`):
     /// each mount's placeholder made the unit's instance, in its place.
     pub(super) fn finish_mounts(&mut self) {
-        for m in std::mem::take(&mut self.mounts.pending) {
-            let placeholder = &self.e.lazy.slots[m.slot];
-            let name = m.name.clone();
-            let mut site = Site::of_slot(placeholder, m.name);
-            site.row = m.row;
-            site.facts = m.facts;
-            site.texts = m.texts;
-            site.images = m.images;
-            site.params = m.params;
-            // What the host shares, if the unit reads any of it.
-            let p = &m.unit.proto;
-            let reads_shared = p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1)).find(|x| x.starts_with("shared."));
-            if let Some(x) = reads_shared {
-                let bare = x["shared.".len()..].split('.').next().unwrap_or_default();
-                match m.include_shared.as_ref().or(self.mounts.shared.as_ref()) {
-                    Some(sh) => {
-                        site.shared_props = sh.props.clone();
-                        site.shared_facts = sh.facts.clone();
-                        site.shared_texts = sh.texts.clone();
-                    }
-                    None if self.mounts.share_said => continue,
-                    None => {
-                        self.push_error(CompileError::at(m.line, m.col, format!("'{}' reads '{bare}', a name its host shares, and this scene shares nothing: say `share \"…\"` at the top of the scene, with a shared file that has '{bare}'", m.unit.iface.component)));
+        for w in std::mem::take(&mut self.mounts.pending) {
+            match w {
+                Waiting::One(m) => {
+                    let placeholder = &self.e.lazy.slots[m.slot];
+                    let mut site = Site::of_slot(placeholder, m.name.clone());
+                    site.row = m.row;
+                    site.facts = m.facts;
+                    site.texts = m.texts;
+                    site.images = m.images;
+                    site.params = m.params;
+                    if !self.shared_for(&mut site, &m.unit, m.include_shared.as_ref(), m.line, m.col) {
                         continue;
                     }
-                }
-            }
-            match crate::units::add_instance(&mut self.e, &m.unit, site) {
-                Ok(_) => {
-                    let mut made = self.e.lazy.slots.pop().unwrap();
-                    made.row_signals = m.signals.clone();
-                    self.e.lazy.slots[m.slot] = made;
-                    let source = crate::units::UnitSource { key: m.unit.key, path: m.source.0, component: m.source.1, shared: self.mounts.shared.as_ref().map(|sh| sh.path.clone()) };
-                    if !self.e.lazy.unit_sources.contains(&source) {
-                        self.e.lazy.unit_sources.push(source);
-                    }
-                    // Its logic (`NAME.luau` beside it): one for the name, as the plugin of an imported
-                    // library is: it sees the unit's interface by its bare names, which are `NAME.x` here.
-                    if let Some(logic) = &m.unit.iface.logic {
-                        if !self.e.plugins.iter().any(|p| p.name == name) {
-                            self.e.plugins.push(crate::scene::Plugin { name: name.clone(), logic: logic.clone(), permissions: m.unit.iface.permissions.clone(), brought: false, mounted: true });
+                    match crate::units::add_instance(&mut self.e, &m.unit, site) {
+                        Ok(_) => {
+                            let mut made = self.e.lazy.slots.pop().unwrap();
+                            made.row_signals = m.signals.clone();
+                            self.e.lazy.slots[m.slot] = made;
+                            self.note_unit(&m.unit, &m.name, &m.source, m.line, m.col);
                         }
+                        Err(e) => self.push_error(CompileError::at(m.line, m.col, format!("'{}' cannot be mounted here: {e}", m.unit.iface.component))),
                     }
-                    self.mount_imported_logics(&m.unit.iface, &name, m.line, m.col);
                 }
-                Err(e) => self.push_error(CompileError::at(m.line, m.col, format!("'{}' cannot be mounted here: {e}", m.unit.iface.component))),
+                Waiting::Value { slot, selector, text_selector, choices, line, col } => {
+                    let placeholder = self.e.lazy.slots[slot].clone();
+                    let mut made = Vec::with_capacity(choices.len());
+                    let mut notes = Vec::with_capacity(choices.len());
+                    for c in choices {
+                        let mut site = Site::of_slot(&placeholder, c.name.clone());
+                        site.row = c.row;
+                        site.facts = c.facts;
+                        site.texts = c.texts;
+                        site.images = c.images;
+                        site.params = c.params;
+                        if !self.shared_for(&mut site, &c.unit, None, line, col) {
+                            continue;
+                        }
+                        notes.push((c.unit.clone(), c.name.clone(), c.source.clone(), c.signals.clone()));
+                        made.push(crate::units::ValueChoice { key: c.key, unit: c.unit, site });
+                    }
+                    if made.is_empty() {
+                        continue;
+                    }
+                    match crate::units::add_value_instance(&mut self.e, slot, selector.clone(), text_selector, made) {
+                        Ok(()) => {
+                            // Each candidate's own events are in its `SlotChoice`
+                            // (`row_signals`), and its logic is one per `as NAME`.
+                            for (unit, name, source, _signals) in notes {
+                                self.note_unit(&unit, &name, &source, line, col);
+                            }
+                        }
+                        Err(e) => self.push_error(CompileError::at(line, col, format!("this mount chosen by a value cannot be made: {e}"))),
+                    }
+                }
             }
         }
+    }
+
+    /// What the host shares, if the unit reads any of it: gives it to `site`, or says why not.
+    fn shared_for(&mut self, site: &mut Site, unit: &UnitProto, include_shared: Option<&SharedHost>, line: usize, col: usize) -> bool {
+        let p = &unit.proto;
+        let reads_shared = p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1)).find(|x| x.starts_with("shared."));
+        let Some(x) = reads_shared else { return true };
+        let bare = x["shared.".len()..].split('.').next().unwrap_or_default();
+        match include_shared.or(self.mounts.shared.as_ref()) {
+            Some(sh) => {
+                site.shared_props = sh.props.clone();
+                site.shared_facts = sh.facts.clone();
+                site.shared_texts = sh.texts.clone();
+                true
+            }
+            None if self.mounts.share_said => false,
+            None => {
+                self.push_error(CompileError::at(line, col, format!("'{}' reads '{bare}', a name its host shares, and this scene shares nothing: say `share \"…\"` at the top of the scene, with a shared file that has '{bare}'", unit.iface.component)));
+                false
+            }
+        }
+    }
+
+    /// Notes that a unit is mounted by the scene (hot reload) and its logic, one per `as NAME`.
+    fn note_unit(&mut self, unit: &Arc<UnitProto>, name: &str, source: &Key, line: usize, col: usize) {
+        let source = crate::units::UnitSource { key: unit.key, path: source.0.clone(), component: source.1.clone(), shared: self.mounts.shared.as_ref().map(|sh| sh.path.clone()) };
+        if !self.e.lazy.unit_sources.contains(&source) {
+            self.e.lazy.unit_sources.push(source);
+        }
+        if let Some(logic) = &unit.iface.logic {
+            if !self.e.plugins.iter().any(|p| p.name == name) {
+                self.e.plugins.push(crate::scene::Plugin { name: name.to_owned(), logic: logic.clone(), permissions: unit.iface.permissions.clone(), brought: false, mounted: true });
+            }
+        }
+        self.mount_imported_logics(&unit.iface, name, line, col);
     }
 }
 

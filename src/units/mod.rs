@@ -16,7 +16,7 @@ use crate::lazy::LazyProto;
 
 /// Track B: mounting a unit's instance at run time (`add_instance`, `Site`).
 pub mod mount;
-pub use mount::{add_instance, Site};
+pub use mount::{add_instance, add_value_instance, prepare, KeyValue, Site, ValueChoice};
 /// Track H (F2): hot reload of one unit in a running scene (`reload::plan`, `reload::swap_in`).
 pub mod reload;
 use crate::scene::FactId;

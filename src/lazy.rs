@@ -227,6 +227,37 @@ pub struct LazySlot {
     /// signals are the scene's own.
     #[serde(default)]
     pub row_signals: Vec<(u32, u32)>,
+    /// Added for a mount chosen by a value (`docs/design-units.md`, section 8): the number the
+    /// instance reads to pick a candidate (over the host's facts and properties, as `when`), or
+    /// the text it reads (`text_selector`). Both `None` for a plain slot.
+    #[serde(default)]
+    pub selector: Option<Expr>,
+    #[serde(default)]
+    pub text_selector: Option<TextId>,
+    /// The candidates a value mount may show: one per value, each with its own proto and the names
+    /// it maps at this instance. Empty for any other slot (`proto` is then the one it shows).
+    #[serde(default)]
+    pub choices: Vec<SlotChoice>,
+}
+
+/// One candidate of a mount chosen by a value (`LazySlot::choices`): the value that picks it, its
+/// proto, and what it maps at this site (`LazySlot::row_*`'s lists, per candidate).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct SlotChoice {
+    /// `Key` of the candidate: a number or a text (exactly one).
+    pub key: crate::units::mount::KeyValue,
+    /// The unit it is (so a hot reload can point this candidate at its new proto).
+    pub unit: crate::units::UnitKey,
+    /// Its name in the host (`as NAME`) and the row, when it is inside a `for`.
+    pub name: String,
+    pub row: Option<usize>,
+    pub proto: u32,
+    pub row_facts: Vec<(u32, u32)>,
+    pub row_texts: Vec<(u32, u32)>,
+    pub row_props: Vec<(u32, u32)>,
+    pub row_images: Vec<(u32, u32)>,
+    pub row_signals: Vec<(u32, u32)>,
 }
 
 /// The instance of a unit a slot is (`LazySlot::instance`).
@@ -244,12 +275,27 @@ impl LazySlot {
     /// What the run time logs say of it: `row 3` or `instance p7`.
     pub fn what(&self) -> String {
         match &self.instance {
+            None if !self.choices.is_empty() => format!("row {} (chosen by a value)", self.row_k),
             None => format!("row {}", self.row_k),
             Some(i) => match i.row {
                 Some(r) => format!("instance {} in row {r}", i.name),
                 None => format!("instance {}", i.name),
             },
         }
+    }
+
+    /// The slot as one candidate of a value mount sees it: its proto and the names it maps at this
+    /// instance (`LazySlot::choices`). What `stamp_instance` reads, and what its logs call it.
+    pub fn for_choice(&self, c: &SlotChoice) -> LazySlot {
+        let mut s = self.clone();
+        s.proto = c.proto;
+        s.row_facts = c.row_facts.clone();
+        s.row_texts = c.row_texts.clone();
+        s.row_props = c.row_props.clone();
+        s.row_images = c.row_images.clone();
+        s.row_signals = c.row_signals.clone();
+        s.instance = Some(Box::new(InstanceOf { unit: c.unit, name: c.name.clone(), row: c.row }));
+        s
     }
 }
 
@@ -952,6 +998,9 @@ pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
         row_images: sorted(&r.images),
         row_signals: sorted(&r.signals),
         instance: Some(Box::new(InstanceOf { unit: crate::units::UnitKey([0, 0]), name: String::new(), row: None })),
+        selector: None,
+        text_selector: None,
+        choices: Vec::new(),
     };
     let block = SlotBlock {
         instrs: 0..proto.instrs.len(),
@@ -1694,6 +1743,9 @@ impl IdCollector {
 #[derive(Default)]
 pub struct SlotState {
     pub block: Option<SlotBlock>,
+    /// The proto the block (when attached) was stamped from: a value mount's candidate is picked
+    /// per instance and can change, so it is not always `LazySlot::proto` (`docs/design-units.md` 8).
+    pub proto: Option<u32>,
     pub hidden_since: Option<Instant>,
     pub attached_at: Option<Instant>,
     /// Facts and properties whose `Readers` lists we appended this slot's behaviors to (for O(part) detach).
@@ -1781,6 +1833,10 @@ impl LazyRuntime {
             for s in &scene.lazy.slots {
                 let (mut p, mut f) = (Vec::new(), Vec::new());
                 s.when.inputs(&mut p, &mut f);
+                // A mount chosen by a value also reads what picks its candidate.
+                if let Some(sel) = &s.selector {
+                    sel.inputs(&mut p, &mut f);
+                }
                 ps.extend(p.into_iter().filter(|k| seen_p.insert(*k)));
                 fs.extend(f.into_iter().filter(|k| seen_f.insert(*k)));
             }
@@ -1802,6 +1858,9 @@ impl LazyRuntime {
     /// condition has changed, nothing is held differently, and it is not yet the time they said to
     /// look again. Then it says when to look again, as the last look did.
     pub fn looked_already(&mut self, scene: &Scene, props: &[crate::scene::Animated], facts: &[f32], quiet: bool, now: Instant) -> Option<Option<Instant>> {
+        if scene.lazy.slots.iter().any(|s| s.text_selector.is_some()) {
+            return None; // a text can change without a fact or property doing so
+        }
         if self.idle.as_ref().is_none_or(|i| i.quiet != quiet || i.wake.is_some_and(|w| now >= w)) {
             return None;
         }
@@ -2131,7 +2190,7 @@ impl LazyRuntime {
         let mut blocks: Vec<(usize, &SlotBlock)> = Vec::new();
         for (i, st) in self.slots.iter().enumerate() {
             if let Some(b) = &st.block {
-                blocks.push((l.slots[i].proto as usize, b));
+                blocks.push((st.proto.unwrap_or(l.slots[i].proto) as usize, b));
             }
         }
         let attached = blocks.len();

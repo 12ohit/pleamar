@@ -13,6 +13,10 @@ pub const STATEMENTS: &[&str] = &[
     "translations", "windows", "window", "terminal", "hints", "live", "mount", "share",
 ];
 
+/// How a `mount` may choose what it mounts: by name (beside `mount`, no word of its own) or by a
+/// value of the host (`mount m.piece of { … }`, `docs/design-units.md` section 8).
+pub const MOUNT_MODES: &[&str] = &["value"];
+
 /// What a library can declare.
 pub const LIBRARY_STATEMENTS: &[&str] = &["share", "let", "spring", "component", "permissions", "fact", "text", "model", "service", "event", "image", "figure", "font", "shader", "prop", "pose", "gesture", "posture", "layer", "translations"];
 
@@ -121,7 +125,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("posture", "`posture tired { … }` — a still face: where the poses rest."),
     ("import", "`import \"common/palette.plm\"` — brings in a library: its colours, components and springs. `import \"menu.plm\" as menu` calls its components `menu.Row`. `import \"lib:tide/tokens\" version \"1.2\"` brings an installed one, looked for with `--lib`, `PLEAMAR_LIB_PATH`, `lib/` next to the scene and `~/.local/share/pleamar/lib`."),
     ("share", "`share \"chat/shared.plm\"` — at the scene's level: the names the file declares (`shared { colour card · number bw · bool dark }`, names and types only) are read by every unit the scene mounts by their bare names, live: the scene's own `let`, `prop`, `fact` or `text` of each name, changing and moving as it does. A unit's cache key has the file's bytes, never the values. Inside a `library`, a unit's own `share` is used to check it alone."),
-    ("mount", "`mount \"pieces/x.plm\" Piece(room: w - 32) while open as p7` — a library's component compiled alone (a unit) and made here only while `while` holds. Its arguments are the host's; its interface (`text`, `fact`, `model`, `event` of its library) is the host's `p7.title`, `p7.count`, `on p7.tell`. Inside a `for`, one per row."),
+    ("mount", "`mount \"pieces/x.plm\" Piece(room: w - 32) while open as p7` — a library's component compiled alone (a unit) and made here only while `while` holds. Its arguments are the host's; its interface (`text`, `fact`, `model`, `event` of its library) is the host's `p7.title`, `p7.count`, `on p7.tell`. Inside a `for`, one per row. Or chosen by a value: `mount m.piece of { 21: \"a.plm\" as a · 22: \"b.plm\" Piece() as b } Piece(room: w) while m.piece > 0` — one slot whose unit the value picks (a number or a text), each candidate compiled only when first shown."),
     ("scene", "`scene Bar { … }` — everything a window shows, and what it reacts to."),
     ("library", "`library Palette { … }` — what several scenes share. With a `.luau` next to it, it is a plugin: its own frontier and its own permissions."),
     ("include", "`include \"pages/wifi.plm\"` — a piece of this scene kept in a file of its own, put right here as if it were written here: the same names, inside the same group. With `while panel == settings` it is a page that is there only while that holds; its own names are not named outside it."),
@@ -206,6 +210,7 @@ pub fn to_text() -> String {
     let mut line = |name: &str, list: &[&str]| s.push_str(&format!("{name}: {}\n", list.join(" ")));
     line("statements", STATEMENTS);
     line("library", LIBRARY_STATEMENTS);
+    line("mounts", MOUNT_MODES);
     for (element, props) in PROPERTIES {
         line(&format!("properties.{element}"), props);
     }
