@@ -4359,7 +4359,7 @@ impl<'a> Compiler<'a> {
                     };
                     let mut head = [0u8; 4];
                     super::inputs::opened(&path);
-                    std::io::Read::read_exact(&mut std::fs::File::open(&path).map_err(|e| CompileError::at(n.line, n.col, format!("that font cannot be read: {e}")))?, &mut head)
+                    std::io::Read::read_exact(&mut std::fs::File::open(super::inputs::real(&path)).map_err(|e| CompileError::at(n.line, n.col, format!("that font cannot be read: {e}")))?, &mut head)
                         .map_err(|e| CompileError::at(n.line, n.col, format!("that font cannot be read: {e}")))?;
                     if !matches!(&head, [0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf") {
                         return Err(CompileError::at(n.line, n.col, "that is not a font: a TrueType or OpenType file (.ttf, .otf, .ttc)".to_string()));

@@ -25,9 +25,61 @@ pub enum Input {
     Stat(PathBuf, Option<(u64, u128)>),
 }
 
+/// `PLEAMAR_READ_FROM=AT:FROM` (`;` on Windows): what is under the folder AT is read from FROM, and
+/// noted, and kept on the disk, as read at AT. A program that is about to put a folder in another's
+/// place has its scene compiled before (`--check AT/app.plm`): once there, the window reads it back.
+fn read_from() -> Option<&'static Elsewhere> {
+    static E: std::sync::OnceLock<Option<Elsewhere>> = std::sync::OnceLock::new();
+    E.get_or_init(|| {
+        let v = std::env::var_os("PLEAMAR_READ_FROM")?;
+        let mut two = std::env::split_paths(&v);
+        let (at, from) = (two.next()?, two.next()?);
+        Some(Elsewhere { whole_at: at.canonicalize().unwrap_or_else(|_| at.clone()), whole_from: from.canonicalize().ok()?, at, from })
+    })
+    .as_ref()
+}
+
+struct Elsewhere {
+    at: PathBuf,
+    from: PathBuf,
+    whole_at: PathBuf,
+    whole_from: PathBuf,
+}
+
+impl Elsewhere {
+    /// Where `p` is read.
+    fn real(&self, p: &Path) -> Option<PathBuf> {
+        p.strip_prefix(&self.at).or_else(|_| p.strip_prefix(&self.whole_at)).ok().map(|rest| self.from.join(rest))
+    }
+
+    /// `p`, made whole, as the one who reads it knows it.
+    fn whole(&self, p: &Path) -> std::io::Result<PathBuf> {
+        let r = self.real(p).unwrap_or_else(|| p.to_owned()).canonicalize()?;
+        Ok(match r.strip_prefix(&self.whole_from) {
+            Ok(rest) => self.whole_at.join(rest),
+            Err(_) => r,
+        })
+    }
+}
+
+/// Where `path` is read (`read_from`): itself, but for a scene read as if it were in another place.
+pub fn real(path: &Path) -> std::borrow::Cow<'_, Path> {
+    match read_from().and_then(|e| e.real(path)) {
+        Some(p) => std::borrow::Cow::Owned(p),
+        None => std::borrow::Cow::Borrowed(path),
+    }
+}
+
+fn whole(path: &Path) -> std::io::Result<PathBuf> {
+    match read_from() {
+        Some(e) => e.whole(path),
+        None => path.canonicalize(),
+    }
+}
+
 /// A file's length and when it was written (`Input::Stat`).
 fn stat(p: &Path) -> Option<(u64, u128)> {
-    let m = std::fs::metadata(p).ok()?;
+    let m = std::fs::metadata(real(p)).ok()?;
     let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
     Some((m.len(), at))
 }
@@ -36,9 +88,9 @@ impl Input {
     /// Whether it says the same now.
     pub fn same_now(&self) -> bool {
         match self {
-            Input::Read(p, h) => std::fs::read(p).ok().map(|b| hash(&b)) == *h,
-            Input::Looked(p, dir, was) => (if *dir { p.is_dir() } else { p.is_file() }) == *was,
-            Input::Resolved(p, to) => p.canonicalize().ok() == *to,
+            Input::Read(p, h) => std::fs::read(real(p)).ok().map(|b| hash(&b)) == *h,
+            Input::Looked(p, dir, was) => (if *dir { real(p).is_dir() } else { real(p).is_file() }) == *was,
+            Input::Resolved(p, to) => whole(p).ok() == *to,
             Input::Stat(p, was) => stat(p) == *was,
         }
     }
@@ -148,7 +200,7 @@ pub fn said(m: String) {
 
 /// `Path::canonicalize`, noted.
 pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
-    let r = path.canonicalize();
+    let r = whole(path);
     note(Input::Resolved(path.to_owned(), r.as_ref().ok().cloned()));
     r
 }
@@ -160,28 +212,28 @@ pub fn opened(path: &Path) {
 
 /// `std::fs::read`, noted.
 pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
-    let r = std::fs::read(path);
+    let r = std::fs::read(real(path));
     note(Input::Read(path.to_owned(), r.as_ref().ok().map(|b| hash(b))));
     r
 }
 
 /// `std::fs::read_to_string`, noted.
 pub fn read_to_string(path: &Path) -> std::io::Result<String> {
-    let r = std::fs::read(path);
+    let r = std::fs::read(real(path));
     note(Input::Read(path.to_owned(), r.as_ref().ok().map(|b| hash(b))));
     String::from_utf8(r?).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// `Path::is_file`, noted.
 pub fn is_file(path: &Path) -> bool {
-    let r = path.is_file();
+    let r = real(path).is_file();
     note(Input::Looked(path.to_owned(), false, r));
     r
 }
 
 /// `Path::is_dir`, noted.
 pub fn is_dir(path: &Path) -> bool {
-    let r = path.is_dir();
+    let r = real(path).is_dir();
     note(Input::Looked(path.to_owned(), true, r));
     r
 }
@@ -189,6 +241,24 @@ pub fn is_dir(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_read_as_if_in_its_place() {
+        let dir = std::env::temp_dir().join(format!("pleamar-elsewhere-{}", std::process::id()));
+        for d in ["app/sub", "next/sub", "other"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let dir = dir.canonicalize().unwrap();
+        std::fs::write(dir.join("next/sub/a.plm"), "new").unwrap();
+        std::fs::write(dir.join("other/b.plm"), "b").unwrap();
+        let e = Elsewhere { at: dir.join("app"), from: dir.join("next"), whole_at: dir.join("app"), whole_from: dir.join("next") };
+        assert_eq!(e.real(&dir.join("app/sub/a.plm")), Some(dir.join("next/sub/a.plm")));
+        assert_eq!(e.real(&dir.join("other/b.plm")), None);
+        assert_eq!(e.whole(&dir.join("app/sub/../sub/a.plm")).unwrap(), dir.join("app/sub/a.plm"));
+        assert_eq!(e.whole(&dir.join("other/b.plm")).unwrap(), dir.join("other/b.plm"));
+        assert!(e.whole(&dir.join("app/absent.plm")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_file_is_noted_as_it_was_read() {
