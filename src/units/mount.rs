@@ -13,7 +13,6 @@
 use super::UnitProto;
 use crate::lazy::{InstanceOf, LazySlot};
 use crate::scene::*;
-use std::collections::{HashMap, HashSet};
 
 /// Where and how one instance of a unit is mounted in a host: what `emit_lazy_slot` fixes for a
 /// row's branch (the splice points, the measured size, what is around it) and what the unit's
@@ -52,6 +51,23 @@ pub struct Site {
     pub shared_props: Vec<(String, PropId)>,
     pub shared_facts: Vec<(String, FactId)>,
     pub shared_texts: Vec<(String, TextId)>,
+}
+
+/// Host names resolved while the interface is declared, before the drawing is available.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct Bindings {
+    pub facts: Vec<(String, FactId)>,
+    pub texts: Vec<(String, TextId)>,
+    pub params: Vec<(String, PropId)>,
+    pub images: Vec<(String, ImageId)>,
+    pub signals: Vec<(String, SignalId)>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+pub struct DeferredMount {
+    pub source: u32,
+    pub bindings: u32,
 }
 
 impl Site {
@@ -131,8 +147,12 @@ pub enum KeyValue {
 /// its own texts and images, and the names it maps. Used by `add_instance` (a plain mount) and by
 /// `add_value_instance` (one slot over several candidates).
 pub fn prepare(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<Prepared, String> {
+    prepare_with(scene, unit, site, None)
+}
+
+pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late_signals: Option<&[(String, SignalId)]>) -> Result<Prepared, String> {
     let l = &scene.lazy;
-    if !l.slots.is_empty() {
+    if late_signals.is_none() && !l.slots.is_empty() {
         let read = (scene.instrs.len(), scene.props.len(), scene.behaviors.len(), scene.zones.len(), scene.rules.len(), scene.facts.len());
         if read != (l.base_instrs, l.base_props, l.base_behaviors, l.base_zones, l.base_rules, l.base_facts) {
             return Err(format!("unit {}: an instance is added to a scene as read, not to one running (something is stamped in it)", site.name));
@@ -247,7 +267,10 @@ pub fn prepare(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<Prepar
     for (id, name) in &p.ext_images {
         let to = match name.strip_prefix("param.") {
             Some(bare) => given(&site_images, bare).or_else(|| unit.iface.params.iter().find(|q| q.name == bare).and_then(|q| q.image.as_deref()).and_then(own_image)),
-            None => given(&site_images, name.strip_prefix("iface.").unwrap_or(name)),
+            None => {
+                let bare = name.strip_prefix("iface.").unwrap_or(name);
+                given(&site_images, bare)
+            },
         };
         match to {
             Some(t) => row_images.push((id.0, t)),
@@ -260,7 +283,10 @@ pub fn prepare(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<Prepar
             Some(bare) => at_site(bare),
             None => name.clone(),
         };
-        let to = match names.signals.get(host.as_str()) {
+        let bound = name.strip_prefix("iface.").and_then(|bare| {
+            late_signals?.iter().find(|(n, _)| n == bare).map(|(_, id)| &id.0)
+        });
+        let to = match bound.or_else(|| names.signals.get(host.as_str())) {
             Some(&s) => s,
             None => match new_signals.iter().position(|n| *n == host) {
                 Some(k) => signal_at + k as u32,
@@ -287,6 +313,10 @@ pub fn prepare(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<Prepar
     for m in [&mut row_facts, &mut row_texts, &mut row_props, &mut row_images, &mut row_signals] {
         m.sort_by_key(|&(a, _)| a);
         m.dedup_by_key(|&mut (a, _)| a);
+    }
+
+    if late_signals.is_some() && !new_facts.is_empty() {
+        return Err(format!("unit {}: its interface facts were not declared by the host ({})", site.name, new_facts.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")));
     }
 
     // What the unit has of its own, once per scene: its texts, images, fonts and shaders.
@@ -361,6 +391,22 @@ pub fn prepare(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<Prepar
     Ok(Prepared { proto, row_facts, row_texts, row_props, row_images, row_signals })
 }
 
+/// Complete the name maps of the selected site with a unit returned by the worker.
+pub(crate) fn prepare_deferred(scene: &mut Scene, unit: &UnitProto, slot: &LazySlot, mount: DeferredMount) -> Result<Prepared, String> {
+    let instance = slot.instance.as_ref().expect("deferred mount has an instance");
+    let bindings = scene.lazy.deferred_bindings[mount.bindings as usize].clone();
+    let mut site = Site::of_slot(slot, instance.name.clone());
+    site.row = instance.row;
+    site.facts = bindings.facts;
+    site.texts = bindings.texts;
+    site.params = bindings.params;
+    site.images = bindings.images;
+    site.shared_props = scene.lazy.deferred_shared.params.clone();
+    site.shared_facts = scene.lazy.deferred_shared.facts.clone();
+    site.shared_texts = scene.lazy.deferred_shared.texts.clone();
+    prepare_with(scene, unit, site, Some(&bindings.signals))
+}
+
 /// Adds `unit` to `scene` (once per `unit.key`: a second instance reuses its proto) and an
 /// instance slot of it at `site`. Returns the slot's index in `scene.lazy.slots`.
 pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<usize, String> {
@@ -393,6 +439,8 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
         selector: None,
         text_selector: None,
         choices: Vec::new(),
+        choice_set: None,
+        deferred: None,
     };
     l.slots.push(slot);
     Ok(l.slots.len() - 1)
@@ -428,6 +476,7 @@ pub fn add_value_instance(
             row_props: p.row_props,
             row_images: p.row_images,
             row_signals: p.row_signals,
+            deferred: None,
         });
     }
     let slot = LazySlot {
@@ -452,6 +501,8 @@ pub fn add_value_instance(
         selector,
         text_selector,
         choices: made,
+        choice_set: None,
+        deferred: None,
     };
     scene.lazy.slots[slot_idx] = slot;
     Ok(())

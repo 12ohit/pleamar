@@ -211,6 +211,7 @@ pub fn to_text() -> String {
     line("statements", STATEMENTS);
     line("library", LIBRARY_STATEMENTS);
     line("mounts", MOUNT_MODES);
+    line("check_options", &["--host-only"]);
     for (element, props) in PROPERTIES {
         line(&format!("properties.{element}"), props);
     }

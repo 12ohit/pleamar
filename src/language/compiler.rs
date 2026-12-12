@@ -860,7 +860,7 @@ struct Compiler<'a> {
     /// Lazy conditional branch prototypes and slots (`crate::lazy`).
     lazy: lazy_compile::LazyCompile<'a>,
     /// The units mounted (`mount`), until they are made instances (`mount_statement`).
-    mounts: mount_statement::Mounts,
+    mounts: mount_statement::Mounts<'a>,
 }
 
 /// A page being read: its place in `Scene::pages`, and how long each list was at its start.
@@ -1504,7 +1504,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
     // A library with a `.luau` next to it is a plugin: its logic, with its permissions.
     for b in libraries {
         if let Some(logic) = &b.logic {
-            o.e.plugins.push(Plugin { name: b.name.clone(), logic: logic.clone(), permissions: o.permissions_of.get(&b.file).cloned().unwrap_or_default(), brought: false, mounted: false });
+            o.e.plugins.push(Plugin { name: b.name.clone(), logic: logic.clone(), permissions: o.permissions_of.get(&b.file).cloned().unwrap_or_default(), brought: false, mounted: false, deferred: false });
         } else if o.permissions_of.contains_key(&b.file) {
             o.errors.push(CompileError::at(b.file * super::PER_FILE + 1, 1, format!("library '{}' asks for permissions, but has no logic to use them: its `.luau` is missing next to it", b.name)));
         }
@@ -1523,7 +1523,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
     for b in brought_scenes {
         let permissions = o.permissions_of.get(&b.files[0]).cloned().unwrap_or_default();
         if let Some(logic) = &b.logic {
-            o.e.plugins.push(Plugin { name: b.name.clone(), logic: logic.clone(), permissions, brought: true, mounted: false });
+            o.e.plugins.push(Plugin { name: b.name.clone(), logic: logic.clone(), permissions, brought: true, mounted: false, deferred: false });
         } else if permissions != Permissions::default() {
             o.errors.push(CompileError::at(b.files[0] * super::PER_FILE + 1, 1, format!("the scene brought in as {} asks for permissions, but has no logic to use them: its `.luau` is missing next to it", b.name)));
         }
@@ -3502,26 +3502,7 @@ impl<'a> Compiler<'a> {
     // ── the block of a node, seen as properties ─────────────────
 
     fn properties<'n>(&self, n: &'n Node, valid: &[&str]) -> R<HashMap<&'n str, Cur<'n>>> {
-        let mut m = HashMap::default();
-        for e in n.body.as_deref().unwrap_or(&[]) {
-            if let Entry::Prop { name, value, line, col } = e {
-                if !valid.contains(&name.as_str()) {
-                    let v: Vec<String> = valid.iter().map(|s| s.to_string()).collect();
-                    let hint = closest_match(name, v.iter()).map_or(String::new(), |p| format!(" Did you mean '{p}'?"));
-                    return Err(CompileError::at(*line, *col, format!("'{name}' does not exist here.{hint} Valid ones: {}", valid.join(", "))));
-                }
-                // Given twice, the second one swallowed the first without saying
-                // anything: in marea-plm that left the audio service without permissions
-                // —two `services:` lines, one per topic, and the one below won—
-                // and a while was spent looking for it in the wrong place.
-                let mut c = Cur::new(value, *line, *col);
-                c.slot = true;
-                if m.insert(name.as_str(), c).is_some() {
-                    return Err(CompileError::at(*line, *col, format!("'{name}' is said twice here, and only the last one would count. Put it once, with everything it carries")));
-                }
-            }
-        }
-        Ok(m)
+        node_properties(n, valid)
     }
 
     // ── shapes ──────────────────────────────────────────────────
@@ -4053,53 +4034,23 @@ impl<'a> Compiler<'a> {
                 "service" => self.service(n, &mut c)?,
                 "windows" => self.windows(n, &mut c)?,
                 "permissions" => {
-                    // permissions { run: "date", "notify-send";  services: "audio", "apps";  env: "PATH";  hosts: "cam.local" }
-                    let mut p = self.properties(n, vocab::properties("permissions"))?;
-                    for (key, target) in [("run", 0), ("services", 1), ("env", 2), ("hosts", 3)] {
-                        let Some(c) = p.get_mut(key) else { continue };
-                        let mut list = vec![c.string()?];
-                        while c.sym(",") {
-                            list.push(c.string()?);
-                        }
-                        c.expect_end()?;
-                        // A scene that may capture the camera or a monitor reads whether it is doing it,
-                        // `camera.on`, `screen.on`: the render sets them (`stream::CAPTURES`).
-                        if key == "services" {
-                            for (service, fact) in crate::stream::CAPTURES {
-                                if list.iter().any(|s| s == service) && !self.facts.contains_key(fact) {
-                                    let h = self.e.fact(interned(fact), 0.0);
-                                    self.e.types.push((fact.to_owned(), FactType::Bool));
-                                    self.facts.insert(fact.to_owned(), h);
-                                }
-                            }
-                        }
-                        // A scene brought in keeps its permissions for its own logic (G22), whichever of its files says them.
-                        let owner = match n.line / super::PER_FILE {
-                            0 => &mut self.e.permissions,
-                            k => {
-                                let k = self.brought_scenes.iter().find(|b| b.files.contains(&k)).map_or(k, |b| b.files[0]);
-                                // (A library says its permissions where its component is first read, which may be
-                                // in a row; what it says is the same in every one, and nothing of a row reads it.)
-                                self.permissions_of.entry_unnoted(k).or_default()
-                            }
-                        };
-                        match target {
-                            0 => owner.commands = list,
-                            1 => owner.services = list,
-                            2 => owner.env = list,
-                            // One or several to a string, by commas: `"192.168.1.50:554, cam.local"`.
-                            _ => {
-                                let mut hosts = Vec::new();
-                                for h in list.iter().flat_map(|l| l.split(',')).map(str::trim).filter(|h| !h.is_empty()) {
-                                    if let Err(m) = crate::permissions::host_declared(h) {
-                                        return Err(CompileError::at(n.line, n.col, m));
-                                    }
-                                    hosts.push(h.to_owned());
-                                }
-                                owner.hosts = hosts;
-                            }
+                    let p = read_permissions(n)?;
+                    // Capture state is visible as a fact when the scene may capture.
+                    for (service, fact) in crate::stream::CAPTURES {
+                        if p.services.iter().any(|s| s == service) && !self.facts.contains_key(fact) {
+                            let h = self.e.fact(interned(fact), 0.0);
+                            self.e.types.push((fact.to_owned(), FactType::Bool));
+                            self.facts.insert(fact.to_owned(), h);
                         }
                     }
+                    let owner = match n.line / super::PER_FILE {
+                        0 => &mut self.e.permissions,
+                        k => {
+                            let k = self.brought_scenes.iter().find(|b| b.files.contains(&k)).map_or(k, |b| b.files[0]);
+                            self.permissions_of.entry_unnoted(k).or_default()
+                        }
+                    };
+                    apply_permissions(owner, p, n);
                 }
                 "spring" => {
                     let name = c.id("a name for the spring")?;
@@ -11760,4 +11711,68 @@ struct PathParts {
     closed: bool,
     /// Its first step came from a `for` or a `repeat`, with no `move` before.
     looped_first: bool,
+}
+
+fn node_properties<'n>(n: &'n Node, valid: &[&str]) -> R<HashMap<&'n str, Cur<'n>>> {
+        let mut m = HashMap::default();
+        for e in n.body.as_deref().unwrap_or(&[]) {
+            if let Entry::Prop { name, value, line, col } = e {
+                if !valid.contains(&name.as_str()) {
+                    let v: Vec<String> = valid.iter().map(|s| s.to_string()).collect();
+                    let hint = closest_match(name, v.iter()).map_or(String::new(), |p| format!(" Did you mean '{p}'?"));
+                    return Err(CompileError::at(*line, *col, format!("'{name}' does not exist here.{hint} Valid ones: {}", valid.join(", "))));
+                }
+                // Given twice, the second one swallowed the first without saying
+                // anything: in marea-plm that left the audio service without permissions
+                // —two `services:` lines, one per topic, and the one below won—
+                // and a while was spent looking for it in the wrong place.
+                let mut c = Cur::new(value, *line, *col);
+                c.slot = true;
+                if m.insert(name.as_str(), c).is_some() {
+                    return Err(CompileError::at(*line, *col, format!("'{name}' is said twice here, and only the last one would count. Put it once, with everything it carries")));
+                }
+            }
+        }
+        Ok(m)
+    }
+
+
+fn apply_permissions(owner: &mut Permissions, p: Permissions, n: &Node) {
+    for entry in n.body.as_deref().unwrap_or(&[]) {
+        let Entry::Prop { name, .. } = entry else { continue };
+        match name.as_str() {
+            "run" => owner.commands.clone_from(&p.commands),
+            "services" => owner.services.clone_from(&p.services),
+            "env" => owner.env.clone_from(&p.env),
+            "hosts" => owner.hosts.clone_from(&p.hosts),
+            _ => {}
+        }
+    }
+}
+
+fn read_permissions(n: &Node) -> R<Permissions> {
+    let mut props = node_properties(n, vocab::properties("permissions"))?;
+    let mut permissions = Permissions::default();
+    for (key, target) in [
+        ("run", &mut permissions.commands),
+        ("services", &mut permissions.services),
+        ("env", &mut permissions.env),
+        ("hosts", &mut permissions.hosts),
+    ] {
+        let Some(c) = props.get_mut(key) else { continue };
+        let mut list = vec![c.string()?];
+        while c.sym(",") {
+            list.push(c.string()?);
+        }
+        c.expect_end()?;
+        if key == "hosts" {
+            for host in list.iter().flat_map(|l| l.split(',')).map(str::trim).filter(|h| !h.is_empty()) {
+                crate::permissions::host_declared(host).map_err(|m| CompileError::at(n.line, n.col, m))?;
+                target.push(host.to_owned());
+            }
+        } else {
+            *target = list;
+        }
+    }
+    Ok(permissions)
 }

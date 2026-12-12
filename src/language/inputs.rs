@@ -109,6 +109,13 @@ fn note(i: Input) {
     });
 }
 
+/// Carry a separately cached reading's dependencies into the outer scene's cache entry.
+pub(crate) fn note_inputs(inputs: Vec<Input>) {
+    for input in inputs {
+        note(input);
+    }
+}
+
 /// `text::set_scene_folder`, noted.
 pub fn scene_folder(dir: PathBuf) {
     NOTED.with(|n| {

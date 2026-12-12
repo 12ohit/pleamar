@@ -15,6 +15,7 @@ pub mod check;
 use crate::lazy::LazyProto;
 
 /// Track B: mounting a unit's instance at run time (`add_instance`, `Site`).
+pub(crate) mod deferred;
 pub mod mount;
 pub use mount::{add_instance, add_value_instance, prepare, KeyValue, Site, ValueChoice};
 /// Track H (F2): hot reload of one unit in a running scene (`reload::plan`, `reload::swap_in`).
@@ -165,6 +166,22 @@ pub struct UnitSource {
     #[serde(default)]
     pub shared: Option<PathBuf>,
 }
+
+/// The source and interface fingerprint of a mount whose drawing is compiled on demand.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct DeferredUnit {
+    pub path: PathBuf,
+    pub component: String,
+    pub shared: Option<PathBuf>,
+    pub files: Vec<PathBuf>,
+    /// Suffix and script path of each plugin belonging to the mount's name.
+    pub logic: Vec<(String, PathBuf)>,
+    pub interface: u64,
+    pub error: Option<String>,
+}
+
+/// The full CLI check visits every mounted body, even if its condition never holds.
+pub(crate) static CHECK_MOUNTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A compiled unit: a row-less `LazyProto` plus its interface.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]

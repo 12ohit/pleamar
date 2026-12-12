@@ -6,6 +6,7 @@
 //! knowing what they mean, and `compiler` gives them meaning and checks the names.
 
 mod compiler;
+pub(crate) use compiler::mount_statement::deferred_source;
 pub mod inputs;
 pub mod libs;
 pub mod rows;
@@ -904,7 +905,7 @@ fn read_once(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) -> (Resu
             }
             // The units it mounts are its files too: watched, and checked by the scene cache.
             let mut files: Vec<PathBuf> = l.files.into_iter().map(|(r, _)| r).collect();
-            if !e.lazy.unit_sources.is_empty() {
+            if !e.lazy.unit_sources.is_empty() || !e.lazy.deferred_units.is_empty() {
                 // (A file of an include that became a unit is its unit's, not the host's.)
                 let units = include_units::unitized();
                 e.lazy.host_files = files.iter().map(|f| inputs::canonical(f).unwrap_or_else(|_| f.clone())).filter(|f| !units.contains(f)).collect();

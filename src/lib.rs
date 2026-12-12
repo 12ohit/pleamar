@@ -379,6 +379,7 @@ const HELP: &str = "pleamar [options]
                       (with --yes after it, it does not ask). Unapproved, a plugin runs touching nothing.
                       «--plugin NAME» only that one; «--json» asks nothing and writes, as JSON, what
                       each asks for and whether it is approved (after approving them, with --yes)
+  --host-only         with --check, read mount interfaces and skip mounted bodies
   --grammar           the words the language accepts, exactly as the compiler consults them
   --luau-types [SCENE] a definitions file for luau-lsp: the globals a logic is given, typed, and with
                       a scene its own facts, texts, models and events, so an editor completes them
@@ -483,6 +484,13 @@ fn args(given: Vec<String>) -> Args {
     // `--share FILE` (with `--check` of a unit): the names a host would share with it (units, track G).
     let mut given = given;
     let mut share: Option<String> = None;
+    let host_only = given.iter().any(|a| a == "--host-only");
+    if host_only && !given.iter().any(|a| a == "--check") {
+        eprintln!("--host-only requires --check");
+        std::process::exit(2);
+    }
+    given.retain(|a| a != "--host-only");
+
     if let Some(k) = given.iter().position(|a| a == "--share") {
         if k + 1 >= given.len() {
             eprintln!("--share takes a shared file: `pleamar --check piece.plm --share shared.plm`");
@@ -578,6 +586,7 @@ fn args(given: Vec<String>) -> Args {
             }
             "--check" => {
                 let path = value();
+                units::CHECK_MOUNTS.store(!host_only, std::sync::atomic::Ordering::Relaxed);
                 // A library with components is a unit: checked alone (`docs/design-units.md` §5).
                 if units::is_unit_file(std::path::Path::new(&path)) {
                     // Through the units' cache: kept, and read back while it does not change.

@@ -2265,7 +2265,7 @@ impl Script for LuauScript {
         });
         // What the scene takes as true at birth is what the logic believes until someone says otherwise.
         self.learn(&e, e.permissions.clone());
-        self.plugins = e.plugins.iter().enumerate().map(|(k, p)| {
+        self.plugins = e.plugins.iter().enumerate().filter(|(_, p)| !p.deferred).map(|(k, p)| {
             let mut plugin = self.for_plugin(p, k);
             plugin.learn(&e, crate::permissions::effective(p));
             if p.mounted {
@@ -2316,7 +2316,7 @@ impl Script for LuauScript {
             }
             other => other,
         };
-        if !matches!(e, Event::NewScene(..) | Event::Boundary(_)) {
+        if !matches!(e, Event::NewScene(..) | Event::MountPlugins(_) | Event::Boundary(_)) {
             // A frame, only to the ones that listen to them: the rest would be
             // woken sixty times a second for nothing.
             let frame = matches!(e, Event::Frame(..));
@@ -2500,6 +2500,23 @@ impl Script for LuauScript {
                     self.dispatch(&format!("layer:{layer}"), Value::String(s));
                 }
             }
+            Event::MountPlugins(snapshot) => {
+                let Event::NewScene(facts, texts, _, models, types, plugins, signals, services, translations) = *snapshot else { return };
+                let first = self.plugins.len();
+                for p in plugins {
+                    if self.plugins.iter().any(|live| live.definition.name == p.name) {
+                        continue;
+                    }
+                    let live = Self::start(self.for_plugin(&p, self.plugins.len() + 100));
+                    let learned = Event::NewScene(facts.clone(), texts.clone(), crate::permissions::effective(&p), models.clone(), types.clone(), vec![p], signals.clone(), services.clone(), translations.clone());
+                    let _ = live.mailbox.send(learned);
+                    self.plugins.push(live);
+                }
+                self.tell_frontier();
+                for live in &self.plugins[first..] {
+                    let _ = live.mailbox.send(Event::Alarm("start"));
+                }
+            }
             // The scene was reloaded: whatever it has that is new can now be named; whatever
             // was already known, is still known.
             Event::NewScene(facts, texts, permissions, models, types, plugins, signals, services, translations) => {
@@ -2523,6 +2540,9 @@ impl Script for LuauScript {
                 if self.prefix.is_none() {
                     let mut staying: Vec<LivePlugin> = Vec::new();
                     for (k, p) in plugins.iter().enumerate() {
+                        if p.deferred && !self.plugins.iter().any(|x| x.definition.name == p.name) {
+                            continue;
+                        }
                         let fresh = Event::NewScene(facts.clone(), texts.clone(), crate::permissions::effective(p), models.clone(), types.clone(), vec![p.clone()], signals.clone(), services.clone(), translations.clone());
                         let (live, arrives) = match self.plugins.iter().position(|x| x.definition.name == p.name && x.definition.logic == p.logic) {
                             Some(i) => {
@@ -2742,7 +2762,7 @@ pub fn check_logic(scene: &Scene, scene_path: &str) -> (Vec<String>, Vec<String>
         files.push((own, None));
     }
     for p in &scene.plugins {
-        if p.logic.is_file() {
+        if !p.deferred && p.logic.is_file() {
             files.push((p.logic.clone(), Some(p.name.as_str())));
         }
     }

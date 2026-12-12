@@ -1,0 +1,234 @@
+//! The render requests a unit when a slot first picks it. Only the worker reads
+//! files and compiles; its reply wakes the render even when the scene is idle.
+
+use super::{DeferredUnit, UnitProto};
+use crate::lazy::{LazyProto, LazyRuntime, LazySlot, SIZE_H_PLACEHOLDER, SIZE_W_PLACEHOLDER};
+use crate::scene::{Behavior, Content, Expr, Instr, Scene, Style, ToRender, color};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+
+enum State {
+    Idle,
+    Loading(u64),
+    Ready(Arc<UnitProto>),
+    Failed(u32),
+}
+
+struct Request {
+    ticket: u64,
+    index: u32,
+    source: DeferredUnit,
+}
+
+#[derive(Default)]
+pub(crate) struct Loader {
+    jobs: Option<mpsc::Sender<Request>>,
+    states: Vec<State>,
+    next_ticket: u64,
+    generation: Arc<AtomicU64>,
+    pub started_plugins: std::collections::HashSet<String>,
+}
+
+enum Poll {
+    Pending,
+    Ready(Arc<UnitProto>),
+    Failed(u32),
+}
+
+impl Loader {
+    pub fn reset(&mut self, sources: usize) {
+        self.generation.store(self.next_ticket, Ordering::Relaxed);
+        self.states.clear();
+        self.states.resize_with(sources, || State::Idle);
+        self.started_plugins.clear();
+    }
+
+    fn request(&mut self, index: u32, sources: &[DeferredUnit], to_render: &mpsc::Sender<ToRender>) -> Poll {
+        let state = &mut self.states[index as usize];
+        match state {
+            State::Loading(_) => return Poll::Pending,
+            State::Ready(unit) => return Poll::Ready(unit.clone()),
+            State::Failed(proto) => return Poll::Failed(*proto),
+            State::Idle => {}
+        }
+        let source = sources[index as usize].clone();
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        *state = State::Loading(ticket);
+        if self.jobs.is_none() {
+            let (send, receive) = mpsc::channel::<Request>();
+            let to_render = to_render.clone();
+            let generation = self.generation.clone();
+            let opened = std::thread::Builder::new().name("unit loader".into()).spawn(move || {
+                while let Ok(Request { ticket, index, source }) = receive.recv() {
+                    if ticket < generation.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let started = std::time::Instant::now();
+                    let loaded = load(&source);
+                    if let Ok((_, came)) = &loaded {
+                        println!("units  · {}: {:?} in {:.2} ms", source.path.display(), came, started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    if to_render.send(ToRender::UnitLoaded(ticket, index, loaded.map(|(unit, _)| unit))).is_err() {
+                        break;
+                    }
+                }
+            });
+            if opened.is_ok() {
+                self.jobs = Some(send);
+            }
+        }
+        let unavailable = self.jobs.as_ref().is_none_or(|jobs| jobs.send(Request { ticket, index, source }).is_err());
+        if unavailable {
+            let source = &sources[index as usize];
+            let _ = to_render.send(ToRender::UnitLoaded(ticket, index, Err(format!("{}:1:1: the unit loader could not start", source.path.display()))));
+        }
+        Poll::Pending
+    }
+
+    pub fn finish(&mut self, scene: &mut Scene, rt: &mut LazyRuntime, ticket: u64, index: u32, result: Result<Arc<UnitProto>, String>) {
+        if !matches!(self.states.get(index as usize), Some(State::Loading(t)) if *t == ticket) {
+            return;
+        }
+        let state = match result {
+            Ok(unit) => State::Ready(unit),
+            Err(error) => State::Failed(unit_error(scene, rt, index, &error)),
+        };
+        self.states[index as usize] = state;
+        rt.recheck();
+    }
+
+    /// The slot with the selected drawing and its name maps. None means the worker
+    /// will wake the render when the drawing is available.
+    pub fn resolve(
+        &mut self,
+        scene: &mut Scene,
+        rt: &mut LazyRuntime,
+        slot_idx: usize,
+        choice: Option<usize>,
+        to_render: &mpsc::Sender<ToRender>,
+        start_plugins: &mut Vec<String>,
+    ) -> Option<LazySlot> {
+        let slot = &scene.lazy.slots[slot_idx];
+        let candidate = choice.and_then(|i| scene.lazy.choices(slot).get(i));
+        let mut selected = candidate.map_or_else(|| slot.clone(), |c| slot.for_choice(c));
+        if let Some(c) = candidate && slot.choice_set.is_some() {
+            selected.instance.as_mut().unwrap().row = c.row.map(|_| slot.row_k);
+        }
+        let Some(mount) = selected.deferred else { return Some(selected) };
+        let unit = if selected.proto == u32::MAX {
+            match self.request(mount.source, &scene.lazy.deferred_units, to_render) {
+                Poll::Pending => return None,
+                Poll::Failed(proto) => {
+                    selected.proto = proto;
+                    return Some(selected);
+                }
+                Poll::Ready(unit) => unit,
+            }
+        } else {
+            // A resolved site already has its maps and has started this plugin name.
+            return Some(selected);
+        };
+        let p = match super::mount::prepare_deferred(scene, &unit, &selected, mount) {
+            Ok(p) => p,
+            Err(error) => {
+                let proto = unit_error(scene, rt, mount.source, &error);
+                self.states[mount.source as usize] = State::Failed(proto);
+                selected.proto = proto;
+                return Some(selected);
+            }
+        };
+        rt.free_lists.resize_with(scene.lazy.protos.len(), Vec::new);
+        scene.lazy.deferred_touched = true;
+        let source = &scene.lazy.deferred_units[mount.source as usize];
+        crate::scenes::from_file::unit_loaded(source, &unit);
+        let instance = selected.instance.as_mut().unwrap();
+        instance.unit = unit.key;
+        for (suffix, script) in &source.logic {
+            let plugin = format!("{}{suffix}", instance.name);
+            if scene.plugins.iter().any(|p| p.name == plugin && &p.logic == script && p.deferred)
+                && self.started_plugins.insert(plugin.clone())
+            {
+                start_plugins.push(plugin);
+            }
+        }
+        selected.proto = p.proto;
+        selected.row_facts = p.row_facts;
+        selected.row_texts = p.row_texts;
+        selected.row_props = p.row_props;
+        selected.row_images = p.row_images;
+        selected.row_signals = p.row_signals;
+
+        let slot = &mut scene.lazy.slots[slot_idx];
+        if let Some(set) = slot.choice_set.take() {
+            slot.choices.clone_from(&scene.lazy.choice_sets[set as usize]);
+            for c in &mut slot.choices {
+                c.row = c.row.map(|_| slot.row_k);
+            }
+        }
+        if let Some(c) = choice.and_then(|k| slot.choices.get_mut(k)) {
+            c.proto = p.proto;
+            c.unit = unit.key;
+            c.row_facts.clone_from(&selected.row_facts);
+            c.row_texts.clone_from(&selected.row_texts);
+            c.row_props.clone_from(&selected.row_props);
+            c.row_images.clone_from(&selected.row_images);
+            c.row_signals.clone_from(&selected.row_signals);
+        } else {
+            *slot = selected.clone();
+        }
+        Some(selected)
+    }
+
+    pub fn refresh(&mut self, index: usize) -> Option<u32> {
+        match std::mem::replace(&mut self.states[index], State::Idle) {
+            State::Failed(proto) => Some(proto),
+            _ => None,
+        }
+    }
+
+    pub fn swap(&mut self, old: super::UnitKey, new: &Arc<UnitProto>) {
+        for state in &mut self.states {
+            if let State::Ready(unit) = state && unit.key == old {
+                *unit = new.clone();
+            }
+        }
+    }
+}
+
+fn load(source: &DeferredUnit) -> Result<(Arc<UnitProto>, super::cache::Came), String> {
+    if let Some(error) = &source.error {
+        return Err(error.clone());
+    }
+    let shared = source.shared.as_deref().map(super::read_shared).transpose()?;
+    super::cache::UnitCache::global().load_shared(&source.path, Some(&source.component), shared.as_ref())
+}
+
+fn unit_error(scene: &mut Scene, rt: &mut LazyRuntime, source: u32, message: &str) -> u32 {
+    let unit = &scene.lazy.deferred_units[source as usize];
+    eprintln!("units  · {} ({}):\n{message}", unit.path.display(), unit.component);
+    let summary = message.lines().next().unwrap_or(message);
+    let detail = unit.path.file_name().and_then(|n| n.to_str()).and_then(|n| summary.find(n)).map_or(summary, |at| &summary[at..]);
+    let proto = LazyProto {
+        instrs: vec![Instr::Text {
+            content: Box::new(Content::Literal(detail.to_owned())),
+            at: Box::new((4.0.into(), 15.0.into())),
+            anchor: (0.0, 0.5),
+            width: Some(290.0.into()),
+            style: Style::new(12.0, color(0.99, 0.41, 0.33)).lines(1).into(),
+            alpha: 1.0.into(),
+            measure: None,
+        }],
+        behaviors: vec![
+            Behavior::Bind { prop: SIZE_W_PLACEHOLDER, to: Expr::K(300.0) },
+            Behavior::Bind { prop: SIZE_H_PLACEHOLDER, to: Expr::K(30.0) },
+        ],
+        ..Default::default()
+    };
+    let index = scene.lazy.protos.len() as u32;
+    scene.lazy.protos.push(proto);
+    scene.lazy.deferred_touched = true;
+    rt.free_lists.push(Vec::new());
+    index
+}
+

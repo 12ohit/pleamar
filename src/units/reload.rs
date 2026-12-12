@@ -30,11 +30,12 @@ use std::sync::Arc;
 pub struct Mounted {
     pub host_files: Vec<PathBuf>,
     pub sources: Vec<UnitSource>,
+    pub deferred: Vec<super::DeferredUnit>,
 }
 
 impl Mounted {
     pub fn of(e: &Scene) -> Mounted {
-        Mounted { host_files: e.lazy.host_files.clone(), sources: e.lazy.unit_sources.clone() }
+        Mounted { host_files: e.lazy.host_files.clone(), sources: e.lazy.unit_sources.clone(), deferred: e.lazy.deferred_units.clone() }
     }
 }
 
@@ -56,7 +57,7 @@ pub enum Plan {
     /// A unit does not compile: the one running stays. The error, ready to show.
     Broken(String),
     /// Swap these (none: the units are as they were, nothing to do).
-    Swap(Vec<Swap>),
+    Swap(Vec<Swap>, Vec<super::DeferredUnit>),
 }
 
 fn canonical(p: &Path) -> PathBuf {
@@ -65,7 +66,7 @@ fn canonical(p: &Path) -> PathBuf {
 
 /// What to do with `changed` files of a scene that mounts `m`.
 pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
-    if m.sources.is_empty() || changed.is_empty() {
+    if (m.sources.is_empty() && m.deferred.is_empty()) || changed.is_empty() {
         return Plan::NotUnits;
     }
     let cache = super::cache::UnitCache::global();
@@ -76,6 +77,9 @@ pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
         olds.push(cache.by_key(s.key));
         let mut f: Vec<PathBuf> = crate::language::unit_files::unit_files(&s.path).map(|v| v.into_iter().map(|(p, _)| canonical(&p)).collect()).unwrap_or_default();
         f.push(s.path.clone());
+        if let Some(source) = m.deferred.iter().find(|d| d.path == s.path && d.component == s.component && d.shared == s.shared) {
+            f.extend(source.files.iter().filter(|p| p.extension().is_none_or(|x| x != "luau")).cloned());
+        }
         // The library written for an include is not a file: the include's own is the unit's.
         if let Some(real) = crate::language::include_units::real_of(&s.path) {
             f.push(canonical(&real));
@@ -84,6 +88,7 @@ pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
     }
     let mut touched: Vec<usize> = Vec::new();
     let mut carried_changed = false;
+    let mut refresh = Vec::new();
     for c in changed {
         let c = canonical(c);
         if m.host_files.contains(&c) {
@@ -101,6 +106,31 @@ pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
                 }
             }
             let _ = s;
+        }
+        for source in &m.deferred {
+            if !source.files.contains(&c) {
+                continue;
+            }
+            found = true;
+            if refresh.iter().any(|f: &super::DeferredUnit| f.path == source.path && f.component == source.component) {
+                continue;
+            }
+            let fresh = crate::language::deferred_source(&source.path, &source.component, source.shared.clone());
+            if source.interface != fresh.interface {
+                if let Some(error) = fresh.error {
+                    // A broken drawing must keep the last good interface, including for a
+                    // unit that has never been shown. Its first use will report the error.
+                    if !m.sources.iter().any(|s| s.path == source.path && s.component == source.component) {
+                        refresh.push(super::DeferredUnit { error: Some(error), ..source.clone() });
+                        continue;
+                    }
+                    return Plan::Broken(error);
+                }
+                return Plan::Whole(format!("{}: its interface changed", source.path.display()));
+            }
+            if !m.sources.iter().any(|s| s.path == source.path && s.component == source.component) {
+                refresh.push(fresh);
+            }
         }
         if !found {
             return Plan::NotUnits;
@@ -141,7 +171,7 @@ pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
         }
         swaps.push(Swap { old, new, path: s.path.clone() });
     }
-    Plan::Swap(swaps)
+    Plan::Swap(swaps, refresh)
 }
 
 /// Whether what the host compiled for `old` fits `new`: the same interface, the same things of
@@ -202,8 +232,6 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
         lazy.names.update(facts, texts, props, signals);
     }
     let names = &scene.lazy.names;
-    let own_texts = old.own_texts.len() as u32;
-    let own_images = old.own_images.len() as u32;
     let new_idx = scene.lazy.protos.len();
     let mut made: Vec<(usize, LazySlot)> = Vec::new();
     for (k, slot) in scene.lazy.slots.iter().enumerate() {
@@ -262,7 +290,7 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
     let count = made.len();
     for (k, s) in made {
         l.slots[k] = s;
-        if rt.slots.get(k).is_some_and(|st| st.block.is_some()) {
+        if rt.slots.get(k).is_some_and(|st| st.proto == Some(old_idx) && st.block.is_some()) {
             rt.swap_now.push((k, old_idx as usize));
         }
     }
@@ -284,6 +312,8 @@ fn remap(
     new: &UnitProto,
     names: &crate::lazy::NameIndex,
 ) -> Result<(Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32)>), String> {
+    let own_texts = old.own_texts.len() as u32;
+    let own_images = old.own_images.len() as u32;
     let by_name = |ext: &[(u32, String)], rows: &[(u32, u32)]| -> HashMap<String, u32> {
         ext.iter().filter_map(|(id, name)| rows.binary_search_by_key(id, |&(a, _)| a).ok().map(|i| (name.clone(), rows[i].1))).collect()
     };
@@ -302,8 +332,6 @@ fn remap(
         }
     }
     // Its own texts and images are where the old one's are (the same: `fits`).
-    let own_texts = old.own_texts.len() as u32;
-    let own_images = old.own_images.len() as u32;
     let mut out_texts: Vec<(u32, u32)> = row_texts.iter().filter(|(a, _)| *a < own_texts).copied().collect();
     for (id, name) in &n.ext_texts {
         match old_texts.get(name).copied().or_else(|| if local(name) { names.texts.get(name.as_str()).copied() } else { None }) {

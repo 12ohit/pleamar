@@ -63,7 +63,59 @@ fn note_plugins(path: &str, e: &Scene) {
 static MOUNTED: std::sync::Mutex<Option<(String, crate::units::reload::Mounted)>> = std::sync::Mutex::new(None);
 
 fn mounted(path: &str) -> Option<crate::units::reload::Mounted> {
-    MOUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().filter(|(p, m)| p == path && !m.sources.is_empty()).map(|(_, m)| m.clone())
+    MOUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().filter(|(p, m)| p == path && (!m.sources.is_empty() || !m.deferred.is_empty())).map(|(_, m)| m.clone())
+}
+
+/// A selected unit's drawing is now known. Its asset dependencies can be watched too.
+pub(crate) fn unit_loaded(source: &crate::units::DeferredUnit, unit: &crate::units::UnitProto) {
+    let mut held = MOUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((_, scene)) = held.as_mut() else { return };
+    if scene.deferred.iter().any(|s| s == source) {
+        let loaded = crate::units::UnitSource {
+            key: unit.key, path: source.path.clone(), component: source.component.clone(), shared: source.shared.clone(),
+        };
+        if !scene.sources.contains(&loaded) {
+            scene.sources.push(loaded);
+        }
+    }
+}
+
+fn add_deferred_watches(path: &str, watched: &mut Vec<std::path::PathBuf>) {
+    if let Some(m) = mounted(path) {
+        for s in &m.sources {
+            if !m.deferred.iter().any(|d| d.path == s.path && d.component == s.component) {
+                continue;
+            }
+            if let Some(unit) = crate::units::cache::UnitCache::global().by_key(s.key) {
+                for (file, _) in &unit.assets {
+                    if !watched.contains(file) {
+                        watched.push(file.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn refresh_units(units: Vec<crate::units::DeferredUnit>, to_render: &Sender<ToRender>, watched: &mut Vec<std::path::PathBuf>) {
+    if units.is_empty() {
+        return;
+    }
+    let mut held = MOUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, m)) = held.as_mut() {
+        for fresh in &units {
+            if let Some(old) = m.deferred.iter_mut().find(|s| s.path == fresh.path && s.component == fresh.component && s.shared == fresh.shared) {
+                *old = fresh.clone();
+            }
+            for f in &fresh.files {
+                if !watched.contains(f) {
+                    watched.push(f.clone());
+                }
+            }
+        }
+    }
+    drop(held);
+    let _ = to_render.send(ToRender::RefreshUnits(units));
 }
 
 /// What `units_now` did with a change.
@@ -92,13 +144,14 @@ fn units_now(path: &str, changed: &[std::path::PathBuf], to_render: &Sender<ToRe
             let _ = to_render.send(ToRender::ReloadError(Some(e)));
             UnitsDid::Done
         }
-        Plan::Swap(list) if list.is_empty() => {
+        Plan::Swap(list, refresh) if list.is_empty() => {
+            refresh_units(refresh, to_render, watched);
             println!("reload · {path}: its units' files changed, not what they are: nothing to do");
             // Put back as it runs (after one that did not compile): its error goes.
             let _ = to_render.send(ToRender::ReloadError(None));
             UnitsDid::Done
         }
-        Plan::Swap(list) => {
+        Plan::Swap(list, refresh) => {
             let loaded_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let (tx, rx) = std::sync::mpsc::channel();
             *RELOAD_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(seen_at);
@@ -108,6 +161,7 @@ fn units_now(path: &str, changed: &[std::path::PathBuf], to_render: &Sender<ToRe
             }
             match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Ok(said)) => {
+                    refresh_units(refresh, to_render, watched);
                     println!("reload · {path}: only units changed: {said} (loaded in {loaded_ms:.1} ms), the scene not read again");
                     let _ = to_render.send(ToRender::ReloadError(None));
                     // What the scene runs with now, and what those units read now.
@@ -124,6 +178,7 @@ fn units_now(path: &str, changed: &[std::path::PathBuf], to_render: &Sender<ToRe
                         let mut more: Vec<std::path::PathBuf> = crate::language::unit_files::unit_files(&w.path).map(|v| v.into_iter().map(|(p, _)| p).filter(|p| crate::language::include_units::real_of(p).is_none()).collect()).unwrap_or_default();
                         more.extend(crate::language::include_units::real_of(&w.path));
                         more.extend(w.new.assets.iter().map(|(p, _)| p.clone()));
+                        more.extend(w.new.iface.imports.iter().cloned());
                         for f in more {
                             if !f.to_string_lossy().starts_with("pleamar:") && !watched.contains(&f) {
                                 watched.push(f);
@@ -553,6 +608,12 @@ fn expire_kept() -> &'static std::thread::Thread {
 /// A scene the render has let go: kept, if it was read from a file, with the newest; the
 /// oldest past `PLEAMAR_SCENES_KEPT` is let go. Called where the render lets go of it, off its thread.
 pub fn keep(scene: Scene) {
+    // The disk entry is the host as read. Runtime name maps and assets are not reusable
+    // as that host, because a later selection must validate the unit's source again.
+    if scene.lazy.deferred_touched {
+        drop_scene(scene);
+        return;
+    }
     let n = scenes_kept();
     // One read with fewer rows than are asked for now (more rows were made since) will never
     // be given back: it would only take the place of one that may.
@@ -1363,6 +1424,9 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                 // Eight times a second: looking at a hundred files' dates costs well under a
                 // millisecond, and a theme swapped is seen sooner.
                 std::thread::sleep(Duration::from_millis(120));
+                let before = watched.len();
+                add_deferred_watches(&path, &mut watched);
+                last.extend(date(&watched[before..]));
                 let mut now = date(&watched);
                 if now == last || now.iter().all(Option::is_none) {
                     continue;

@@ -300,15 +300,15 @@ fn last_id(len: usize) -> u32 {
     u32::try_from(len - 1).expect("a scene with more than 4 294 967 296 of one kind of thing")
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct PropId(pub u32);
 /// Something the logic (or a rule) says is true. A number; yes and no are 1 and 0.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct FactId(pub u32);
 /// Something that happens at an instant.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct SignalId(pub u32);
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,10 +318,10 @@ pub struct ZoneId(pub u32);
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct GestureId(pub u32);
 /// A text the logic can change: a fact, but made of letters.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct TextId(pub u32);
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct ImageId(pub u32);
 
@@ -3840,6 +3840,9 @@ pub struct Plugin {
     /// called in the scene), approved as the library's logic is (by its `.luau` file).
     #[serde(default)]
     pub mounted: bool,
+    /// Started by the renderer when a deferred mount is first attached.
+    #[serde(default)]
+    pub deferred: bool,
 }
 
 /// Shaped data that crosses the boundary: a list of rows, all with the
@@ -4124,6 +4127,9 @@ pub enum Command {
 
 pub enum ToRender {
     Scene(Scene),
+    UnitLoaded(u64, u32, Result<std::sync::Arc<crate::units::UnitProto>, String>),
+    RefreshUnits(Vec<crate::units::DeferredUnit>),
+
     /// A reload that does not go through. A runtime that reloads on save cannot
     /// report it only through a console that maybe nobody looks at: it is shown on the
     /// surface itself, which is where whoever writes it is already looking. `None`
@@ -4604,6 +4610,8 @@ pub enum Event {
     ReloadLogicOf(std::sync::Arc<[std::path::PathBuf]>),
     /// The scene has been reloaded: these are now its facts and its texts.
     NewScene(Vec<(&'static str, f32)>, Vec<(&'static str, String)>, Permissions, Vec<Model>, Vec<(String, FactType)>, Vec<Plugin>, Vec<&'static str>, Vec<Service>, Translations),
+    /// Start a selected mount’s plugins with the live interface snapshot.
+    MountPlugins(Box<Event>),
     /// A layer has changed hands: (layer, who wins now).
     Layer(&'static str, &'static str),
     /// A gesture was asked for and there was one of a higher class in place.
