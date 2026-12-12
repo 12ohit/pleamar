@@ -1068,7 +1068,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
     PEEKED.with(|m| m.set((0, 0)));
     NAMED.with(|m| m.set((0, 0)));
     // Where the scene is: a live image's relative path starts there (C7).
-    if let Some(d) = o.dirs.first() {
+    if let Some(d) = o.dirs.first() && UNIT_HOST.with(|u| u.borrow().is_none()) {
         super::inputs::scene_folder(d.clone());
     }
     o.find_pages(body, None);
@@ -4197,7 +4197,10 @@ impl<'a> Compiler<'a> {
                         }
                         let path = still;
                         // And by its name, for a live image that says it (a model's `image` field).
-                        super::inputs::scene_picture(&name, super::inputs::canonical(&path).unwrap_or_else(|_| path.clone()));
+                        // A synthetic unit host must not replace the live scene's image names.
+                        if UNIT_HOST.with(|u| u.borrow().is_none()) {
+                            super::inputs::scene_picture(&name, super::inputs::canonical(&path).unwrap_or_else(|_| path.clone()));
+                        }
                         ImageSource::File(path)
                     } else if c.word("pixels") {
                         // The same, for pixel art: made bigger pixel by pixel.

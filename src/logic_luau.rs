@@ -758,6 +758,9 @@ pub struct LuauScript {
     /// A mounted unit's logic: the names of its interface (under its name) as the last scene said
     /// them: another set means its interface changed, and it starts again.
     interface: Vec<String>,
+    /// Model tables the owner filled before this mounted plugin first ran.
+    initial_models: Vec<(String, crate::platform::SysValue)>,
+
 }
 
 /// Who hears what a logic writes on a plugin's boundary. A plugin's logic, the
@@ -874,7 +877,7 @@ fn interface_names<'a>(prefix: &str, names: impl Iterator<Item = &'a str>, model
 
 impl LuauScript {
     pub fn new(scene: &str, logic: &str, tx: Sender<ToRender>, to_logic: Sender<Event>, blocked: Arc<AtomicBool>) -> Self {
-        LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false, shown_told: 0, interface: Vec::new() }
+        LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false, shown_told: 0, interface: Vec::new(), initial_models: Vec::new() }
     }
 
     /// A plugin's logic. The number is so that its timers and processes are not
@@ -882,7 +885,7 @@ impl LuauScript {
     fn for_plugin(&self, p: &crate::scene::Plugin, number: usize) -> Self {
         // A scene brought in is a scene, not a library's plugin: its permissions are a scene's.
         let c = Shared { next: (number as u32 + 1) * 1_000_000, plugin: (!p.brought).then(|| p.name.clone()), ..Default::default() };
-        LuauScript { scene: self.scene.clone(), logic: p.logic.to_string_lossy().into_owned(), tx: self.tx.clone(), to_logic: self.to_logic.clone(), blocked: self.blocked.clone(), lua: None, c: Arc::new(Mutex::new(c)), prefix: Some(p.name.clone()), wants_frames: Arc::default(), plugins: Vec::new(), definition: Some(p.clone()), frontier: Frontier { owner: Some(self.to_logic.clone()), plugins: Arc::default(), sender: p.brought.then(|| p.name.clone()) }, mailbox: None, stale: false, shown_told: 0, interface: Vec::new() }
+        LuauScript { scene: self.scene.clone(), logic: p.logic.to_string_lossy().into_owned(), tx: self.tx.clone(), to_logic: self.to_logic.clone(), blocked: self.blocked.clone(), lua: None, c: Arc::new(Mutex::new(c)), prefix: Some(p.name.clone()), wants_frames: Arc::default(), plugins: Vec::new(), definition: Some(p.clone()), frontier: Frontier { owner: Some(self.to_logic.clone()), plugins: Arc::default(), sender: p.brought.then(|| p.name.clone()) }, mailbox: None, stale: false, shown_told: 0, interface: Vec::new(), initial_models: Vec::new() }
     }
 
     /// Sets a plugin running on its thread. From there it tends its mailbox and its timers.
@@ -1312,6 +1315,9 @@ impl LuauScript {
         // Each field of each record is on the inside a text or a fact; here they are spread out,
         // and only what has changed travels.
         let stored = lua.create_table()?;
+        for (name, value) in std::mem::take(&mut self.initial_models) {
+            stored.raw_set(name, value_to_lua(&lua, &value)?)?;
+        }
         // (Kept where a model that crosses a plugin's boundary is put: see `Event::Boundary`.)
         lua.set_named_registry_value(MODELS, stored.clone())?;
         let (tx, c, store) = (self.tx.clone(), self.c.clone(), stored.clone());
@@ -2507,7 +2513,15 @@ impl Script for LuauScript {
                     if self.plugins.iter().any(|live| live.definition.name == p.name) {
                         continue;
                     }
-                    let live = Self::start(self.for_plugin(&p, self.plugins.len() + 100));
+                    let mut plugin = self.for_plugin(&p, self.plugins.len() + 100);
+                    if let Some(lua) = &self.lua && let Ok(stored) = lua.named_registry_value::<Table>(MODELS) {
+                        let prefix = format!("{}.", p.name);
+                        plugin.initial_models = models.iter().filter(|m| m.name.starts_with(&prefix)).filter_map(|m| {
+                            let table = stored.raw_get::<Table>(m.name.as_str()).ok()?;
+                            Some((m.name.clone(), lua_to_value(&Value::Table(table), 0)))
+                        }).collect();
+                    }
+                    let live = Self::start(plugin);
                     let learned = Event::NewScene(facts.clone(), texts.clone(), crate::permissions::effective(&p), models.clone(), types.clone(), vec![p], signals.clone(), services.clone(), translations.clone());
                     let _ = live.mailbox.send(learned);
                     self.plugins.push(live);
