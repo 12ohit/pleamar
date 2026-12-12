@@ -1189,6 +1189,7 @@ impl LuauScript {
                 self.release();
                 self.c = new;
                 self.lua = Some(lua);
+                self.initial_models.clear();
                 self.stale = false;
                 let c = self.c.lock().unwrap();
                 println!("logic  · {} running in {:.1} ms · {} handlers, {} timers", self.logic, t0.elapsed().as_secs_f32() * 1000.0, c.handlers.values().map(Vec::len).sum::<usize>(), c.timers.len());
@@ -1315,8 +1316,8 @@ impl LuauScript {
         // Each field of each record is on the inside a text or a fact; here they are spread out,
         // and only what has changed travels.
         let stored = lua.create_table()?;
-        for (name, value) in std::mem::take(&mut self.initial_models) {
-            stored.raw_set(name, value_to_lua(&lua, &value)?)?;
+        for (name, value) in &self.initial_models {
+            stored.raw_set(name.as_str(), value_to_lua(&lua, value)?)?;
         }
         // (Kept where a model that crosses a plugin's boundary is put: see `Event::Boundary`.)
         lua.set_named_registry_value(MODELS, stored.clone())?;
