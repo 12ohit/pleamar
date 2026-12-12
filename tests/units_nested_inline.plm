@@ -1,0 +1,14 @@
+// expect: ok
+language 0.14
+// What units_nested.plm must draw: the same piece with the inner unit unfolded (tests/units_nested.rs).
+import "units/outer_inline.plm"
+scene UnitsNested {
+    surface { size: 320, 140 }
+    box { from: 0, 0; size: 320, 140; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        Body()
+        group { size: 300, 14
+            text "host reads {Face.n, 0}" { at: 0, 7; anchor: left center; size: 10; color: #aaffaa }
+        }
+    }
+}

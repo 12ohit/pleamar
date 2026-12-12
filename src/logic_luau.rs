@@ -1344,12 +1344,20 @@ impl LuauScript {
         let frontier = self.frontier.clone();
         // emit("tapped") · emit("Weather.ask", data): what it brings reaches a logic
         // across a plugin's boundary (the scene's rules hear the event, not the data).
-        g.set("emit", lua.create_function(move |_, (n, data): (String, Value)| {
+        g.set("emit", lua.create_function(move |_, (n, data, row): (String, Value, Option<String>)| {
             // Another scene's event is emitted whole: telling it is how one changes what is its.
-            let n = named(&c.lock().unwrap(), &pre, &n);
+            let mut n = named(&c.lock().unwrap(), &pre, &n);
+            // A mounted unit in a `for` has one event per row (`NAME.tell#r0`): the row the handler
+            // received (`on("tell", function(payload, row) … end)`) says which one to emit to.
+            if let Some(r) = row.as_deref().filter(|r| !r.is_empty()) {
+                n = format!("{n}#{r}");
+            }
             // An event that does not exist used to be a warning lost in the render: here it is an error, with its line.
             if !c.lock().unwrap().signals.contains(&n) {
                 let known: Vec<String> = c.lock().unwrap().signals.iter().cloned().collect();
+                if row.is_none() && known.iter().any(|s| s.starts_with(&format!("{n}#"))) {
+                    return Err(mlua::Error::runtime(format!("'{n}' is each row's event: give the row the handler received (`emit(name, …, row)`)")));
+                }
                 return Err(not_found(&pre, "no event", &n, known.iter()));
             }
             frontier.cross(&n, || crate::scene::Crossing::Signal(n.clone(), lua_to_value(&data, 0)));

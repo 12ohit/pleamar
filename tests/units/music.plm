@@ -1,0 +1,8 @@
+// A unit importing a library with a logic of its own (units_nested.rs, 7.2).
+import "beat.plm"
+library Music {
+    component Box() {
+        size: 80, 12
+        box { from: 0, 0; size: 80, 12; color: #224466 }
+    }
+}

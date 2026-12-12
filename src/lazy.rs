@@ -918,6 +918,10 @@ pub struct Renumber {
     pub images: Vec<(u32, u32)>,
     pub signals: Vec<(u32, u32)>,
     pub shaders: Vec<(u32, u32)>,
+    /// Where the unit's measured size goes when it is spliced into another one (a unit mounted
+    /// inside a unit, `docs/design-units.md` 7.2): the outer prototype's properties.
+    pub size_w: Option<u32>,
+    pub size_h: Option<u32>,
 }
 
 /// `proto` with its ids renumbered by `r` (its own properties and facts moved to `r.props_at`/
@@ -936,8 +940,8 @@ pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
         at_instr: 0,
         at_behavior: 0,
         at_rule: 0,
-        size_w: SIZE_W_PLACEHOLDER,
-        size_h: SIZE_H_PLACEHOLDER,
+        size_w: r.size_w.map(PropId).unwrap_or(SIZE_W_PLACEHOLDER),
+        size_h: r.size_h.map(PropId).unwrap_or(SIZE_H_PLACEHOLDER),
         under: Vec::new(),
         visible: None,
         within: None,

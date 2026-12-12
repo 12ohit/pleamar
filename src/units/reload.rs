@@ -151,7 +151,7 @@ pub fn fits(old: &UnitProto, new: &UnitProto) -> Result<(), String> {
     if a.component != b.component {
         return Err("another component".into());
     }
-    if a.logic != b.logic || a.permissions != b.permissions {
+    if a.logic != b.logic || a.permissions != b.permissions || a.imported_logics != b.imported_logics {
         return Err("its logic or what it asks for changed".into());
     }
     if a.params != b.params {

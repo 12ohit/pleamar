@@ -347,11 +347,40 @@ pub(crate) fn is_global(name: &str) -> bool {
         || crate::units::GLOBAL_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Clears the host's state when the reading ends, however it ends.
-struct HostGuard;
+thread_local! {
+    /// The units being compiled, outermost first: a unit that mounts another (`docs/design-units.md`
+    /// 7.2) and how deep the nesting goes (two levels).
+    static UNIT_STACK: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn unit_stack_depth() -> usize {
+    UNIT_STACK.with(|s| s.borrow().len())
+}
+
+pub(crate) fn unit_stack_has(path: &Path) -> bool {
+    UNIT_STACK.with(|s| s.borrow().iter().any(|p| p == path))
+}
+
+pub(crate) fn unit_stack() -> Vec<String> {
+    UNIT_STACK.with(|s| s.borrow().iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect())
+}
+
+/// Puts the unit being compiled back off the stack when its reading ends.
+struct StackGuard;
+impl Drop for StackGuard {
+    fn drop(&mut self) {
+        UNIT_STACK.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
+/// Restores the host's state when the reading ends, however it ends (a unit it mounts sets its own).
+struct HostGuard(Option<UnitHost>);
 impl Drop for HostGuard {
     fn drop(&mut self) {
-        UNIT_HOST.with(|u| u.borrow_mut().take());
+        let before = self.0.take();
+        UNIT_HOST.with(|u| *u.borrow_mut() = before);
     }
 }
 
@@ -367,6 +396,8 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
         Some(_) => path.to_owned(),
         None => inputs::canonical(path).map_err(|e| format!("{}: cannot read it: {e}", path.display()))?,
     };
+    UNIT_STACK.with(|s| s.borrow_mut().push(whole.clone()));
+    let _stack = StackGuard;
     // The names its host shares; alone, the ones its own `share "…"` names.
     let own_shared = match (shared, &written) {
         (Some(_), _) | (_, Some(_)) => None,
@@ -512,8 +543,8 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     lines.push("}".into());
     let host_source = lines.join("\n") + "\n";
 
-    let _guard = HostGuard;
-    UNIT_HOST.with(|u| *u.borrow_mut() = Some(UnitHost { line: call_line, on_fact: format!("{ROWS}.0.on"), ..Default::default() }));
+    let _guard = HostGuard(UNIT_HOST.with(|u| u.borrow_mut().take()));
+    UNIT_HOST.with(|u| *u.borrow_mut() = Some(UnitHost { line: call_line, on_fact: format!("{ROWS}.0.on"), shared: shared.cloned(), ..Default::default() }));
     let host_s = host.to_string_lossy().into_owned();
     let read = super::read_with(&host_s, vec![(host.clone(), host_source)]);
     let state = UNIT_HOST.with(|u| u.borrow_mut().take()).unwrap_or_default();
@@ -566,7 +597,9 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
         let why = state.refused.unwrap_or_else(|| "it is not drawn where a unit is mounted".to_owned());
         return Err(comp_at(format!("'{comp}' cannot be compiled as a unit: {why}")));
     }
-    let proto = scene.lazy.protos[0].clone();
+    let mut proto = scene.lazy.protos[0].clone();
+    // The units mounted inside this one (7.2), spliced into its prototype below.
+    let inner = super::compiler::mount_statement::take_inner_drafts();
 
     // What each file of the unit declares: its own (file 1) and its imports' (2…). The host is file 0.
     // By the names they have in the scene (`NAME` or `Library.NAME`):
@@ -580,6 +613,7 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     let (mut lib_props, mut import_facts, mut import_texts, mut images) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut text_values = Vec::new();
     let mut fact_values = Vec::new();
+    let mut imported_logics: Vec<crate::units::ImportedLogic> = Vec::new();
     for (k, f) in unit_files.iter().enumerate() {
         let text = if k == 0 { source.clone() } else { inputs::read_to_string(f).unwrap_or_default() };
         let Ok(d) = declared(f, &text, k + 1) else { continue };
@@ -617,6 +651,21 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
             }
             for n in &d.facts {
                 import_facts.extend(both(n));
+            }
+            // A library it imports with a `.luau` beside it: its logic runs when the unit is
+            // mounted, as it does when a scene imports it (7.2).
+            let logic = f.with_extension("luau");
+            if inputs::is_file(&logic) {
+                let perms = scene.plugins.iter().find(|p| p.logic == logic || inputs::canonical(&p.logic).is_ok_and(|c| c == logic)).map(|p| p.permissions.clone()).unwrap_or_default();
+                let text_values = d.texts.iter().map(|n| {
+                    let v = both(n).iter().find_map(|x| scene.texts.iter().find(|t| t.0 == x.as_str()).map(|t| t.1.clone())).unwrap_or_default();
+                    (n.clone(), v)
+                }).collect();
+                let fact_values = d.facts.iter().map(|n| {
+                    let v = both(n).iter().find_map(|x| scene.facts.iter().find(|t| t.0 == x.as_str()).map(|t| t.1)).unwrap_or_default();
+                    (n.clone(), v)
+                }).collect();
+                imported_logics.push(crate::units::ImportedLogic { library: lib.clone(), logic, permissions: perms, texts: d.texts.clone(), facts: d.facts.clone(), models: d.models.clone(), events: d.events.clone(), text_values, fact_values });
             }
         }
         for n in &d.events {
@@ -703,6 +752,16 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
         }
         if let Some(i) = iface_of(n) {
             return Some(i);
+        }
+        for d in &inner {
+            let own = format!("{}.", d.name);
+            if n.starts_with(own.as_str()) {
+                return Some(format!("iface.{n}"));
+            }
+            let inside = format!(".{}.", d.name);
+            if let Some(k) = n.find(&inside) {
+                return Some(format!("iface.{}", &n[k + 1..]));
+            }
         }
         if is_global(n) {
             return Some(n.to_owned());
@@ -928,6 +987,11 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     proto.row_k = row_k;
     proto.row_keyed = row_keyed;
     proto.row_count = row_count;
+    // The units mounted inside this one: their prototypes spliced where each was written.
+    for (k, d) in inner.iter().enumerate() {
+        splice_inner(&mut proto, &mut ext_props, &mut ext_facts, &mut ext_texts, &mut ext_images, &mut ext_signals, &mut own_texts, &mut own_images, &mut own_shaders, d, k)
+            .map_err(|why| comp_at(format!("'{}' cannot be mounted inside '{}': {why}", d.unit.iface.component, comp)))?;
+    }
     proto.ext_props = ext_props;
     proto.ext_facts = ext_facts;
     proto.ext_texts = ext_texts;
@@ -941,7 +1005,7 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     }
 
     let logic = whole.with_extension("luau");
-    let iface = UnitIface {
+    let mut iface = UnitIface {
         component: comp,
         params: params_out,
         texts: mine.texts,
@@ -954,8 +1018,281 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
         text_values,
         fact_values,
         shared: shared.map(|s| s.names.clone()).unwrap_or_default(),
+        imported_logics,
     };
-    Ok(UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals, own_texts, own_images, shaders: own_shaders, fonts: scene.fonts.clone(), assets: scene.attachments.iter().map(|f| (f.clone(), 0)).collect(), files_key: None })
+    // What a nested unit offers is the outer one's too, under its name (`NAME.x`).
+    let mut fonts = scene.fonts.clone();
+    for d in &inner {
+        let n = &d.name;
+        let i = &d.unit.iface;
+        for t in &i.texts {
+            iface.texts.push(format!("{n}.{t}"));
+        }
+        for f in &i.facts {
+            iface.facts.push(format!("{n}.{f}"));
+        }
+        for m in &i.models {
+            iface.models.push(format!("{n}.{m}"));
+        }
+        for e in &i.events {
+            iface.events.push(format!("{n}.{e}"));
+        }
+        for (t, v) in &i.text_values {
+            iface.text_values.push((format!("{n}.{t}"), v.clone()));
+        }
+        for (f, v) in &i.fact_values {
+            iface.fact_values.push((format!("{n}.{f}"), *v));
+        }
+        iface.imports.push(d.path.clone());
+        iface.imports.extend(i.imports.iter().cloned());
+        for f in &d.unit.fonts {
+            if !fonts.contains(f) {
+                fonts.push(f.clone());
+            }
+        }
+    }
+    iface.imports.sort();
+    iface.imports.dedup();
+    Ok(UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals, own_texts, own_images, shaders: own_shaders, fonts, assets: scene.attachments.iter().map(|f| (f.clone(), 0)).collect(), files_key: None })
+}
+
+/// Shifts the zones a trigger names by `base` (an inner unit's zones, appended after the outer's).
+fn shift_trigger_zones(t: &mut Trigger, base: u32) {
+    let z = |z: &mut ZoneId| z.0 += base;
+    match t {
+        Trigger::Enter(a) | Trigger::Leave(a) | Trigger::Press(a) | Trigger::Double(a) | Trigger::Grab(a)
+        | Trigger::Release(a) | Trigger::Wheel(a) | Trigger::Pinch(a) | Trigger::Drag(a) | Trigger::Throw(a)
+        | Trigger::Receive(a) | Trigger::Carry(a) => z(a),
+        Trigger::PressWith(a, _) => z(a),
+        Trigger::Hold { zone, .. } => z(zone),
+        Trigger::Above { zone, also, .. } | Trigger::Away { zone, also, .. } => {
+            z(zone);
+            for a in also {
+                z(a);
+            }
+        }
+        Trigger::Key(_) | Trigger::KeyUp(_) | Trigger::Submit(_) | Trigger::Idle { .. } | Trigger::Every { .. }
+        | Trigger::Change(_) | Trigger::Still { .. } | Trigger::On(_) | Trigger::FocusGained | Trigger::FocusLost => {}
+    }
+}
+
+fn shift_effect_zones(e: &mut Effect, base: u32) {
+    if let Effect::Ripple(z) = e {
+        z.0 += base;
+    }
+}
+
+/// Splices the prototype of a unit mounted inside a unit (`docs/design-units.md` 7.2) into the
+/// outer one at the place the mount was written, giving it the outer prototype's measured-size
+/// properties and appending what it has of its own. Its interface (`iface.x`) becomes the outer
+/// one's `iface.NAME.x`.
+#[allow(clippy::too_many_arguments)]
+fn splice_inner(
+    proto: &mut crate::lazy::LazyProto,
+    ext_props: &mut Vec<(PropId, String)>,
+    ext_facts: &mut Vec<(FactId, String)>,
+    ext_texts: &mut Vec<(TextId, String)>,
+    ext_images: &mut Vec<(ImageId, String)>,
+    ext_signals: &mut Vec<(u32, String)>,
+    own_texts: &mut Vec<(String, String)>,
+    own_images: &mut Vec<(String, ImageSource, (u32, u32))>,
+    shaders: &mut Vec<crate::shaders::UserShader>,
+    d: &super::compiler::mount_statement::InnerDraft,
+    k: usize,
+) -> Result<(), String> {
+    let inner = &d.unit;
+    let ip = &d.unit.proto;
+    let name = &d.name;
+    // Room for the inner unit's own names among the outer one's: its external names move past them
+    // (the own ones are `0..len`, the outside ones after, as a closed unit has them).
+    let n_props = ip.props.len();
+    let n_facts = ip.facts.len();
+    let n_texts = inner.own_texts.len();
+    let n_images = inner.own_images.len();
+    let n_shaders = inner.shaders.len();
+    let n_signals = inner.ext_signals.len();
+    let mut ro = crate::lazy::Renumber::default();
+    for (id, _) in ext_props.iter() {
+        ro.props.push((id.0, id.0 + n_props as u32));
+    }
+    for (id, _) in ext_facts.iter() {
+        ro.facts.push((id.0, id.0 + n_facts as u32));
+    }
+    for (id, _) in ext_texts.iter() {
+        ro.texts.push((id.0, id.0 + n_texts as u32));
+    }
+    for (id, _) in ext_images.iter() {
+        ro.images.push((id.0, id.0 + n_images as u32));
+    }
+    for (id, _) in ext_signals.iter() {
+        ro.signals.push((*id, *id + n_signals as u32));
+    }
+    for i in 0..shaders.len() as u32 {
+        ro.shaders.push((i, i + n_shaders as u32));
+    }
+    if !ro.props.is_empty() || !ro.facts.is_empty() || !ro.texts.is_empty() || !ro.images.is_empty() || !ro.signals.is_empty() || !ro.shaders.is_empty() {
+        let (src_props, src_facts) = (proto.src_props, proto.src_facts);
+        let mut shifted = crate::lazy::renumbered(proto, &ro);
+        shifted.src_props = src_props;
+        shifted.src_facts = src_facts;
+        *proto = shifted;
+        for (id, _) in ext_props.iter_mut() {
+            id.0 += n_props as u32;
+        }
+        for (id, _) in ext_facts.iter_mut() {
+            id.0 += n_facts as u32;
+        }
+        for (id, _) in ext_texts.iter_mut() {
+            id.0 += n_texts as u32;
+        }
+        for (id, _) in ext_images.iter_mut() {
+            id.0 += n_images as u32;
+        }
+        for (id, _) in ext_signals.iter_mut() {
+            *id += n_signals as u32;
+        }
+        for (_, source, _) in own_images.iter_mut() {
+            if let ImageSource::Live(t) = source {
+                if let Some(&(_, to)) = ro.texts.iter().find(|(a, _)| *a == t.0) {
+                    *t = TextId(to);
+                }
+            }
+        }
+    }
+    let (base_props, base_facts, base_texts, base_images, base_shaders, base_signals, base_zones) = (
+        proto.props.len(),
+        proto.facts.len(),
+        own_texts.len(),
+        own_images.len(),
+        shaders.len(),
+        ext_signals.len(),
+        proto.zones.len(),
+    );
+    let ext_props_at = base_props + n_props + ext_props.len();
+    let ext_facts_at = base_facts + n_facts + ext_facts.len();
+    let ext_texts_at = base_texts + n_texts + ext_texts.len();
+    let ext_images_at = base_images + n_images + ext_images.len();
+    let ext_signals_at = base_signals + n_signals + ext_signals.len();
+    let map_name = |n: &str| -> String {
+        match n.strip_prefix("iface.") {
+            Some(bare) => format!("iface.{name}.{bare}"),
+            None => n.to_owned(),
+        }
+    };
+    let mut r = crate::lazy::Renumber {
+        props_at: base_props,
+        facts_at: base_facts,
+        size_w: Some(d.size_w),
+        size_h: Some(d.size_h),
+        ..Default::default()
+    };
+    for (i, (id, _)) in ip.ext_props.iter().enumerate() {
+        r.props.push((id.0, (ext_props_at + i) as u32));
+    }
+    for (i, (id, _)) in ip.ext_facts.iter().enumerate() {
+        r.facts.push((id.0, (ext_facts_at + i) as u32));
+    }
+    for t in 0..inner.own_texts.len() as u32 {
+        r.texts.push((t, base_texts as u32 + t));
+    }
+    for (i, (id, _)) in ip.ext_texts.iter().enumerate() {
+        r.texts.push((id.0, (ext_texts_at + i) as u32));
+    }
+    for i in 0..inner.own_images.len() as u32 {
+        r.images.push((i, base_images as u32 + i));
+    }
+    for (i, (id, _)) in ip.ext_images.iter().enumerate() {
+        r.images.push((id.0, (ext_images_at + i) as u32));
+    }
+    for (i, (sid, _)) in inner.ext_signals.iter().enumerate() {
+        r.signals.push((*sid, (ext_signals_at + i) as u32));
+    }
+    for i in 0..inner.shaders.len() as u32 {
+        r.shaders.push((i, base_shaders as u32 + i));
+    }
+    let mut t = crate::lazy::renumbered(ip, &r);
+    // Its own texts and images, shifted; an image that shows a text reads it where it now is.
+    let text_at = |t: u32| r.texts.iter().find(|(a, _)| *a == t).map_or(t, |&(_, b)| b);
+    own_images.extend(inner.own_images.iter().map(|(n, source, size)| {
+        let source = match source {
+            ImageSource::Live(t) => ImageSource::Live(TextId(text_at(t.0))),
+            other => other.clone(),
+        };
+        (n.clone(), source, *size)
+    }));
+    own_texts.extend(inner.own_texts.iter().cloned());
+    shaders.extend(inner.shaders.iter().cloned());
+    for (i, (id, n)) in ip.ext_props.iter().enumerate() {
+        ext_props.push((PropId((ext_props_at + i) as u32), map_name(n)));
+        let _ = id;
+    }
+    for (i, (id, n)) in ip.ext_facts.iter().enumerate() {
+        ext_facts.push((FactId((ext_facts_at + i) as u32), map_name(n)));
+        let _ = id;
+    }
+    for (i, (id, n)) in ip.ext_texts.iter().enumerate() {
+        ext_texts.push((TextId((ext_texts_at + i) as u32), map_name(n)));
+        let _ = id;
+    }
+    for (i, (id, n)) in ip.ext_images.iter().enumerate() {
+        ext_images.push((ImageId((ext_images_at + i) as u32), map_name(n)));
+        let _ = id;
+    }
+    for (i, (id, n)) in inner.ext_signals.iter().enumerate() {
+        ext_signals.push(((ext_signals_at + i) as u32, map_name(n)));
+        let _ = id;
+    }
+    // Its zones, after the outer's, with its instructions at the mount's place.
+    let at = d.at_instr.min(proto.instrs.len());
+    let n_instrs = t.instrs.len();
+    for z in &mut proto.zones {
+        if z.at >= at {
+            z.at += n_instrs;
+        }
+    }
+    for zb in &mut proto.zblocks {
+        if zb.range.start >= at {
+            zb.range.start += n_instrs;
+        }
+        if zb.range.end >= at {
+            zb.range.end += n_instrs;
+        }
+    }
+    for z in &mut t.zones {
+        z.id = crate::scene::intern(&format!("·in{k}·{}", z.id));
+        if let Some(w) = &mut z.within {
+            w.0 += base_zones as u32;
+        }
+        z.at += at;
+        z.zblock = None;
+    }
+    for c in &mut t.counters {
+        c.0 = format!("·in{k}·{}", c.0);
+    }
+    for rule in &mut t.rules {
+        shift_trigger_zones(&mut rule.when, base_zones as u32);
+        for e in &mut rule.effects {
+            shift_effect_zones(e, base_zones as u32);
+        }
+    }
+    for (z, h, p) in &mut t.zone_springs {
+        z.0 += base_zones as u32;
+        let _ = (h, p);
+    }
+    proto.instrs.splice(at..at, t.instrs);
+    proto.props.extend(t.props);
+    proto.facts.extend(t.facts);
+    proto.behaviors.extend(t.behaviors);
+    proto.zones.extend(t.zones);
+    proto.rules.extend(t.rules);
+    proto.zblocks.extend(t.zblocks);
+    proto.zone_springs.extend(t.zone_springs);
+    proto.prop_aliases.extend(t.prop_aliases);
+    proto.counters.extend(t.counters);
+    proto.springs.extend(t.springs);
+    proto.copies_span += t.copies_span;
+    proto.zparent_span += t.zparent_span;
+    Ok(())
 }
 
 /// Where `name` is first written in `source` as a whole word: (line, col), 1-based.

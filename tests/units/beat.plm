@@ -1,0 +1,8 @@
+// The library a unit imports whose logic must run when the unit is mounted (units_nested.rs, 7.2).
+library Beat {
+    text note = "silent"
+    component Dot() {
+        size: 60, 10
+        box { from: 0, 0; size: 60, 10; color: #335577 }
+    }
+}
