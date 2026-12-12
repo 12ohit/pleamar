@@ -149,12 +149,28 @@ pub fn files_read(path: &str) -> Vec<std::path::PathBuf> {
     FILES.lock().unwrap().as_ref().filter(|(p, _)| p == path).map(|(_, f)| f.clone()).unwrap_or_default()
 }
 
+/// The name a reading says it does not know (`there is nothing called 'row.hover'`), if the
+/// mistake is one of a name: what a reading again with more rows, branches or pages could find
+/// only if some of them declares it.
+fn missing_name(m: &str) -> Option<&str> {
+    m.split(" called '").nth(1).and_then(|x| x.split('\'').next()).filter(|n| !n.is_empty())
+}
+
 /// A reading of the scene at `path` whose big lists make the rows they have reached
 /// (`language::rows`): the scene says which, and where to read it again with more.
 /// If it does not read so —something names a row not made yet— it is read with all of them,
 /// from then on.
 fn read_file(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
     let (mut r, mut cut) = crate::language::rows::reading(path, || crate::language::read_file(path));
+    // A name that no file of the scene declares cannot be in a row, a branch or a page left out of
+    // this reading: reading it again with more of them would only say the same, later (with all the
+    // rows and branches of a big scene, until it ran out of memory). It is said now.
+    if let Err(m) = &r
+        && let Some(name) = missing_name(m)
+        && !crate::language::declares_anywhere(path, name)
+    {
+        return Err(m.clone());
+    }
     // A page left out (`include … while`) that something outside names past its boundary: read with
     // every page made, and so from now on (section 4 of `docs/design-deferred-include.md`).
     if r.is_err() && crate::language::rows::left_pages_out() {
@@ -176,7 +192,7 @@ fn read_file(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
         && let Err(m) = &r
         && crate::language::rows::left_branches_out()
     {
-        let named = m.split(" called '").nth(1).and_then(|x| x.split('\'').next()).unwrap_or("");
+        let named = missing_name(m).unwrap_or("");
         let sites = if named.is_empty() { Vec::new() } else { crate::language::rows::branch_sites_naming(named) };
         if sites.is_empty() {
             break;

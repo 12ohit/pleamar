@@ -1,0 +1,9 @@
+library ReadsTheRow {
+    model items max 8 { id: number }
+    component Piece(room: number = 4) {
+        size: 100, 20
+        for x in items key x.id {
+            box { size: room, 4; color: rgb(row.hover, 0.2, 0.3) }
+        }
+    }
+}
