@@ -1749,9 +1749,7 @@ pub fn run(
                     }
                     None => eprintln!("render · I don't know the text '{name}'"),
                 },
-                ToRender::UnitLoaded(ticket, index, result) => {
-                    unit_loader.finish(&mut scene, &mut lazy_rt, ticket, index, result);
-                }
+                ToRender::UnitsLoaded => unit_loader.take(&mut scene, &mut lazy_rt),
                 ToRender::RefreshUnits(units) => {
                     for fresh in units {
                         if let Some((i, source)) = scene.lazy.deferred_units.iter_mut().enumerate().find(|(_, s)| s.path == fresh.path && s.component == fresh.component && s.shared == fresh.shared && s.interface == fresh.interface) {
@@ -2636,6 +2634,7 @@ pub fn run(
             let quiet = drag.is_none() && handle_held.is_none() && !wheel_active && mouse_buttons == 0 && !finger_down;
             let resources = (scene.texts.len(), scene.signals.len(), scene.images.len(), scene.fonts.len(), scene.shaders.len(), scene.lazy.protos.len());
             let mut start_plugins = Vec::new();
+            unit_loader.begin_frame();
             let (changed, wake) = sync_lazy_branches(
                 &mut scene,
                 &mut lazy_rt,

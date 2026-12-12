@@ -5,6 +5,7 @@ use super::{DeferredUnit, UnitProto};
 use crate::lazy::{LazyProto, LazyRuntime, LazySlot, SIZE_H_PLACEHOLDER, SIZE_W_PLACEHOLDER};
 use crate::scene::{Behavior, Content, Expr, Instr, Scene, Style, ToRender, color};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use std::sync::{Arc, mpsc};
 
 enum State {
@@ -20,12 +21,24 @@ struct Request {
     source: DeferredUnit,
 }
 
+type Loaded = (u64, u32, Result<Arc<UnitProto>, String>);
+
+/// What a frame waits, in all, for the drawings first asked for in it. One kept on the disk is read
+/// in a few milliseconds and is there in the same frame; one to compile comes frames later, and
+/// its place is empty until then.
+const FRAME_WAITS: Duration = Duration::from_millis(12);
+/// A film has no hurry and its frames are the same each time: it waits for them.
+const FILM_WAITS: Duration = Duration::from_secs(20);
+
 #[derive(Default)]
 pub(crate) struct Loader {
     jobs: Option<mpsc::Sender<Request>>,
     states: Vec<State>,
     next_ticket: u64,
     generation: Arc<AtomicU64>,
+    loaded: Option<mpsc::Receiver<Loaded>>,
+    /// What this frame may still wait for drawings asked for in it (`begin_frame`).
+    patience: Duration,
     pub started_plugins: std::collections::HashSet<String>,
 }
 
@@ -43,6 +56,31 @@ impl Loader {
         self.started_plugins.clear();
     }
 
+    pub fn begin_frame(&mut self) {
+        self.patience = if crate::platform::film::on() { FILM_WAITS } else { FRAME_WAITS };
+    }
+
+    /// The drawings that came (`ToRender::UnitsLoaded`).
+    pub fn take(&mut self, scene: &mut Scene, rt: &mut LazyRuntime) {
+        while let Some((ticket, index, result)) = self.loaded.as_ref().and_then(|l| l.try_recv().ok()) {
+            self.finish(scene, rt, ticket, index, result);
+        }
+    }
+
+    /// Waits for the one just asked for, as long as this frame can.
+    fn wait_for(&mut self, index: u32, scene: &mut Scene, rt: &mut LazyRuntime) {
+        let began = Instant::now();
+        while matches!(self.states[index as usize], State::Loading(_)) {
+            let left = self.patience.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            let Some(Ok((ticket, index, result))) = self.loaded.as_ref().map(|l| l.recv_timeout(left)) else { break };
+            self.finish(scene, rt, ticket, index, result);
+        }
+        self.patience = self.patience.saturating_sub(began.elapsed());
+    }
+
     fn request(&mut self, index: u32, sources: &[DeferredUnit], to_render: &mpsc::Sender<ToRender>) -> Poll {
         let state = &mut self.states[index as usize];
         match state {
@@ -57,6 +95,8 @@ impl Loader {
         *state = State::Loading(ticket);
         if self.jobs.is_none() {
             let (send, receive) = mpsc::channel::<Request>();
+            let (loaded_send, loaded_receive) = mpsc::channel::<Loaded>();
+            self.loaded = Some(loaded_receive);
             let to_render = to_render.clone();
             let generation = self.generation.clone();
             let opened = std::thread::Builder::new().name("unit loader".into()).spawn(move || {
@@ -69,7 +109,7 @@ impl Loader {
                     if let Ok((_, came)) = &loaded {
                         println!("units  · {}: {:?} in {:.2} ms", source.path.display(), came, started.elapsed().as_secs_f64() * 1000.0);
                     }
-                    if to_render.send(ToRender::UnitLoaded(ticket, index, loaded.map(|(unit, _)| unit))).is_err() {
+                    if loaded_send.send((ticket, index, loaded.map(|(unit, _)| unit))).is_err() || to_render.send(ToRender::UnitsLoaded).is_err() {
                         break;
                     }
                 }
@@ -78,15 +118,19 @@ impl Loader {
                 self.jobs = Some(send);
             }
         }
-        let unavailable = self.jobs.as_ref().is_none_or(|jobs| jobs.send(Request { ticket, index, source }).is_err());
-        if unavailable {
-            let source = &sources[index as usize];
-            let _ = to_render.send(ToRender::UnitLoaded(ticket, index, Err(format!("{}:1:1: the unit loader could not start", source.path.display()))));
+        let sent = self.jobs.as_ref().is_some_and(|jobs| jobs.send(Request { ticket, index, source }).is_ok());
+        if !sent {
+            // No thread to be had: read here, and taken as one that came.
+            let (send, receive) = mpsc::channel::<Loaded>();
+            let _ = send.send((ticket, index, load(&sources[index as usize]).map(|(unit, _)| unit)));
+            self.loaded = Some(receive);
+            self.jobs = None;
+            let _ = to_render.send(ToRender::UnitsLoaded);
         }
         Poll::Pending
     }
 
-    pub fn finish(&mut self, scene: &mut Scene, rt: &mut LazyRuntime, ticket: u64, index: u32, result: Result<Arc<UnitProto>, String>) {
+    fn finish(&mut self, scene: &mut Scene, rt: &mut LazyRuntime, ticket: u64, index: u32, result: Result<Arc<UnitProto>, String>) {
         if !matches!(self.states.get(index as usize), Some(State::Loading(t)) if *t == ticket) {
             return;
         }
@@ -117,7 +161,12 @@ impl Loader {
         }
         let Some(mount) = selected.deferred else { return Some(selected) };
         let unit = if selected.proto == u32::MAX {
-            match self.request(mount.source, &scene.lazy.deferred_units, to_render) {
+            let mut poll = self.request(mount.source, &scene.lazy.deferred_units, to_render);
+            if matches!(poll, Poll::Pending) && !self.patience.is_zero() {
+                self.wait_for(mount.source, scene, rt);
+                poll = self.request(mount.source, &scene.lazy.deferred_units, to_render);
+            }
+            match poll {
                 Poll::Pending => return None,
                 Poll::Failed(proto) => {
                     selected.proto = proto;

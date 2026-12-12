@@ -4127,7 +4127,7 @@ pub enum Command {
 
 pub enum ToRender {
     Scene(Scene),
-    UnitLoaded(u64, u32, Result<std::sync::Arc<crate::units::UnitProto>, String>),
+    UnitsLoaded,
     RefreshUnits(Vec<crate::units::DeferredUnit>),
 
     /// A reload that does not go through. A runtime that reloads on save cannot
