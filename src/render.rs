@@ -952,6 +952,7 @@ pub fn run(
         if crate::platform::film::on() && crate::platform::film::round(&op.to_self) {
             let _ = op.to_self.send(ToRender::Quit);
         }
+        let row_time = (crate::platform::film::on() && std::env::var_os("PLEAMAR_LAZY_ROWS_LOG").is_some()).then(std::time::Instant::now);
         // ── 1. what has arrived ─────────────────────────────────
         let mut block = None;
         // (which button, whether it goes down or up), the wheel notches and the keys of this frame.
@@ -6309,6 +6310,14 @@ pub fn run(
                     draw.forget_kept_for(letters.take_arrived());
                 }
             }
+            for (i, _, size) in lazy_rt.first_sizes.drain(..) {
+                if let Some(block) = &lazy_rt.slots[i].block {
+                    draw.measurements.extend(lazy_rt.slots[i].text_sizes.iter().map(|&(k, v)| (PropId((block.props.start + k) as u32), v)));
+                } else {
+                    let slot = &scene.lazy.slots[i];
+                    draw.measurements.extend([slot.size_w, slot.size_h].into_iter().zip(size));
+                }
+            }
             for _ in 0..2 {
                 let measured = take_measurements(&draw.measurements, &mut props);
                 if !measured && !workshop_came {
@@ -7990,6 +7999,10 @@ pub fn run(
         // it with a spring has to be told where to go.)
         let measure_changed = take_measurements(&draw.measurements, &mut props) || measured_in_frame;
 
+        if let Some(start) = row_time {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            println!("rows   · frame {t_total:.3} {ms:.3} ms, {} attached, {} measured", lazy_rt.total_attaches - lazy_rt.total_detaches, lazy_rt.total_measures);
+        }
         // ── 4. measure ──────────────────────────────────────────
         //  What was asked to be recorded, frame by frame: it is how you check that an
         //  animation lasts as long as its contract says it lasts.
@@ -13022,8 +13035,12 @@ fn sync_lazy_branches(
         }
     }
 
-    // Before testing proximity, place new records at their measured offsets.
+    // A new text is measured in composition. For a list starting at its end,
+    // find the scroll it will have before that first measurement, then test
+    // proximity against the final positions at that scroll.
+    let mut initial = Vec::new();
     if resized {
+        let place = |props: &mut Props| {
         for _ in 0..2 {
             for k in 0..scene.lazy.base_behaviors {
                 match &scene.behaviors[k] {
@@ -13041,6 +13058,44 @@ fn sync_lazy_branches(
                 }
             }
         }
+        };
+        if !rt.first_sizes.is_empty() {
+            for &(i, before, _) in &rt.first_sizes {
+                let s = &scene.lazy.slots[i];
+                for (id, v) in [s.size_w, s.size_h].into_iter().zip(before) { props.set(id.0 as usize, v); }
+            }
+            place(props);
+            for &k in sticks.iter() {
+                if let Behavior::Stick { scroll, until, pinned, .. } = &scene.behaviors[k]
+                    && facts[pinned.0 as usize] > 0.5
+                    && stuck.get(&k).is_none_or(|&(u, shown, _)| !shown || u <= 0.5)
+                {
+                    initial.push((*scroll, props[scroll.0 as usize].clone()));
+                    let v = until.eval(Ctx { props, facts, seen: None });
+                    props.set(scroll.0 as usize, v);
+                }
+            }
+            for &(i, _, size) in &rt.first_sizes {
+                let s = &scene.lazy.slots[i];
+                for (id, v) in [s.size_w, s.size_h].into_iter().zip(size) { props.set(id.0 as usize, v); }
+            }
+        }
+        place(props);
+    }
+    // A stick can go from the provisional end to the measured end before
+    // we next look. Have both sets of rows ready for that first move.
+    let mut at_end = Vec::new();
+    if !initial.is_empty() {
+        let mut end = props.to_vec();
+        for &k in sticks.iter() {
+            if let Behavior::Stick { scroll, until, pinned, .. } = &scene.behaviors[k]
+                && facts[pinned.0 as usize] > 0.5
+            {
+                end[scroll.0 as usize].set(until.eval(Ctx { props, facts, seen: None }));
+            }
+        }
+        let c = Ctx { props: &end, facts, seen: None };
+        at_end.extend(scene.lazy.slots.iter().map(|s| s.row && s.when.is_true(c)));
     }
     // Newly attached rows append their sites. Visit those in this pass too.
     let mut next_site = 0;
@@ -13052,7 +13107,7 @@ fn sync_lazy_branches(
         let (holds, choice) = {
             let slot = &scene.lazy.slots[slot_idx];
             let c = Ctx { props, facts, seen: None };
-            let when = slot.when.is_true(c) || rt.slots[slot_idx].has_piece;
+            let when = slot.when.is_true(c) || rt.slots[slot_idx].has_piece || at_end.get(slot_idx) == Some(&true);
             let choices = scene.lazy.choices(slot);
             let choice = if choices.is_empty() { Some(usize::MAX) } else { picked_choice(slot, choices, c, live_texts) };
             (when && choice.is_some(), choice)
@@ -13149,9 +13204,14 @@ fn sync_lazy_branches(
             letters.forget_places_in(block.instrs.clone());
             zone_memo.clear_range(block.zones.clone());
 
+            // On a return, seed the text properties before the first bind. A new
+            // record gets its first measure during composition like an unrolled row.
+            if use_slot.row && !rt.first_sizes.iter().any(|&(i, ..)| i == slot_idx) {
+                for &(k, v) in &rt.slots[slot_idx].text_sizes { props.set(block.props.start + k, v); }
+            }
             // Settle this instance's own `Bind`s immediately (including `slot.size_w`/`slot.size_h`)
             // so its measured height is visible to the outer stack on this very same frame.
-            for round in 0..if use_slot.row { 5 } else { 2 } {
+            for _ in 0..if use_slot.row { 5 } else { 2 } {
                 for k in block.behaviors.clone() {
                     if let Behavior::Bind { prop, to } = &scene.behaviors[k] {
                         let v = to.eval(Ctx { props, facts, seen: None });
@@ -13159,17 +13219,6 @@ fn sync_lazy_branches(
                             readers.touch(*prop);
                         }
                         props.set(prop.0 as usize, v);
-                    }
-                }
-                if use_slot.row && (round == 1 || round == 3) {
-                    for instr in &scene.instrs[block.instrs.clone()] {
-                        if let Instr::Text { measure: Some((w, h)), .. } = instr {
-                            let key = crate::gpu::measured_key(instr, Ctx { props, facts, seen: None }, live_texts);
-                            if let Some((x, y)) = letters.measure(key) {
-                                props.set(w.0 as usize, x);
-                                props.set(h.0 as usize, y);
-                            }
-                        }
                     }
                 }
             }
@@ -13225,6 +13274,16 @@ fn sync_lazy_branches(
         }
     }
 
+    for (scroll, was) in initial { props[scroll.0 as usize] = was; }
+    for &(i, before, _) in &rt.first_sizes {
+        if rt.slots[i].block.is_none() {
+            let slot = &scene.lazy.slots[i];
+            for (p, v) in [slot.size_w, slot.size_h].into_iter().zip(before) {
+                props.set(p.0 as usize, v);
+                readers.touch(p);
+            }
+        }
+    }
     if changed {
         // (Let go as it was read: `lazy::back_to_base`.)
         rt.rebuild_orders(scene);

@@ -33,15 +33,15 @@ fn script() -> String {
     s
 }
 
-fn film(on: bool) -> (String, Vec<image::RgbaImage>) {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("row-instances-film-{}-{on}", std::process::id()));
+fn film(name: &str, script: &str, on: bool) -> (String, Vec<image::RgbaImage>) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-film-{}-{on}", std::process::id()));
     let home = dir.join("home");
     for d in [".config", ".cache", ".local/share", ".local/state", "run"] {
         std::fs::create_dir_all(home.join(d)).unwrap();
     }
     let frames = dir.join("frames");
     std::fs::create_dir_all(&frames).unwrap();
-    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/row_instances.plm");
+    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{name}.plm"));
     let mut c = Command::new(env!("CARGO_BIN_EXE_pleamar"));
     c.env_clear();
     for keep in ["PATH", "LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "LIBGL_ALWAYS_SOFTWARE", "WGPU_BACKEND", "WGPU_ADAPTER_NAME"] {
@@ -61,10 +61,11 @@ fn film(on: bool) -> (String, Vec<image::RgbaImage>) {
         .env("PLEAMAR_LIVE_VALUES", "1")
         .env("PLEAMAR_LET_GO", "rows")
         .env("PLEAMAR_SCENES_THREAD", "off")
-        .env("PLEAMAR_ROWS", "all")
+        .env("PLEAMAR_LAZY_CHECK", "1")
         .env("PLEAMAR_LAZY_ROWS", if on { "1" } else { "0" })
         .env("PLEAMAR_LAZY_ROWS_SECS", "0.3");
-    c.arg("--scene").arg(&scene).arg("--film").arg(&frames).args(["--no-hud", "--seconds", "6.5", "--fps", &FPS.to_string(), "--mouse", &script()]);
+    if !on { c.env("PLEAMAR_ROWS", "all"); }
+    c.arg("--scene").arg(&scene).arg("--film").arg(&frames).args(["--no-hud", "--seconds", "6.5", "--fps", &FPS.to_string(), "--mouse", script]);
     let done = c.output().expect("pleamar film runs");
     let out = String::from_utf8_lossy(&done.stdout).into_owned();
     let err = String::from_utf8_lossy(&done.stderr).into_owned();
@@ -85,8 +86,8 @@ fn rows_as_instances_film_the_same_frames() {
         eprintln!("no graphics card: not filmed");
         return;
     }
-    let (said_on, frames_on) = film(true);
-    let (said_off, frames_off) = film(false);
+    let (said_on, frames_on) = film("row_instances", &script(), true);
+    let (said_off, frames_off) = film("row_instances", &script(), false);
     let count = |s: &str, w: &str| s.lines().filter(|l| l.contains(w)).count();
     eprintln!(
         "on: {} attaches, {} detaches, {} reused",
@@ -102,4 +103,26 @@ fn rows_as_instances_film_the_same_frames() {
     assert!(frames_on[5] != frames_on[50], "the list scrolled");
     let differ: Vec<usize> = (0..frames_on.len()).filter(|&k| frames_on[k] != frames_off[k]).collect();
     assert!(differ.is_empty(), "frames that differ with PLEAMAR_LAZY_ROWS=1 vs 0: {differ:?} (of {})", frames_on.len());
+}
+
+/// Two copies of the same piece, a streamed message, a selection dragged outside
+/// the view, older history and a narrower column. Check the first frame too.
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn measured_rows_and_their_mounts() {
+    if !has_card() { return; }
+    let mut script = String::from("30,230@300 click@350 30,170@500 click@550 emit:append@800 emit:stream@1100 emit:stream@1350 30,235@1500 down@1550 150,150@1750 200,5@1900 up@2000 200,150@2100");
+    for i in 0..25 { script += &format!(" wheel+@{}", 2200 + i * 30); }
+    script += " emit:grow@3200 emit:prepend@3450 emit:resize@4000";
+    for i in 0..30 { script += &format!(" wheel-@{}", 4500 + i * 30); }
+    let (log, on) = film("row_chat", &script, true);
+    let (_, off) = film("row_chat", &script, false);
+    assert!(log.contains("(row 89,") && !log.contains("reload ·"));
+    let chosen: Vec<_> = log.lines().filter(|l| l.contains("Fact(\"chosen\"")).collect();
+    assert_eq!(chosen.len(), 2, "{chosen:?}");
+    assert!(chosen[0].contains("90.0") && chosen[1].contains("89.0"), "{chosen:?}");
+    assert_eq!(on.len(), 130);
+    assert_eq!(on.len(), off.len());
+    let differ: Vec<_> = (0..on.len()).filter(|&i| on[i] != off[i]).collect();
+    assert!(differ.is_empty(), "different frames: {differ:?}");
 }

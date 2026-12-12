@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 /// Placeholder `PropId`s written by a prototype's final two `Behavior::Bind`s; relocated to
 /// `slot.size_w` and `slot.size_h` when an instance is stamped.
 pub const SIZE_W_PLACEHOLDER: PropId = PropId(u32::MAX - 1);
+pub const HOST_ID: u32 = 1 << 31;
 pub const SIZE_H_PLACEHOLDER: PropId = PropId(u32::MAX - 2);
 
 /// Whether a row's branch chosen to be made only where shown (`Compiler::row_branch`) is stamped from a
@@ -454,6 +455,7 @@ impl<'a> ProtoReloc<'a> {
         if p == SIZE_H_PLACEHOLDER {
             return self.slot.size_h;
         }
+        if p.0 & HOST_ID != 0 { return PropId(p.0 & !HOST_ID); }
         let x = p.0 as usize;
         if x >= self.proto.src_props && x < self.proto.src_props + self.proto.props.len() {
             return PropId((x - self.proto.src_props + self.block.props.start) as u32);
@@ -465,6 +467,7 @@ impl<'a> ProtoReloc<'a> {
     }
 
     fn fact(&self, f: FactId) -> FactId {
+        if f.0 & HOST_ID != 0 { return FactId(f.0 & !HOST_ID); }
         let x = f.0 as usize;
         if x >= self.proto.src_facts && x < self.proto.src_facts + self.proto.facts.len() {
             return FactId((x - self.proto.src_facts + self.block.facts.start) as u32);
@@ -504,6 +507,7 @@ impl<'a> ProtoReloc<'a> {
     }
 
     fn local_zone(&self, z: ZoneId) -> ZoneId {
+        if z.0 & HOST_ID != 0 { return ZoneId(z.0 & !HOST_ID); }
         ZoneId(self.block.zones.start as u32 + z.0)
     }
 
@@ -993,9 +997,15 @@ impl<'a> ProtoReloc<'a> {
         }
     }
 
-    fn child(&mut self, template: &LazySlot) -> LazySlot {
+    fn child(&mut self, template: &LazySlot, inner: Option<&LazyProto>) -> LazySlot {
         let mut s = template.clone();
         s.row_k = self.slot.row_k;
+        if let Some(p) = inner {
+            s.row_facts = p.ext_facts.iter().map(|(f, _)| (f.0, self.fact(*f).0)).collect();
+            s.row_texts = p.ext_texts.iter().map(|(t, _)| (t.0, self.text(*t).0)).collect();
+            s.row_props = p.ext_props.iter().map(|(q, _)| (q.0, self.prop(*q).0)).collect();
+            s.row_images = p.ext_images.iter().map(|(i, _)| (i.0, self.image(*i).0)).collect();
+        }
         s.at_instr += self.block.instrs.start;
         s.at_behavior += self.block.behaviors.start;
         s.at_rule += self.block.rules.start;
@@ -1853,6 +1863,8 @@ pub struct SlotState {
     /// (measured again when they change while it is detached).
     pub measured: Option<u64>,
     pub has_piece: bool,
+    pub seen_record: bool,
+    pub text_sizes: Vec<(usize, f32)> ,
 }
 
 #[derive(Default)]
@@ -1877,6 +1889,7 @@ pub struct LazyRuntime {
     pub total_reuses: usize,
     pub total_detaches: usize,
     pub total_measures: usize,
+    pub first_sizes: Vec<(usize, [f32; 2], [f32; 2])>,
     /// Whether the lists with rows as instances were placed once, after the first rows were measured (§14).
     pub(crate) plans: HashMap<u32, crate::render::row_size::Plan>,
     /// Added by track H: slots of a unit swapped for a new compile of it (`crate::units::reload::swap_in`),
@@ -1924,6 +1937,7 @@ impl LazyRuntime {
         self.total_attaches = 0;
         self.total_reuses = 0;
         self.total_detaches = 0;
+        self.first_sizes.clear();
         self.total_measures = 0;
         self.plans.clear();
         self.swap_now.clear();
@@ -1990,7 +2004,7 @@ impl LazyRuntime {
         let row = &l.slots[parent];
         let Some(sites) = l.nested.get(&row.proto) else { return };
         let mut reloc = ProtoReloc::new(&l.protos[row.proto as usize], row, self.slots[parent].block.as_ref().unwrap());
-        let made: Vec<_> = sites.iter().map(|s| reloc.child(s)).collect();
+        let made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize))).collect();
         for site in made {
             let i = if let Some(i) = self.free_sites.pop() {
                 l.slots[i] = site;

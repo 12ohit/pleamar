@@ -1,0 +1,29 @@
+// expect: ok
+language 0.14
+scene RowChat {
+    surface { size: 380, 300 }
+    model said max 160 { id: number; body: text; piece: number }
+    fact room = 300
+    fact chosen = 0
+    event append ->
+    event stream ->
+    event prepend ->
+    event grow ->
+    event resize ->
+    on resize { room = 190 }
+    box { from: 0, 0; size: 380, 300; color: #14171b }
+    column thread { at: 8, 8; view: 354, 260; gap: 5; stick: end; keep: visible
+        for m in said key m.id {
+            column { gap: 3; padding: 3; fill: #242831
+                text m.body { width: room; size: 13; lines: 0; markdown: true; selectable: true; selection: #628aaa; code_block: #112233; color: #eeeeee }
+                column { show: m.piece > 0
+                    mount m.piece of {
+                        1: "units/value_room.plm" as one
+                    } Piece(room: room - m.id)
+                }
+                on one.tell { chosen = m.id }
+            }
+        }
+    }
+    text "chosen {chosen, 0}" { at: 10, 274; size: 14; color: #eeeeee }
+}

@@ -43,6 +43,14 @@ pub(super) struct LazyCompile<'a> {
     pub mount_images: Vec<u32>,
     nested: Vec<(usize, u32)>,
     signals: HashMap<u32, Vec<u32>>,
+    pub late: Vec<Late<'a>>,
+}
+
+pub(super) struct Late<'a> {
+    proto: usize,
+    index: usize,
+    pub node: &'a Node,
+    pub scopes: Vec<Rc<Scope>>,
 }
 
 impl<'a> Compiler<'a> {
@@ -244,6 +252,7 @@ impl<'a> Compiler<'a> {
         let cap_guard = stamp::ProtoCapture::begin(outer_ptrs, row.clone());
 
         let at_signals = self.e.signals.len();
+        let at_protos = self.e.lazy.protos.len();
         let at_slots = self.e.lazy.slots.len();
         let at_pending = self.mounts.pending.len();
         self.lazy.mount_texts.clear();
@@ -360,6 +369,7 @@ impl<'a> Compiler<'a> {
                 o.signals.0.retain(|_, s| (s.0 as usize) < at_signals);
                 o.mounts.row_events.retain(|_, s| (s.0 as usize) < at_signals);
                 o.e.lazy.public_events.retain(|&s, _| (s as usize) < at_signals);
+                o.e.lazy.protos.truncate(at_protos);
                 o.e.lazy.slots.truncate(at_slots);
                 o.mounts.pending.truncate(at_pending);
                 o.lazy.slot_rule_nodes.retain(|&(i, _)| i < at_slots);
@@ -569,13 +579,28 @@ impl<'a> Compiler<'a> {
         // Compile prototype's rules now.
         let saved_scopes = std::mem::take(&mut self.scopes);
         let mut rule_err: Option<String> = None;
+        let mut late = Vec::new();
         let mut starts = Vec::new();
         for (rn, rscopes) in proto_rule_nodes {
             starts.push(scroll_rules.len() + self.e.rules.len() - at_rules_e);
             self.scopes = rscopes;
             let mut c = Cur::new(&rn.head, rn.line, rn.col);
             let word = c.id("on or every").unwrap_or_default();
-            if let Err(f) = self.rule(rn, &word, &mut c) {
+            let before = self.e.rules.len();
+            self.lazy.in_proto = true;
+            let result = self.rule(rn, &word, &mut c);
+            self.lazy.in_proto = false;
+            if let Err(f) = result {
+                if self.lazy.row_proto {
+                    self.e.rules.truncate(before);
+                    late.push(Late {
+                        proto: self.e.lazy.protos.len(),
+                        index: *starts.last().unwrap(),
+                        node: rn,
+                        scopes: self.scopes.clone(),
+                    });
+                    continue;
+                }
                 rule_err = Some(f.message);
                 break;
             }
@@ -588,7 +613,7 @@ impl<'a> Compiler<'a> {
         starts.push(scroll_rules.len() + self.e.rules.len() - at_rules_e);
         let mut proto_rules: Vec<Rule> = self.e.rules.drain(at_rules_e..).collect();
         for r in &mut proto_rules {
-            if let Err(why) = remap_rule_zones(r, at_zones) {
+            if let Err(why) = remap_rule_zones(r, at_zones, self.lazy.row_proto) {
                 rollback(self, &temp_zone_keys, false);
                 return Err(why);
             }
@@ -622,6 +647,12 @@ impl<'a> Compiler<'a> {
         ids.images.extend(self.lazy.mount_images.drain(..));
         for (i, slot) in self.e.lazy.slots.iter().enumerate().skip(at_slots) {
             self.lazy.nested.push((i, self.e.lazy.protos.len() as u32));
+            if let Some(inner) = self.e.lazy.protos.get(slot.proto as usize) {
+                ids.props.extend(inner.ext_props.iter().map(|(i, _)| i.0));
+                ids.facts.extend(inner.ext_facts.iter().map(|(i, _)| i.0));
+                ids.texts.extend(inner.ext_texts.iter().map(|(i, _)| i.0));
+                ids.images.extend(inner.ext_images.iter().map(|(i, _)| i.0));
+            }
             ids.expr(&slot.when);
             ids.opt(&slot.selector);
             ids.opt(&slot.visible);
@@ -734,6 +765,7 @@ impl<'a> Compiler<'a> {
         if self.e.signals.len() > at_signals {
             self.lazy.signals.insert(idx, (at_signals as u32..self.e.signals.len() as u32).collect());
         }
+        self.lazy.late.extend(late);
         self.e.lazy.protos.push(proto);
         Ok(idx)
     }
@@ -767,6 +799,65 @@ impl<'a> Compiler<'a> {
                 self.e.lazy.slots[slot_idx].within = self.zones.get(&name).copied();
             }
         }
+    }
+
+    /// A rule the row could not read yet gets the same names as a host rule.
+    /// Put its local names after the finished scene while reading it, then translate
+    /// those numbers back. A later host declaration may have reused a local number.
+    pub(super) fn finish_row_rules(&mut self) {
+        let saved = std::mem::take(&mut self.scopes);
+        for late in std::mem::take(&mut self.lazy.late).into_iter().rev() {
+            self.scopes = late.scopes;
+            let p = &self.e.lazy.protos[late.proto];
+            let (np, nf, nz) = (self.e.props.len(), self.e.facts.len(), self.e.zones.len());
+            let mut ids = crate::lazy::Renumber::default();
+            for (i, &(name, ..)) in p.props.iter().enumerate() {
+                self.props.insert(name.to_owned(), PropId((np + i) as u32));
+                ids.props.push(((np + i) as u32, (p.src_props + i) as u32));
+            }
+            for (i, &(name, _)) in p.facts.iter().enumerate() {
+                self.facts.insert(name.to_owned(), FactId((nf + i) as u32));
+                ids.facts.push(((nf + i) as u32, (p.src_facts + i) as u32));
+            }
+            for (i, z) in p.zones.iter().enumerate() {
+                self.zones.insert(z.id.to_owned(), ZoneId((nz + i) as u32));
+            }
+            for i in p.src_props..(p.src_props + p.props.len()).min(np) {
+                ids.props.push((i as u32, crate::lazy::HOST_ID | i as u32));
+            }
+            for i in p.src_facts..(p.src_facts + p.facts.len()).min(nf) {
+                ids.facts.push((i as u32, crate::lazy::HOST_ID | i as u32));
+            }
+            self.e.props.extend_from_slice(&p.props);
+            self.e.facts.extend_from_slice(&p.facts);
+            let before = self.e.rules.len();
+            let n = late.node;
+            let mut c = Cur::new(&n.head, n.line, n.col);
+            let word = c.id("on or every").unwrap_or_default();
+            if let Err(f) = self.rule(n, &word, &mut c) { self.push_error(f); }
+            self.e.props.truncate(np);
+            self.e.facts.truncate(nf);
+            self.props.0.retain(|_, id| (id.0 as usize) < np);
+            self.facts.0.retain(|_, id| (id.0 as usize) < nf);
+            self.zones.0.retain(|_, id| (id.0 as usize) < nz);
+            let part = LazyProto { rules: self.e.rules.split_off(before), ..Default::default() };
+            let mut rules = crate::lazy::renumbered(&part, &ids).rules;
+            let p = &mut self.e.lazy.protos[late.proto];
+            let mut used = IdCollector::default();
+            for r in &mut rules {
+                remap_rule_zones(r, nz, true).unwrap();
+                used.rule(r);
+            }
+            let prefix = format!("{}.{}.", p.row_model, p.row_k);
+            for f in used.facts {
+                if let Some(&(name, _)) = self.e.facts.get(f as usize)
+                    && name.starts_with(&prefix) && !p.ext_facts.iter().any(|(id, _)| id.0 == f) {
+                    p.ext_facts.push((FactId(f), name.to_owned()));
+                }
+            }
+            p.rules.splice(late.index..late.index, rules);
+        }
+        self.scopes = saved;
     }
 
     /// Called after rules compile: translates each slot's `at_rule`, pre-resolves each slot's
@@ -948,9 +1039,10 @@ fn collect_rule_ids(n: &Node, out: &mut HashSet<String>) {
     }
 }
 
-fn remap_rule_zones(r: &mut Rule, at_zones: usize) -> Result<(), String> {
+fn remap_rule_zones(r: &mut Rule, at_zones: usize, host: bool) -> Result<(), String> {
     let shift = |z: &mut ZoneId| -> Result<(), String> {
         if (z.0 as usize) < at_zones {
+            if host { z.0 |= crate::lazy::HOST_ID; return Ok(()); }
             return Err("rule references a zone outside the lazy branch".to_owned());
         }
         z.0 -= at_zones as u32;

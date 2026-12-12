@@ -136,6 +136,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         for &(a, b) in &slot.row_facts { fs[a as usize] = facts[b as usize]; }
         for &(a, b) in &slot.row_texts { ts[a as usize].clone_from(&texts[b as usize]); }
         let mut size = plan.settle(p, ps, fs);
+        let before = size;
         let mut pending = false;
         for _ in 0..4 {
             let mut again = false;
@@ -155,10 +156,12 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
             size = plan.settle(p, ps, fs);
         }
         let c = Ctx { props: ps, facts: fs, seen: None };
-        state.has_piece = sites.iter().any(|s| {
+        let has_piece = sites.iter().any(|s| {
             let choices = scene.lazy.choices(s);
             s.when.is_true(c) && (choices.is_empty() || picked_choice(s, choices, c, ts).is_some())
         });
+        changed |= state.has_piece != has_piece;
+        state.has_piece = has_piece;
         if pending { waiting = true; continue; }
         for (id, v) in [slot.size_w, slot.size_h].into_iter().zip(size) {
             if props[id.0 as usize].x != v {
@@ -167,6 +170,20 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
                 changed = true;
             }
         }
+        state.text_sizes.clear();
+        for &j in &plan.texts {
+            if let Instr::Text { measure: Some((w, h)), .. } = &p.instrs[j] {
+                for &id in [w, h] {
+                    if let Some(k) = (id.0 as usize).checked_sub(p.src_props) {
+                        state.text_sizes.push((k, ps[id.0 as usize].x));
+                    }
+                }
+            }
+        }
+        if !state.seen_record && size != before {
+            rt.first_sizes.push((i, before, size));
+        }
+        state.seen_record = true;
         state.measured = Some(key);
         rt.total_measures += 1;
     }

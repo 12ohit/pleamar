@@ -1238,6 +1238,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         let (a, b) = (t.rules.start.min(starts_at.len() - 1), t.rules.end.min(starts_at.len() - 1));
         t.rules = starts_at[a]..starts_at[b];
     }
+    o.finish_row_rules();
     o.finish_lazy_slots_after_rules(&starts_at);
     // What was named from outside a page, once each place.
     let reached = std::mem::take(&mut *o.page_reach.borrow_mut());
@@ -8678,8 +8679,8 @@ impl<'a> Compiler<'a> {
                             self.e.props[p.0 as usize].2 = s;
                         }
                     } else {
-                        // (A `for`'s row that does this is read, not stamped.)
-                        stamp::refuse("it changes what was made before it");
+                        // Turning this off once also covers every copy of a row.
+                        if !self.lazy.in_proto { stamp::refuse("it changes what was made before it"); }
                         self.e.props[p.0 as usize].2 = s;
                     }
                     p
@@ -8848,8 +8849,7 @@ impl<'a> Compiler<'a> {
                 eprintln!("branch · {}: not a row's own child here (from outside {}, pass {}, hoisting {})", super::location(self.files, child.line), inside.is_some(), self.pass, self.hoisting.is_some());
             }
             let mut lazy_slot: Option<(u32, Expr)> = None;
-            // Inside a row compiled as an instance's prototype (§14): a branch that would be made only where
-            // shown is noted, and the row is not an instance (it would carry the branch in every instance).
+            // A branch inside a row instance can itself have a slot (§14).
             if self.lazy.in_proto
                 && self.lazy.row_proto
                 && forced.is_none()
@@ -8859,8 +8859,14 @@ impl<'a> Compiler<'a> {
                 && let Some(s) = shown_by.as_ref()
                 && self.row_branch(child, s, extra).is_some()
             {
-                let w = self.weight(child.body.as_deref().unwrap_or(&[]), &mut Vec::new(), 0);
-                self.lazy.heavy_inside += w;
+                // Compile the branch with the row in scope. Its site belongs to
+                // the row, so no other record carries its body.
+                let saved = std::mem::take(&mut self.lazy);
+                lazy_slot = self.branch_proto(child, shown_by.as_ref().unwrap());
+                self.lazy = saved;
+                if lazy_slot.is_none() {
+                    self.lazy.heavy_inside += self.weight(child.body.as_deref().unwrap_or(&[]), &mut Vec::new(), 0);
+                }
             }
             // (Inside a branch being compiled to be stamped, a branch of it is made with it: the instance is one.)
             if forced.is_none() && inside.is_none() && self.pass == 2 && self.hoisting.is_none() && !self.lazy.in_proto && (unit_child || crate::language::rows::branches_can_go()) {
@@ -10842,7 +10848,7 @@ impl<'a> Compiler<'a> {
         let rules = std::mem::take(&mut self.rules);
         // (This looks at every word of each rule, `on` and `press` too: it is not reading anything.)
         self.unwatched.set(true);
-        for (n, scopes) in &rules {
+        for (n, scopes) in rules.iter().map(|(n, s)| (*n, s)).chain(self.lazy.late.iter().map(|r| (r.node, &r.scopes))) {
             self.scopes = scopes.clone();
             let feedback = n.body.as_deref().unwrap_or(&[]).iter().filter_map(|e| match e {
                 Entry::Node(n) if matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(s)) if s == "ripple") => n.head.get(1),
@@ -11383,8 +11389,8 @@ impl<'a> Compiler<'a> {
                 // `on press orb`, or with another button: `on press right orb`.
                 "press" => {
                     if c.button("right") {
-                        // (A `for`'s row that does this is read, not stamped.)
-                        stamp::refuse("it changes what was made before it");
+                        // Turning this off once also covers every copy of a row.
+                        if !self.lazy.in_proto { stamp::refuse("it changes what was made before it"); }
                         self.e.surface_mut().right_click_quits = false;
                         Trigger::PressWith(self.zone(c)?, 1)
                     } else if c.button("middle") {
