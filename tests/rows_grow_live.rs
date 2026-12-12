@@ -45,6 +45,7 @@ fn film(scene: &str, script: &str, seconds: &str) -> Vec<image::RgbaImage> {
         .env("XDG_RUNTIME_DIR", home.join("run"))
         .env("PLEAMAR_SOCKETS", home.join("run"))
         .env("PLEAMAR_NO_SKILL_REFRESH", "1")
+        .env("PLEAMAR_LAZY_ROWS", "0") // Exercise the lists that still grow by reading again.
         .env("PLEAMAR_ROWS_SLOW_MS", "20000");
     c.arg("--scene").arg(&scene).arg("--film").arg(&frames).args(["--no-hud", "--seconds", seconds, "--fps", &FPS.to_string(), "--mouse", script]);
     let done = c.output().expect("pleamar runs");

@@ -8929,6 +8929,8 @@ impl<'a> Compiler<'a> {
                     "the row has its own show:"
                 } else if scroller.is_none() {
                     "its list does not scroll itself (no view:)"
+                } else if wrap.is_some() {
+                    "a grid"
                 } else if forced.is_some() || separator.is_some() {
                     "a separator"
                 } else if !self.scopes.last().and_then(|s| s.row_of.as_ref()).is_some_and(|r| single.contains(&r.site)) {
@@ -8956,7 +8958,7 @@ impl<'a> Compiler<'a> {
                 && self.pass == 2
                 && self.hoisting.is_none()
                 && !self.lazy.in_proto
-                && separator.is_none() && extra == 1
+                && separator.is_none() && wrap.is_none() && extra == 1
                 && self.scopes.last().and_then(|s| s.row_of.as_ref()).is_some_and(|r| single.contains(&r.site))
                 && crate::lazy::rows_enabled()
             {
@@ -8965,7 +8967,7 @@ impl<'a> Compiler<'a> {
                 self.lazy.row_proto = false;
                 if lazy_slot.is_some() {
                     let row = self.scopes.last().unwrap().row_of.as_ref().unwrap();
-                    if row.k == 0 && let Some(i) = self.e.rows.cut.iter().position(|c| c.model == row.model) && i >= already_cut {
+                    if row.k == 0 && let Some(i) = self.e.rows.cut.iter().enumerate().skip(already_cut).find_map(|(i, c)| (c.model == row.model).then_some(i)) {
                         let cut = self.e.rows.cut.remove(i);
                         for k in (cut.made..cut.capacity).rev() {
                             let mut it = self.for_iteration(&row.var, &row.model, k, &row.from, row.keyed);

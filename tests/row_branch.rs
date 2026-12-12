@@ -45,6 +45,7 @@ fn film(branches: &str) -> (String, Vec<image::RgbaImage>) {
         .env("XDG_RUNTIME_DIR", home.join("run"))
         .env("PLEAMAR_SOCKETS", home.join("run"))
         .env("PLEAMAR_NO_SKILL_REFRESH", "1")
+        .env("PLEAMAR_LAZY_ROWS", "0") // Exercise the lists that still grow by reading again.
         .env("PLEAMAR_READ_AHEAD", "off")
         .env("PLEAMAR_LET_GO", "rows")
         .env("PLEAMAR_BRANCHES", branches)

@@ -38,23 +38,22 @@ pub fn keep_secs() -> f32 {
     crate::language::rows::branch_keep()
 }
 
-/// Rows as instances (prototype, `PLEAMAR_LAZY_ROWS=1`, off by default): a `for`'s row directly in a
+/// Rows as instances (`PLEAMAR_LAZY_ROWS=0` turns them off): a `for`'s row directly in a
 /// list that scrolls is compiled once as a prototype and attached only while it is near what the list
 /// shows (`docs/design-deferred-include.md` §14). Off: nothing changes.
 pub fn rows_enabled() -> bool {
-    std::env::var("PLEAMAR_LAZY_ROWS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "yes")) && enabled()
+    !std::env::var("PLEAMAR_LAZY_ROWS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "no")) && enabled()
 }
 
-/// What the branches inside a row that would be made only where shown may weigh together (`Compiler::weight`)
-/// for the row to be an instance (`PLEAMAR_LAZY_ROWS_INNER`, 4000): an instance carries them all, while
-/// nested slots are not done (ola's pieces, 32–34 k instructions each, would be in every instance).
+/// A branch that cannot itself be stamped is made with its row. Above this
+/// weight (`PLEAMAR_LAZY_ROWS_INNER`) keep the old way of making rows.
 pub fn row_inner_max() -> usize {
     std::env::var("PLEAMAR_LAZY_ROWS_INNER").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4000)
 }
 
-/// How long a row instance far from the view is kept before it is detached (`PLEAMAR_LAZY_ROWS_SECS`, 1 s).
+/// How long a row instance far from the view is kept before it is detached (`PLEAMAR_LAZY_ROWS_SECS`, 0.1 s).
 pub fn row_keep_secs() -> f32 {
-    std::env::var("PLEAMAR_LAZY_ROWS_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v >= 0.0).unwrap_or(1.0)
+    std::env::var("PLEAMAR_LAZY_ROWS_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.1)
 }
 
 /// All lazy branch prototypes and per-row slots attached to a compiled `Scene`.
@@ -455,7 +454,7 @@ impl<'a> ProtoReloc<'a> {
         if p == SIZE_H_PLACEHOLDER {
             return self.slot.size_h;
         }
-        if p.0 & HOST_ID != 0 { return PropId(p.0 & !HOST_ID); }
+        if self.slot.instance.is_none() && p.0 & HOST_ID != 0 { return PropId(p.0 & !HOST_ID); }
         let x = p.0 as usize;
         if x >= self.proto.src_props && x < self.proto.src_props + self.proto.props.len() {
             return PropId((x - self.proto.src_props + self.block.props.start) as u32);
@@ -467,7 +466,7 @@ impl<'a> ProtoReloc<'a> {
     }
 
     fn fact(&self, f: FactId) -> FactId {
-        if f.0 & HOST_ID != 0 { return FactId(f.0 & !HOST_ID); }
+        if self.slot.instance.is_none() && f.0 & HOST_ID != 0 { return FactId(f.0 & !HOST_ID); }
         let x = f.0 as usize;
         if x >= self.proto.src_facts && x < self.proto.src_facts + self.proto.facts.len() {
             return FactId((x - self.proto.src_facts + self.block.facts.start) as u32);
@@ -507,7 +506,7 @@ impl<'a> ProtoReloc<'a> {
     }
 
     fn local_zone(&self, z: ZoneId) -> ZoneId {
-        if z.0 & HOST_ID != 0 { return ZoneId(z.0 & !HOST_ID); }
+        if self.slot.instance.is_none() && z.0 & HOST_ID != 0 { return ZoneId(z.0 & !HOST_ID); }
         ZoneId(self.block.zones.start as u32 + z.0)
     }
 
@@ -1864,7 +1863,7 @@ pub struct SlotState {
     pub measured: Option<u64>,
     pub has_piece: bool,
     pub seen_record: bool,
-    pub text_sizes: Vec<(usize, f32)> ,
+    pub text_sizes: Vec<(usize, f32)>,
 }
 
 #[derive(Default)]

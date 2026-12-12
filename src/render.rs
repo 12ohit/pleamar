@@ -2627,6 +2627,41 @@ pub fn run(
         // their compiled prototype in place, and detach hidden ones after their grace time.
         lazy_wake = None;
         let mut unit_measured = false;
+        macro_rules! sync_slots {
+            ($plugins:expr, $resized:expr, $quiet:expr, $late:expr) => {
+                sync_lazy_branches(
+                    &mut scene,
+                    &mut lazy_rt,
+                    &mut unit_loader,
+                    &op.to_self,
+                    $plugins,
+                    &mut unit_measured,
+                    &mut props,
+                    &mut facts,
+                    &texts,
+                    &mut force_binds,
+                    &mut rules,
+                    &mut inside,
+                    &mut was_live,
+                    &mut keeps,
+                    &mut kept,
+                    &mut sticks,
+                    &mut stuck,
+                    &mut stuck_resting,
+                    &mut follows,
+                    &mut readers,
+                    &mut onlookers,
+                    &mut draw,
+                    &mut letters,
+                    &mut zone_memo,
+                    selection.as_ref().map(|s| s.at),
+                    editing.as_ref().or(parked.as_ref()).map(|e| e.field),
+                    $resized,
+                    $quiet,
+                    $late,
+                )
+            };
+        }
         if lazy_rt.active() {
             let wheel_active = wheel_latch.is_some_and(|l| crate::clock::now().saturating_duration_since(l.at) < WHEEL_LATCH);
             if !wheel_active {
@@ -2642,7 +2677,7 @@ pub fn run(
                     let (changed, pending) = row_size::measure(&scene, &mut lazy_rt, &mut props, &facts, &texts, &mut letters, &mut readers);
                     resized |= changed;
                     if !pending { break; }
-                    crate::text::workshop_idle(if filming { Duration::from_secs(10) } else { MEASURE_PATIENCE });
+                    crate::text::workshop_idle(if filming { Duration::from_secs(10) } else { Duration::from_millis(24) });
                     let mut arrived = false;
                     for m in rx.try_iter() {
                         match m {
@@ -2654,36 +2689,7 @@ pub fn run(
                     draw.forget_kept_for(letters.take_arrived());
                 }
             }
-            let (changed, wake) = sync_lazy_branches(
-                &mut scene,
-                &mut lazy_rt,
-                &mut unit_loader,
-                &op.to_self,
-                &mut start_plugins,
-                &mut unit_measured,
-                &mut props,
-                &mut facts,
-                &texts,
-                &mut force_binds,
-                &mut rules,
-                &mut inside,
-                &mut was_live,
-                &mut keeps,
-                &mut kept,
-                &mut sticks,
-                &mut stuck,
-                &mut stuck_resting,
-                &mut follows,
-                &mut readers,
-                &mut onlookers,
-                &mut draw,
-                &mut letters,
-                &mut zone_memo,
-                selection.as_ref().map(|s| s.at),
-                editing.as_ref().or(parked.as_ref()).map(|e| e.field),
-                resized,
-                quiet,
-            );
+            let (changed, wake) = sync_slots!(&mut start_plugins, resized, quiet, false);
             texts.extend(scene.texts[resources.0..].iter().map(|(_, v)| v.clone()));
             if scene.signals.len() != resources.1 {
                 crate::scene::LOGIC_HEARS.lock().unwrap().extend(scene.signals[resources.1..].iter().filter(|s| s.1).map(|s| s.0));
@@ -4423,6 +4429,7 @@ pub fn run(
         // A page asleep, as a copy: neither its rules nor its drawing. (Its condition
         // read again: the rules of the round before may have changed it.)
         let pages_asleep: Vec<&crate::scene::Page> = scene.pages_asleep(Ctx { props: &props, facts: &facts, seen: None });
+        let hidden_ranges: Vec<_> = asleep.iter().map(|t| t.instrs.clone()).chain(pages_asleep.iter().map(|p| p.instrs.clone())).collect();
         let rule_asleep = |k: usize| asleep.iter().any(|t| t.rules.contains(&k)) || pages_asleep.iter().any(|t| t.rules.contains(&k)) || lazy_rt.detached_rules.iter().any(|r| r.contains(&k));
 
         // What is bound is brought up to date before the rules too, when a
@@ -5837,6 +5844,21 @@ pub fn run(
             };
         }
 
+        // A wheel, a jump or keep: visible may have crossed the whole margin
+        // since the first look. Stamp the missing rows before this same paint.
+        // Live mounts and branches have already come in with their rows above.
+        let c = Ctx { props: &props, facts: &facts, seen: None };
+        if scene.lazy.slots.iter().zip(&lazy_rt.slots).any(|(s, st)| s.row && st.block.is_none() && s.when.is_true(c)) {
+            let (changed, _) = sync_slots!(&mut Vec::new(), false, false, true);
+            if changed {
+                z_memo = None;
+                compose_memo = None;
+                zs.of = (0, 0, 0);
+                agent_index = None;
+                alive = true;
+            }
+        }
+
         // The popups: open while their fact is true, where and how their expressions
         // say. If they change place or size while open, they are remade.
         popups.resize(scene.popups.len(), None);
@@ -6002,10 +6024,7 @@ pub fn run(
         let to_paint: &[Instr] = if warning.is_some() { &with_warning } else { &scene.instrs };
         draw.set_attached_edges(scene.surface().anchor.attached_edges());
         let reading = crate::clock::now();
-        let skip: Vec<std::ops::Range<usize>> = asleep
-            .iter()
-            .map(|t| t.instrs.clone())
-            .chain(pages_asleep.iter().map(|p| p.instrs.clone()))
+        let skip: Vec<std::ops::Range<usize>> = hidden_ranges.into_iter()
             .chain(lazy_rt.detached_instrs.iter().cloned())
             .collect();
         draw.skip = skip;
@@ -12996,6 +13015,7 @@ fn sync_lazy_branches(
     editing: Option<usize>,
     resized: bool,
     quiet: bool,
+    after_scroll: bool,
 ) -> (bool, Option<Instant>) {
     let now = crate::clock::now();
     let grace = crate::lazy::LazyRuntime::grace();
@@ -13029,7 +13049,7 @@ fn sync_lazy_branches(
 
     // Nothing the conditions read has changed since a look that changed nothing: the same answer.
     // (Not when an instance was swapped for a new compile of its unit just above: that is a change.)
-    if !changed && swapped.is_empty() {
+    if !after_scroll && !changed && swapped.is_empty() {
         if let Some(wake) = rt.looked_already(scene, props, facts, quiet, now) {
             return (false, wake);
         }
@@ -13038,31 +13058,33 @@ fn sync_lazy_branches(
     // A new text is measured in composition. For a list starting at its end,
     // find the scroll it will have before that first measurement, then test
     // proximity against the final positions at that scroll.
-    let mut initial = Vec::new();
+    let mut layout = Vec::new();
     if resized {
-        let place = |props: &mut Props| {
-        for _ in 0..2 {
-            for k in 0..scene.lazy.base_behaviors {
-                match &scene.behaviors[k] {
-                    Behavior::Bind { prop, to } => {
-                        let v = to.eval(Ctx { props, facts, seen: None });
-                        props.set(prop.0 as usize, v);
-                    }
-                    Behavior::Places { places, lengths, start, at } => {
-                        crate::scene::run_places(places, lengths, start, at, props.all_mut(), facts, |_| {});
-                        for p in at {
-                            props[p.0 as usize].settle();
+        layout = props.to_vec();
+        let props = layout.as_mut_slice();
+        let place = |props: &mut [Animated]| {
+            for _ in 0..2 {
+                for k in 0..scene.lazy.base_behaviors {
+                    match &scene.behaviors[k] {
+                        Behavior::Bind { prop, to } => {
+                            let v = to.eval(Ctx { props, facts, seen: None });
+                            props[prop.0 as usize].set(v);
                         }
+                        Behavior::Places { places, lengths, start, at } => {
+                            crate::scene::run_places(places, lengths, start, at, props, facts, |_| {});
+                            for p in at {
+                                props[p.0 as usize].settle();
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-        }
         };
         if !rt.first_sizes.is_empty() {
             for &(i, before, _) in &rt.first_sizes {
                 let s = &scene.lazy.slots[i];
-                for (id, v) in [s.size_w, s.size_h].into_iter().zip(before) { props.set(id.0 as usize, v); }
+                for (id, v) in [s.size_w, s.size_h].into_iter().zip(before) { props[id.0 as usize].set(v); }
             }
             place(props);
             for &k in sticks.iter() {
@@ -13070,44 +13092,32 @@ fn sync_lazy_branches(
                     && facts[pinned.0 as usize] > 0.5
                     && stuck.get(&k).is_none_or(|&(u, shown, _)| !shown || u <= 0.5)
                 {
-                    initial.push((*scroll, props[scroll.0 as usize].clone()));
                     let v = until.eval(Ctx { props, facts, seen: None });
-                    props.set(scroll.0 as usize, v);
+                    props[scroll.0 as usize].set(v);
                 }
             }
             for &(i, _, size) in &rt.first_sizes {
                 let s = &scene.lazy.slots[i];
-                for (id, v) in [s.size_w, s.size_h].into_iter().zip(size) { props.set(id.0 as usize, v); }
+                for (id, v) in [s.size_w, s.size_h].into_iter().zip(size) { props[id.0 as usize].set(v); }
             }
         }
         place(props);
-    }
-    // A stick can go from the provisional end to the measured end before
-    // we next look. Have both sets of rows ready for that first move.
-    let mut at_end = Vec::new();
-    if !initial.is_empty() {
-        let mut end = props.to_vec();
-        for &k in sticks.iter() {
-            if let Behavior::Stick { scroll, until, pinned, .. } = &scene.behaviors[k]
-                && facts[pinned.0 as usize] > 0.5
-            {
-                end[scroll.0 as usize].set(until.eval(Ctx { props, facts, seen: None }));
-            }
-        }
-        let c = Ctx { props: &end, facts, seen: None };
-        at_end.extend(scene.lazy.slots.iter().map(|s| s.row && s.when.is_true(c)));
     }
     // Newly attached rows append their sites. Visit those in this pass too.
     let mut next_site = 0;
     while next_site < scene.lazy.slots.len() {
         let slot_idx = next_site;
         next_site += 1;
+        if after_scroll && (!scene.lazy.slots[slot_idx].row || rt.slots[slot_idx].block.is_some()) {
+            continue;
+        }
         // What is shown: its `when` and, for a mount chosen by a value, the candidate the value
         // picks (none: nothing, like `when` false).
         let (holds, choice) = {
             let slot = &scene.lazy.slots[slot_idx];
             let c = Ctx { props, facts, seen: None };
-            let when = slot.when.is_true(c) || rt.slots[slot_idx].has_piece || at_end.get(slot_idx) == Some(&true);
+            let view = if slot.row && !layout.is_empty() { Ctx { props: &layout, ..c } } else { c };
+            let when = slot.when.is_true(view) || rt.slots[slot_idx].has_piece;
             let choices = scene.lazy.choices(slot);
             let choice = if choices.is_empty() { Some(usize::MAX) } else { picked_choice(slot, choices, c, live_texts) };
             (when && choice.is_some(), choice)
@@ -13251,6 +13261,26 @@ fn sync_lazy_branches(
             let state = &rt.slots[slot_idx];
             // Keep a live piece, and the instruction or zone a hand is using.
             let held = state.children.iter().any(|&i| rt.slots[i].block.is_some())
+                || (scene.lazy.slots[slot_idx].row && state.block.as_ref().is_some_and(|b| {
+                    // A change made by the person (for example a step opened)
+                    // must survive leaving the view. Binds and hover springs do
+                    // not count as edits.
+                    b.rules.clone().any(|k| scene.rules[k].effects.iter().any(|effect| {
+                        let fact_changed = |id: FactId| {
+                            let j = id.0 as usize;
+                            b.facts.contains(&j) && facts[j] != scene.facts[j].1
+                        };
+                        match effect {
+                            Effect::Fact(id, _) | Effect::Toggle(id) => fact_changed(*id),
+                            Effect::FactAt(ids, ..) => ids.iter().copied().any(fact_changed),
+                            Effect::Animate(t) => {
+                                let j = t.prop.0 as usize;
+                                b.props.contains(&j) && props[j].target != scene.props[j].1
+                            }
+                            _ => false,
+                        }
+                    }))
+                }))
                 || state.block.as_ref().is_some_and(|b| selected.is_some_and(|k| b.instrs.contains(&k))
                     || b.zones.clone().any(|k| inside.get(k) == Some(&true))
                     || editing.is_some_and(|t| scene.instrs[b.instrs.clone()].iter().any(|i| matches!(i, Instr::Field(f) if f.text.0 as usize == t))));
@@ -13274,7 +13304,6 @@ fn sync_lazy_branches(
         }
     }
 
-    for (scroll, was) in initial { props[scroll.0 as usize] = was; }
     for &(i, before, _) in &rt.first_sizes {
         if rt.slots[i].block.is_none() {
             let slot = &scene.lazy.slots[i];

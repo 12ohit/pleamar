@@ -141,6 +141,9 @@ impl<'a> Compiler<'a> {
         let (mut w_ps, mut w_fs) = (Vec::new(), Vec::new());
         when.inputs(&mut w_ps, &mut w_fs);
         if !w_ps.is_empty() || !when.only_inputs() {
+            if self.lazy.row_proto && row.k == 0 {
+                self.e.lazy.row_notes.insert(format!("{} at {}: its presence reads properties", row.model, crate::language::location(files, child.line)));
+            }
             refused("its row's presence reads properties");
             return None;
         }
@@ -312,7 +315,7 @@ impl<'a> Compiler<'a> {
         let mut fail: Option<String> = None;
         let heavy = std::mem::take(&mut self.lazy.heavy_inside);
         if self.lazy.row_proto && heavy > 0 && heavy >= crate::lazy::row_inner_max() {
-            fail = Some(format!("holds branches made only where shown (weighing {heavy} together): a row instance would carry them (nested slots not done)"));
+            fail = Some(format!("its branches without slots weigh {heavy} together"));
         } else if let Err(e) = &body_res {
             fail = Some(format!("compile error: {}", e.message));
         } else if self.errors.len() > at_errors {
