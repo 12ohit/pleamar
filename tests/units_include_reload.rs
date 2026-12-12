@@ -67,7 +67,8 @@ fn command(dir: &Path, seconds: &str) -> Command {
         .env("PLEAMAR_NO_SKILL_REFRESH", "1")
         .env("PLEAMAR_READ_AHEAD", "off")
         .env("PLEAMAR_SCENE_CACHE_LOG", "1")
-        .env("PLEAMAR_LAZY_CHECK", "1");
+        .env("PLEAMAR_LAZY_CHECK", "1")
+        .env("PLEAMAR_INCLUDE_UNITS", "1");
     c.arg("--scene").arg(dir.join("host.plm")).arg("--film").arg(dir.join("frames")).args(["--no-hud", "--seconds", seconds, "--fps", "4"]);
     c
 }

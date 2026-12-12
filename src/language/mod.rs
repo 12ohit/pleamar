@@ -150,7 +150,9 @@ impl Reader {
             };
             if !matches!(n.head.first().map(|f| &f.kind), Some(TokenKind::Id(p)) if p == "include") {
                 let is_scene = matches!(n.head.first().map(|f| &f.kind), Some(TokenKind::Id(p)) if p == "scene");
-                let was = std::mem::replace(&mut self.scene_level, is_scene && self.open_stack.len() == 1);
+                // A `group` of the scene's level is still the scene's level (an include in it may become a unit).
+                let is_group = self.scene_level && matches!(n.head.first().map(|f| &f.kind), Some(TokenKind::Id(p)) if p == "group");
+                let was = std::mem::replace(&mut self.scene_level, (is_scene || is_group) && self.open_stack.len() == 1);
                 if let Some(body) = n.body.as_mut() {
                     self.resolve_includes(path, body)?;
                 }
@@ -226,6 +228,9 @@ impl Reader {
                 entries.iter().any(|e| matches!(e, tree::Entry::Node(x) if matches!(x.head.first().map(|f| &f.kind), Some(TokenKind::Id(p)) if p == "include") || x.body.as_deref().is_some_and(has_include)))
             }
             let as_unit = self.scene_level && imports == 0 && include_units::enabled() && !has_include(&body);
+            if std::env::var_os("PLEAMAR_INCLUDE_LOG").is_some() {
+                eprintln!("includes · {} (from {} line {}, depth {}): scene level {}, imports {imports}, nested includes {}, enabled {}", target.file_name().unwrap_or_default().to_string_lossy(), path.file_name().unwrap_or_default().to_string_lossy(), n.line % PER_FILE, self.open_stack.len(), self.scene_level, has_include(&body), include_units::enabled());
+            }
             let was = std::mem::replace(&mut self.scene_level, false);
             self.resolve_includes(&target, &mut body)?;
             self.scene_level = was;
@@ -770,6 +775,10 @@ fn read_with_symbols(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) 
         let blamed = include_units::blame(&said);
         if std::env::var_os("PLEAMAR_INCLUDE_LOG").is_some() {
             eprintln!("includes · {path}: {} errors, {blamed} in units' mounts, try {tries}", said.len());
+            for (line, message) in &said {
+                let first_line = message.lines().next().unwrap_or_default();
+                eprintln!("includes ·   file {} line {}: {}", line / PER_FILE, line % PER_FILE, first_line.chars().take(170).collect::<String>());
+            }
         }
         if blamed == 0 {
             break;

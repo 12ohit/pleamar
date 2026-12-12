@@ -19,7 +19,7 @@
 //!   And if a scene with units does not compile, it is read again with every include inline
 //!   (`language::read_with_symbols`), so a mistake is told as it always was.
 //!
-//! `PLEAMAR_INCLUDE_UNITS=0` turns it off.
+//! `PLEAMAR_INCLUDE_UNITS=1` turns it on (`0` off again).
 
 use super::tokens::{Token, TokenKind};
 use super::tree::{Entry, Node};
@@ -36,8 +36,11 @@ pub(crate) const END: &str = "include·end";
 /// The `as` name of the mount of an include: no instance prefix (its names are the host's).
 pub(crate) const AS_PREFIX: &str = "inc·";
 
-/// Whether includes may become units by default.
-const DEFAULT: bool = true;
+/// Whether includes may become units by default. Off: on ola's real scene, with its includes inside a
+/// `group`, 13 of 16 became units but the scene as a whole did not compile with them (names of a page, a
+/// unit mounting a unit) and is read again inline, which costs more than it saves (docs/design-units.md,
+/// 8.3). `PLEAMAR_INCLUDE_UNITS=1` turns it on.
+const DEFAULT: bool = false;
 
 thread_local! {
     /// A reading that must keep every include inline (the second try after one with units failed).
@@ -272,12 +275,23 @@ fn slice(text: &str, from: usize, to: usize) -> String {
 /// The names a statement mentions: every word with its dotted beginnings (`items.3.v` is `items`,
 /// `items.3`, `items.3.v`), and the names inside a text's `{…}`.
 fn mentions(e: &Entry, out: &mut BTreeSet<String>) {
-    fn words(t: &Token, out: &mut BTreeSet<String>) {
+    walk_words(e, &mut |w| {
+        out.insert(w);
+    });
+}
+
+/// How many times each name is mentioned in a statement (as `mentions` sees them).
+fn mention_counts(e: &Entry, out: &mut HashMap<String, usize>) {
+    walk_words(e, &mut |w| *out.entry(w).or_default() += 1);
+}
+
+fn walk_words(e: &Entry, out: &mut dyn FnMut(String)) {
+    fn words(t: &Token, out: &mut dyn FnMut(String)) {
         let mut add = |w: &str| {
             let mut upto = 0;
             for part in w.split('.') {
                 upto += part.len();
-                out.insert(w[..upto].to_owned());
+                out(w[..upto].to_owned());
                 upto += 1;
             }
         };
@@ -300,8 +314,28 @@ fn mentions(e: &Entry, out: &mut BTreeSet<String>) {
         Entry::Prop { value, .. } => value.iter().for_each(|t| words(t, out)),
         Entry::Node(n) => {
             n.head.iter().for_each(|t| words(t, out));
-            n.body.as_deref().unwrap_or(&[]).iter().for_each(|b| mentions(b, out));
+            n.body.as_deref().unwrap_or(&[]).iter().for_each(|b| walk_words(b, out));
         }
+    }
+}
+
+/// The names a statement declares inside it (a zone, a named stack, a `let` in a group): the unit's own
+/// once it is one, so nothing outside it may read them.
+fn declared_inside(e: &Entry, out: &mut BTreeSet<String>) {
+    let Entry::Node(n) = e else { return };
+    let named = match head_word(n) {
+        "let" | "column" | "row" | "group" | "stack" | "scroll" | "list" | "grid" => word(n.head.get(1)),
+        "zone" => n.head.iter().skip(1).rev().find_map(|t| match &t.kind {
+            TokenKind::Id(w) => Some(w.as_str()),
+            _ => None,
+        }),
+        _ => None,
+    };
+    if let Some(w) = named.filter(|w| *w != "in") {
+        out.insert(w.to_owned());
+    }
+    for b in n.body.as_deref().unwrap_or(&[]) {
+        declared_inside(b, out);
     }
 }
 
@@ -323,16 +357,34 @@ struct Host {
     /// The host's models and events as written (to declare them again in a library).
     decls: BTreeMap<String, String>,
     springs: BTreeMap<String, String>,
+    /// Names the scene declares more than once (a `let` taken again further on): a unit cannot tell which
+    /// one it reads at its place, so what reads them stays inline.
+    dups: BTreeSet<String>,
 }
 
 fn scan_host(body: &[Entry], files: &[(PathBuf, String)]) -> Host {
     let mut kinds: BTreeMap<String, Kind> = BTreeMap::new();
     let mut decls = BTreeMap::new();
     let mut springs = BTreeMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
     let mut cache: HashMap<usize, Vec<Token>> = HashMap::new();
+    // What a group of the scene declares is the scene's too (a component's or a row's is not).
+    fn flatten<'a>(body: &'a [Entry], out: &mut Vec<&'a Entry>) {
+        for e in body {
+            out.push(e);
+            if let Entry::Node(n) = e
+                && !matches!(head_word(n), "component" | "for" | "library" | "part" | "mount")
+                && let Some(inner) = n.body.as_deref()
+            {
+                flatten(inner, out);
+            }
+        }
+    }
+    let mut flat = Vec::new();
+    flatten(body, &mut flat);
     // Lets can read lets: two rounds settle the colours that name colours.
     for round in 0..2 {
-        for e in body {
+        for &e in &flat {
             let Entry::Node(n) = e else { continue };
             let Some(name) = word(n.head.get(1)) else { continue };
             let kind = match head_word(n) {
@@ -352,6 +404,9 @@ fn scan_host(body: &[Entry], files: &[(PathBuf, String)]) -> Host {
                 _ => continue,
             };
             kinds.insert(name.to_owned(), kind);
+            if round == 0 {
+                *counts.entry(name.to_owned()).or_default() += 1;
+            }
             if round == 0 && kind == Kind::Prop && head_word(n) == "prop" {
                 let k = n.line / PER_FILE;
                 if let Some((_, text)) = files.get(k) {
@@ -377,7 +432,8 @@ fn scan_host(body: &[Entry], files: &[(PathBuf, String)]) -> Host {
             }
         }
     }
-    Host { kinds, decls, springs }
+    let dups = counts.into_iter().filter(|(_, n)| *n > 1).map(|(w, _)| w).collect();
+    Host { kinds, decls, springs, dups }
 }
 
 /// The library written for a part's text, and what it shares with the host (`names`).
@@ -491,6 +547,9 @@ fn build(text: &str, host: &Host) -> Result<Built, String> {
         }
         let kind = own_kinds.get(name).or_else(|| host.kinds.get(name)).copied();
         let Some(kind) = kind else { continue };
+        if host.dups.contains(name) && !own_kinds.contains_key(name) {
+            return Err(format!("it reads '{name}', which the scene declares more than once"));
+        }
         kinds.insert(name.clone(), kind);
         match kind {
             Kind::Prop | Kind::Number => names.push((name.clone(), SharedKind::Number)),
@@ -538,7 +597,7 @@ fn shared_text(names: &[(String, SharedKind)]) -> String {
 pub(crate) fn rebuild(at: &Path) -> Result<(), String> {
     let old = spec(at).ok_or("not an include unit")?;
     let text = inputs::read_to_string(&old.real).map_err(|e| format!("{}: {e}", old.real.display()))?;
-    let host = Host { kinds: old.host_kinds.clone(), decls: old.host_decls.clone(), springs: old.host_springs.clone() };
+    let host = Host { kinds: old.host_kinds.clone(), decls: old.host_decls.clone(), springs: old.host_springs.clone(), dups: BTreeSet::new() };
     let built = build(&text, &host).map_err(|why| format!("{}: it cannot be a unit now: {why}", old.real.display()))?;
     if built.host_part != old.host_part {
         return Err(format!("{}: what it declares for the host (props, facts, texts, models, events, lets) changed", old.real.display()));
@@ -564,18 +623,38 @@ pub(crate) fn apply(entries: &mut Vec<Entry>, files: &[(PathBuf, String)]) {
             continue;
         }
         let Some(body) = scene.body.as_mut() else { continue };
-        apply_body(body, files);
+        if !has_marker(body) {
+            continue;
+        }
+        MOUNT_AT.with(|m| m.borrow_mut().clear());
+        let host = scan_host(body, files);
+        let mut total = HashMap::new();
+        body.iter().for_each(|e| mention_counts(e, &mut total));
+        let mut k = 0usize;
+        apply_body(body, files, &host, &total, &mut k);
     }
 }
 
-fn apply_body(body: &mut Vec<Entry>, files: &[(PathBuf, String)]) {
+/// Whether an include in this body (or in the groups of it) is marked.
+fn has_marker(body: &[Entry]) -> bool {
+    body.iter().any(|e| is_marker(e, BEGIN) || matches!(e, Entry::Node(n) if head_word(n) == "group" && n.body.as_deref().is_some_and(has_marker)))
+}
+
+fn apply_body(body: &mut Vec<Entry>, files: &[(PathBuf, String)], host: &Host, total: &HashMap<String, usize>, k: &mut usize) {
+    // The groups of the scene first: what they hold is the same.
+    for e in body.iter_mut() {
+        if let Entry::Node(n) = e
+            && head_word(n) == "group"
+            && let Some(inner) = n.body.as_mut()
+            && has_marker(inner)
+        {
+            apply_body(inner, files, host, total, k);
+        }
+    }
     if !body.iter().any(|e| is_marker(e, BEGIN)) {
         return;
     }
-    MOUNT_AT.with(|m| m.borrow_mut().clear());
-    let host = scan_host(body, files);
     let mut out: Vec<Entry> = Vec::with_capacity(body.len());
-    let mut k = 0usize;
     let mut i = 0usize;
     let mut made = 0usize;
     let mut left = 0usize;
@@ -604,7 +683,28 @@ fn apply_body(body: &mut Vec<Entry>, files: &[(PathBuf, String)]) {
                 Some((_, t)) => t.clone(),
                 None => inputs::read_to_string(&real).map_err(|e| e.to_string())?,
             };
-            let built = build(&text, &host)?;
+            let built = build(&text, host)?;
+            // What the unit declares inside its groups is its own: if the host or another include reads it,
+            // it stays inline.
+            let mut inside = BTreeSet::new();
+            let mut mine: HashMap<String, usize> = HashMap::new();
+            for e in region {
+                if classify(e) == Class::Unit {
+                    declared_inside(e, &mut inside);
+                }
+                mention_counts(e, &mut mine);
+            }
+            if let Some(name) = inside.iter().find(|n| total.get(*n).copied().unwrap_or(0) > mine.get(*n).copied().unwrap_or(0)) {
+                return Err(format!("what it declares inside, '{name}', is read outside it"));
+            }
+            // And what stays in the host (its `let`s) cannot read what went into the unit.
+            for e in region.iter().filter(|e| classify(e) != Class::Unit) {
+                let mut said = BTreeSet::new();
+                mentions(e, &mut said);
+                if let Some(name) = inside.iter().find(|n| said.contains(*n)) {
+                    return Err(format!("what stays in the host reads '{name}', which it declares inside"));
+                }
+            }
             let kept: Vec<Entry> = region.iter().filter(|e| classify(e) != Class::Unit && !matches!(classify(e), Class::Refused(_))).cloned().collect();
             if kept.len() == region.len() {
                 return Err("it draws nothing and has no rules".into());
@@ -626,13 +726,13 @@ fn apply_body(body: &mut Vec<Entry>, files: &[(PathBuf, String)]) {
                         Token { kind: TokenKind::Sym("("), line: begin.line, col: begin.col },
                         Token { kind: TokenKind::Sym(")"), line: begin.line, col: begin.col },
                         Token { kind: TokenKind::Id("as".into()), line: begin.line, col: begin.col },
-                        Token { kind: TokenKind::Id(format!("{AS_PREFIX}{k}")), line: begin.line, col: begin.col },
+                        Token { kind: TokenKind::Id(format!("{AS_PREFIX}{}", *k)), line: begin.line, col: begin.col },
                     ],
                     body: None,
                     line: begin.line,
                     col: begin.col,
                 };
-                k += 1;
+                *k += 1;
                 register(at, Spec { real: real.clone(), source: built.source, shared, host_decls: built.decls, host_kinds: built.kinds, host_springs: host.springs.clone(), host_part: built.host_part });
                 out.extend(kept);
                 out.push(Entry::Node(mount));

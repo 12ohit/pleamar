@@ -301,20 +301,22 @@ Tests: `tests/units_logic.rs` (frames equal to the imported plugin's, once start
 
 ## 8. Includes as units (track N, 2026-12-12)
 
-An `include "chat/launcher.plm"` of the scene's body is a **transparent unit**: the part's drawing and rules are
-compiled alone (as a unit), kept by content, and mounted where the `include` stood; the names it declares and
-the names it reads are the host's, with no `as` prefix. Switch: `PLEAMAR_INCLUDE_UNITS=0` turns it off (inline,
-as before). Code: `src/language/include_units.rs` (the rewrite), `mount_statement.rs` (the transparent mount),
-`reload.rs` (the swap).
+An `include "chat/launcher.plm"` of the scene's body (or of a `group` of it) is a **transparent unit**: the part's
+drawing and rules are compiled alone (as a unit), kept by content, and mounted where the `include` stood; the
+names it declares and the names it reads are the host's, with no `as` prefix. **Off by default**:
+`PLEAMAR_INCLUDE_UNITS=1` turns it on, `0` off (see 8.3 for why). Code: `src/language/include_units.rs` (the
+rewrite), `mount_statement.rs` (the transparent mount), `reload.rs` (the swap). Tests: `tests/units_include.rs`
+(+ `units_include.plm`, `units_include_group.plm`, `units_include/`), `tests/units_include_reload.rs`.
 
 ### 8.1 How
 
 1. The reader (`resolve_includes`) splices the part as ever, and marks it (`include·unit` … `include·end`) when
-   the include is a direct child of the main file's `scene`, has no `import`s before its `part` and no `include`
-   of its own. Includes `while …` (pages) keep their page marks around the unit's marks.
+   the include is a direct child of the main file's `scene` or of a `group` that is (`Reader::scene_level`), has
+   no `import`s before its `part` and no `include` of its own. Includes `while …` (pages) keep their page marks
+   around the unit's marks.
 2. `include_units::apply` (after the includes are resolved, before the imports) rewrites each marked region, with
-   the table of what the host declares at its scene's level (`prop`/`pose`, `fact`, `text NAME =`, `model`,
-   `event`, `image NAME =`, `let` — a `let` is a colour when it is written as one):
+   the table of what the scene declares (`prop`/`pose`, `fact`, `text NAME =`, `model`, `event`, `image NAME =`,
+   `let` — a `let` is a colour when it is written as one; groups included, components and rows not):
    - **Stays in the host**, as it is today: the part's `prop`, `pose`, `fact`, `text NAME = …`, `model`, `event`,
      `image NAME = …` and `let`. They are the host's names: the host, the other includes and the logic read
      and write them as ever; the host reads them in its first two passes, which are cheap.
@@ -328,35 +330,70 @@ as before). Code: `src/language/include_units.rs` (the rewrite), `mount_statemen
      never the host's values): a `prop` and a `fact` and a `text` are the host's own (direct, so the unit writes
      them: `on press: slide: 1`), a `let` is a hidden property bound to it (a colour: four), a model or an event
      is declared again in the library (its interface, mapped by bare name to the host's: `iface_host` with an
-     empty instance name). A part's own `let`s are copied into the component, not shared.
+     empty instance name). A part's own `let`s are copied into the component, not shared. A `prop` the host gave
+     a spring (`~calm`) is declared with it in the unit's in-memory host, so `slide: 1` in a unit goes with the
+     same spring (`Spec::host_springs`; without it the unit's rule ran with the default one: one frame ahead).
    - A `mount "<hidden path>" Piece() as inc·K` replaces the statements (K counts the includes of the scene); the
      compiler mounts it as any unit (`Pending::include_shared` is the table's `SharedHost`).
-3. **Fallback** — a part that cannot be a unit stays inline, with one line on stderr
-   `note · include FILE inlined: WHY` (a loose property, a component call, `component`/`surface`/`layer`/… at its
-   top, an `import`, a host image it reads, no drawing at all…). And if the scene with units does not compile
-   (the host reads a name only inline shows, a `let` of the wrong type, a unit that cannot see something), it is
-   read again with **every include inline** (`note · FILE: read again with its includes inline: …`), so every
-   mistake is told as it always was.
+3. **Fallback**, in three layers; the first two say it on stderr, one line each:
+   - *Per include*, before: `note · include FILE inlined: WHY` for a part that cannot be a unit (a loose property,
+     a component call, `component`/`surface`/`layer`/… at its top, an `import`, a host image it reads, no drawing
+     at all; a name it declares inside its groups that the host or another include reads, or that one of its own
+     host-staying `let`s reads; a name the scene declares more than once that it reads).
+   - *Per include*, after: if the scene with units does not compile and some errors fall on a unit's mount (the
+     unit does not compile alone, cannot be mounted, reads something the host has not), those includes are denied
+     and the scene is read again with the rest still units (up to 6 tries; `PLEAMAR_INCLUDE_LOG=1` says what
+     each try found).
+   - *Whole*: errors left in the host (it reads a name only inline shows) → the scene is read again with **every
+     include inline** (`note · FILE: read again with its includes inline: …`), so every mistake is told as it
+     always was. A unit's own in-memory host is compiled by a nested reading; only the outermost counts and retries
+     (`include_units::Reading`).
 4. **Cache**: the unit's key is its library's bytes + the shared table (names and kinds) + the engine's build, as any
    unit. The table is only what the part mentions, so a change elsewhere in the host does not recompile it.
 5. **Hot reload** (point 2): the include's file is the unit's, not the host's (`host_files` leaves it out). When it
    changes, `reload::plan` writes the library again from the file (`include_units::rebuild`) against the names it
-   was written with and swaps the one unit (`reload · FILE: only units changed: … swapped in`). If what the part
-   declares for the host (the statements that stay in it) changed, or it reads a host name it did not before, or it
-   cannot be a unit any more: the scene is read again whole, as before.
+   was written with and swaps the one unit (`reload · FILE: only units changed: … swapped in`; film in
+   `units_include_reload.rs`: the last frame equals a fresh start). If what the part declares for the host (the
+   statements that stay in it) changed, or it reads a host name it did not before, or it cannot be a unit any
+   more: the scene is read again whole, as before.
 
 ### 8.2 Limits (what is left)
 
-- Only includes at the scene's level; one inside a group, a `for` row or a component stays inline (a row's would
-  need the row's names bound, the mount in a `for` exists but the table does not know the row variable).
+- Includes at the scene's level or in a `group` of it; one inside a `for` row, a component or another kind of
+  node stays inline (a row's would need the row's names bound).
 - A part that includes another (`picker` → `stickerpick`, `thread` → `appline`, `built` → `builtstate`) stays inline.
 - A part that calls a component (its own file's or the scene's) stays inline: the unit would need its source in its
   key. Next step: compile the component's source into the library (the source goes in the key).
-- Names a part declares inside its groups (zones, named stacks and their `.width`, `.scroll`) are the unit's own: if
-  the host or another include reads one, the scene does not compile with units and is read again inline (said).
-  Next step: report which include declares the name and read only that include inline.
+- A part that includes pages, or is a page of its own with `while`, has not been tried against a page's names
+  (8.3 shows where it breaks).
 - A change in what the part declares for the host (a new `fact`, a `let`) reads the whole scene again. Next step:
   those few statements are the host's first passes and could be re-read alone.
 - Rows made (stretch 3): a list that grows past its rows inside an include still reads the whole scene again; the
   include's unit would recompile with more rows if its models' rows were part of its key and the host's names
-  stayed unchanged.
+  stayed unchanged. Not started.
+
+### 8.3 On ola's real scene (a private copy of the design; release build; `--check ola.plm`, `PLEAMAR_LIVE_VALUES=1 PLEAMAR_LET_GO=rows`)
+
+The design's 13 `include`s of `ola.plm` (and the ones inside the parts) sit inside one `group`, not at the scene's
+level: the first version (scene level only) made 1 unit (`frame.plm`) out of 16 includes met at the top. With
+groups, **13 of 16 become units** at the first reading; 3 stay inline with their reason (`bview` reads a host
+image, `steps` reads from the host what it declares inside, `launcher` calls the component `WsIcon`).
+But the scene with units **does not compile**: after the units that fail alone are sent back inline
+(`screens` mounts a unit, `memory` and `agentpage` read names of their rows, `newversion` shares a name the host
+only has through a `let` it takes again, `prmenu` has no size to mount in a layout), 8 errors are left in the host:
+names declared in the page `chat/changes.plm` (`bw`, `cv_x`, `chat_y`, `cv_in`, `cv_w`, `chat_h`) and the
+component `WsIcon` (declared in that page) read from outside it. Where they are read from has not been found (the
+errors point to a file of the reading's list, by number); the likely cause is a unit whose shared table
+finds the page's name instead of the one it reads inline. So the scene is read again inline, as ever.
+
+| run (cache) | inline (`=0`) | units (`=1`, falls back) |
+|---|---|---|
+| cold | 4.8 s, 567 MB peak | 18.8 s, 605 MB peak |
+| warm | 0.5 s, 360 MB peak | 0.6 s, 372 MB peak |
+
+Instructions, properties, rules and zones are the same in both (360851 instructions, 110116 properties, 16739 rules,
+15127 zones, 27 prototypes in 3905 slots: it is the inline scene). So today units cost the cold read (the
+reading with units, 3 readings after the blame, the inline one) and gain nothing on this scene: hence the default
+**off**. What would turn it on: find who reads the page's names (log which file, `PLEAMAR_INCLUDE_LOG`), deny the
+include that does it, and mount the ones that remain; then measure the swap of `chat/launcher.plm` (it calls
+`WsIcon`, so it needs the component-in-the-library step first).

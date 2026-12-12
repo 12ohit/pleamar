@@ -1,0 +1,20 @@
+// expect: ok
+language 0.14
+// units_include.plm with its two includes inside a `group` that moves them (tests/units_include.rs).
+scene UnitsInclude {
+    surface { size: 320, 200 }
+    fact heard = 0
+    prop slide = 0 ~calm
+    text who = "ana"
+    event tell ->
+    let ink = #f0f0f0
+    let wide = 200 + slide * 60
+    model items max 12 { v: number }
+    box { from: 0, 0; size: 320, 200; color: #0b0e12 }
+    text "heard {heard, 0}" { at: 10, 190; anchor: left center; size: 9; color: #aaffaa }
+    group { move: 30, 20
+        include "units_include/panel.plm"
+        include "units_include/footer.plm"
+    }
+    on tell { heard = heard + 1 }
+}

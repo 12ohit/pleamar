@@ -48,7 +48,8 @@ fn command(home: &Path) -> Command {
         .env("PLEAMAR_SCENE_CACHE", "off")
         .env("PLEAMAR_READ_AHEAD", "off")
         .env("PLEAMAR_LET_GO_BRANCH_SECS", "0.5")
-        .env("PLEAMAR_LAZY_CHECK", "1");
+        .env("PLEAMAR_LAZY_CHECK", "1")
+        .env("PLEAMAR_INCLUDE_UNITS", "1");
     c
 }
 
@@ -117,6 +118,16 @@ fn the_includes_become_units() {
     let (ok, said) = check("units_include.plm");
     assert!(ok && said.contains(": ok ·"), "{said}");
     assert!(!said.contains("note · include"), "an include was left inline: {said}");
+}
+
+/// Includes inside a `group` of the scene are units too (drawn where the group puts them; the film of
+/// `units_include.plm` covers the drawing, this one that the group's includes are made).
+#[test]
+fn the_includes_of_a_group_become_units() {
+    let (ok, said) = check("units_include_group.plm");
+    assert!(ok && said.contains(": ok ·"), "{said}");
+    assert!(!said.contains("note · include"), "an include was left inline: {said}");
+    assert!(said.contains("lazy   · 2 prototype"), "two units: {said}");
 }
 
 /// The switch: off, the same scene is read with its includes inline.
