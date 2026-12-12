@@ -273,8 +273,9 @@ in the host for every instance of that name (also across the rows of a `for`), t
 - **Two of the same file**: an imported library and a mounted one (or two `as` names of one unit) are two
   plugins (names `Pad` and `M`, each its own state): both run, separately. Two mounts with the same `as
   NAME` are one.
-- **Lifetime**: it starts when the scene loads (the interface exists whether or not an instance is
-  mounted), is not started again as instances come and go, and not when only the unit's `.plm` is hot-swapped
+- **Lifetime**: its interface exists when the scene loads. Since F5, the plugin starts at the
+  first attachment under its mount name (§10). It stays running as instances come and go and
+  when only the unit's `.plm` is hot-swapped
   (`reload::swap_in` does not touch plugins). A change of the unit's logic or permissions is not a swap
   (`reload::fits` refuses it: the whole scene is read again). It starts again when its `.luau` (or a module
   it `require`s) is saved, as a plugin does, and when its interface changed (the names under `NAME.`
@@ -494,7 +495,7 @@ mount m.piece of {
   shown candidate and attaches the new one through the same `LazyRuntime` block/free-list path a row branch uses
   (the slot's block is tracked by the proto it was stamped from, `SlotState::proto`, so a block always returns to
   its own proto's free list).
-- **Each candidate compiled on first use.** The candidates are `units::load`ed (from the cache by their own
+- **Before F5**, candidates were `units::load`ed (from the cache by their own
   bytes) before the scene compiles, as separate mounts always were; a candidate nobody shows has a proto in the
   scene but no instance, no blocks, no per-instance properties or facts. The slot is a single `LazySlot` with
   `selector`/`text_selector` and `choices: Vec<SlotChoice>`; each `SlotChoice` keeps that candidate's proto and
@@ -527,4 +528,35 @@ than the synthetic box, so the row and scene-size gain scales with the piece, an
 Candidates are loaded (compiled, or from the units cache) before the scene is compiled, as separate mounts always
 were: what is deferred today is the per-instance work (no block, no argument properties, no instance maps for a
 candidate no row shows), not the unit's first compile. Compiling a candidate at its first selection (a runtime
-request to the loader) is the next step (F5).
+request to the loader) is implemented in §10.
+
+
+## 10. F5: load a unit when first selected
+
+The host reads the library's declarations, the component signature and its defaults, the logic
+path and permissions, and the dependencies to watch. It declares the interface and binds mount
+arguments during its normal passes. An interface cache entry (`.iface` under `units/`) holds
+this parsed data and the inputs that produced it. It has its own format version, independent of
+the executable's build ID, so a new build can read the interfaces it already has. Unit prototypes
+still have the executable in their key. A cached host scene stores deferred sources and bindings.
+
+A slot whose condition holds asks the loader for the selected source. One request per source is
+in flight. The loader reads the prototype cache or compiles on a worker and sends a render
+message when the result is ready. Until then the slot has zero measured size and no drawing.
+The renderer maps the chosen instance's names on arrival, stamps it through the same lazy
+block path as a row branch, and binds its size before laying out the host. A list pinned at its
+end follows that measurement on the frame it arrives. Value mounts without per-row arguments
+share the candidate table across rows.
+
+A mount's plugin starts on its first attachment under that name, with the current values of its
+interface. The host can set its facts, texts and models and register its event handlers before
+selection. A compiler error from the loader is printed once with the source position, and the
+selected slot shows the diagnostic. Other slots remain usable. A body-only edit to a deferred
+unit refreshes its source without compiling it. A loaded unit uses the existing hot swap path.
+An interface edit invalidates the host. Nested units still compile as part of their outer unit
+on first use. Transparent include units retain their existing compile and fallback path.
+
+`--check host.plm` validates every mounted body and its logic. `--check --host-only host.plm`
+checks the host with the interfaces in scope. `--grammar` lists the flag under `check_options`.
+Detached blocks still go back to their free lists after the grace period. Loaded prototypes
+remain resident for reuse.

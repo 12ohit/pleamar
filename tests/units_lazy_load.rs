@@ -23,7 +23,7 @@ impl Fixture {
         text title { at: 4, 16; size: 12; color: #000000 }
     }
 }"##);
-        fixture.write("good.luau", r#"print("piece starts with " .. text.title .. " / " .. tostring(fact.lit) .. " / " .. model.items[1].label)
+        fixture.write("good.luau", r#"text.title = "piece starts with " .. text.title .. " / " .. tostring(fact.lit) .. " / " .. model.items[1].label
 emit("tell")
 "#);
         fixture.write("bad.plm", r#"library Bad {
@@ -35,6 +35,7 @@ emit("tell")
         fixture.write("host.plm", r##"scene Test {
     surface { size: 330, 100 }
     fact selection = 0
+    fact heard = 0
     event before ->
     event first ->
     event second ->
@@ -52,7 +53,7 @@ emit("tell")
         fixture.write("host.luau", r#"text["good.title"] = "set by host"
 fact["good.lit"] = true
 model["good.items"] = {{ label = "host row" }}
-on("good.tell", function() print("host heard good.tell") end)
+on("good.tell", function() fact.heard = fact.heard + 1 end)
 "#);
         fixture
     }
@@ -132,13 +133,18 @@ fn first_selection_loads_one_unit_and_keeps_the_live_interface() {
     assert!(!hidden_log.contains("piece starts"), "{hidden_log}");
     let shown = fixture.pleamar().args([
         "--scene", "host.plm", "--film", "shown", "--no-hud", "--seconds", "2",
-        "--fps", "30", "--mouse", "emit:before@30 emit:first@100 emit:second@1000",
+        "--fps", "30", "--mouse", "emit:before@30 emit:first@100 emit:second@1000", "--record", "heard",
     ]).output().unwrap();
     let said = output(&shown);
     assert!(shown.status.success(), "{said}");
     assert_eq!(fixture.entries("unit"), 1, "{said}");
     assert_eq!(said.matches("piece starts with set by host / true / host row").count(), 1, "{said}");
-    assert_eq!(said.matches("host heard good.tell").count(), 2, "{said}");
+    let heard: Vec<_> = said.lines().filter_map(|line| {
+        let (ms, count) = line.split_once('\t')?;
+        Some((ms.parse::<f64>().ok()?, count.parse::<f32>().ok()?))
+    }).collect();
+    assert!(heard.iter().any(|&(ms, count)| ms < 100.0 && count == 1.0), "{said}");
+    assert_eq!(heard.last().map(|&(_, count)| count), Some(2.0), "{said}");
     assert_eq!(said.matches("bad.plm:4:").count(), 1, "{said}");
     assert!(said.contains("instance good") && said.contains("instance bad"), "{said}");
 
