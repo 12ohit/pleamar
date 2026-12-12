@@ -145,8 +145,12 @@ fn units_now(path: &str, changed: &[std::path::PathBuf], to_render: &Sender<ToRe
             UnitsDid::Done
         }
         Plan::Swap(list, refresh) if list.is_empty() => {
-            refresh_units(refresh, to_render, watched);
-            println!("reload · {path}: its units' files changed, not what they are: nothing to do");
+            if refresh.is_empty() {
+                println!("reload · {path}: its units' files changed, not what they are: nothing to do");
+            } else {
+                println!("reload · {path}: refreshed {} deferred unit interface(s)", refresh.len());
+                refresh_units(refresh, to_render, watched);
+            }
             // Put back as it runs (after one that did not compile): its error goes.
             let _ = to_render.send(ToRender::ReloadError(None));
             UnitsDid::Done
