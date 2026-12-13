@@ -515,21 +515,16 @@ impl<'a> Compiler<'a> {
                 shape: k.shape,
                 active,
                 cursor: k.cursor,
-                cursor_when: k.cursor_when,
                 under: std::sync::Arc::new(local_under),
                 at: k.at - at_instrs,
                 zblock,
-                carries: k.carries,
-                carry_icon: k.carry_icon,
-                label: k.label,
+                label: k.label.map(Box::new),
                 reach: k.reach,
                 scrolls: None,
                 sideways: false,
                 within,
-                told: k.told,
-                handle: k.handle,
-                yields: k.yields,
                 line: k.line,
+                rare: ZoneRare { cursor_when: k.cursor_when, carries: k.carries, carry_icon: k.carry_icon, told: k.told, handle: k.handle, yields: k.yields }.kept(),
             });
             proto_zone_map.insert(k.name.clone(), local_z);
             self.zones.insert(k.name.clone(), ZoneId((at_zones + local_z.0 as usize) as u32));
@@ -578,7 +573,7 @@ impl<'a> Compiler<'a> {
             }
             if let Some(f) = pinned {
                 let shown = proto_zones[local_z.0 as usize].active.clone();
-                self.e.behaviors.push(Behavior::Stick { scroll: prop, until: until.clone(), pinned: f, shown });
+                self.e.behaviors.push(Behavior::Stick { scroll: prop, until: until.clone().into(), pinned: f, shown: shown.into() });
                 scroll_rules.push(Rule { when: Trigger::Change(until.clone()), guard: Some(f.e().gt(Expr::K(0.5))), effects: vec![Effect::Animate(Transition { prop, to: until.clone(), spring, delay: Duration::ZERO })] });
             }
         }

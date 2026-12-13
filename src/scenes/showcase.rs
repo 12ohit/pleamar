@@ -17,8 +17,8 @@ impl Script for Showcase {
         let sway = e.prop("sway", 0.0);
         e.behaviors = vec![
             Behavior::Advance { prop: angle, per_second: 0.9.into() },
-            Behavior::Wave { prop: pulse, frequency: 2.2, amplitude: 0.14.into() },
-            Behavior::Wave { prop: sway, frequency: 1.3, amplitude: 0.4.into() },
+            Behavior::Wave { prop: pulse, frequency: 2.2, amplitude: Box::new(0.14.into()) },
+            Behavior::Wave { prop: sway, frequency: 1.3, amplitude: Box::new(0.4.into()) },
         ];
         let white = color(0.96, 0.97, 0.96);
         let ink = color(0.07, 0.075, 0.08);
@@ -35,7 +35,7 @@ impl Script for Showcase {
             fusion: 0.0.into(),
         });
         e.paint(Instr::Fill {
-            paint: Box::new(Paint::Gradient { radial: false, from: (45.0.into(), 70.0.into()), to: (145.0.into(), 146.0.into()), stops: vec![(0.0.into(), color(0.62, 0.84, 0.74)), (1.0.into(), color(0.55, 0.42, 0.92))] }),
+            paint: Box::new(Paint::Gradient { radial: false, from: Box::new((45.0.into(), 70.0.into())), to: Box::new((145.0.into(), 146.0.into())), stops: vec![(0.0.into(), color(0.62, 0.84, 0.74)), (1.0.into(), color(0.55, 0.42, 0.92))].into() }),
             alpha: 1.0.into(),
             rim: 0.0.into(),
             light: None,

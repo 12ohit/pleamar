@@ -29,7 +29,7 @@ impl Script for Swarm {
             let t = k as f32 / n as f32;
             e.paint(Instr::Solid { shape: Box::new(shape), color: color(0.35 + 0.5 * t, 0.85 - 0.3 * t, 0.75), alpha: 0.9.into(), glass_spec: None });
         }
-        e.behaviors = vec![Behavior::Wave { prop: pulse, frequency: 3.0, amplitude: 2.0.into() }];
+        e.behaviors = vec![Behavior::Wave { prop: pulse, frequency: 3.0, amplitude: Box::new(2.0.into()) }];
         println!("swarm · {n} shapes");
         e
     }

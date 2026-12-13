@@ -109,15 +109,15 @@ impl Script for Marea {
 
         e.behaviors = vec![
             Behavior::Blink { prop: eyelid, every: (2.4, 6.0), duration: 0.17 },
-            Behavior::Wave { prop: breath, frequency: 1.7, amplitude: sleep * 1.3 },
+            Behavior::Wave { prop: breath, frequency: 1.7, amplitude: Box::new(sleep * 1.3) },
             Behavior::Gaze {
                 x: look_x,
                 y: look_y,
-                center: (orb_x.e(), orb_y.e()),
+                center: Box::new((orb_x.e(), orb_y.e())),
                 reach: (5.0, 3.2),
                 distance: 140.0,
                 // Without a mouse, it looks at the card if there is one.
-                rest: (panel_w * (3.2 / PANEL_W), panel_w * (0.6 / PANEL_W)),
+                rest: Box::new((panel_w * (3.2 / PANEL_W), panel_w * (0.6 / PANEL_W))),
             },
         ];
 

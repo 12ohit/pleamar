@@ -1471,8 +1471,8 @@ impl<'c, 'a> Reloc<'c, 'a> {
             Paint::Color(c) => Paint::Color(self.color(c)),
             Paint::Gradient { radial, from, to, stops } => Paint::Gradient {
                 radial: *radial,
-                from: self.point(from),
-                to: self.point(to),
+                from: self.point(from).into(),
+                to: self.point(to).into(),
                 stops: stops.iter().map(|(e, c)| (self.expr(e), self.color(c))).collect(),
             },
         }
@@ -1679,7 +1679,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
     fn behavior(&mut self, b: &Behavior) -> Behavior {
         match b {
             Behavior::Blink { prop, every, duration } => Behavior::Blink { prop: self.prop(*prop), every: *every, duration: *duration },
-            Behavior::Wave { prop, frequency, amplitude } => Behavior::Wave { prop: self.prop(*prop), frequency: *frequency, amplitude: self.expr(amplitude) },
+            Behavior::Wave { prop, frequency, amplitude } => Behavior::Wave { prop: self.prop(*prop), frequency: *frequency, amplitude: self.expr(amplitude).into() },
             Behavior::Follow { prop, to } => Behavior::Follow { prop: self.prop(*prop), to: self.expr(to) },
             Behavior::Bind { prop, to } => Behavior::Bind { prop: self.prop(*prop), to: self.expr(to) },
             Behavior::Sort { keys, ord, pos } => Behavior::Sort {
@@ -1688,27 +1688,27 @@ impl<'c, 'a> Reloc<'c, 'a> {
                 pos: pos.iter().map(|p| self.prop(*p)).collect(),
             },
             Behavior::Places { places, lengths, start, at } => Behavior::Places {
-                places: self.exprs(places),
-                lengths: self.exprs(lengths),
-                start: self.expr(start),
+                places: self.exprs(places).into(),
+                lengths: self.exprs(lengths).into(),
+                start: self.expr(start).into(),
                 at: at.iter().map(|p| self.prop(*p)).collect(),
             },
             Behavior::Keep { scroll, starts, lengths, until, pinned } => Behavior::Keep {
                 scroll: self.prop(*scroll),
-                starts: self.exprs(starts),
-                lengths: self.exprs(lengths),
-                until: self.expr(until),
+                starts: self.exprs(starts).into(),
+                lengths: self.exprs(lengths).into(),
+                until: self.expr(until).into(),
                 pinned: pinned.map(|f| self.fact(f)),
             },
-            Behavior::Stick { scroll, until, pinned, shown } => Behavior::Stick { scroll: self.prop(*scroll), until: self.expr(until), pinned: self.fact(*pinned), shown: self.expr(shown) },
+            Behavior::Stick { scroll, until, pinned, shown } => Behavior::Stick { scroll: self.prop(*scroll), until: self.expr(until).into(), pinned: self.fact(*pinned), shown: self.expr(shown).into() },
             Behavior::Advance { prop, per_second } => Behavior::Advance { prop: self.prop(*prop), per_second: self.expr(per_second) },
             Behavior::Gaze { x, y, center, reach, distance, rest } => Behavior::Gaze {
                 x: self.prop(*x),
                 y: self.prop(*y),
-                center: self.point(center),
+                center: self.point(center).into(),
                 reach: *reach,
                 distance: *distance,
-                rest: self.point(rest),
+                rest: self.point(rest).into(),
             },
         }
     }

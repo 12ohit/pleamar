@@ -319,12 +319,7 @@ pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
         }
         zone_field!("under", z => std::mem::take(&mut z.under));
         zone_field!("label", z => z.label.take());
-        zone_field!("carries", z => z.carries.take());
-        zone_field!("carry_icon", z => z.carry_icon.take());
-        zone_field!("told", z => z.told.take());
-        zone_field!("handle", z => z.handle.take());
-        zone_field!("cursor_when", z => z.cursor_when.take());
-        zone_field!("yields", z => z.yields.take());
+        zone_field!("rare", z => z.rare.take());
         zone_field!("active", z => std::mem::replace(&mut z.active, scene::Expr::K(0.0)));
         zone_field!("shape", z => std::mem::replace(&mut z.shape, shapes::Shape::Path { origin: (0.0.into(), 0.0.into()), steps: Vec::new(), closed: false, starts_on_first: false }));
     }
@@ -1623,7 +1618,7 @@ mod tests {
     /// a byte more in `Instr` is a megabyte more, and a byte more in a boxed payload one more for
     /// each of its hundreds of thousands. A type that grows past its lock is a choice to make
     /// (and to write here), not something that happens; one that shrinks lowers its lock.
-    /// Measured 2026-12-10 (`docs/design-scene-parts.md` §8).
+    /// Measured 2026-12-13 (`docs/design-scene-parts.md` §8).
     #[test]
     fn the_scenes_types_do_not_grow() {
         use std::mem::size_of;
@@ -1634,14 +1629,14 @@ mod tests {
             ("Option<Kid>", size_of::<Option<super::scene::Kid>>(), 8),
             ("Transform", size_of::<super::scene::Transform>(), 56),
             ("Content", size_of::<super::scene::Content>(), 64),
-            ("Zone", size_of::<super::scene::Zone>(), 424),
+            ("Zone", size_of::<super::scene::Zone>(), 168),
             ("Rule", size_of::<super::scene::Rule>(), 112),
-            ("Effect", size_of::<super::scene::Effect>(), 104),
+            ("Effect", size_of::<super::scene::Effect>(), 64),
             ("Trigger", size_of::<super::scene::Trigger>(), 56),
-            ("Behavior", size_of::<super::scene::Behavior>(), 152),
+            ("Behavior", size_of::<super::scene::Behavior>(), 40),
             ("Style", size_of::<super::scene::Style>(), 240),
             ("Shape", size_of::<super::shapes::Shape>(), 48),
-            ("Paint", size_of::<super::scene::Paint>(), 160),
+            ("Paint", size_of::<super::scene::Paint>(), 32),
             ("Glass", size_of::<super::scene::Glass>(), 480),
             ("Point", size_of::<super::scene::Point>(), 64),
             ("Color", size_of::<super::scene::Color>(), 24),

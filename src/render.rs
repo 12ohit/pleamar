@@ -10612,7 +10612,7 @@ impl Readers {
                 }
                 Behavior::Places { places, lengths, start, .. } => {
                     let (mut props, mut facts) = (Vec::new(), Vec::new());
-                    for e in places.iter().chain(lengths).chain([start]) {
+                    for e in places.iter().chain(lengths).chain([&**start]) {
                         e.inputs(&mut props, &mut facts);
                     }
                     Some((facts, props))
@@ -11357,7 +11357,7 @@ fn reads_of_behaviors(behaviors: &[Behavior]) -> Vec<(u32, Vec<u32>, Vec<u32>)> 
                 for e in keys.iter().flatten() { e.inputs(&mut p, &mut f); }
             }
             Behavior::Places { places, lengths, start, .. } => {
-                for e in places.iter().chain(lengths).chain([start]) { e.inputs(&mut p, &mut f); }
+                for e in places.iter().chain(lengths).chain([&**start]) { e.inputs(&mut p, &mut f); }
             }
             _ => continue,
         }
@@ -11394,11 +11394,11 @@ fn feeds_of_behaviors(behaviors: &[Behavior]) -> Vec<(u32, u32)> {
                 ord.iter().chain(pos).copied().collect()
             }
             Behavior::Places { places, lengths, start, at } => {
-                for e in places.iter().chain(lengths).chain([start]) { e.inputs(&mut reads, &mut facts); }
-                at.clone()
+                for e in places.iter().chain(lengths).chain([&**start]) { e.inputs(&mut reads, &mut facts); }
+                at.to_vec()
             }
             Behavior::Keep { scroll, starts, lengths, until, .. } => {
-                for e in starts.iter().chain(lengths).chain([until]) { e.inputs(&mut reads, &mut facts); }
+                for e in starts.iter().chain(lengths).chain([&**until]) { e.inputs(&mut reads, &mut facts); }
                 vec![*scroll]
             }
             Behavior::Stick { scroll, until, shown, .. } => {
@@ -11603,13 +11603,13 @@ impl Onlookers {
                     ord.iter().chain(pos).copied().collect()
                 }
                 Behavior::Places { places, lengths, start, at } => {
-                    for e in places.iter().chain(lengths).chain([start]) {
+                    for e in places.iter().chain(lengths).chain([&**start]) {
                         e.inputs(&mut reads, &mut facts);
                     }
-                    at.clone()
+                    at.to_vec()
                 }
                 Behavior::Keep { scroll, starts, lengths, until, .. } => {
-                    for e in starts.iter().chain(lengths).chain([until]) {
+                    for e in starts.iter().chain(lengths).chain([&**until]) {
                         e.inputs(&mut reads, &mut facts);
                     }
                     vec![*scroll]
