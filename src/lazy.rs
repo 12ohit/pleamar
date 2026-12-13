@@ -260,6 +260,10 @@ pub struct LazySlot {
     pub row: bool,
     #[serde(default)]
     pub present: Option<Expr>,
+    /// A row as an instance: where it starts along its list, as the list's layout says it (what
+    /// `--say` and a screen reader use to attach the nearest rows first). `None` for any other slot.
+    #[serde(default)]
+    pub place: Option<Expr>,
     /// What the slot is: `None`, a row's branch (made from its row's template: names carried from
     /// the prototype's row to `row_k`, its row presence read for `row_k`); `Some`, an instance of a
     /// unit mounted at a site (`crate::units::add_instance`), which may itself be inside a row. An
@@ -339,7 +343,7 @@ impl LazySlot {
 
     pub fn at_choice(&self) -> Self {
         Self {
-            row: false, present: None,
+            row: false, present: None, place: self.place.clone(),
             proto: self.proto, row_k: self.row_k, when: self.when.clone(),
             at_instr: self.at_instr, at_behavior: self.at_behavior, at_rule: self.at_rule,
             size_w: self.size_w, size_h: self.size_h, under: self.under.clone(),
@@ -1079,7 +1083,7 @@ pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
         v
     };
     let slot = LazySlot {
-        row: false, present: None,
+        row: false, present: None, place: None,
         proto: 0,
         row_k: proto.row_k,
         when: Expr::K(1.0),
@@ -1868,6 +1872,14 @@ pub struct SlotState {
     /// properties a rule or a spin left away from where they started, by their place in the
     /// prototype. Given back when the row comes back (§14 B, `docs/design-deferred-include.md`).
     pub kept: Option<Box<Kept>>,
+    /// The zone ids its last block had, by their place in that block: what an order naming one of
+    /// them is answered from while the row is away (`--say`, a screen reader).
+    pub zones: Vec<(String, u32)>,
+    /// The same for the sites attached inside it, by their order among them and their prototype.
+    pub child_zones: Vec<(u32, u32, Vec<(String, u32)>)>,
+    /// Until when it is kept attached: while an order that named something in it is being carried
+    /// out (the scroll to it, the press), so the block it named is not let go mid-way.
+    pub held_until: Option<Instant>,
 }
 
 /// A row's own state, kept while it is far: its facts and properties by their place in the
@@ -2061,7 +2073,7 @@ impl LazyRuntime {
     /// properties left away from where they started, by their place in the prototype, and the
     /// same for each site attached inside it. Called before its block is detached. A child
     /// keeps its state in its parent's, which outlives the child's site.
-    pub fn keep_state(&mut self, scene: &Scene, i: usize, props: &crate::render::Props, facts: &[f32]) {
+    pub(crate) fn keep_state(&mut self, scene: &Scene, i: usize, props: &crate::render::Props, facts: &[f32]) {
         let Some(mut own) = self.snapshot(scene, i, props, facts) else { return };
         if let Some(parent) = self.slots[i].parent {
             own.order = self.slots[parent].children.iter().position(|&c| c == i).unwrap_or(usize::MAX) as u32;
@@ -2071,9 +2083,15 @@ impl LazyRuntime {
             kept.children.push(own);
             return;
         }
+        // What was kept before stays for the sites that are not attached now (a piece that hid on
+        // its own and has not come back): the newest wins for the same place and prototype.
+        if let Some(mut before) = self.slots[i].kept.take() {
+            own.children.append(&mut before.children);
+        }
         for (order, &c) in self.slots[i].children.clone().iter().enumerate() {
             if let Some(mut child) = self.snapshot(scene, c, props, facts) {
                 child.order = order as u32;
+                own.children.retain(|k| k.order != child.order || k.proto != child.proto);
                 own.children.push(child);
             }
         }
@@ -2101,8 +2119,44 @@ impl LazyRuntime {
         Some(kept)
     }
 
+    /// Records the zones of the block about to be let go, by their place in it: an order naming
+    /// one of them is answered from this while the row is away (`--say`). A site inside a row also
+    /// leaves its names with its row, by its place among the row's sites and its prototype.
+    pub fn remember_zones(&mut self, scene: &Scene, i: usize, block: &SlotBlock) {
+        let ids: Vec<(String, u32)> = scene.zones[block.zones.clone()].iter().enumerate().map(|(k, z)| (z.id.to_owned(), k as u32)).collect();
+        self.slots[i].zones = ids.clone();
+        if let Some(parent) = self.slots[i].parent {
+            let order = self.slots[parent].children.iter().position(|&c| c == i).unwrap_or(usize::MAX) as u32;
+            if let Some(proto) = self.slots[i].proto {
+                self.slots[parent].child_zones.retain(|c| c.0 != order);
+                self.slots[parent].child_zones.push((order, proto, ids));
+            }
+        }
+    }
+
+    /// Records the zones of the sites attached inside a row, by their order and prototype, before
+    /// they are let go with it.
+    pub fn remember_child_zones(&mut self, scene: &Scene, i: usize) {
+        let attached: Vec<(u32, u32, Vec<(String, u32)>)> = self
+            .slots[i]
+            .children
+            .clone()
+            .iter()
+            .enumerate()
+            .filter_map(|(order, &c)| {
+                let (block, proto) = (self.slots[c].block.clone()?, self.slots[c].proto?);
+                let ids = scene.zones[block.zones.clone()].iter().enumerate().map(|(k, z)| (z.id.to_owned(), k as u32)).collect();
+                Some((order as u32, proto, ids))
+            })
+            .collect();
+        for (order, _, _) in &attached {
+            self.slots[i].child_zones.retain(|c| c.0 != *order);
+        }
+        self.slots[i].child_zones.extend(attached);
+    }
+
     /// Gives a row back what it had when it was let go, when it comes back the same prototype.
-    pub fn restore_state(&mut self, i: usize, block: &SlotBlock, proto: u32, props: &mut crate::render::Props, facts: &mut crate::render::Facts) {
+    pub(crate) fn restore_state(&mut self, i: usize, block: &SlotBlock, proto: u32, props: &mut crate::render::Props, facts: &mut crate::render::Facts) {
         let Some(kept) = self.slots[i].kept.as_mut() else { return };
         if kept.proto != proto {
             self.slots[i].kept = None;
@@ -2128,7 +2182,7 @@ impl LazyRuntime {
 
     /// Gives a site inside a row back what it had when it was let go, when it comes back the same
     /// prototype. Its place among the row's sites says which of them it is.
-    pub fn restore_child_state(&mut self, parent: usize, i: usize, block: &SlotBlock, proto: u32, props: &mut crate::render::Props, facts: &mut crate::render::Facts) {
+    pub(crate) fn restore_child_state(&mut self, parent: usize, i: usize, block: &SlotBlock, proto: u32, props: &mut crate::render::Props, facts: &mut crate::render::Facts) {
         let Some(order) = self.slots[parent].children.iter().position(|&c| c == i) else { return };
         let Some(kept) = self.slots[parent].kept.as_mut() else { return };
         let Some(k) = kept.children.iter().position(|c| c.order as usize == order && c.proto == proto) else { return };

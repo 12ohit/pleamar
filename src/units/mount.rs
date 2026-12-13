@@ -417,7 +417,7 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
     let p = prepare(scene, unit, site)?;
     let l = &mut scene.lazy;
     let slot = LazySlot {
-        row: false, present: None,
+        row: false, present: None, place: None,
         proto: p.proto,
         row_k: row.unwrap_or(unit.proto.row_k),
         when,
@@ -480,7 +480,7 @@ pub fn add_value_instance(
         });
     }
     let slot = LazySlot {
-        row: false, present: None,
+        row: false, present: None, place: None,
         proto: first.unwrap_or(base.proto),
         row_k: base.row_k,
         when: base.when,

@@ -9,6 +9,12 @@
 //! does, the render looks at the scene at most ten times a second, and only
 //! after something changed, and sends what changed in the tree.
 
+/// A test may ask the render to act as if a screen reader were listening (`PLEAMAR_READER_TEST`):
+/// the rows of instance lists are then stamped, a few a round, as a reader asks for them.
+pub fn test_reader() -> bool {
+    std::env::var("PLEAMAR_READER_TEST").is_ok_and(|v| !matches!(v.trim(), "0" | "off" | "no"))
+}
+
 /// What a surface's reader says or asks, as the render takes it (no AccessKit
 /// types: the render matches it whether the feature is in or not).
 #[derive(Debug, Clone, PartialEq)]

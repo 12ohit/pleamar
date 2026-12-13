@@ -564,7 +564,7 @@ pub fn run(
     // What agents asked to do by name (`press save`), one after the other, and
     // the one being done: its steps, frame by frame, as a hand would. While it
     // lasts the pointer is its hand; the user's comes back when it is done.
-    let mut acts: std::collections::VecDeque<(crate::agent::Act, std::sync::mpsc::Sender<String>)> = std::collections::VecDeque::new();
+    let mut acts: std::collections::VecDeque<(crate::agent::Act, std::sync::mpsc::Sender<String>, u8)> = std::collections::VecDeque::new();
     let mut acting: Option<Acting> = None;
     // Screen readers (`a11y.rs`): one registration per sheet, and nothing else
     // while none listens. With one, the tree is looked at again after something
@@ -1908,7 +1908,7 @@ pub fn run(
                     };
                     let _ = reply_to.send(r);
                 }
-                ToRender::Act(act, reply_to) => acts.push_back((act, reply_to)),
+                ToRender::Act(act, reply_to) => acts.push_back((act, reply_to, 0)),
                 ToRender::Wait(src, reply_to) => match crate::agent::Cond::parse(&scene, &src) {
                     Ok((cond, timeout)) => {
                         let now = crate::clock::now();
@@ -2628,7 +2628,7 @@ pub fn run(
         lazy_wake = None;
         let mut unit_measured = false;
         macro_rules! sync_slots {
-            ($plugins:expr, $resized:expr, $quiet:expr, $late:expr) => {
+            ($plugins:expr, $resized:expr, $quiet:expr, $late:expr, $reader:expr, $forced:expr) => {
                 sync_lazy_branches(
                     &mut scene,
                     &mut lazy_rt,
@@ -2658,6 +2658,8 @@ pub fn run(
                     editing.as_ref().or(parked.as_ref()).map(|e| e.field),
                     drag.map(|d| d.0),
                     &pending,
+                    $reader,
+                    $forced,
                     $resized,
                     $quiet,
                     $late,
@@ -2672,6 +2674,20 @@ pub fn run(
             let quiet = drag.is_none() && handle_held.is_none() && (!wheel_active || crate::lazy::rows_enabled()) && mouse_buttons == 0 && !finger_down;
             let resources = (scene.texts.len(), scene.signals.len(), scene.images.len(), scene.fonts.len(), scene.shaders.len(), scene.lazy.protos.len());
             let mut start_plugins = Vec::new();
+            // A screen reader wants every row; an order that names a zone of a far row wants that
+            // row. Both are stamped here, before the order is carried out this same round.
+            let reader = screen_readers.listening() || crate::a11y::test_reader();
+            let mut forced_rows: Vec<usize> = Vec::new();
+            for (act, _, _) in &acts {
+                if matches!(act, crate::agent::Act::Key { .. }) {
+                    continue;
+                }
+                if let Some(row) = name_in_rows(&scene, &lazy_rt, act.name()).map(|n| n.root)
+                    && !forced_rows.contains(&row)
+                {
+                    forced_rows.push(row);
+                }
+            }
             unit_loader.begin_frame();
             let mut resized = false;
             if scene.lazy.slots.iter().any(|s| s.row) {
@@ -2691,7 +2707,7 @@ pub fn run(
                     draw.forget_kept_for(letters.take_arrived());
                 }
             }
-            let (changed, wake) = sync_slots!(&mut start_plugins, resized, quiet, false);
+            let (changed, wake) = sync_slots!(&mut start_plugins, resized, quiet, false, reader, &forced_rows);
             texts.extend(scene.texts[resources.0..].iter().map(|(_, v)| v.clone()));
             if scene.signals.len() != resources.1 {
                 crate::scene::LOGIC_HEARS.lock().unwrap().extend(scene.signals[resources.1..].iter().filter(|s| s.1).map(|s| s.0));
@@ -2807,12 +2823,38 @@ pub fn run(
                 }
             }
             if acting.is_none()
-                && let Some((act, reply)) = acts.pop_front()
+                && let Some((act, reply, tries)) = acts.pop_front()
             {
-                match Acting::plan(&scene, c, &sight, act, reply, &texts, open_surfaces(&scene, &sheets), None) {
-                    Ok(a) => acting = Some(a),
-                    Err((reply, m)) => {
-                        let _ = reply.send(m + "\n");
+                // Where the order says: a zone of the scene now, or one a row that went away had
+                // (its block is stamped for it above, and its place in the prototype is the same).
+                let name = act.name().to_owned();
+                let key = matches!(act, crate::agent::Act::Key { .. });
+                let at = if key {
+                    None
+                } else {
+                    // A cleared block keeps its zones' names: only one in a block that is attached
+                    // now is a zone that exists.
+                    crate::agent::locate(&scene, c, &name, &sight)
+                        .filter(|&z| slot_of_zone(&lazy_rt, z).is_some())
+                        .or_else(|| zone_now(&scene, &lazy_rt, &name))
+                };
+                if !key && at.is_none() && tries < 120 && name_in_rows(&scene, &lazy_rt, &name).is_some() {
+                    // Stamped this round, or its piece still on its way: try it next round.
+                    acts.push_front((act, reply, tries + 1));
+                    lazy_wake = Some(crate::clock::now() + Duration::from_millis(16));
+                } else {
+                    match Acting::plan(&scene, c, &sight, act, reply, &texts, open_surfaces(&scene, &sheets), at) {
+                        Ok(a) => {
+                            // Keep the row of what it acts on until the scroll to it and the press are done.
+                            if let Some(slot) = slot_of_zone(&lazy_rt, a.zone) {
+                                let root = row_root(&lazy_rt, slot);
+                                lazy_rt.slots[root].held_until = Some(crate::clock::now() + Duration::from_secs(4));
+                            }
+                            acting = Some(a);
+                        }
+                        Err((reply, m)) => {
+                            let _ = reply.send(m + "\n");
+                        }
                     }
                 }
             }
@@ -2862,8 +2904,26 @@ pub fn run(
                                 if !a.scrolled
                                     && let Some((prop, by)) = crate::agent::scroll_into_view(&scene, c, a.zone)
                                 {
+                                    // A list stuck to its end is unpinned by the scroll, as a hand's
+                                    // wheel does: a row stamped now changed its end, and following it
+                                    // would take the list back while this one is on its way. And
+                                    // `keep: visible` does not pull it back as rows above attach.
+                                    for (i, b) in scene.behaviors.iter().enumerate() {
+                                        match b {
+                                            Behavior::Stick { scroll, pinned, .. } if scroll.0 == prop.0 => {
+                                                facts[pinned.0 as usize] = 0.0;
+                                                let _ = to_logic.send(Event::Fact(scene.facts[pinned.0 as usize].0, 0.0));
+                                            }
+                                            Behavior::Keep { scroll, .. } if scroll.0 == prop.0 => {
+                                                kept.remove(&i);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                     let p = &mut props[prop.0 as usize];
-                                    p.target = (p.target + by).max(0.0);
+                                    // From where the list is now, not where it was going: a row stamped
+                                    // this round changes its end, and it may still be gliding there.
+                                    p.target = (p.x + by).max(0.0);
                                     a.scrolled = true;
                                 }
                                 break;
@@ -5851,7 +5911,7 @@ pub fn run(
         // Live mounts and branches have already come in with their rows above.
         let c = Ctx { props: &props, facts: &facts, seen: None };
         if scene.lazy.slots.iter().zip(&lazy_rt.slots).any(|(s, st)| s.row && st.block.is_none() && s.when.is_true(c)) {
-            let (changed, _) = sync_slots!(&mut Vec::new(), false, false, true);
+            let (changed, _) = sync_slots!(&mut Vec::new(), false, false, true, false, &[]);
             if changed {
                 z_memo = None;
                 compose_memo = None;
@@ -12927,6 +12987,9 @@ fn detach_slot(
     letters: &mut crate::text::Texts,
     zone_memo: &mut ZoneMemo,
 ) {
+    if let Some(block) = rt.slots[slot_idx].block.clone() {
+        rt.remember_zones(&*scene, slot_idx, &block);
+    }
     let st = &mut rt.slots[slot_idx];
     let block = st.block.take().unwrap();
     let what = scene.lazy.slots[slot_idx].what();
@@ -12973,6 +13036,130 @@ fn detach_slot(
     rt.free_lists[proto_idx].push(block);
     rt.total_detaches += 1;
     println!("lazy   · detach slot {slot_idx} ({what}) -> free list ({} free)", rt.free_lists[proto_idx].len());
+}
+
+/// The row a slot belongs to: itself, or the row it is a site of.
+fn row_root(rt: &crate::lazy::LazyRuntime, i: usize) -> usize {
+    let mut k = i;
+    while let Some(p) = rt.slots[k].parent {
+        k = p;
+    }
+    k
+}
+
+/// A zone an order names, found in a row: which row to stamp, the slot that owns the block (a
+/// site inside it, or the row itself), the zone's place in that block, and for a site its place
+/// among the row's sites and the prototype it must be.
+struct NamedZone {
+    root: usize,
+    slot: usize,
+    child: Option<(u32, u32)>,
+    rel: u32,
+}
+
+/// Where a name an order uses can be found: in the zones a row's last block had (a unit's piece
+/// keeps its counter-made names there), or, for a row never stamped, in what its prototype's
+/// zones are called for its copy (`hit#m10` has `hit#m0` in the prototype).
+fn name_in_rows(scene: &Scene, rt: &crate::lazy::LazyRuntime, name: &str) -> Option<NamedZone> {
+    for (i, st) in rt.slots.iter().enumerate() {
+        if let Some(&(_, rel)) = st.zones.iter().find(|(n, _)| n == name) {
+            return Some(NamedZone { root: row_root(rt, i), slot: i, child: None, rel });
+        }
+        for (order, proto, ids) in &st.child_zones {
+            let Some(&(_, rel)) = ids.iter().find(|(n, _)| n == name) else { continue };
+            return Some(NamedZone { root: row_root(rt, i), slot: i, child: Some((*order, *proto)), rel });
+        }
+    }
+    // A row never stamped: its prototype's names, carried to its copy.
+    for (i, st) in rt.slots.iter().enumerate() {
+        let slot = &scene.lazy.slots[i];
+        if !slot.row || st.block.is_some() {
+            continue;
+        }
+        let proto = &scene.lazy.protos[slot.proto as usize];
+        let marks = [
+            format!("#{}{}", proto.row_var, proto.row_k),
+            format!("{}.{}", proto.row_model, proto.row_k),
+            format!("#{}{}", proto.row_var, slot.row_k),
+            format!("{}.{}", proto.row_model, slot.row_k),
+        ];
+        let counters: std::collections::HashMap<String, (String, usize)> = proto.counters.iter().map(|(p, n)| (format!("{p}{n}"), (p.clone(), *n))).collect();
+        for (k, z) in proto.zones.iter().enumerate() {
+            let id = crate::language::carry_name(&z.id, &marks, &counters, proto.src_copies, proto.src_copies);
+            if id == name {
+                return Some(NamedZone { root: i, slot: i, child: None, rel: k as u32 });
+            }
+        }
+    }
+    None
+}
+
+/// The zone a name has in the scene now, once the rows that can give it are stamped: its place in
+/// the block the row (or the site inside it) has now.
+fn zone_now(scene: &Scene, rt: &crate::lazy::LazyRuntime, name: &str) -> Option<usize> {
+    let _ = scene;
+    let named = name_in_rows(scene, rt, name)?;
+    let block = match named.child {
+        Some((order, proto)) => {
+            let child = *rt.slots[named.slot].children.get(order as usize)?;
+            if rt.slots[child].proto != Some(proto) {
+                return None;
+            }
+            rt.slots[child].block.clone()?
+        }
+        None => rt.slots[named.slot].block.clone()?,
+    };
+    let k = block.zones.start + named.rel as usize;
+    (k < block.zones.end).then_some(k)
+}
+
+/// The slots of what a named zone ended up in, for keeping its row until the order is done.
+fn slot_of_zone(rt: &crate::lazy::LazyRuntime, zone: usize) -> Option<usize> {
+    rt.slots.iter().position(|s| s.block.as_ref().is_some_and(|b| b.zones.contains(&zone)))
+}
+
+/// A few rows to stamp this round for a screen reader: the ones nearest what its list shows,
+/// nearest first, leaving the rest for the next rounds.
+fn nearest_rows(scene: &Scene, rt: &crate::lazy::LazyRuntime, props: &Props, facts: &Facts, want: usize) -> Vec<usize> {
+    let c = Ctx { props, facts, seen: None };
+    let mut anchors: std::collections::HashMap<u32, (f32, f32)> = Default::default();
+    for (i, st) in rt.slots.iter().enumerate() {
+        let slot = &scene.lazy.slots[i];
+        if !slot.row || st.block.is_none() {
+            continue;
+        }
+        let Some(place) = &slot.place else { continue };
+        let at = place.eval(c);
+        let len = props[slot.size_h.0 as usize].x.max(0.0);
+        let a = anchors.entry(slot.proto).or_insert((at, at + len));
+        a.0 = a.0.min(at);
+        a.1 = a.1.max(at + len);
+    }
+    let mut candidates: Vec<(f32, usize)> = Vec::new();
+    for (i, st) in rt.slots.iter().enumerate() {
+        let slot = &scene.lazy.slots[i];
+        if !slot.row || st.block.is_some() || !slot.present.as_ref().is_some_and(|p| p.is_true(c)) {
+            continue;
+        }
+        let len = props[slot.size_h.0 as usize].x.max(0.0);
+        let distance = match (&slot.place, anchors.get(&slot.proto)) {
+            (Some(p), Some(&(a, b))) => {
+                let at = p.eval(c);
+                if at + len < a {
+                    a - (at + len)
+                } else if at > b {
+                    at - b
+                } else {
+                    0.0
+                }
+            }
+            (Some(p), None) => p.eval(c).abs(),
+            (None, _) => slot.row_k as f32,
+        };
+        candidates.push((distance, i));
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    candidates.into_iter().take(want).map(|(_, i)| i).collect()
 }
 
 /// Whether a row instance holds something that keeps it from being let go while it is far
@@ -13066,6 +13253,8 @@ fn sync_lazy_branches(
     editing: Option<usize>,
     dragged: Option<usize>,
     pending: &[(Instant, crate::scene::Transition)],
+    reader: bool,
+    forced: &[usize],
     resized: bool,
     quiet: bool,
     after_scroll: bool,
@@ -13100,9 +13289,15 @@ fn sync_lazy_branches(
         changed = true;
     }
 
-    // Nothing the conditions read has changed since a look that changed nothing: the same answer.
+    // What is stamped this round: the rows an order needs, and for a reader a few more, nearest first.
+    let mut force: Vec<usize> = forced.to_vec();
+    if reader {
+        force.extend(nearest_rows(scene, rt, props, facts, 4));
+    }
+    let force: std::collections::HashSet<usize> = force.into_iter().collect();
+    // Those rounds are work even when nothing else changed: the look that changes nothing cannot be reused.
     // (Not when an instance was swapped for a new compile of its unit just above: that is a change.)
-    if !after_scroll && !changed && swapped.is_empty() {
+    if !after_scroll && !changed && swapped.is_empty() && force.is_empty() {
         if let Some(wake) = rt.looked_already(scene, props, facts, quiet, now) {
             return (false, wake);
         }
@@ -13173,7 +13368,7 @@ fn sync_lazy_branches(
             // A site inside a row is there only while its row is: a far row's piece is not
             // stamped on its own, however its record's value reads.
             let parent_attached = rt.slots[slot_idx].parent.is_none_or(|p| rt.slots[p].block.is_some());
-            let when = parent_attached && slot.when.is_true(view);
+            let when = parent_attached && (slot.when.is_true(view) || force.contains(&slot_idx));
             let choices = scene.lazy.choices(slot);
             let choice = if choices.is_empty() { Some(usize::MAX) } else { picked_choice(slot, choices, c, live_texts) };
             (when && choice.is_some(), choice)
@@ -13324,7 +13519,9 @@ fn sync_lazy_branches(
             let is_row = scene.lazy.slots[slot_idx].row;
             // What a hand or the logic is using keeps the instance, however far it goes (§14, B).
             let held = if is_row {
-                row_holds(scene, rt, slot_idx, inside, selected, editing, dragged, pending)
+                reader
+                    || rt.slots[slot_idx].held_until.is_some_and(|t| now < t)
+                    || row_holds(scene, rt, slot_idx, inside, selected, editing, dragged, pending)
             } else {
                 let state = &rt.slots[slot_idx];
                 state.children.iter().any(|&i| rt.slots[i].block.is_some())
@@ -13343,6 +13540,7 @@ fn sync_lazy_branches(
                     // What a rule opened, or a spin left where it stopped, is the same when it comes back.
                     // Its pieces are let go whole, drawn nowhere, and their state kept with it.
                     rt.keep_state(scene, slot_idx, props, facts);
+                    rt.remember_child_zones(scene, slot_idx);
                     for child in rt.slots[slot_idx].children.clone() {
                         if rt.slots[child].block.is_some() {
                             let inner = rt.slots[child].proto.unwrap_or(scene.lazy.slots[child].proto);
@@ -13386,6 +13584,15 @@ fn sync_lazy_branches(
         }
         // Force Pass 0 binds and `Behavior::Places` to run this round with the updated spliced order.
         *force_binds = true;
+    }
+    if reader
+        && scene.lazy.slots.iter().zip(&rt.slots).any(|(s, st)| {
+            s.row && st.block.is_none() && s.present.as_ref().is_some_and(|p| p.is_true(Ctx { props, facts, seen: None }))
+        })
+    {
+        let next = now + Duration::from_millis(16);
+        wake = Some(wake.map_or(next, |w| w.min(next)));
+        changed = true;
     }
     rt.looked(scene, props, facts, quiet, changed, wake);
     (changed, wake)

@@ -9221,6 +9221,7 @@ impl<'a> Compiler<'a> {
             });
             if let Some(slot) = p.row_slot {
                 row_places.push((slot, along.clone(), length_of(p)));
+                self.e.lazy.slots[slot].place = Some(along.clone());
             }
             if keep_visible {
                 kept_starts.push(along.clone());
