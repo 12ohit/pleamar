@@ -439,7 +439,26 @@ impl Typesetter {
         self.frames.clear();
     }
 
+    /// Something of the workshop's that must not take it down: without its thread no text nor
+    /// picture asked for from then on is ever made, in the whole scene. None if it panicked (the
+    /// message says where).
+    fn held<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))).ok()
+    }
+
+    /// A text laid out. One that cannot be —a mistake of ours in its marks or its blocks— goes as
+    /// its bare words, and one that cannot even so, unwritten: the others are still made.
     pub(crate) fn lay_out(&mut self, c: &LayoutKey) -> Layout {
+        if let Some(m) = self.held(|t| t.lay_out_whole(c)) {
+            return m;
+        }
+        eprintln!("text   · a text of {} bytes could not be laid out with its marks: it goes plain", c.text.len());
+        let bare = LayoutKey { marks: Vec::new(), blocks: Vec::new(), pictures: Vec::new(), paragraph: None, ..c.clone() };
+        self.held(|t| t.lay_out_whole(&bare))
+            .unwrap_or_else(|| Layout { glyphs: Vec::new(), size: (0.0, 0.0), cursors: Vec::new(), lines: Vec::new(), tables: Vec::new(), pictures: Vec::new() })
+    }
+
+    fn lay_out_whole(&mut self, c: &LayoutKey) -> Layout {
         // Not one font, neither the system's nor the scene's (a bare Windows under Wine has
         // none): cosmic-text cannot shape a letter and panics. The texts are left unwritten,
         // said once, and the rest of the scene goes on.
@@ -456,7 +475,10 @@ impl Typesetter {
         let Some(n) = c.max_lines.filter(|n| *n >= 1 && m.lines.len() > *n) else { return m };
         let Some(end) = m.lines[n - 1].cursors.last().map(|k| k.0.min(c.text.len())) else { return m };
         let mut cut = c.clone();
-        cut.text = format!("{}…", c.text[..end].trim_end());
+        // Where its own words end, the space it broke at left out: a mark that went on past the cut
+        // stops there, and not inside the «…».
+        let end = c.text[..end].trim_end().len();
+        cut.text = format!("{}…", &c.text[..end]);
         cut.marks.retain(|k| (k.0 as usize) < end);
         cut.blocks.retain(|b| (b.ends().1 as usize) <= end);
         cut.pictures.retain(|p| (p.0 as usize) < end);
@@ -1320,7 +1342,7 @@ impl Typesetter {
         let (images, animations) = self.load_images(images);
         let live = working.live.iter().map(|(name, size)| {
             let (base, version) = live_name(name);
-            let slot = self.load_live(base, *size, None);
+            let slot = self.held(|t| t.load_live(base, *size, None)).flatten();
             ((base.to_owned(), *size), (slot, version.to_owned()))
         }).collect();
         Snapshot { layouts, images, animations, live }
@@ -1376,11 +1398,11 @@ impl Typesetter {
             }
             Job::Live(name, size, generation, seen) => {
                 self.live_seen_px = seen;
-                let slot = self.load_live(&name, size, None);
+                let slot = self.held(|t| t.load_live(&name, size, None)).flatten();
                 Delivery::Live { name, size, slot, generation }
             }
             Job::Reload(name, size, into, generation) => {
-                let slot = self.load_live(&name, size, Some(into));
+                let slot = self.held(|t| t.load_live(&name, size, Some(into))).flatten();
                 Delivery::Live { name, size, slot, generation }
             }
             Job::Rebuild(working, images, generation) => {
@@ -2834,6 +2856,34 @@ mod tests {
         assert_eq!(m.lines.len(), 2, "{} lines", m.lines.len());
         let one = t.lay_out(&LayoutKey::new("one line", &style, Some(300.0)));
         assert!((m.size.1 - one.size.1 * 2.0).abs() < 2.0, "two lines tall: {} vs {}", m.size.1, one.size.1);
+    }
+
+    #[test]
+    fn a_mark_that_goes_on_past_the_cut_stops_at_its_words() {
+        // Bold or code across a blank line, the last one allowed: the line breaks are left out before
+        // the «…», and the mark ended inside the «…». The workshop was gone, and every text after it was blank.
+        let mut t = Typesetter::new();
+        let mut style = Style::new(14.0, crate::scene::color(1.0, 1.0, 1.0));
+        style.max_lines = Some(2);
+        for (text, width) in [("palabras en negrita que siguen y siguen más allá", 90.0), ("una  dos  tres  cuatro  cinco  seis  siete", 60.0), ("cañón — «niño» — ñandú — «más»", 70.0), ("primera línea\n\ntercera\ncuarta", 300.0), ("código\n   \nmás código", 300.0)] {
+            for from in (0..text.len()).filter(|k| text.is_char_boundary(*k)) {
+                let key = LayoutKey::marked(text.to_owned(), vec![(from as u32, text.len() as u32, crate::markdown::BOLD)], &style, Some(width));
+                let m = t.lay_out_whole(&key);
+                assert!(m.lines.len() <= 2, "{text:?} from {from}");
+                assert!(!m.glyphs.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_that_cannot_be_laid_out_does_not_stop_the_others() {
+        let mut t = Typesetter::new();
+        let style = Style::new(14.0, crate::scene::color(1.0, 1.0, 1.0));
+        // A mark that ends inside a letter: a mistake, whoever makes it.
+        let bad = LayoutKey::marked("uno…".into(), vec![(0, 4, crate::markdown::BOLD)], &style, None);
+        let Some(Parcel { delivery: Delivery::Layout { layout, .. }, .. }) = t.work(Job::Layout(bad, 0)) else { panic!("no layout handed back") };
+        assert!(!layout.glyphs.is_empty(), "its words are written, plain");
+        assert!(!t.lay_out(&LayoutKey::new("dos", &style, None)).glyphs.is_empty());
     }
 
     #[test]
