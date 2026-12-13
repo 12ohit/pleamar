@@ -6099,7 +6099,7 @@ impl<'a> Compiler<'a> {
         if selectable {
             self.e.paint(Instr::Selectable(Box::new(selection)));
         }
-        self.e.paint(Instr::Text { content: Box::new(content), at: Box::new(at), anchor, width: width.map(Kid::from), style: style.into(), alpha: alpha.into(), measure });
+        self.e.paint(Instr::Text { content: Box::new(content), at: Box::new(at), anchor, width: width.map(Kid::from), style: style.kept_once(), alpha: alpha.into(), measure });
         Ok(())
     }
 
@@ -6328,7 +6328,7 @@ impl<'a> Compiler<'a> {
             active: None, visible: shown, under: self.under.clone(), forced: true, cursor: Cursor::Text, cursor_when: None, carries: None, carry_icon: None, label, reach, within: None, told: None, handle: None, yields: None,
         });
         self.last_size = Some((width.clone(), height));
-        self.e.paint(Instr::Field(Box::new(FieldInstr { text, zone: interned(&zone), at, width, style: style.into(), alpha, placeholder: Box::new(placeholder), selection: Box::new(selection), secret, passive, lines, height: height_of, send, mentions: mentions.map(Box::new), paste_to_logic })));
+        self.e.paint(Instr::Field(Box::new(FieldInstr { text, zone: interned(&zone), at, width, style: style.kept_once(), alpha, placeholder: Box::new(placeholder), selection: Box::new(selection), secret, passive, lines, height: height_of, send, mentions: mentions.map(Box::new), paste_to_logic })));
         Ok(())
     }
 
@@ -6573,7 +6573,7 @@ impl<'a> Compiler<'a> {
                 stop.0 = Expr::K(k as f32 / last as f32);
             }
         }
-        Ok(Paint::Gradient { radial, from, to: a, stops })
+        Ok(Paint::Gradient { radial, from: from.into(), to: a.into(), stops: stops.into() })
     }
 
     /// `shader aurora { at: 360, 60; size: 400, 120; corner: 20; values: open, glow; colors: mint, deep }`
@@ -8267,7 +8267,7 @@ impl<'a> Compiler<'a> {
         let ord: Vec<PropId> = (0..length).map(|p| made(self, format!("{g}.{p}"))).collect();
         let pos: Vec<PropId> = (0..length).map(|i| made(self, format!("{g}.pos.{i}"))).collect();
         self.arrays.insert(format!("{g}.pos"), (length, n.line));
-        self.e.behaviors.push(Behavior::Sort { keys, ord, pos });
+        self.e.behaviors.push(Behavior::Sort { keys: keys.into(), ord: ord.into(), pos: pos.into() });
         Ok(())
     }
 
@@ -9238,7 +9238,7 @@ impl<'a> Compiler<'a> {
         }
         for (places, lengths, at, start) in keyed_runs {
             let start = start.expect("every run has its first copy placed");
-            self.e.behaviors.push(Behavior::Places { places, lengths, start, at });
+            self.e.behaviors.push(Behavior::Places { places: places.into(), lengths: lengths.into(), start: start.into(), at: at.into() });
         }
         let (total_along, total_across) = match wrap {
             // A grid measures what its lines do: the last one carries no gap after it.
@@ -9417,7 +9417,7 @@ impl<'a> Compiler<'a> {
                     f
                 });
                 if keep_visible {
-                    self.e.behaviors.push(Behavior::Keep { scroll: *prop, starts: std::mem::take(&mut kept_starts), lengths: std::mem::take(&mut kept_lengths), until: until.clone(), pinned });
+                    self.e.behaviors.push(Behavior::Keep { scroll: *prop, starts: std::mem::take(&mut kept_starts).into(), lengths: std::mem::take(&mut kept_lengths).into(), until: until.clone().into(), pinned });
                 }
                 self.scrolls.push((name.clone(), *prop, until, step.clone(), spring.unwrap_or(Spring::QUICK), grab, pinned, inertia));
             }
@@ -10904,17 +10904,12 @@ impl<'a> Compiler<'a> {
                 };
                 let z = self.e.zone_under(interned(&k.name), k.shape, active, under);
                 self.e.zones[z.0 as usize].cursor = k.cursor;
-                self.e.zones[z.0 as usize].cursor_when = k.cursor_when;
                 self.e.zones[z.0 as usize].at = k.at;
                 self.e.zones[z.0 as usize].zblock = k.zblock;
-                self.e.zones[z.0 as usize].carries = k.carries;
-                self.e.zones[z.0 as usize].carry_icon = k.carry_icon;
-                self.e.zones[z.0 as usize].label = k.label;
+                self.e.zones[z.0 as usize].label = k.label.map(Box::new);
                 self.e.zones[z.0 as usize].reach = k.reach;
                 self.e.zones[z.0 as usize].within = k.within.and_then(|w| self.zones.get(&w).copied());
-                self.e.zones[z.0 as usize].told = k.told;
-                self.e.zones[z.0 as usize].handle = k.handle;
-                self.e.zones[z.0 as usize].yields = k.yields;
+                self.e.zones[z.0 as usize].rare = crate::scene::ZoneRare { cursor_when: k.cursor_when, carries: k.carries, carry_icon: k.carry_icon, told: k.told, handle: k.handle, yields: k.yields }.kept();
                 self.e.zones[z.0 as usize].line = k.line;
                 // A zone of that name already in this copy (another part of the same row):
                 // the name means the last one, as before, and a rule written in a file that
@@ -10987,7 +10982,7 @@ impl<'a> Compiler<'a> {
                 // It starts at its end, without travelling: when it is first seen, when it is shown
                 // again, and when it goes from nothing to scroll to something (a model filled at once).
                 let shown = self.e.zones[zone.0 as usize].active.clone();
-                self.e.behaviors.push(Behavior::Stick { scroll: prop, until: until.clone(), pinned: f, shown });
+                self.e.behaviors.push(Behavior::Stick { scroll: prop, until: until.clone().into(), pinned: f, shown: shown.into() });
                 // What is inside grows (or the window shrinks): there it goes, if it was at the end.
                 self.e.rules.push(Rule { when: Trigger::Change(until.clone()), guard: Some(f.e().gt(Expr::K(0.5))), effects: vec![Effect::Animate(Transition { prop, to: until.clone(), spring, delay: Duration::ZERO })] });
             }
@@ -11042,7 +11037,7 @@ impl<'a> Compiler<'a> {
         if all.is_empty() {
             return c.error(format!("'{base}[...]{rest}' writes a fact by its place: there is no '{base}.0{rest}'. Declare them, `repeat k in 0..16 {{ fact {base}.$k{rest} = 0 }}`"));
         }
-        Ok(Effect::FactAt(all, i, v))
+        Ok(Effect::FactAt(all, i.into(), v.into()))
     }
 
     /// A rule's effects, in order. A `repeat` among them is unfolded in
@@ -11098,7 +11093,7 @@ impl<'a> Compiler<'a> {
                                 return c.error("`close workspace` closes one of the scene's windows' workspaces: declare them first, `windows win max 16`");
                             }
                             let n = self.expr(&mut c)?;
-                            let on = if c.word("on") { Some(self.expr(&mut c)?) } else { None };
+                            let on = if c.word("on") { Some(self.expr(&mut c)?.into()) } else { None };
                             Effect::WorkspaceClose(n, on)
                         }
                         "close" => Effect::Window(WindowAction::Close, self.which_window(&mut c)?),
@@ -11118,9 +11113,9 @@ impl<'a> Compiler<'a> {
                                     return c.error("`send workspace` moves one of the scene's windows' workspaces: declare them first, `windows win max 16`");
                                 }
                                 let n = self.expr(&mut c)?;
-                                let on = if c.word("on") { Some(self.expr(&mut c)?) } else { None };
+                                let on = if c.word("on") { Some(self.expr(&mut c)?.into()) } else { None };
                                 c.expect_word("to")?;
-                                effects.push(Effect::WorkspaceTo(n, on, self.expr(&mut c)?));
+                                effects.push(Effect::WorkspaceTo(n, on, self.expr(&mut c)?.into()));
                                 c.expect_end()?;
                                 continue;
                             }
@@ -11138,10 +11133,10 @@ impl<'a> Compiler<'a> {
                             if c.word("workspace") {
                                 // `… to workspace 2 on 1`: that workspace of another monitor.
                                 let n = self.expr(&mut c)?;
-                                let on = if c.word("on") { Some(self.expr(&mut c)?) } else { None };
-                                Effect::WindowToWorkspace(which, n, on)
+                                let on = if c.word("on") { Some(self.expr(&mut c)?.into()) } else { None };
+                                Effect::WindowToWorkspace(which, n.into(), on)
                             } else {
-                                Effect::WindowTo(which, self.expr(&mut c)?)
+                                Effect::WindowTo(which, self.expr(&mut c)?.into())
                             }
                         }
                         // `workspace 3`: shown on the monitor the pointer is on; `workspace 3 on 1`, on that one.
@@ -11150,7 +11145,7 @@ impl<'a> Compiler<'a> {
                                 return c.error("`workspace` shows one of the scene's windows' workspaces: declare them first, `windows win max 16`");
                             }
                             let n = self.expr(&mut c)?;
-                            let on = if c.word("on") { Some(self.expr(&mut c)?) } else { None };
+                            let on = if c.word("on") { Some(self.expr(&mut c)?.into()) } else { None };
                             Effect::Workspace(n, on)
                         }
                         // `pick win(x)`, `pick screen 1`, `pick none`: what the compositor
@@ -11171,7 +11166,7 @@ impl<'a> Compiler<'a> {
                         "swap" => {
                             let a = self.which_window(&mut c)?;
                             c.expect_word("with")?;
-                            Effect::WindowSwap(a, self.which_window(&mut c)?)
+                            Effect::WindowSwap(a, self.which_window(&mut c)?.into())
                         }
                         // `accept win(i)`: it takes its place (see `placement manual`).
                         "accept" => {
@@ -11204,7 +11199,7 @@ impl<'a> Compiler<'a> {
                             } else {
                                 DockAction::Go
                             };
-                            Effect::Dock(k, on, what)
+                            Effect::Dock(k, on.map(Box::new), what)
                         }
                         "launch" => {
                             if self.e.nest.is_none() {
@@ -11213,7 +11208,7 @@ impl<'a> Compiler<'a> {
                             // A command with holes, like any text: filled in when the rule fires.
                             let at = c.i;
                             let s = c.string()?;
-                            Effect::Launch(self.content_of_one(&s, &c.tokens[at])?)
+                            Effect::Launch(self.content_of_one(&s, &c.tokens[at])?.into())
                         }
                         "focus" => {
                             let n = self.global(&c.id("the name of the input")?);
@@ -11577,7 +11572,7 @@ impl<'a> Compiler<'a> {
                 c.expect_sym("=")?;
                 let amplitude = self.expr(c)?;
                 c.expect_word("at")?;
-                Behavior::Wave { prop, frequency: c.num()?, amplitude }
+                Behavior::Wave { prop, frequency: c.num()?, amplitude: amplitude.into() }
             }
             // spin angle by 0.9
             "spin" => {
@@ -11606,7 +11601,7 @@ impl<'a> Compiler<'a> {
                 c.expect_word("within")?;
                 let distance = c.num()?;
                 let rest = if c.word("rest") { self.point(c)? } else { (0.0.into(), 0.0.into()) };
-                Behavior::Gaze { x, y, center, reach: (rx, ry), distance, rest }
+                Behavior::Gaze { x, y, center: center.into(), reach: (rx, ry), distance, rest: rest.into() }
             }
         };
         c.expect_end()?;

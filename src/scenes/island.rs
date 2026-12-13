@@ -69,7 +69,7 @@ impl Script for Island {
         });
         e.paint(Instr::Clip(None));
 
-        e.behaviors = vec![Behavior::Wave { prop: pulse, frequency: 5.0, amplitude: drop * 0.9 }];
+        e.behaviors = vec![Behavior::Wave { prop: pulse, frequency: 5.0, amplitude: Box::new(drop * 0.9) }];
 
         let hover = e.fact("hover", 0.0);
         let loose = e.fact("loose", 0.0);

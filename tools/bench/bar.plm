@@ -1,0 +1,38 @@
+// A bar (tools/bench/bench.py): a clock, a meter and a small face that blinks. `tick` is a second
+// going by; `move` starts and stops what never rests, a pulse. Nothing comes from the system, so
+// the same script gives the same pictures on any machine.
+language 0.14
+scene BenchBar {
+    surface { size: 1920, 44; anchor: top; level: top }
+    let ink = #f2f4f7
+    fact secs = 45296
+    fact moving = 0
+    event tick
+    event move
+    on tick { secs = secs + 1 }
+    on move { moving = 1 - moving }
+
+    prop level = 0 ~lively
+    follow level = 0.5 + 0.45 * sin(secs * 47)
+    prop beat = 0
+    spin beat by if(moving > 0, 1, 0)
+
+    body { color: #14171c; rim: 5%; box { from: 8, 4; size: 1904, 36; corner: 14 } }
+    repeat i in 0..9 {
+        box { from: 18 + i * 32, 9; size: 28, 26; corner: 9; color: if(i == 2, #5ef2b0, #2b2f36); opacity: if(i < 6, 100%, 45%) }
+        text "{i + 1}" { at: 32 + i * 32, 22; anchor: center; size: 12.5; weight: 600; color: if(i == 2, #14171c, ink) }
+    }
+    text "a window with a long title, as they all have" { at: 330, 22; anchor: left center; size: 13; color: ink; opacity: 80% }
+    text "{floor(secs / 3600), 0}:{mod(floor(secs / 60), 60), 0}:{mod(secs, 60), 0}" { at: 960, 22; anchor: center; size: 14; weight: 600; color: ink }
+    // The meter: a gauge and its number.
+    box { from: 1560, 20; size: 120, 5; corner: 2.5; color: #343940 }
+    box { from: 1560, 20; size: 120 * level, 5; corner: 2.5; color: mix(#5ef2b0, #ff9b3d, level) }
+    text "{level * 100, 0} %" { at: 1692, 22; anchor: left center; size: 12.5; color: ink; opacity: 80% }
+    // The small animation: a face that breathes, with two eyes, and five bars that go up and down.
+    ellipse { at: 1780, 22; radius: 11 + 1.5 * sin(beat * 180); color: #7a6cff }
+    ellipse { at: 1776, 20; radius: 1.6; color: ink }
+    ellipse { at: 1784, 20; radius: 1.6; color: ink }
+    repeat i in 0..5 {
+        box { from: 1820 + i * 8, 22 - 4 - 6 * abs(sin(beat * 200 + i * 50)); size: 5, 8 + 12 * abs(sin(beat * 200 + i * 50)); corner: 2; color: #3fd0ff }
+    }
+}

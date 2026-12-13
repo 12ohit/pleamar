@@ -81,7 +81,7 @@ fn fake(component: Option<&str>) -> UnitProto {
         imports: vec![],
         ..Default::default()
     };
-    UnitProto { key: UnitKey([0, 0]), iface, proto, ext_signals: Vec::new(), own_texts: Vec::new(), own_images: Vec::new(), shaders: Vec::new(), fonts: Vec::new(), assets: Vec::new(), files_key: None }
+    UnitProto { key: UnitKey([0, 0]), iface, proto: proto.into(), ext_signals: Vec::new(), own_texts: Vec::new(), own_images: Vec::new(), shaders: Vec::new(), fonts: Vec::new(), assets: Vec::new(), files_key: None }
 }
 
 /// A compile step that counts its calls.

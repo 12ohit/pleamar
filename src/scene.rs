@@ -764,6 +764,11 @@ thread_local! {
     static SHARED: std::cell::RefCell<(usize, NodeTable)> = std::cell::RefCell::new((0, NodeTable::default()));
 }
 
+thread_local! {
+    /// While a scene is read on this thread: its texts' styles, by what they say (`Style::kept_once`).
+    static STYLES: std::cell::RefCell<std::collections::HashMap<Vec<u64>, std::sync::Arc<Style>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// While it lives, the nodes made on this thread are shared by their shape (see `Kid`).
 /// The compiler holds one for as long as it reads a scene.
 pub struct SharingTrees(());
@@ -775,14 +780,20 @@ pub fn share_trees() -> SharingTrees {
 
 impl Drop for SharingTrees {
     fn drop(&mut self) {
-        let _ = SHARED.try_with(|t| {
+        let last = SHARED.try_with(|t| {
             let mut t = t.borrow_mut();
             t.0 -= 1;
             if t.0 == 0 {
                 // What was read keeps its nodes; the table that found them goes.
                 t.1 = NodeTable::default();
             }
+            t.0 == 0
         });
+        if last.unwrap_or(false) {
+            // Taken out before it goes: letting a style go lets its nodes go.
+            let styles = STYLES.try_with(|t| std::mem::take(&mut *t.borrow_mut()));
+            drop(styles);
+        }
     }
 }
 
@@ -897,6 +908,11 @@ impl Kid {
             Self::LETTER => KidRef::Leaf(Expr::Letter(value as u8)),
             _ => KidRef::Leaf(Expr::Payload),
         }
+    }
+
+    /// Whether both are the same leaf or the very same node.
+    pub(crate) fn is(&self, other: &Kid) -> bool {
+        self.0 == other.0
     }
 
     /// The expression, taken out: the node's own if this was its only holder, a copy
@@ -2078,7 +2094,8 @@ pub enum Paint {
     Color(Color),
     /// A gradient from one point to another, or from a center outwards. The stops
     /// go in order, each with where it falls (from 0 to 1) and what color it is.
-    Gradient { radial: bool, from: Point, to: Point, stops: Vec<(Expr, Color)> },
+    /// (Boxed inside: five words in each paint, and nearly all of them are a colour.)
+    Gradient { radial: bool, from: Box<Point>, to: Box<Point>, stops: List<(Expr, Color)> },
 }
 impl From<Color> for Paint {
     fn from(c: Color) -> Paint {
@@ -2352,6 +2369,89 @@ pub struct TextMark {
 pub const MOST_MARKS: usize = 16;
 
 impl Style {
+    /// The style, kept once: while a scene is being read (`share_trees`), one that says the same as
+    /// another already there is that one. A scene writes a handful of styles over thousands of texts,
+    /// and each was 240 bytes of its own.
+    pub fn kept_once(self) -> std::sync::Arc<Style> {
+        if SHARED.try_with(|t| t.borrow().0 == 0).unwrap_or(true) {
+            return std::sync::Arc::new(self);
+        }
+        let Some(key) = self.words() else { return std::sync::Arc::new(self) };
+        let found = STYLES.with(|t| t.borrow().get(&key).cloned());
+        found.unwrap_or_else(|| {
+            let made = std::sync::Arc::new(self);
+            STYLES.with(|t| t.borrow_mut().insert(key, made.clone()));
+            made
+        })
+    }
+
+    /// Whether nothing in it but its colour can read the scene.
+    pub(crate) fn only_ink(&self) -> bool {
+        self.size.is_none() && self.weight_of.is_none() && self.lines_of.is_none() && self.family_from.is_none() && self.marks.is_empty() && self.markdown_colors.is_none() && self.code_block.is_none()
+    }
+
+    /// Everything it says, as words: the same words, the same style. Its expressions by their kind
+    /// and their children's nodes, which it holds, so no other takes their place while it lives.
+    /// `None` if one of them is not told apart by that (a `pick`).
+    fn words(&self) -> Option<Vec<u64>> {
+        fn expr(e: &Expr, out: &mut Vec<u64>) -> Option<()> {
+            match e {
+                // A leaf is its own word: nothing is made for it.
+                Expr::K(_) | Expr::P(_) | Expr::H(_) | Expr::Vel(_) | Expr::Letter(_) | Expr::Payload => out.push(Kid::new(e.clone()).0.get() as u64),
+                _ => {
+                    let k = NodeKey::of(e)?;
+                    out.extend([8 * (k.kind as u64), k.op as u64, k.numbers]);
+                    out.extend(k.kids.map(|w| w as u64));
+                }
+            }
+            Some(())
+        }
+        fn color(c: &Color, out: &mut Vec<u64>) {
+            out.extend(c.iter().map(|k| k.0.get() as u64));
+        }
+        // Every field by name: one added to `Style` does not compile until it is told apart here.
+        let Style { family, px, weight, color: ink, line_height, align, max_lines, markdown, tight, size, size_exact, weight_exact, weight_of, lines_of, family_from, marks, markdown_colors, images, code_block, paragraph, list_indent } = self;
+        let some = |v: Option<u64>| [v.is_some() as u64, v.unwrap_or(0)];
+        let mut out = Vec::with_capacity(32);
+        // (A family is an interned name, the same one at the same address.)
+        out.extend(some(family.map(|f| f.as_ptr() as u64)));
+        out.extend([family.map_or(0, str::len) as u64, px.to_bits() as u64, *weight as u64, line_height.to_bits() as u64, *align as u64]);
+        out.push(*markdown as u64 | (*tight as u64) << 1 | (*size_exact as u64) << 2 | (*weight_exact as u64) << 3);
+        out.extend(some(max_lines.map(|n| n as u64)));
+        out.extend(some(family_from.map(|t| t.0 as u64)));
+        out.extend(some(images.map(|v| v.to_bits() as u64)));
+        out.extend(some(paragraph.map(|v| v.to_bits() as u64)));
+        out.push(*list_indent as u64);
+        color(ink, &mut out);
+        for e in [size, weight_of, lines_of] {
+            out.push(e.is_some() as u64);
+            if let Some(e) = e {
+                expr(e, &mut out)?;
+            }
+        }
+        out.push(code_block.is_some() as u64);
+        if let Some(c) = code_block {
+            color(c, &mut out);
+        }
+        out.push(markdown_colors.is_some() as u64);
+        for c in markdown_colors.iter().flat_map(|c| c.iter()) {
+            out.push(c.is_some() as u64);
+            if let Some(c) = c {
+                color(c, &mut out);
+            }
+        }
+        out.push(marks.len() as u64);
+        for m in marks {
+            expr(&m.from, &mut out)?;
+            expr(&m.to, &mut out)?;
+            out.extend([m.color.is_some() as u64, m.look as u64]);
+            if let Some(c) = &m.color {
+                color(c, &mut out);
+            }
+        }
+        Some(out)
+    }
+
     pub fn new(px: f32, color: Color) -> Self {
         Style { family: None, px, weight: 400, color, line_height: 1.3, align: TextAlign::Left, max_lines: None, markdown: false, tight: false, size: None, size_exact: false, weight_exact: false, weight_of: None, lines_of: None, family_from: None, marks: Vec::new(), markdown_colors: None, images: None, code_block: None, paragraph: None, list_indent: 0 }
     }
@@ -2455,7 +2555,7 @@ pub enum Instr {
     /// center. With `width` it is broken into lines; without it, it is a single one.
     /// `measure`, if given, are two properties where the render leaves how much space
     /// the text takes: with them a box can grow with its label.
-    Text { content: Box<Content>, at: Box<Point>, anchor: (f32, f32), width: Option<Kid>, style: Box<Style>, alpha: Kid, measure: Option<(PropId, PropId)> },
+    Text { content: Box<Content>, at: Box<Point>, anchor: (f32, f32), width: Option<Kid>, #[serde(with = "crate::scene_disk::shared")] style: std::sync::Arc<Style>, alpha: Kid, measure: Option<(PropId, PropId)> },
     /// A field to type into. It edits a live text; the cursor, the selection and the
     /// echo of each key are handled by the render, without waiting for the logic. `zone` is
     /// the name of the zone that focuses it when pressed.
@@ -2573,7 +2673,8 @@ pub struct FieldInstr {
     pub zone: &'static str,
     pub at: Point,
     pub width: Expr,
-    pub style: Box<Style>,
+    #[serde(with = "crate::scene_disk::shared")]
+    pub style: std::sync::Arc<Style>,
     pub alpha: Expr,
     pub placeholder: Box<Content>,
     pub selection: Box<Color>,
@@ -2604,15 +2705,51 @@ pub struct TerminalSpec {
     pub env: Option<Content>,
 }
 
+/// A list in one word (a `Vec` is three), for what few hold among many that do not: see `Behavior`.
+/// It reads and goes through as a slice.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct List<T>(Box<Vec<T>>);
+
+impl<T> std::ops::Deref for List<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+impl<T> From<Vec<T>> for List<T> {
+    fn from(v: Vec<T>) -> List<T> {
+        List(Box::new(v))
+    }
+}
+impl<T> FromIterator<T> for List<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(i: I) -> List<T> {
+        Vec::from_iter(i).into()
+    }
+}
+impl<'a, T> IntoIterator for &'a List<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+impl<T: std::fmt::Debug> std::fmt::Debug for List<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 // ── what the render does on its own ─────────────────────────────
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub enum Behavior {
+    // Nearly all of a scene's are a `Bind` or a `Follow` (40 bytes): what the others hold is boxed
+    // past that, or each of those would be as big as a `Gaze` (152).
     /// Takes the property from 1 to 0 and back, every now and then.
     Blink { prop: PropId, every: (f32, f32), duration: f32 },
     /// prop = amplitude · sin(frequency · t). With amplitude 0 it costs nothing.
-    Wave { prop: PropId, frequency: f32, amplitude: Expr },
+    Wave { prop: PropId, frequency: f32, amplitude: Box<Expr> },
     /// The property chases an expression with its spring. It is what in the
     /// language will be `width: label.width + 24 ~lively`.
     Follow { prop: PropId, to: Expr },
@@ -2623,24 +2760,24 @@ pub enum Behavior {
     /// (each slot's, compared in turn; ties by slot), as `ord[p]`, the slot at
     /// place `p`, and `pos[i]`, the place of slot `i`. Worked out once, when a
     /// key's inputs change, for every reader.
-    Sort { keys: Vec<Vec<Expr>>, ord: Vec<PropId>, pos: Vec<PropId> },
+    Sort { keys: List<Vec<Expr>>, ord: List<PropId>, pos: List<PropId> },
     /// The copies of a `for … key` in a layout, each where its record goes: in
     /// order of their places, each one after what the ones before it take
     /// (`lengths`, with the gap, 0 when not there). `at[k]` is where copy `k` starts.
-    Places { places: Vec<Expr>, lengths: Vec<Expr>, start: Expr, at: Vec<PropId> },
+    Places { places: List<Expr>, lengths: List<Expr>, start: Box<Expr>, at: List<PropId> },
     /// `keep: visible` on a layout with `view:`: what is seen stays where it is when
     /// what is above it grows or shrinks. Each child's start and length along the
     /// layout (`starts`, `lengths`, 0 long when not there); the scroll moves by what the
     /// first child seen moved. Not while `pinned` (a `stick: end` at its end) holds.
-    Keep { scroll: PropId, starts: Vec<Expr>, lengths: Vec<Expr>, until: Expr, pinned: Option<FactId> },
+    Keep { scroll: PropId, starts: List<Expr>, lengths: List<Expr>, until: Box<Expr>, pinned: Option<FactId> },
     /// `stick: end`: while `pinned`, the scroll is put at its end (`until`) at once, without
     /// its spring, the first frame it is `shown`, when it is shown again, and when `until`
     /// goes from 0 (nothing to scroll) to more. The rest of the following is the rule's.
-    Stick { scroll: PropId, until: Expr, pinned: FactId, shown: Expr },
+    Stick { scroll: PropId, until: Box<Expr>, pinned: FactId, shown: Box<Expr> },
     /// prop += per_second · dt, endlessly: a hand that goes round and round.
     Advance { prop: PropId, per_second: Expr },
     /// Two properties that pull towards the pointer, with their own spring.
-    Gaze { x: PropId, y: PropId, center: Point, reach: (f32, f32), distance: f32, rest: Point },
+    Gaze { x: PropId, y: PropId, center: Box<Point>, reach: (f32, f32), distance: f32, rest: Box<Point> },
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -2750,17 +2887,13 @@ impl Cursor {
 
 /// A sensitive region: a shape with a name. The render does the hit-test with
 /// the same formula it paints with.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct Zone {
     pub id: &'static str,
     pub shape: Shape,
     pub active: Expr,
     /// Which cursor is set when passing over it.
     pub cursor: Cursor,
-    /// `cursor: if(held, grabbing, grab)`: worked out every frame instead, to a
-    /// cursor's code (`Cursor::code`). Read while the zone is dragged too, so
-    /// the hand can close for as long as it holds something.
-    pub cursor_when: Option<Expr>,
     /// The transforms it lives under, from outside in: what is seen
     /// rotated is pressed rotated. Shared by the zones under the same ones (a row's
     /// buttons): a list of a dozen transforms each took 3 KB of every zone (`Transform::identity`).
@@ -2770,13 +2903,9 @@ pub struct Zone {
     /// it is inside, if any: a zone is on top where what holds it is drawn.
     pub at: usize,
     pub zblock: Option<u32>,
-    /// Dragged out, what it gives another program: a file, a link, a text.
-    pub carries: Option<Content>,
-    /// While it is dragged out (`carries:`), the picture that goes under the pointer: the path of a PNG, as a text with holes (`carry_icon:`). Without it the drag has none.
-    pub carry_icon: Option<Content>,
     /// What it is, said in words for whoever cannot see it (`label:`): an
     /// agent, a screen reader. Without it, the texts drawn inside it.
-    pub label: Option<Content>,
+    pub label: Option<Box<Content>>,
     /// Who may use it from outside (`agent:`).
     pub reach: Reach,
     /// If it is the zone of a stack that scrolls (`view:`): the property
@@ -2786,6 +2915,26 @@ pub struct Zone {
     pub sideways: bool,
     /// The zone of the stack with `view:` it scrolls inside: it can be out of sight.
     pub within: Option<ZoneId>,
+    /// Where it was written: the file's number times a million plus the line (0: not known).
+    /// `Scene::source` says it as `file:line`, for an agent that points at something.
+    pub line: usize,
+    /// What few zones say, together in a box of its own: read as the zone's own fields
+    /// (`z.carries`), made with `ZoneRare::kept`.
+    pub rare: Option<Box<ZoneRare>>,
+}
+
+/// What few zones say (`Zone::rare`): 264 bytes that each of them carried.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct ZoneRare {
+    /// `cursor: if(held, grabbing, grab)`: worked out every frame instead, to a
+    /// cursor's code (`Cursor::code`). Read while the zone is dragged too, so
+    /// the hand can close for as long as it holds something.
+    pub cursor_when: Option<Expr>,
+    /// Dragged out, what it gives another program: a file, a link, a text.
+    pub carries: Option<Content>,
+    /// While it is dragged out (`carries:`), the picture that goes under the pointer: the path of a PNG, as a text with holes (`carry_icon:`). Without it the drag has none.
+    pub carry_icon: Option<Content>,
     /// What else it says of itself when it is not derived (`role:`, `value:`,
     /// `checked:`, `selected:`). Most zones say none of it.
     pub told: Option<Box<Told>>,
@@ -2800,9 +2949,44 @@ pub struct Zone {
     /// first where this zone is; elsewhere, and on the bare desktop, it is the
     /// zone's. Anywhere else it is a zone like any other.
     pub yields: Option<Expr>,
-    /// Where it was written: the file's number times a million plus the line (0: not known).
-    /// `Scene::source` says it as `file:line`, for an agent that points at something.
-    pub line: usize,
+}
+
+static NOTHING_RARE: ZoneRare = ZoneRare { cursor_when: None, carries: None, carry_icon: None, told: None, handle: None, yields: None };
+
+impl std::ops::Deref for Zone {
+    type Target = ZoneRare;
+    fn deref(&self) -> &ZoneRare {
+        self.rare.as_deref().unwrap_or(&NOTHING_RARE)
+    }
+}
+
+// Printed field by field as when it held them all: the fingerprint of a scene does not change.
+impl std::fmt::Debug for Zone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Zone { id, shape, active, cursor, under, at, zblock, label, reach, scrolls, sideways, within, line, rare: _ } = self;
+        let ZoneRare { cursor_when, carries, carry_icon, told, handle, yields } = &**self;
+        f.debug_struct("Zone")
+            .field("id", id)
+            .field("shape", shape)
+            .field("active", active)
+            .field("cursor", cursor)
+            .field("cursor_when", cursor_when)
+            .field("under", under)
+            .field("at", at)
+            .field("zblock", zblock)
+            .field("carries", carries)
+            .field("carry_icon", carry_icon)
+            .field("label", label)
+            .field("reach", reach)
+            .field("scrolls", scrolls)
+            .field("sideways", sideways)
+            .field("within", within)
+            .field("told", told)
+            .field("handle", handle)
+            .field("yields", yields)
+            .field("line", line)
+            .finish()
+    }
 }
 
 /// Which window a zone is the handle of, and by which edges (none: it
@@ -2972,6 +3156,8 @@ impl Scene {
         exact(&mut self.facts);
         exact(&mut self.texts);
         exact(&mut self.zone_springs);
+        exact(&mut self.zblocks);
+        exact(&mut self.lazy.slots);
         exact(&mut self.behaviors);
         exact(&mut self.spans);
         exact(&mut self.copy_rules);
@@ -3104,6 +3290,15 @@ impl Scene {
     pub fn source(&self, zone: &Zone) -> Option<String> {
         let file = self.sources.get(zone.line / 1_000_000)?;
         (zone.line % 1_000_000 > 0).then(|| format!("{file}:{}", zone.line % 1_000_000))
+    }
+}
+
+impl ZoneRare {
+    /// Boxed, if it says anything.
+    pub fn kept(self) -> Option<Box<ZoneRare>> {
+        let ZoneRare { cursor_when, carries, carry_icon, told, handle, yields } = &self;
+        let any = cursor_when.is_some() || carries.is_some() || carry_icon.is_some() || told.is_some() || handle.is_some() || yields.is_some();
+        any.then(|| Box::new(self))
     }
 }
 
@@ -3388,13 +3583,14 @@ pub enum Trigger {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum Effect {
+    // As big as an `Animate` (64 bytes): the second and third expression of the rest are boxed.
     Animate(Transition),
     /// A fact becomes worth whatever the expression is worth at that moment. It can
     /// read the mouse's things: `level = clamp(local.x / 64, 0, 1)`.
     Fact(FactId, Expr),
     /// `x[i] = v`: the fact at place `i` among these. The place and the value
     /// are read once, when it fires; outside the list, nothing changes.
-    FactAt(Vec<FactId>, Expr, Expr),
+    FactAt(Vec<FactId>, Box<Expr>, Box<Expr>),
     /// From yes to no and from no to yes.
     Toggle(FactId),
     /// A signal, with a payload if wanted: `emit opened(i)`. It is evaluated when it fires.
@@ -3435,33 +3631,33 @@ pub enum Effect {
     /// A program started inside the scene's compositor: `launch "kitty"`. The
     /// command can have holes, like any text: `launch "foot -e top -p {pid}"`,
     /// filled in when the rule fires.
-    Launch(Content),
+    Launch(Box<Content>),
     /// `dock k on s`: that item of monitor `s`'s dock: its window (the next
     /// one, if one of them has the keyboard; brought back, if put away), or
     /// the program started.
-    Dock(Expr, Option<Expr>, DockAction),
+    Dock(Expr, Option<Box<Expr>>, DockAction),
     /// A window to another monitor: `send win(win.focus) to 1`.
-    WindowTo(Expr, Expr),
+    WindowTo(Expr, Box<Expr>),
     /// Two windows change places, in the order and on their monitors:
     /// `swap win(a) with win(b)`.
-    WindowSwap(Expr, Expr),
+    WindowSwap(Expr, Box<Expr>),
     /// `accept win(i)`: a window waiting under `placement manual` takes its
     /// place in the layout.
     Accept(Expr),
     /// A workspace shown: `workspace 3` on the monitor the pointer is on, or
     /// `workspace 3 on 1` on that one.
-    Workspace(Expr, Option<Expr>),
+    Workspace(Expr, Option<Box<Expr>>),
     /// A window to another workspace: `send win(win.focus) to workspace 2`.
-    WindowToWorkspace(Expr, Expr, Option<Expr>),
+    WindowToWorkspace(Expr, Box<Expr>, Option<Box<Expr>>),
     /// A window put aside: `send win(k) aside`. On no workspace —on no
     /// monitor's stack, not counted, not shown— and alive: its program keeps
     /// running and drawing. Sent to a workspace, it is on that one again.
     WindowAside(Expr),
     /// `send workspace n [on s] to t`: a whole workspace to another monitor.
-    WorkspaceTo(Expr, Option<Expr>, Expr),
+    WorkspaceTo(Expr, Option<Box<Expr>>, Box<Expr>),
     /// `close workspace n [on s]`: that workspace gone, its windows to the one
     /// before it (to the next, from the first). The last one left stays.
-    WorkspaceClose(Expr, Option<Expr>),
+    WorkspaceClose(Expr, Option<Box<Expr>>),
     /// The answer to what the compositor asked the scene to choose (`win.picking`:
     /// what to share of the screen): a window (`pick win(x)`, true), a monitor
     /// (`pick screen 1`, false), or nothing (`pick none`).
@@ -3518,20 +3714,20 @@ impl Effect {
         match self {
             Effect::Animate(t) => Effect::Animate(Transition { to: t.to.with_payload(v), ..t.clone() }),
             Effect::Fact(h, e) => Effect::Fact(*h, e.with_payload(v)),
-            Effect::FactAt(hs, i, e) => Effect::FactAt(hs.clone(), i.with_payload(v), e.with_payload(v)),
+            Effect::FactAt(hs, i, e) => Effect::FactAt(hs.clone(), i.with_payload(v).into(), e.with_payload(v).into()),
             Effect::Signal(s, e) => Effect::Signal(*s, e.as_ref().map(|e| e.with_payload(v))),
             Effect::SignalWith(s, values) => Effect::SignalWith(*s, values.iter().map(|(n, e)| (*n, e.with_payload(v))).collect()),
             Effect::Impulse(p, e) => Effect::Impulse(*p, e.with_payload(v)),
             Effect::Window(a, e) => Effect::Window(*a, e.with_payload(v)),
-            Effect::WindowTo(w, to) => Effect::WindowTo(w.with_payload(v), to.with_payload(v)),
-            Effect::WindowSwap(a, b) => Effect::WindowSwap(a.with_payload(v), b.with_payload(v)),
+            Effect::WindowTo(w, to) => Effect::WindowTo(w.with_payload(v), to.with_payload(v).into()),
+            Effect::WindowSwap(a, b) => Effect::WindowSwap(a.with_payload(v), b.with_payload(v).into()),
             Effect::Accept(a) => Effect::Accept(a.with_payload(v)),
-            Effect::Workspace(w, on) => Effect::Workspace(w.with_payload(v), on.as_ref().map(|e| e.with_payload(v))),
-            Effect::WindowToWorkspace(w, to, on) => Effect::WindowToWorkspace(w.with_payload(v), to.with_payload(v), on.as_ref().map(|e| e.with_payload(v))),
+            Effect::Workspace(w, on) => Effect::Workspace(w.with_payload(v), on.as_ref().map(|e| e.with_payload(v).into())),
+            Effect::WindowToWorkspace(w, to, on) => Effect::WindowToWorkspace(w.with_payload(v), to.with_payload(v).into(), on.as_ref().map(|e| e.with_payload(v).into())),
             Effect::WindowAside(w) => Effect::WindowAside(w.with_payload(v)),
-            Effect::Dock(k, on, a) => Effect::Dock(k.with_payload(v), on.as_ref().map(|e| e.with_payload(v)), *a),
-            Effect::WorkspaceTo(n, on, to) => Effect::WorkspaceTo(n.with_payload(v), on.as_ref().map(|e| e.with_payload(v)), to.with_payload(v)),
-            Effect::WorkspaceClose(n, on) => Effect::WorkspaceClose(n.with_payload(v), on.as_ref().map(|e| e.with_payload(v))),
+            Effect::Dock(k, on, a) => Effect::Dock(k.with_payload(v), on.as_ref().map(|e| e.with_payload(v).into()), *a),
+            Effect::WorkspaceTo(n, on, to) => Effect::WorkspaceTo(n.with_payload(v), on.as_ref().map(|e| e.with_payload(v).into()), to.with_payload(v).into()),
+            Effect::WorkspaceClose(n, on) => Effect::WorkspaceClose(n.with_payload(v), on.as_ref().map(|e| e.with_payload(v).into())),
             Effect::Pick(Some((window, e))) => Effect::Pick(Some((*window, e.with_payload(v)))),
             other => other.clone(),
         }
@@ -4059,7 +4255,7 @@ impl Scene {
         self.zone_under(id, shape, active, Default::default())
     }
     pub fn zone_under(&mut self, id: &'static str, shape: Shape, active: impl Into<Expr>, under: std::sync::Arc<Vec<Transform>>) -> ZoneId {
-        self.zones.push(Zone { id, shape, active: active.into(), cursor: Cursor::Normal, cursor_when: None, under, at: self.instrs.len(), zblock: None, carries: None, carry_icon: None, label: None, reach: Reach::Any, scrolls: None, sideways: false, within: None, told: None, handle: None, yields: None, line: 0 });
+        self.zones.push(Zone { id, shape, active: active.into(), cursor: Cursor::Normal, under, at: self.instrs.len(), zblock: None, label: None, reach: Reach::Any, scrolls: None, sideways: false, within: None, line: 0, rare: None });
         ZoneId(last_id(self.zones.len()))
     }
     /// Claims go from more to less priority; the last one should be

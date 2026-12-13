@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 type Body = (Scene, Option<Prepared>);
 
 /// The format's version: a change in how scenes are written makes every kept one another key.
-const FORMAT: u32 = 10;
+const FORMAT: u32 = 11;
 const MAGIC: &[u8; 8] = b"PLMSCENE";
 
 /// The variables a compilation reads (the language's, the libraries' search path, the system's
@@ -292,6 +292,7 @@ pub fn load(path: &str) -> Option<(Scene, Vec<PathBuf>)> {
                         t_scene.as_secs_f64() * 1e3
                     );
                 }
+                *PACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = t0.elapsed().as_nanos() as f64 / size.max(1) as f64;
                 let (mut scene, prepared) = *scene;
                 scene.origin = Some(Box::new(Origin { path: path.to_owned(), rows, noted, files: files.clone(), prepared }));
                 return Some((scene, files));
@@ -306,6 +307,24 @@ pub fn load(path: &str) -> Option<(Scene, Vec<PathBuf>)> {
 pub fn kept_on_disk(path: &str) -> bool {
     let Some(dir) = dir() else { return false };
     key(path, &crate::language::rows::asked(path)).is_some_and(|k| !versions(dir, k).is_empty())
+}
+
+/// What a byte of a scene's file took to become the scene, the last time one was read back, in
+/// nanoseconds (0: none was yet).
+static PACE: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
+
+/// How long the scene of this origin would take to come back from the disk, at the pace of the
+/// last one read back: `None` if it is not there, or none was read yet to know.
+pub fn would_take(o: &Origin) -> Option<std::time::Duration> {
+    let pace = *PACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (dir, key) = (dir()?, key(&o.path, &o.rows)?);
+    if pace == 0.0 {
+        return None;
+    }
+    let meta = Meta { path: o.path.clone(), rows: o.rows.clone(), noted: o.noted.clone(), files: o.files.clone() };
+    let version = quick_hash(key[1], &crate::scene_disk::to_bytes(&meta).ok()?);
+    let size = std::fs::metadata(file_for(dir, key, version)).ok()?.len();
+    Some(std::time::Duration::from_nanos((size as f64 * pace) as u64))
 }
 
 /// Keeps a scene just compiled of `path`, asked to make `rows` (what `rows::asked` said before it

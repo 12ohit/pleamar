@@ -71,7 +71,10 @@ pub fn row_keep_secs() -> f32 {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct LazyBranches {
-    pub protos: Vec<LazyProto>,
+    /// Each prototype once, whoever else holds it (the unit it came from, kept by the unit cache; a
+    /// scene kept to be given back): nothing writes one after it is made.
+    #[serde(with = "crate::scene_disk::shared_each")]
+    pub protos: Vec<Arc<LazyProto>>,
     pub slots: Vec<LazySlot>,
     /// Sites written inside each row prototype. Their splice points are relative to the row.
     pub nested: HashMap<u32, Vec<LazySlot>>,
@@ -638,6 +641,9 @@ impl<'a> ProtoReloc<'a> {
     fn opt(&mut self, e: &Option<Expr>) -> Option<Expr> {
         e.as_ref().map(|e| self.expr(e))
     }
+    fn opt_box(&mut self, e: &Option<Box<Expr>>) -> Option<Box<Expr>> {
+        e.as_ref().map(|e| Box::new(self.expr(e)))
+    }
     fn opt_kid(&mut self, e: &Option<Kid>) -> Option<Kid> {
         e.as_ref().map(|e| self.kid(e))
     }
@@ -697,8 +703,8 @@ impl<'a> ProtoReloc<'a> {
             Paint::Color(c) => Paint::Color(self.color(c)),
             Paint::Gradient { radial, from, to, stops } => Paint::Gradient {
                 radial: *radial,
-                from: self.point(from),
-                to: self.point(to),
+                from: self.point(from).into(),
+                to: self.point(to).into(),
                 stops: stops.iter().map(|(e, c)| (self.expr(e), self.color(c))).collect(),
             },
         }
@@ -761,6 +767,15 @@ impl<'a> ProtoReloc<'a> {
             paragraph: s.paragraph,
             list_indent: s.list_indent,
         }
+    }
+
+    /// A text's style: the one it has, shared, unless something in it is the row's own.
+    fn shared_style(&mut self, s: &Arc<Style>) -> Arc<Style> {
+        let before = self.moved.replace(false);
+        let new = self.style(s);
+        let moved = self.moved.get() || new.family_from != s.family_from;
+        self.moved.set(before || moved);
+        if moved { Arc::new(new) } else { s.clone() }
     }
 
     fn instr(&mut self, i: &Instr) -> Instr {
@@ -843,7 +858,7 @@ impl<'a> ProtoReloc<'a> {
                 at: Box::new(self.point(at)),
                 anchor: *anchor,
                 width: self.opt_kid(width),
-                style: Box::new(self.style(style)),
+                style: self.shared_style(style),
                 alpha: self.kid(alpha),
                 measure: measure.map(|(a, b)| (self.prop(a), self.prop(b))),
             },
@@ -852,7 +867,7 @@ impl<'a> ProtoReloc<'a> {
                 zone: self.sname(f.zone),
                 at: self.point(&f.at),
                 width: self.expr(&f.width),
-                style: Box::new(self.style(&f.style)),
+                style: self.shared_style(&f.style),
                 alpha: self.expr(&f.alpha),
                 placeholder: Box::new(self.content(&f.placeholder)),
                 selection: Box::new(self.color(&f.selection)),
@@ -879,7 +894,7 @@ impl<'a> ProtoReloc<'a> {
     fn behavior(&mut self, b: &Behavior) -> Behavior {
         match b {
             Behavior::Blink { prop, every, duration } => Behavior::Blink { prop: self.prop(*prop), every: *every, duration: *duration },
-            Behavior::Wave { prop, frequency, amplitude } => Behavior::Wave { prop: self.prop(*prop), frequency: *frequency, amplitude: self.expr(amplitude) },
+            Behavior::Wave { prop, frequency, amplitude } => Behavior::Wave { prop: self.prop(*prop), frequency: *frequency, amplitude: self.expr(amplitude).into() },
             Behavior::Follow { prop, to } => Behavior::Follow { prop: self.prop(*prop), to: self.expr(to) },
             Behavior::Bind { prop, to } => Behavior::Bind { prop: self.prop(*prop), to: self.expr(to) },
             Behavior::Sort { keys, ord, pos } => Behavior::Sort {
@@ -888,32 +903,32 @@ impl<'a> ProtoReloc<'a> {
                 pos: pos.iter().map(|p| self.prop(*p)).collect(),
             },
             Behavior::Places { places, lengths, start, at } => Behavior::Places {
-                places: self.exprs(places),
-                lengths: self.exprs(lengths),
-                start: self.expr(start),
+                places: self.exprs(places).into(),
+                lengths: self.exprs(lengths).into(),
+                start: self.expr(start).into(),
                 at: at.iter().map(|p| self.prop(*p)).collect(),
             },
             Behavior::Keep { scroll, starts, lengths, until, pinned } => Behavior::Keep {
                 scroll: self.prop(*scroll),
-                starts: self.exprs(starts),
-                lengths: self.exprs(lengths),
-                until: self.expr(until),
+                starts: self.exprs(starts).into(),
+                lengths: self.exprs(lengths).into(),
+                until: self.expr(until).into(),
                 pinned: pinned.map(|f| self.fact(f)),
             },
             Behavior::Stick { scroll, until, pinned, shown } => Behavior::Stick {
                 scroll: self.prop(*scroll),
-                until: self.expr(until),
+                until: self.expr(until).into(),
                 pinned: self.fact(*pinned),
-                shown: self.expr(shown),
+                shown: self.expr(shown).into(),
             },
             Behavior::Advance { prop, per_second } => Behavior::Advance { prop: self.prop(*prop), per_second: self.expr(per_second) },
             Behavior::Gaze { x, y, center, reach, distance, rest } => Behavior::Gaze {
                 x: self.prop(*x),
                 y: self.prop(*y),
-                center: self.point(center),
+                center: self.point(center).into(),
                 reach: *reach,
                 distance: *distance,
-                rest: self.point(rest),
+                rest: self.point(rest).into(),
             },
         }
     }
@@ -943,21 +958,25 @@ impl<'a> ProtoReloc<'a> {
             shape: self.shape(&z.shape),
             active,
             cursor: z.cursor,
-            cursor_when: self.opt(&z.cursor_when),
             under: Arc::new(under),
             at: self.local_instr(z.at),
             zblock: z.zblock.map(|b| self.local_zblock(b)).or(self.slot.zblock),
-            carries: z.carries.as_ref().map(|c| self.content(c)),
-            carry_icon: z.carry_icon.as_ref().map(|c| self.content(c)),
-            label: z.label.as_ref().map(|c| self.content(c)),
+            label: z.label.as_ref().map(|c| Box::new(self.content(c))),
             reach: z.reach,
             scrolls: z.scrolls.map(|p| self.prop(p)),
             sideways: z.sideways,
             within: z.within.map(|w| self.local_zone(w)).or(self.slot.within),
-            told: z.told.as_ref().map(|t| Box::new(self.told(t))),
-            handle: z.handle.as_ref().map(|h| Box::new(Handle { window: self.expr(&h.window), edges: h.edges })),
-            yields: self.opt(&z.yields),
             line: z.line,
+            rare: z.rare.as_ref().map(|r| {
+                Box::new(ZoneRare {
+                    cursor_when: self.opt(&r.cursor_when),
+                    carries: r.carries.as_ref().map(|c| self.content(c)),
+                    carry_icon: r.carry_icon.as_ref().map(|c| self.content(c)),
+                    told: r.told.as_ref().map(|t| Box::new(self.told(t))),
+                    handle: r.handle.as_ref().map(|h| Box::new(Handle { window: self.expr(&h.window), edges: h.edges })),
+                    yields: self.opt(&r.yields),
+                })
+            }),
         }
     }
 
@@ -996,7 +1015,7 @@ impl<'a> ProtoReloc<'a> {
         match e {
             Effect::Animate(t) => Effect::Animate(Transition { prop: self.prop(t.prop), to: self.expr(&t.to), spring: t.spring, delay: t.delay }),
             Effect::Fact(f, v) => Effect::Fact(self.fact(*f), self.expr(v)),
-            Effect::FactAt(fs, i, v) => Effect::FactAt(fs.iter().map(|f| self.fact(*f)).collect(), self.expr(i), self.expr(v)),
+            Effect::FactAt(fs, i, v) => Effect::FactAt(fs.iter().map(|f| self.fact(*f)).collect(), self.expr(i).into(), self.expr(v).into()),
             Effect::Toggle(f) => Effect::Toggle(self.fact(*f)),
             Effect::Signal(s, v) => Effect::Signal(self.signal(*s), self.opt(v)),
             Effect::SignalWith(s, vs) => Effect::SignalWith(self.signal(*s), vs.iter().map(|(n, v)| (*n, self.expr(v))).collect()),
@@ -1017,16 +1036,16 @@ impl<'a> ProtoReloc<'a> {
                 },
             ),
             Effect::Window(a, v) => Effect::Window(*a, self.expr(v)),
-            Effect::Launch(c) => Effect::Launch(self.content(c)),
-            Effect::Dock(a, b, d) => Effect::Dock(self.expr(a), self.opt(b), *d),
-            Effect::WindowTo(a, b) => Effect::WindowTo(self.expr(a), self.expr(b)),
-            Effect::WindowSwap(a, b) => Effect::WindowSwap(self.expr(a), self.expr(b)),
+            Effect::Launch(c) => Effect::Launch(self.content(c).into()),
+            Effect::Dock(a, b, d) => Effect::Dock(self.expr(a), self.opt_box(b), *d),
+            Effect::WindowTo(a, b) => Effect::WindowTo(self.expr(a), self.expr(b).into()),
+            Effect::WindowSwap(a, b) => Effect::WindowSwap(self.expr(a), self.expr(b).into()),
             Effect::Accept(a) => Effect::Accept(self.expr(a)),
-            Effect::Workspace(a, b) => Effect::Workspace(self.expr(a), self.opt(b)),
-            Effect::WindowToWorkspace(a, b, c) => Effect::WindowToWorkspace(self.expr(a), self.expr(b), self.opt(c)),
+            Effect::Workspace(a, b) => Effect::Workspace(self.expr(a), self.opt_box(b)),
+            Effect::WindowToWorkspace(a, b, c) => Effect::WindowToWorkspace(self.expr(a), self.expr(b).into(), self.opt_box(c)),
             Effect::WindowAside(a) => Effect::WindowAside(self.expr(a)),
-            Effect::WorkspaceTo(a, b, c) => Effect::WorkspaceTo(self.expr(a), self.opt(b), self.expr(c)),
-            Effect::WorkspaceClose(a, b) => Effect::WorkspaceClose(self.expr(a), self.opt(b)),
+            Effect::WorkspaceTo(a, b, c) => Effect::WorkspaceTo(self.expr(a), self.opt_box(b), self.expr(c).into()),
+            Effect::WorkspaceClose(a, b) => Effect::WorkspaceClose(self.expr(a), self.opt_box(b)),
             Effect::Pick(p) => Effect::Pick(p.as_ref().map(|(w, e)| (*w, self.expr(e)))),
         }
     }
@@ -1387,6 +1406,11 @@ impl IdCollector {
         match k.get() {
             KidRef::Leaf(e) => self.expr(&e),
             KidRef::Tree(e) => self.expr(e),
+        }
+    }
+    fn opt_box(&mut self, e: &Option<Box<Expr>>) {
+        if let Some(e) = e {
+            self.expr(e);
         }
     }
     pub fn opt(&mut self, e: &Option<Expr>) {
@@ -1764,7 +1788,7 @@ impl IdCollector {
                 }
             }
             Behavior::Places { places, lengths, start, at } => {
-                for e in places.iter().chain(lengths).chain([start]) {
+                for e in places.iter().chain(lengths).chain([&**start]) {
                     self.expr(e);
                 }
                 for p in at {
@@ -1773,7 +1797,7 @@ impl IdCollector {
             }
             Behavior::Keep { scroll, starts, lengths, until, pinned } => {
                 self.props.insert(scroll.0);
-                for e in starts.iter().chain(lengths).chain([until]) {
+                for e in starts.iter().chain(lengths).chain([&**until]) {
                     self.expr(e);
                 }
                 if let Some(f) = pinned {
@@ -1892,7 +1916,7 @@ impl IdCollector {
                 Effect::Launch(c) => self.content(c),
                 Effect::Dock(a, b, _) | Effect::Workspace(a, b) => {
                     self.expr(a);
-                    self.opt(b);
+                    self.opt_box(b);
                 }
                 Effect::WindowTo(a, b) | Effect::WindowSwap(a, b) => {
                     self.expr(a);
@@ -1901,15 +1925,15 @@ impl IdCollector {
                 Effect::WindowToWorkspace(a, b, c) => {
                     self.expr(a);
                     self.expr(b);
-                    self.opt(c);
+                    self.opt_box(c);
                 }
                 Effect::WorkspaceClose(a, c) => {
                     self.expr(a);
-                    self.opt(c);
+                    self.opt_box(c);
                 }
                 Effect::WorkspaceTo(a, b, c) => {
                     self.expr(a);
-                    self.opt(b);
+                    self.opt_box(b);
                     self.expr(c);
                 }
                 Effect::Pick(Some((_, v))) => self.expr(v),
@@ -2228,7 +2252,7 @@ impl LazyRuntime {
         let row = &l.slots[parent];
         let Some(sites) = l.nested.get(&row.proto) else { return };
         let mut reloc = ProtoReloc::new(&l.protos[row.proto as usize], row, self.slots[parent].block.as_ref().unwrap());
-        let made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize))).collect();
+        let made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize).map(|p| &**p))).collect();
         for (ordinal, site) in made.into_iter().enumerate() {
             let i = if let Some(i) = self.free_sites.pop() {
                 l.slots[i] = site;
@@ -2657,9 +2681,7 @@ impl LazyRuntime {
             z.within = None;
             z.zblock = None;
             z.label = None;
-            z.carries = None;
-            z.carry_icon = None;
-            z.told = None;
+            z.rare = None;
         }
         for b in &mut scene.behaviors[block.behaviors.clone()] {
             *b = Behavior::Bind { prop: PropId(0), to: Expr::K(0.0) };

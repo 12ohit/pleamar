@@ -10748,7 +10748,7 @@ impl Readers {
                 }
                 Behavior::Places { places, lengths, start, .. } => {
                     let (mut props, mut facts) = (Vec::new(), Vec::new());
-                    for e in places.iter().chain(lengths).chain([start]) {
+                    for e in places.iter().chain(lengths).chain([&**start]) {
                         e.inputs(&mut props, &mut facts);
                     }
                     Some((facts, props))
@@ -11523,7 +11523,7 @@ fn reads_of_behaviors(behaviors: &[Behavior]) -> Vec<(u32, Vec<u32>, Vec<u32>)> 
                 for e in keys.iter().flatten() { e.inputs(&mut p, &mut f); }
             }
             Behavior::Places { places, lengths, start, .. } => {
-                for e in places.iter().chain(lengths).chain([start]) { e.inputs(&mut p, &mut f); }
+                for e in places.iter().chain(lengths).chain([&**start]) { e.inputs(&mut p, &mut f); }
             }
             _ => continue,
         }
@@ -11559,10 +11559,12 @@ fn for_each_written(b: &Behavior, mut each: impl FnMut(PropId)) {
 fn reads_of_behavior(b: &Behavior, reads: &mut Vec<u32>, facts: &mut Vec<u32>) {
     match b {
         Behavior::Blink { .. } => {}
-        Behavior::Wave { amplitude: e, .. } | Behavior::Follow { to: e, .. } | Behavior::Bind { to: e, .. } | Behavior::Advance { per_second: e, .. } => e.inputs(reads, facts),
+        Behavior::Wave { amplitude, .. } => amplitude.inputs(reads, facts),
+        Behavior::Follow { to, .. } | Behavior::Bind { to, .. } => to.inputs(reads, facts),
+        Behavior::Advance { per_second, .. } => per_second.inputs(reads, facts),
         Behavior::Sort { keys, .. } => keys.iter().flatten().for_each(|e| e.inputs(reads, facts)),
-        Behavior::Places { places, lengths, start, .. } => places.iter().chain(lengths).chain([start]).for_each(|e| e.inputs(reads, facts)),
-        Behavior::Keep { starts, lengths, until, .. } => starts.iter().chain(lengths).chain([until]).for_each(|e| e.inputs(reads, facts)),
+        Behavior::Places { places, lengths, start, .. } => places.iter().chain(lengths).chain([&**start]).for_each(|e| e.inputs(reads, facts)),
+        Behavior::Keep { starts, lengths, until, .. } => starts.iter().chain(lengths).chain([&**until]).for_each(|e| e.inputs(reads, facts)),
         Behavior::Stick { until, shown, .. } => [until, shown].into_iter().for_each(|e| e.inputs(reads, facts)),
         Behavior::Gaze { center, rest, .. } => [&center.0, &center.1, &rest.0, &rest.1].into_iter().for_each(|e| e.inputs(reads, facts)),
     }
@@ -11767,13 +11769,13 @@ impl Onlookers {
                     ord.iter().chain(pos).copied().collect()
                 }
                 Behavior::Places { places, lengths, start, at } => {
-                    for e in places.iter().chain(lengths).chain([start]) {
+                    for e in places.iter().chain(lengths).chain([&**start]) {
                         e.inputs(&mut reads, &mut facts);
                     }
-                    at.clone()
+                    at.to_vec()
                 }
                 Behavior::Keep { scroll, starts, lengths, until, .. } => {
-                    for e in starts.iter().chain(lengths).chain([until]) {
+                    for e in starts.iter().chain(lengths).chain([&**until]) {
                         e.inputs(&mut reads, &mut facts);
                     }
                     vec![*scroll]

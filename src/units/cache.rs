@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The units' own format: a change in how units are compiled or written makes every key another.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 const MAGIC: &[u8; 8] = b"PLMUNIT\0";
 /// Magic, format, build, key, the body's length, its checksum.
 const HEADER: usize = 8 + 4 + 8 + 16 + 8 + 8;

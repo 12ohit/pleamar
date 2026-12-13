@@ -148,10 +148,10 @@ impl Script for Face {
             Behavior::Gaze {
                 x: pointer_x,
                 y: pointer_y,
-                center: (CX.into(), CY.into()),
+                center: Box::new((CX.into(), CY.into())),
                 reach: (5.0 * S, 3.2 * S),
                 distance: 160.0,
-                rest: (0.0.into(), 0.0.into()),
+                rest: Box::new((0.0.into(), 0.0.into())),
             },
         ];
 
