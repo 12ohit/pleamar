@@ -44,3 +44,19 @@ on("grow", function()
     end
     push()
 end)
+
+-- Record 78 leaves; another takes a free copy (the one it had, if that is the first free one).
+on("leave", function()
+    for i = 1, #rows do
+        if rows[i].id == 78 then
+            table.remove(rows, i)
+            break
+        end
+    end
+    push()
+end)
+
+on("take", function()
+    table.insert(rows, row(3000 + #rows))
+    push()
+end)

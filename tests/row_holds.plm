@@ -5,12 +5,15 @@ language 0.14
 // Filmed with PLEAMAR_LAZY_ROWS=1 and 0: the frames must be the same.
 scene RowHolds {
     surface { size: 420, 520 }
-    model said max 200 { id: number; body: text; draft: text; open: number }
+    model said max 81 { id: number; body: text; draft: text; open: number }
     fact picked = 0
     event turn(id) ->
     event add_top ->
     event add_bottom ->
     event grow ->
+    // A record leaves and another takes its copy (the test says what a copy keeps of its own).
+    event leave ->
+    event take ->
     box { from: 0, 0; size: 420, 520; color: #14171b }
     column chat { at: 10, 10; view: 400, 480; gap: 6; padding: 4; stick: end; keep: visible; step: 120
         for m in said key m.id {
