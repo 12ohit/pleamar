@@ -1423,10 +1423,40 @@ impl Typesetter {
 type LiveKey = (String, (u32, u32));
 
 /// One thing a stretch of the drawing noted in the working set: a text's layout or a live picture.
+/// Shared, not copied: while a stretch kept holds one of these it is in use (see `InUse`).
 #[derive(Clone)]
 pub enum WorkingKey {
-    Layout(LayoutKey),
-    Live(LiveKey),
+    Layout(Arc<LayoutKey>),
+    Live(Arc<LiveKey>),
+}
+
+/// What is drawn now, text by text and live picture by live picture: each key once, and held
+/// besides by every stretch of the drawing that shows it (`WorkingKey`). One nobody else holds is
+/// of something no longer drawn. So a stretch left as it was notes nothing again: copying and
+/// hashing the whole of every text in sight, every frame, was a good part of a still drawing.
+#[derive(Default)]
+struct InUse {
+    layouts: HashSet<Arc<LayoutKey>>,
+    live: HashSet<Arc<LiveKey>>,
+    /// How many there were left the last time those no longer drawn were let go (`sweep`).
+    swept: usize,
+}
+
+impl InUse {
+    /// Lets go of those nobody draws any more, once there are twice as many as last time.
+    fn sweep(&mut self) {
+        if self.layouts.len() + self.live.len() > 2 * self.swept + 256 {
+            self.layouts.retain(|k| Arc::strong_count(k) > 1);
+            self.live.retain(|k| Arc::strong_count(k) > 1);
+            self.swept = self.layouts.len() + self.live.len();
+        }
+    }
+    fn drawn(&self) -> WorkingSet {
+        WorkingSet {
+            layouts: self.layouts.iter().filter(|k| Arc::strong_count(k) > 1).map(|k| (**k).clone()).collect(),
+            live: self.live.iter().filter(|k| Arc::strong_count(k) > 1).map(|k| (**k).clone()).collect(),
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1514,9 +1544,9 @@ impl Arrived {
     /// Whether what a stretch noted has come, or come again.
     pub fn holds(&self, key: &WorkingKey) -> bool {
         match key {
-            WorkingKey::Layout(l) => self.layouts.contains(l),
+            WorkingKey::Layout(l) => self.layouts.contains(&**l),
             // (Noted with its version; delivered without.)
-            WorkingKey::Live((name, size)) => self.live.iter().any(|(n, s)| s == size && n == live_name(name).0),
+            WorkingKey::Live(v) => self.live.iter().any(|(n, s)| *s == v.1 && n == live_name(&v.0).0),
         }
     }
 }
@@ -1576,11 +1606,14 @@ pub struct Texts {
     unseen: HashMap<LiveKey, u32>,
     generation: u32,
     scale: f32,
-    working: WorkingSet,
+    working: InUse,
     /// While a stretch of the drawing is being put together to be kept
-    /// (`DrawList::compose`): what it notes in the working set, to note it again
-    /// in the frames it is copied instead of being put together.
+    /// (`DrawList::compose`): what it shows, which is in use for as long as it is kept.
     recording: Option<Vec<WorkingKey>>,
+    /// See `layouts_made`.
+    layouts_made: u32,
+    /// What was shown with nobody recording: in use until the next frame.
+    unrecorded: Vec<WorkingKey>,
     exhausted: bool,
     rebuilding: bool,
     /// An oversized working set is reported once, not rebuilt every frame.
@@ -1780,7 +1813,7 @@ impl Texts {
     }
 
     fn new(to_workshop: Sender<Job>) -> Self {
-        Texts { to_workshop, layouts: HashMap::new(), requested: HashSet::new(), last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: WorkingSet::default(), recording: None, exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), needed: HashSet::new(), ahead: HashSet::new(), delivered: false, over: false }
+        Texts { to_workshop, layouts: HashMap::new(), requested: HashSet::new(), last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: InUse::default(), recording: None, layouts_made: 0, unrecorded: Vec::new(), exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), needed: HashSet::new(), ahead: HashSet::new(), delivered: false, over: false }
     }
 
     pub fn scale(&self) -> f32 {
@@ -1870,6 +1903,7 @@ impl Texts {
         self.generation += 1;
         self.scale = scale;
         self.layouts.clear();
+        self.layouts_made += 1;
         self.requested.clear();
         self.needed.clear();
         self.ahead.clear();
@@ -1889,7 +1923,7 @@ impl Texts {
         self.sweep_pictures();
         // The atlas is filled from the start again, over what is being shown.
         (self.arrived.all, self.delivered, self.over) = (true, true, true);
-        self.working = WorkingSet::default();
+        self.working = InUse::default();
         self.exhausted = false;
         self.rebuilding = false;
         self.too_large = None;
@@ -2014,9 +2048,9 @@ impl Texts {
                 // than that in sight (ola's diff page of 64 rows over its chat) lost the ones it
                 // was drawing as the others came in, asked for them again, and so on forever: the
                 // rows came out blank, or with the words they had before.
-                if self.layouts.len() >= LAYOUTS_KEPT.max(2 * self.working.layouts.len()) {
-                    let seen = &self.working.layouts;
-                    self.layouts.retain(|k, _| seen.contains(k));
+                let seen = &self.working.layouts;
+                if self.layouts.len() >= LAYOUTS_KEPT && self.layouts.len() >= 2 * seen.iter().filter(|k| Arc::strong_count(k) > 1).count() {
+                    self.layouts.retain(|k, _| seen.get(k).is_some_and(|k| Arc::strong_count(k) > 1));
                 }
                 self.layouts.insert(key, layout);
             }
@@ -2027,6 +2061,7 @@ impl Texts {
             }
             Delivery::Rebuilt { snapshot, working, .. } => {
                 self.layouts = snapshot.layouts;
+                self.layouts_made += 1;
                 self.images = snapshot.images;
                 self.animations = snapshot.animations;
                 self.live.clear();
@@ -2085,7 +2120,7 @@ impl Texts {
         std::mem::take(&mut self.over)
     }
 
-    /// From now on, what is noted in the working set is also kept apart.
+    /// From now on, what is shown is kept apart, for whoever keeps what it made.
     pub fn record(&mut self) {
         self.recording = Some(Vec::new());
     }
@@ -2093,29 +2128,15 @@ impl Texts {
     pub fn recorded(&mut self) -> Vec<WorkingKey> {
         self.recording.take().unwrap_or_default()
     }
-    /// Noted again, as a stretch copied from the frame before would have.
-    pub fn note_again(&mut self, keys: &[WorkingKey]) {
-        for k in keys {
-            match k {
-                WorkingKey::Layout(l) => {
-                    self.working.layouts.insert(l.clone());
-                }
-                WorkingKey::Live(v) => {
-                    self.working.live.insert(v.clone());
-                }
-            }
-        }
-    }
-
     pub fn begin_frame(&mut self) {
-        self.working.layouts.clear();
-        self.working.live.clear();
+        self.unrecorded.clear();
     }
 
     pub fn end_frame(&mut self) {
         // A live picture of its own not seen for a while (the wallpaper that
         // faded out) is forgotten, and asked for again if it comes back.
-        let seen: HashSet<LiveKey> = self.working.live.iter().map(|(name, size)| (live_name(name).0.to_owned(), *size)).collect();
+        let any = self.live.values().flatten().any(|s| s.page > 0);
+        let seen: HashSet<LiveKey> = if any { self.working.live.iter().filter(|k| Arc::strong_count(k) > 1).map(|k| (live_name(&k.0).0.to_owned(), k.1)).collect() } else { HashSet::new() };
         let mut forgotten = Vec::new();
         for (key, slot) in &self.live {
             let Some(page) = slot.filter(|s| s.page > 0).map(|s| s.page) else { continue };
@@ -2136,11 +2157,16 @@ impl Texts {
             }
             self.sweep_pictures();
         }
-        if self.exhausted && !self.rebuilding && self.too_large.as_ref() != Some(&self.working) {
+        self.working.sweep();
+        if !self.exhausted || self.rebuilding {
+            return;
+        }
+        let drawn = self.working.drawn();
+        if self.too_large.as_ref() != Some(&drawn) {
             self.generation += 1;
             self.rebuilding = true;
             self.exhausted = false;
-            let _ = self.to_workshop_send(Job::Rebuild(self.working.clone(), self.to_load(), self.generation));
+            let _ = self.to_workshop_send(Job::Rebuild(drawn, self.to_load(), self.generation));
         }
     }
 
@@ -2199,16 +2225,44 @@ impl Texts {
         }
     }
 
+    /// A layout shown: its key, shared if it was known, is held by what shows it.
+    fn in_use(&mut self, key: &LayoutKey) -> Arc<LayoutKey> {
+        let shared = match self.working.layouts.get(key) {
+            Some(k) => k.clone(),
+            None => {
+                let k = Arc::new(key.clone());
+                self.working.layouts.insert(k.clone());
+                k
+            }
+        };
+        self.layout_again(shared.clone());
+        shared
+    }
+
+    /// The layout of that key is shown, by who has it since `layout_and_key` gave it and knows it is
+    /// still the one there is (`layouts_made`): nothing is looked for.
+    pub fn layout_again(&mut self, key: Arc<LayoutKey>) {
+        self.recording.as_mut().unwrap_or(&mut self.unrecorded).push(WorkingKey::Layout(key));
+    }
+
+    /// Changes whenever every layout there was stops being good (the atlas made again, another scale).
+    pub fn layouts_made(&self) -> u32 {
+        self.layouts_made
+    }
+
     /// A text's layout, if it is ready; if not, it is ordered and the last one
     /// seen at that place is returned. `place` is the position in the draw list.
     pub fn layout(&mut self, place: usize, key: LayoutKey) -> Option<Arc<Layout>> {
-        if let Some(r) = &mut self.recording {
-            r.push(WorkingKey::Layout(key.clone()));
-        }
-        self.working.layouts.insert(key.clone());
+        self.layout_and_key(place, key).0
+    }
+
+    /// The same, with the key as everybody shares it, and whether the layout is that key's own
+    /// and not the last one seen at that place.
+    pub fn layout_and_key(&mut self, place: usize, key: LayoutKey) -> (Option<Arc<Layout>>, Arc<LayoutKey>, bool) {
+        let shared = self.in_use(&key);
         if let Some(m) = self.layouts.get(&key) {
             self.last.insert(place, m.clone());
-            return Some(m.clone());
+            return (Some(m.clone()), shared, true);
         }
         if !self.rebuilding && self.requested.insert(key.clone()) {
             let _ = self.to_workshop_send(Job::Layout(key.clone(), self.generation));
@@ -2218,7 +2272,7 @@ impl Texts {
         if last.is_none() && !self.ahead.contains(&key) {
             self.needed.insert(key);
         }
-        last
+        (last, shared, false)
     }
 
     /// Image number `k` at `clock` seconds: if it moves, the frame of that
@@ -2285,10 +2339,15 @@ impl Texts {
         }
         let name = &name.to_owned();
         let size = &size;
-        if let Some(r) = &mut self.recording {
-            r.push(WorkingKey::Live((name.clone(), *size)));
-        }
-        self.working.live.insert((name.clone(), *size));
+        let asked = Arc::new((name.clone(), *size));
+        let shared = match self.working.live.get(&asked) {
+            Some(k) => k.clone(),
+            None => {
+                self.working.live.insert(asked.clone());
+                asked
+            }
+        };
+        self.recording.as_mut().unwrap_or(&mut self.unrecorded).push(WorkingKey::Live(shared));
         let (base, version) = live_name(name);
         let key = (base.to_string(), *size);
         let known = self.live.get(&key).copied();
@@ -3431,8 +3490,8 @@ mod tests {
         assert!(texts.take_delivered() && !texts.take_over(), "new letters and a new picture go to free room");
         let first = texts.image(0, &["data:over?1".to_owned()]).unwrap();
         let arrived = texts.take_arrived();
-        assert!(!arrived.all && arrived.holds(&WorkingKey::Layout(spanish())) && arrived.holds(&WorkingKey::Live(("data:over?1".into(), (8, 8)))));
-        assert!(!arrived.holds(&WorkingKey::Live(("data:other".into(), (8, 8)))) && !arrived.holds(&WorkingKey::Layout(LayoutKey { text: "Other".into(), ..spanish() })));
+        assert!(!arrived.all && arrived.holds(&WorkingKey::Layout(spanish().into())) && arrived.holds(&WorkingKey::Live(Arc::new(("data:over?1".into(), (8, 8))))));
+        assert!(!arrived.holds(&WorkingKey::Live(Arc::new(("data:other".into(), (8, 8))))) && !arrived.holds(&WorkingKey::Layout(LayoutKey { text: "Other".into(), ..spanish() }.into())));
         put_data_image("over", picture("blue"));
         texts.image(0, &["data:over?2".to_owned()]);
         deliver(&mut t, &mut texts, &jobs);
@@ -3686,7 +3745,7 @@ mod tests {
         let (send, jobs) = channel();
         let mut texts = Texts::new(send);
         let mut t = Typesetter::new();
-        texts.working.layouts.insert(spanish());
+        texts.in_use(&spanish());
         texts.exhausted = true;
         texts.end_frame();
         let old = t.work(jobs.recv().unwrap()).unwrap();

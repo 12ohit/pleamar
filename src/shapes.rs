@@ -7,7 +7,7 @@ use crate::scene::{kid_point, Ctx, Expr, Kid, KidPoint, Point};
 /// An affine transform: p' = M·p + t. Those of a group and those of its parents
 /// multiply, so rotating something inside something that scales does what one
 /// expects.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct Affine {
     pub m: [f32; 4],

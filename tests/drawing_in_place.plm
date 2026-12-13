@@ -1,0 +1,65 @@
+// expect: ok
+// What is drawn in place (gpu.rs, `DrawList::patch`): words that grow, a group that fades on a layer
+// with moves and a clip inside, a body whose tiles change, a hidden group that comes and goes, a path,
+// and a row of things one of which breathes (tests/drawing_in_place.rs films it).
+scene InPlace {
+    surface { size: 640, 400; kind: window; title: "in place" }
+    fact open = false
+    prop sway = 0
+    wave sway = 1 at 0.7
+    prop lid = 1
+    blink lid every 0.2s..0.5s for 140ms
+    prop shown = 0 ~slow
+    follow shown = open
+    zone box z { from: 0, 0; size: 640, 400 }
+    on press z { toggle open }
+    box { from: 0, 0; size: 640, 400; color: #101418 }
+    // Words that grow and shrink by steps of the clock.
+    text "n {floor(time * 4)}{if(mod(floor(time * 2), 3) > 1, 100000, 5)}" { at: 20, 20; size: 14; color: #ffffff }
+    // Loose things and a group that fades, as a layer, with moves inside.
+    group { opacity: shown
+        group { move: 0, 20 * (1 - shown)
+            box { from: 40, 60; size: 120, 80; corner: 12; color: #446688 }
+            box { from: 60, 80; size: 40 + 10 * lid, 20; color: #ffcc88 }
+            text "inside" { at: 60, 110; size: 12; color: #ffffff }
+            clip box { from: 200, 60; size: 60 + 40 * shown, 60; corner: 10 }
+            box { from: 190, 70; size: 30, 30 * max(lid, 0.2); color: #cc4488 }
+            group { rotate: sway * 10deg; pivot: 220, 90
+                box { from: 210, 80; size: 20, 20; color: #88cc44 }
+                box { from: 235, 80; size: 20, 20; color: #44cc88 }
+            }
+        }
+    }
+    // A body of many shapes, one of them moving: its tiles.
+    body { gradient: 0, 200, 600, 300, #224466, #664422; shadow: 0, 4, 12, 30%; 
+        box { from: 20, 200; size: 500, 60; corner: 10 }
+        ellipse { at: 60 + sway * 8, 260; radius: 18; blend: 12 }
+        ellipse { at: 120 + sway * 8, 260; radius: 18; blend: 12 }
+        ellipse { at: 180 + sway * 8, 260; radius: 18; blend: 12 }
+        ellipse { at: 240 + sway * 8, 260; radius: 18; blend: 12 }
+        ellipse { at: 300 + sway * 8, 260; radius: 18; blend: 12 }
+        ellipse { at: 360 + sway * 8, 260; radius: 18; blend: 12 }
+        ellipse { at: 420 + sway * 8, 260; radius: 18; blend: 12 }
+        ellipse { at: 560, 230 + sway * 60; radius: 20 * lid + 4 }
+    }
+    group { show: mod(floor(time * 1.5), 2) == 1
+        box { from: 300, 20; size: 30, 30; color: #ff0000 }
+        box { from: 340, 20; size: 30, 30; color: #ff8800 }
+        text "now and then" { at: 380, 30; size: 12; color: #ffffff }
+    }
+    path {
+        at: 400, 100
+        stroke: 4
+        color: #ffffff
+        move 0, 0
+        line 50, sway * 20
+        line 100, 30
+    }
+    repeat k in 0..12 {
+        group { move: k * 30, 0
+            box { from: 20, 340; size: 20, 20; color: #336699; opacity: 0.4 + 0.5 * (k == 3) * lid }
+            text "{k}" { at: 26, 345; size: 10; color: #ffffff }
+        }
+    }
+    box { from: 600, 380; size: 10, 10; color: #ffffff; opacity: lid }
+}

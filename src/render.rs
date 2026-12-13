@@ -6437,6 +6437,7 @@ pub fn run(
             draw.screen_edges = sheets.iter().any(|s| s.open) && sheets.iter().filter(|s| s.open).all(|s| covers(&s.view));
             draw.track_written = true;
             letters.need_anew();
+            draw.texts_said = Some(texts.said);
             draw.compose(to_paint, Ctx { seen: Some(&compose_seen), ..c }, &texts, &mut letters, view.clone(), size, op.hud);
             if !draw.clock_readers.is_empty() {
                 clock_debug_said(&scene, to_paint, &draw.clock_readers);
@@ -6472,6 +6473,7 @@ pub fn run(
                 facts.take_written(FLOOK_DRAW, &mut draw_take);
                 draw.written_facts.extend_from_slice(&draw_take);
                 draw.track_written = true;
+                draw.texts_said = Some(texts.said);
                 draw.compose(to_paint, Ctx { props: &props, facts: &facts, seen: Some(&compose_seen) }, &texts, &mut letters, view.clone(), size, op.hud);
             }
             // The drawing reads other properties than when the blinks and waves asleep were
@@ -6525,6 +6527,7 @@ pub fn run(
                     facts.take_written(FLOOK_DRAW, &mut draw_take);
                     draw.written_facts.extend_from_slice(&draw_take);
                     draw.track_written = true;
+                    draw.texts_said = Some(texts.said);
                     draw.compose(to_paint, Ctx { props: &props, facts: &facts, seen: Some(&compose_seen) }, &texts, &mut letters, view.clone(), size, op.hud);
                 }
             }

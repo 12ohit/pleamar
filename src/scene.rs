@@ -417,6 +417,15 @@ impl Seen {
     pub fn clock_reads(&self) -> (bool, f32) {
         (self.clock_steady.get(), self.clock_next.get())
     }
+    /// The same, and from here on as if it had not been read: how one piece of a drawing read it.
+    pub fn take_clock(&self) -> (bool, f32) {
+        (self.clock_steady.replace(false), self.clock_next.replace(f32::INFINITY))
+    }
+    /// How it was read, said by whoever kept it (`take_clock`).
+    pub fn put_clock(&self, (steady, next): (bool, f32)) {
+        self.clock_steady.set(steady);
+        self.clock_next.set(next);
+    }
     /// `PLEAMAR_DEBUG_CLOCK` only: who reads it as it is, one instruction at a time.
     pub fn set_clock_steady(&self, v: bool) {
         self.clock_steady.set(v);
