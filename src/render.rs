@@ -2656,6 +2656,8 @@ pub fn run(
                     &mut zone_memo,
                     selection.as_ref().map(|s| s.at),
                     editing.as_ref().or(parked.as_ref()).map(|e| e.field),
+                    drag.map(|d| d.0),
+                    &pending,
                     $resized,
                     $quiet,
                     $late,
@@ -12939,7 +12941,9 @@ fn detach_slot(
 
     crate::lazy::LazyRuntime::clear_in_scene(scene, &block);
     props.reset_still(block.props.clone());
-    if !scene.lazy.slots[slot_idx].row {
+    // A site inside a row does not zero the row's properties that held its measured size: the
+    // row's last height is what keeps the list's extent while the piece is away.
+    if !scene.lazy.slots[slot_idx].row && rt.slots[slot_idx].parent.is_none() {
         props.set(size_w.0 as usize, 0.0);
         props.set(size_h.0 as usize, 0.0);
     }
@@ -12969,6 +12973,53 @@ fn detach_slot(
     rt.free_lists[proto_idx].push(block);
     rt.total_detaches += 1;
     println!("lazy   · detach slot {slot_idx} ({what}) -> free list ({} free)", rt.free_lists[proto_idx].len());
+}
+
+/// Whether a row instance holds something that keeps it from being let go while it is far
+/// (§14 of `docs/design-deferred-include.md`, B): a zone hovered, dragged or pressed, the text
+/// being selected, the field being written in, or a piece playing sound or video. What it had of
+/// its own (a step opened, a tab chosen, a spin's rest) travels with it instead
+/// (`LazyRuntime::keep_state`): a piece far away is not drawn, does not animate and asks for no
+/// frames, and its state is given back when its row comes near.
+fn row_holds(
+    scene: &Scene,
+    rt: &crate::lazy::LazyRuntime,
+    root: usize,
+    inside: &[bool],
+    selected: Option<usize>,
+    editing: Option<usize>,
+    dragged: Option<usize>,
+    pending: &[(Instant, crate::scene::Transition)],
+) -> bool {
+    let mut todo = vec![root];
+    while let Some(i) = todo.pop() {
+        let state = &rt.slots[i];
+        if let Some(b) = &state.block {
+            if dragged.is_some_and(|z| b.zones.contains(&z)) {
+                return true;
+            }
+            if b.zones.clone().any(|z| inside.get(z) == Some(&true)) {
+                return true;
+            }
+            if selected.is_some_and(|t| b.instrs.contains(&t)) {
+                return true;
+            }
+            if editing.is_some_and(|t| scene.instrs[b.instrs.clone()].iter().any(|x| matches!(x, Instr::Field(f) if f.text.0 as usize == t))) {
+                return true;
+            }
+            // An animation still on its way: letting it go now would leave a transition pointing
+            // at a block another row may take.
+            if pending.iter().any(|(_, t)| b.props.contains(&(t.prop.0 as usize))) {
+                return true;
+            }
+            // What plays sound or video: a live picture fed from outside.
+            if scene.instrs[b.instrs.clone()].iter().any(|x| matches!(x, Instr::Image { image, .. } if matches!(scene.images.get(image.0 as usize), Some((ImageSource::Live(_), _))))) {
+                return true;
+            }
+        }
+        todo.extend(state.children.iter().copied());
+    }
+    false
 }
 
 /// The candidate a value mount shows: the one whose key the selector reads (`m.piece == 21`), or a
@@ -13013,6 +13064,8 @@ fn sync_lazy_branches(
     zone_memo: &mut ZoneMemo,
     selected: Option<usize>,
     editing: Option<usize>,
+    dragged: Option<usize>,
+    pending: &[(Instant, crate::scene::Transition)],
     resized: bool,
     quiet: bool,
     after_scroll: bool,
@@ -13117,7 +13170,10 @@ fn sync_lazy_branches(
             let slot = &scene.lazy.slots[slot_idx];
             let c = Ctx { props, facts, seen: None };
             let view = if slot.row && !layout.is_empty() { Ctx { props: &layout, ..c } } else { c };
-            let when = slot.when.is_true(view) || rt.slots[slot_idx].has_piece;
+            // A site inside a row is there only while its row is: a far row's piece is not
+            // stamped on its own, however its record's value reads.
+            let parent_attached = rt.slots[slot_idx].parent.is_none_or(|p| rt.slots[p].block.is_some());
+            let when = parent_attached && slot.when.is_true(view);
             let choices = scene.lazy.choices(slot);
             let choice = if choices.is_empty() { Some(usize::MAX) } else { picked_choice(slot, choices, c, live_texts) };
             (when && choice.is_some(), choice)
@@ -13214,6 +13270,13 @@ fn sync_lazy_branches(
             letters.forget_places_in(block.instrs.clone());
             zone_memo.clear_range(block.zones.clone());
 
+            // A block that comes back gets what it had of its own: a step opened, a spin's rest,
+            // or a piece's counter. A site takes its share of its row's kept state.
+            if let Some(parent) = rt.slots[slot_idx].parent {
+                rt.restore_child_state(parent, slot_idx, &block, proto_idx as u32, props, facts);
+            } else {
+                rt.restore_state(slot_idx, &block, proto_idx as u32, props, facts);
+            }
             // On a return, seed the text properties before the first bind. A new
             // record gets its first measure during composition like an unrolled row.
             if use_slot.row && !rt.first_sizes.iter().any(|&(i, ..)| i == slot_idx) {
@@ -13258,39 +13321,38 @@ fn sync_lazy_branches(
             *unit_measured |= use_slot.deferred.is_some();
             changed = true;
         } else if !holds && attached {
-            let state = &rt.slots[slot_idx];
-            // Keep a live piece, and the instruction or zone a hand is using.
-            let held = state.children.iter().any(|&i| rt.slots[i].block.is_some())
-                || (scene.lazy.slots[slot_idx].row && state.block.as_ref().is_some_and(|b| {
-                    // A change made by the person (for example a step opened)
-                    // must survive leaving the view. Binds and hover springs do
-                    // not count as edits.
-                    b.rules.clone().any(|k| scene.rules[k].effects.iter().any(|effect| {
-                        let fact_changed = |id: FactId| {
-                            let j = id.0 as usize;
-                            b.facts.contains(&j) && facts[j] != scene.facts[j].1
-                        };
-                        match effect {
-                            Effect::Fact(id, _) | Effect::Toggle(id) => fact_changed(*id),
-                            Effect::FactAt(ids, ..) => ids.iter().copied().any(fact_changed),
-                            Effect::Animate(t) => {
-                                let j = t.prop.0 as usize;
-                                b.props.contains(&j) && props[j].target != scene.props[j].1
-                            }
-                            _ => false,
-                        }
-                    }))
-                }))
-                || state.block.as_ref().is_some_and(|b| selected.is_some_and(|k| b.instrs.contains(&k))
-                    || b.zones.clone().any(|k| inside.get(k) == Some(&true))
-                    || editing.is_some_and(|t| scene.instrs[b.instrs.clone()].iter().any(|i| matches!(i, Instr::Field(f) if f.text.0 as usize == t))));
+            let is_row = scene.lazy.slots[slot_idx].row;
+            // What a hand or the logic is using keeps the instance, however far it goes (§14, B).
+            let held = if is_row {
+                row_holds(scene, rt, slot_idx, inside, selected, editing, dragged, pending)
+            } else {
+                let state = &rt.slots[slot_idx];
+                state.children.iter().any(|&i| rt.slots[i].block.is_some())
+                    || state.block.as_ref().is_some_and(|b| selected.is_some_and(|k| b.instrs.contains(&k))
+                        || b.zones.clone().any(|k| inside.get(k) == Some(&true))
+                        || dragged.is_some_and(|z| b.zones.contains(&z))
+                        || editing.is_some_and(|t| scene.instrs[b.instrs.clone()].iter().any(|i| matches!(i, Instr::Field(f) if f.text.0 as usize == t))))
+            };
             let st = &mut rt.slots[slot_idx];
             let since = *st.hidden_since.get_or_insert(now);
-            let is_row = scene.lazy.slots[slot_idx].row;
             let (grace, min_live) = if is_row { let g = Duration::from_secs_f32(crate::lazy::row_keep_secs()); (g, g.min(Duration::from_secs(1))) } else { (grace, min_live) };
             let live_until = st.attached_at.unwrap_or(now) + min_live;
             let due = (since + grace).max(live_until);
             if now >= due && quiet && !held {
+                if is_row {
+                    // What a rule opened, or a spin left where it stopped, is the same when it comes back.
+                    // Its pieces are let go whole, drawn nowhere, and their state kept with it.
+                    rt.keep_state(scene, slot_idx, props, facts);
+                    for child in rt.slots[slot_idx].children.clone() {
+                        if rt.slots[child].block.is_some() {
+                            let inner = rt.slots[child].proto.unwrap_or(scene.lazy.slots[child].proto);
+                            detach_slot(child, inner as usize, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);
+                        }
+                    }
+                } else if rt.slots[slot_idx].parent.is_some() {
+                    // A piece that hides while its row stays: its state goes with the row.
+                    rt.keep_state(scene, slot_idx, props, facts);
+                }
                 rt.drop_sites(scene, slot_idx);
                 let proto_idx = rt.slots[slot_idx].proto.unwrap_or(scene.lazy.slots[slot_idx].proto);
                 detach_slot(slot_idx, proto_idx as usize, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);

@@ -288,7 +288,7 @@ What this adds is what the prototype route of `design-scene-parts.md` needs, wit
 
 ## 14. Rows as instances of one row compiled once (prototype, 2026-12-10, branch `row-instances`)
 
-**State: prototype behind `PLEAMAR_LAZY_ROWS=1`, off by default** (off, nothing changes: no slot is made, the scene is byte for byte the one before). The step after §13: not a branch of a row, the **whole row** of a `for` is compiled once as a relocatable prototype (§13's `LazyProto`, `stamp`'s relocation) and each row of the list keeps only a slot; an instance is attached to a slot while its row is near what the list shows, detached when it is far. A list of 160 records no longer makes 48 (or 160) unrolled copies of its row: it makes 160 slots and the ~25 instances the view and a screen around it need.
+**State: built and on by default** (2026-12-12, `PLEAMAR_LAZY_ROWS=0` turns it off: then no slot is made and the scene is byte for byte the one before; §14.7 says what is built). The step after §13: not a branch of a row, the **whole row** of a `for` is compiled once as a relocatable prototype (§13's `LazyProto`, `stamp`'s relocation) and each row of the list keeps only a slot; an instance is attached to a slot while its row is near what the list shows, detached when it is far. A list of 160 records no longer makes 48 (or 160) unrolled copies of its row: it makes 160 slots and the ~25 instances the view and a screen around it need.
 
 ### 14.1 What a row's slot keeps while detached
 
@@ -335,7 +335,7 @@ A slot costs 6 instructions and 4.5 properties (its edges, the stack's child wra
 
 (The counts are the scene as read: an instance attached adds its prototype's size. The factory's chat at 25 rows attached: ~122 777 + 25 × 4 426 ≈ 233 k against 329 667.)
 
-**Why ola's chat (`model said`, `thread.py`'s `thread.plm`) is not an instance yet, by how much it blocks:**
+**Why ola's chat (`model said`, `thread.py`'s `thread.plm`) was not an instance when this was written, by how much it blocked** (it is one now, §14.7):
 
 1. **Its pieces are branches inside the row** (`column pz19 { show: m.piece == 19 … }`, 32–34 k instructions each, 13 branches weighing 76 k together): a branch inside a row being compiled as a prototype is made with it, so every instance would carry all of them. Needs **nested slots**: a branch slot inside a row prototype, relocated with each instance and attached inside it (the walking orders spliced recursively, slots made and dropped with their row). Until then such a row is refused (`PLEAMAR_LAZY_ROWS_INNER`).
 2. **Its bubbles' heights are their texts, measured as drawn**: a row never attached measures by its binds alone (14.1), so the rows above what was seen would be short until seen (and the frames differ there). Needs the text engine to measure a row's texts without drawing them.
@@ -351,3 +351,19 @@ A slot costs 6 instructions and 4.5 properties (its edges, the stack's child wra
 - Lists that do not scroll themselves (a list inside a scrolling column, nested lists), rows with their own `show:`, rows inside an `include … while` page, `windowed` lists (a window the layout works out), grids (`wrap`), separators (`between`), a row with a `z:` around it.
 - `PLEAMAR_ROWS`' cut (48 rows, more by reading again) still applies: rows as instances should make every record's slot from the start, but only for the lists whose rows are instances (decided after the row compiled; the switch turning the cut off for every list tripled the factory scene).
 - Detaching while the wheel turns (detach waits for quiet, so a long scroll holds what it passed until it stops); `--say`/the screen reader see only attached rows.
+
+### 14.7 What a row holds, and what it carries (2026-12-12, `chat-rows-b`)
+
+On by default for the lists that qualify. A `for`'s row directly in a list that scrolls itself becomes an instance; a row that cannot be one is read as before and `--check` says why (`rows   · read as before: <model> at <place>: <why>`). With the value mount and nested sites, ola's chat qualifies: `pleamar --check ola.plm` on a design made by `engine/tests/test_units_mount.py`'s way says `said: 160 slots, rows as instances (4 309 instructions each)` and the scene is `ok` (33 678 properties, 123 567 instructions). The other lists say their line (`its list does not scroll itself (no view:)`, `the row has its own show:`, `inside a page`).
+
+**A row is held while a hand or the person is using it**: a zone hovered, pressed or dragged, the text being selected (copying is whole, also with the pointer dragged past the edge), the field being written in (or parked while the keyboard is away), a live picture (video), and an animation that has not reached its end yet (a transition still on its way must not point at a block another row may take). A piece with its own logic is not held for that reason: far away it is let go whole.
+
+**Everything else travels with the row.** When it is let go (`LazyRuntime::keep_state`, in `src/lazy.rs`), the facts a rule changed and the properties left away from where they started are kept by their place in the prototype (a detached row's block may be taken by another row, so names would not do), and the same for each site attached inside it, by its place among them and its prototype. `restore_state`/`restore_child_state` give them back before the instance's binds settle, so the first frame after it comes back is right. A step opened, a tab chosen, a spin's rest and a field's text (a model text, in the host) are the same when the row comes back.
+
+**A far piece is not drawn, does not animate and asks for no frames.** Its instructions, zones, springs, rules and layers are detached with its row; its own facts and texts are the host's and stay (its logic may go on writing them), and what its rules and springs had is kept and given back. A site inside a row is never stamped on its own (`parent_attached` in `sync_lazy_branches`). When a record's piece changes while its row is far, the new candidate is attached when the row comes near, its events reaching the right record (`on pieceK.tell#mN`, relocated per instance), also after records were added above.
+
+Checked: `tests/row_holds.rs`, filmed on and off, every frame identical — `tests/row_holds.plm` (a selection, the field typed into while its row is far, a step opened, a tab of the row's own, a spin's rest) and `tests/row_holds_pieces.plm` (a piece per record; events after a switch while far and after a record above; a fact, a logic's answer, a spring and a spin's rest kept; the far piece let go and not stamped again). The pieces' own tests: `tests/row_instances.rs`.
+
+Not covered yet:
+- **A row never attached measures without its piece** (its height is its piece's, measured as it draws): the first frame of a list stuck to its end can differ there until builder A's first measurement of rows lands. Rows that were attached keep their last height; a change in a far piece's height shows when it comes near.
+- **`--say` and the screen reader** see attached rows only. Their words by name (`--say text said.3.body`) still answer, since a model's texts are the scene's; a zone, field or label of a detached row is not in the tree and cannot be pressed or read. Smallest fix: while a reader listens (or a `--say` asks for a zone), attach every row of the lists with instances — they are clipped, not drawn, and the price is paid only then.

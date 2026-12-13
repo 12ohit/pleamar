@@ -1864,6 +1864,29 @@ pub struct SlotState {
     pub has_piece: bool,
     pub seen_record: bool,
     pub text_sizes: Vec<(usize, f32)>,
+    /// What a row instance had of its own when it was let go: the facts a rule changed and the
+    /// properties a rule or a spin left away from where they started, by their place in the
+    /// prototype. Given back when the row comes back (§14 B, `docs/design-deferred-include.md`).
+    pub kept: Option<Box<Kept>>,
+}
+
+/// A row's own state, kept while it is far: its facts and properties by their place in the
+/// prototype's own lists (a detached row's block may be reused by another row, so names would
+/// not do; the prototype does not change under it). What the sites attached inside it had is
+/// kept too (`children`), by their order and prototype: a piece far away is let go whole, its
+/// state given back when it returns.
+#[derive(Default, Clone, Debug)]
+pub struct Kept {
+    /// The prototype it was kept from: one that changed (a unit's new compile) is not given back.
+    pub proto: u32,
+    /// `(place in the prototype's props, x, v, target)` for those away from where they start.
+    pub props: Vec<(u32, f32, f32, f32)>,
+    /// `(place in the prototype's facts, value)` for those a rule changed.
+    pub facts: Vec<(u32, f32)>,
+    /// The sites attached inside it, as they were.
+    pub children: Vec<Kept>,
+    /// Its place among its parent's sites (only a child's entry uses it).
+    pub order: u32,
 }
 
 #[derive(Default)]
@@ -2032,6 +2055,98 @@ impl LazyRuntime {
             self.free_sites.push(i);
             self.reads = None;
         }
+    }
+
+    /// What a row had of its own when it is let go (§14 B): the facts a rule changed and the
+    /// properties left away from where they started, by their place in the prototype, and the
+    /// same for each site attached inside it. Called before its block is detached. A child
+    /// keeps its state in its parent's, which outlives the child's site.
+    pub fn keep_state(&mut self, scene: &Scene, i: usize, props: &crate::render::Props, facts: &[f32]) {
+        let Some(mut own) = self.snapshot(scene, i, props, facts) else { return };
+        if let Some(parent) = self.slots[i].parent {
+            own.order = self.slots[parent].children.iter().position(|&c| c == i).unwrap_or(usize::MAX) as u32;
+            let proto = self.slots[parent].proto.unwrap_or(0);
+            let kept = self.slots[parent].kept.get_or_insert_with(|| Box::new(Kept { proto, ..Default::default() }));
+            kept.children.retain(|c| c.order != own.order || c.proto != own.proto);
+            kept.children.push(own);
+            return;
+        }
+        for (order, &c) in self.slots[i].children.clone().iter().enumerate() {
+            if let Some(mut child) = self.snapshot(scene, c, props, facts) {
+                child.order = order as u32;
+                own.children.push(child);
+            }
+        }
+        let empty = own.props.is_empty() && own.facts.is_empty() && own.children.is_empty();
+        self.slots[i].kept = (!empty).then(|| Box::new(own));
+    }
+
+    /// A slot's attached block, as what it has of its own: nothing, when it is all as it started.
+    fn snapshot(&self, scene: &Scene, i: usize, props: &crate::render::Props, facts: &[f32]) -> Option<Kept> {
+        let block = self.slots[i].block.clone()?;
+        let proto = self.slots[i].proto?;
+        let mut kept = Kept { proto, ..Default::default() };
+        for (k, j) in block.props.clone().enumerate() {
+            let a = &props[j];
+            let base = scene.props[j].1;
+            if a.x.to_bits() != base.to_bits() || a.v != 0.0 || a.target.to_bits() != base.to_bits() {
+                kept.props.push((k as u32, a.x, a.v, a.target));
+            }
+        }
+        for (k, j) in block.facts.clone().enumerate() {
+            if facts[j].to_bits() != scene.facts[j].1.to_bits() {
+                kept.facts.push((k as u32, facts[j]));
+            }
+        }
+        Some(kept)
+    }
+
+    /// Gives a row back what it had when it was let go, when it comes back the same prototype.
+    pub fn restore_state(&mut self, i: usize, block: &SlotBlock, proto: u32, props: &mut crate::render::Props, facts: &mut crate::render::Facts) {
+        let Some(kept) = self.slots[i].kept.as_mut() else { return };
+        if kept.proto != proto {
+            self.slots[i].kept = None;
+            return;
+        }
+        for &(k, x, v, target) in &kept.props {
+            let j = block.props.start + k as usize;
+            if j < block.props.end {
+                let a = &mut props[j];
+                a.x = x;
+                a.v = v;
+                a.target = target;
+            }
+        }
+        for &(k, v) in &kept.facts {
+            let j = block.facts.start + k as usize;
+            if j < block.facts.end { facts[j] = v; }
+        }
+        kept.props.clear();
+        kept.facts.clear();
+        if kept.children.is_empty() { self.slots[i].kept = None; }
+    }
+
+    /// Gives a site inside a row back what it had when it was let go, when it comes back the same
+    /// prototype. Its place among the row's sites says which of them it is.
+    pub fn restore_child_state(&mut self, parent: usize, i: usize, block: &SlotBlock, proto: u32, props: &mut crate::render::Props, facts: &mut crate::render::Facts) {
+        let Some(order) = self.slots[parent].children.iter().position(|&c| c == i) else { return };
+        let Some(kept) = self.slots[parent].kept.as_mut() else { return };
+        let Some(k) = kept.children.iter().position(|c| c.order as usize == order && c.proto == proto) else { return };
+        let child = kept.children.remove(k);
+        for &(n, x, v, target) in &child.props {
+            let j = block.props.start + n as usize;
+            if j < block.props.end {
+                let a = &mut props[j];
+                a.x = x;
+                a.v = v;
+                a.target = target;
+            }
+        }
+        for &(n, v) in &child.facts {
+            let j = block.facts.start + n as usize;
+            if j < block.facts.end { facts[j] = v; }
+        }
+        if kept.children.is_empty() { self.slots[parent].kept = None; }
     }
 
     pub fn relocate_bindings(&self, scene: &Scene, i: usize, b: &mut crate::units::mount::Bindings) {
