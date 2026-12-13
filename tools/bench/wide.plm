@@ -1,0 +1,55 @@
+// Several surfaces at once over a monitor of 3840×2160 (tools/bench/bench.py): a background as big
+// as it, a bar, a dock and a panel with a list of 400 records that is scrolled and takes new texts. `tick`
+// writes new texts in every record and moves the list; `move` sets the dock's lights going.
+language 0.14
+scene BenchWide {
+    let ink = #eef1f4
+    model said max 400 { id: number; name: text; body: text }
+    fact round = 0
+    fact moving = 0
+    event tick
+    event move
+    on tick { round = round + 1; chat.scroll: round * 900 ~calm }
+    on move { moving = 1 - moving }
+    prop t = 0
+    spin t by if(moving > 0, 1, 0)
+
+    surface back {
+        size: 3840, 2160; anchor: top; level: background
+        box { from: 0, 0; size: 3840, 2160; color: #101820 }
+        repeat k in 0..24 {
+            ellipse { at: 120 + k * 156, 1080 + 700 * sin(k * 37); radius: 90 + mod(k * 31, 120); color: pick(mod(k, 4), #24405c, #4a2c5e, #1f5148, #5c4424); opacity: 55% }
+        }
+        text "{round}" { at: 3700, 2000; anchor: center; size: 120; weight: 700; color: ink; opacity: 20% }
+    }
+    surface top {
+        size: 3840, 56; anchor: top; level: top
+        box { from: 0, 0; size: 3840, 56; color: #14181e }
+        repeat k in 0..40 { text "item {k + 1}" { at: 60 + k * 94, 28; anchor: center; size: 15; color: ink } }
+        text "round {round}" { at: 3780, 28; anchor: right center; size: 15; color: ink }
+    }
+    surface dock {
+        size: 900, 110; anchor: bottom; level: top
+        body { color: #1c222b; rim: 5%; shadow: 0, 8, 20, 40%; box { from: 20, 10; size: 860, 80; corner: 26 } }
+        repeat k in 0..10 {
+            box { from: 40 + k * 83, 22; size: 56, 56; corner: 15; color: pick(mod(k, 5), #ff5d8f, #ff9b3d, #5ef2b0, #3fd0ff, #7a6cff) }
+            ellipse { at: 68 + k * 83, 84; radius: 2 + 1.5 * sin(t * 200 + k * 40); color: ink }
+        }
+    }
+    surface side {
+        size: 900, 1800; anchor: right; level: top
+        box { from: 0, 0; size: 900, 1800; corner: 24; color: #171c23 }
+        column chat { at: 20, 20; view: 860, 1760; gap: 8; padding: 6; keep: visible; step: 220
+            for m in said key m.id {
+                column { gap: 4; padding: 12; fill: #222933; corner: 14
+                    row { gap: 8; align: center
+                        box { size: 22, 22; corner: 11; color: pick(mod(m.id, 3), #ff9b3d, #7a6cff, #3fd0ff) }
+                        text m.name { size: 15; weight: 600; color: ink }
+                        text "round {round} · {mod(m.id * 37 + round * 13, 100)}" { size: 13; color: ink; opacity: 60% }
+                    }
+                    text m.body { width: 800; size: 15; color: ink; opacity: 85% }
+                }
+            }
+        }
+    }
+}

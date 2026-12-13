@@ -1,0 +1,65 @@
+// A panel of glass over a busy background (tools/bench/bench.py): blur, shadows, a glow and a menu
+// that fades in and out. `tick` opens or closes the menu; `move` sets the background going.
+language 0.14
+scene BenchPanel {
+    surface { size: 960, 640; anchor: center }
+    let ink = #f5f7f5
+    fact open = 0
+    fact moving = 0
+    event tick
+    event move
+    on tick { open = 1 - open }
+    on move { moving = 1 - moving }
+    prop seen = 0 ~calm
+    follow seen = open
+    prop t = 0
+    spin t by if(moving > 0, 1, 0)
+
+    body {
+        gradient: 0, 0 to 960, 640, #16202b, #3a2350
+        box { from: 0, 0; size: 960, 640; corner: 26 }
+    }
+    repeat k in 0..9 {
+        box { from: mod(k * 130 + t * 60, 1170) - 130, -60; size: 44, 760; color: pick(mod(k, 3), #ff9b3d, #ff5d8f, #3fd0ff); opacity: 40%; rotate: 16deg }
+    }
+    repeat k in 0..5 {
+        text "words behind the glass, line {k + 1}" { at: 60 + 30 * sin(t * 45 + k * 70), 90 + k * 110; anchor: left center; size: 28; weight: 700; color: #ffffff; opacity: 70% }
+    }
+
+    body {
+        color: #eceef3; glass: 100%; frost: 60%; shadow: 0, 12, 34, 35%
+        box { from: 60, 60; size: 400, 520; corner: 28 }
+    }
+    repeat k in 0..6 {
+        body {
+            color: mix(#2a2f3a, #5d6bd6, mod(k, 2)); shadow: 0, 4, 12, 30%
+            box { from: 84, 88 + k * 78; size: 352, 64; corner: 16 }
+        }
+        text "Notice number {k + 1}" { at: 104, 110 + k * 78; anchor: left center; size: 14; weight: 600; color: ink }
+        text "what it says, in a smaller letter" { at: 104, 132 + k * 78; anchor: left center; size: 12; color: ink; opacity: 65% }
+    }
+    group {
+        blur: 6
+        ellipse { at: 720, 480; radius: 70; color: #5ef2b0; opacity: 80% }
+        box { at: 800, 520; size: 120, 40; corner: 12; color: #ff5d8f }
+    }
+    // The menu: a group that fades as one, with its own glass and shadow.
+    group {
+        pivot: 680, 90
+        opacity: seen
+        scale: 0.94 + 0.06 * seen
+        show: seen > 0.001
+        body {
+            color: #20242c; glass: 100%; frost: auto; shadow: 0, 16, 40, 45%
+            box { from: 560, 80; size: 280, 264; corner: 20 }
+        }
+        group {
+            glow: 6, 50%, #5ef2b0
+            text "Menu" { at: 584, 108; anchor: left center; size: 16; weight: 700; color: ink }
+        }
+        repeat k in 0..6 {
+            box { from: 572, 128 + k * 34; size: 256, 30; corner: 9; color: #ffffff; opacity: if(k == 2, 16%, 5%) }
+            text "Choice {k + 1}" { at: 588, 143 + k * 34; anchor: left center; size: 13; color: ink }
+        }
+    }
+}

@@ -1,0 +1,10 @@
+// The monitor the bench's scenes are shown on: pleamar-wm, headless (tools/bench/bench.py).
+language 0.12
+scene BenchWm {
+    surface { size: full, full }
+    windows win max 4
+    box { from: 0, 0; size: screen.width, screen.height; color: #202428 }
+    repeat k in 0..4 {
+        window win.$k { at: 0, 0; size: screen.width, screen.height; show: win.$k.open }
+    }
+}
