@@ -170,7 +170,10 @@ fn candidate<'t>(n: &'t Node, node: &'t Node, defaults: (&str, &[(String, &'t [T
     let (component, args, when, name) = match word(h.get(3)) {
         // A candidate with no component of its own: `21: "a.plm" as a`, the mount's component and
         // arguments are its own.
-        Some("as") => tail(h, 3, node, Some(defaults.0), false)?,
+        Some("as") => {
+            let (component, _, when, name) = tail(h, 3, node, Some(defaults.0), false)?;
+            (component, defaults.1.to_vec(), when, name)
+        }
         Some(_) => tail(h, 3, node, None, true)?,
         None => (defaults.0.to_owned(), defaults.1.to_vec(), None, None),
     };

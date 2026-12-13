@@ -116,6 +116,8 @@ fn the_value_picks_the_candidate_and_lets_go_of_the_old_one() {
     assert!(detached.len() >= 1, "the first candidate was not let go: {said}");
     assert!(attached.iter().any(|l| l.contains("instance")), "the attach does not name the candidate: {attached:?}");
     assert!(changed(&f, 4, f.len() - 1, 10..290, 10..60), "the shown candidate did not change");
+    // `Piece(room: 120)` after the candidates is the argument of one that gives none (its own is 80).
+    assert_eq!(f[4].get_pixel(120, 16).0[..3], [0x33, 0x55, 0x77], "the mount's arguments did not reach the candidate");
 }
 
 #[test]
