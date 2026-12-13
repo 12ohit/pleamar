@@ -1365,6 +1365,23 @@ fn shape_reach(s: &[f32], reach: f32) -> Option<[f32; 4]> {
     Some(inverse.inverse().bounds([cx - hx, cy - hy, cx + hx, cy + hy]))
 }
 
+/// Whether a clip (its shape's floats) covers this box of the scene whole, with every pixel of it
+/// well past the clip's soft edge: a filled box, neither it nor what it is in turned. The distance to
+/// a rounded box grows outwards from its middle, so the corner farthest from it says it for all.
+fn holds(s: &[f32], b: [f32; 4]) -> bool {
+    // Half a real pixel, at a quarter of a pixel to a unit: more than any surface needs.
+    const PAST: f32 = 2.0;
+    let (kind, stroke, cx, cy, mx, my, radius, turn) = (s[0], s[2], s[4], s[5], s[6], s[7], s[8], s[9]);
+    let (t0, t1) = (&s[12..16], &s[16..20]);
+    if kind != 1.0 || stroke > 0.0 || mx < 0.5 || my < 0.5 || turn != 0.0 || t0[1] != 0.0 || t0[2] != 0.0 {
+        return false;
+    }
+    let far = |from: f32, to: f32, k: f32, t: f32, c: f32| (from * k + t - c).abs().max((to * k + t - c).abs());
+    let (x, y) = (far(b[0], b[2], t0[0], t1[0], cx) - mx + radius, far(b[1], b[3], t0[3], t1[1], cy) - my + radius);
+    let d = x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - radius;
+    d * t1[2] <= -PAST
+}
+
 /// Whether all of that rectangle of the scene's plane is so deep inside the
 /// hole of an outline round a box or an ellipse that the outline measures more
 /// than `reach` everywhere in it. What is that deep in is convex (in the
@@ -2845,7 +2862,9 @@ impl DrawList {
         e[4..8].copy_from_slice(&c);
         for j in 0..4 {
             // Four fit: if there are more, the innermost ones. The box is indeed that of all of them.
-            e[32 + j] = clips[clips.len().saturating_sub(4)..].get(j).map_or(-1.0, |r| r.0 as f32);
+            // One that cuts nothing of it is not asked for: the shader measured its shape for every
+            // pixel to get a one. (Particles fly out of the box.)
+            e[32 + j] = clips[clips.len().saturating_sub(4)..].get(j).filter(|r| kind == 4.0 || !holds(&self.shapes[r.0 * PER_SHAPE..], c)).map_or(-1.0, |r| r.0 as f32);
         }
         fill(e);
     }
@@ -9186,5 +9205,21 @@ mod changes_tests {
         assert_eq!(draws_of(&d, &[0..21, 23..40], 40, &marks, at(2010.0, 2350.0), true)[..2], [(20..21, Draw::Glass), (23..24, Draw::Plain)]);
         assert_eq!(draws_of(&d, &[22..40], 25, &[], at(2280.0, 2330.0), true), vec![(22..24, Draw::Glass)]);
         assert_eq!(draws_of(&d, &all, 40, &marks, None, false), vec![(0..5, Draw::Glass), (5..6, Draw::Blend(2)), (6..21, Draw::Glass), (21..22, Draw::Picture(7)), (22..30, Draw::Glass), (30..31, Draw::Particles(9)), (31..40, Draw::Glass)], "all of them, as ever");
+    }
+
+    #[test]
+    fn a_clip_is_dropped_only_where_it_cuts_nothing() {
+        let clip = |radius: f32, scale: f32, turn: f32| {
+            let mut d = DrawList::default();
+            let p = crate::shapes::FlatShape { kind: 1, cx: 100.0, cy: 100.0, mx: 50.0, my: 40.0, radius, rotation: turn, ex: 1.0, ey: 1.0, stroke: 0.0, affine: Affine { m: [scale, 0.0, 0.0, scale], t: [0.0, 0.0] } };
+            d.push_shape(p, 0.0);
+            d.shapes
+        };
+        assert!(holds(&clip(0.0, 1.0, 0.0), [52.0, 62.0, 148.0, 138.0]));
+        assert!(!holds(&clip(0.0, 1.0, 0.0), [51.0, 62.0, 148.0, 138.0]), "its soft edge is a pixel");
+        assert!(!holds(&clip(20.0, 1.0, 0.0), [52.0, 62.0, 148.0, 138.0]), "its corner cuts it");
+        assert!(holds(&clip(20.0, 1.0, 0.0), [60.0, 70.0, 140.0, 130.0]));
+        assert!(holds(&clip(0.0, 2.0, 0.0), [102.0, 122.0, 298.0, 278.0]) && !holds(&clip(0.0, 2.0, 0.0), [101.0, 122.0, 298.0, 278.0]), "twice as big with its group");
+        assert!(!holds(&clip(0.0, 1.0, 0.1), [90.0, 90.0, 110.0, 110.0]), "turned, the shader says");
     }
 }
