@@ -280,6 +280,8 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
     }
 
     letters.need_anew();
+    // (A round that brought rows, or that measures those in sight, has enough with that.)
+    let mut calm = !rest || std::mem::replace(&mut rt.rows_calm, rt.generation) == rt.generation;
     let started = std::time::Instant::now();
     let mut scratch: Option<(u32, Vec<Animated>, Vec<f32>)> = None;
     let mut shaping = 0;
@@ -290,7 +292,8 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         let now = r.near || filling || !r.guess;
         // While the wheel turns, the texts of the rows it is coming to are asked for, once, and
         // their heights are left for when it is their turn: by then nobody waits for the workshop.
-        let ahead = turning && rest && !now && rt.slots[r.slot].asked != Some(r.key)
+        calm &= !now;
+        let ahead = turning && rest && calm && rt.slots[r.slot].asked != Some(r.key)
             && slot.row_seen.as_ref().is_some_and(|e| r.far < AHEAD_SCREENS * e.eval(Ctx { props, facts, seen: None }));
         if !now && (out.waiting || !rest || (turning && !ahead) || shaping >= REST_SHAPING || started.elapsed() >= if ahead { AHEAD } else { REST }) {
             out.left = true;

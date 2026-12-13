@@ -2075,6 +2075,8 @@ pub struct LazyRuntime {
     pub rule_order: Option<Vec<u32>>,
     /// Increments on every attach or detach so `z_memo` / `compose_memo` / `awake` refresh.
     pub generation: u64,
+    /// The one of the last look at the rows out of sight (`row_size::measure`).
+    pub(crate) rows_calm: u64,
     pub total_attaches: usize,
     pub total_reuses: usize,
     pub total_detaches: usize,

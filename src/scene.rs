@@ -572,6 +572,20 @@ impl Seen {
         out.clear();
         out.extend(self.props.iter().map(std::cell::Cell::get));
     }
+    /// The properties read that are not in those words, which then hold them too.
+    pub fn props_besides(&self, words: &mut Vec<u64>, out: &mut Vec<u32>) {
+        if words.len() < self.props.len() {
+            words.resize(self.props.len(), 0);
+        }
+        for &w in self.props_on.borrow().iter() {
+            let mut new = self.props[w as usize].get() & !words[w as usize];
+            words[w as usize] |= new;
+            while new != 0 {
+                out.push(w * 64 + new.trailing_zeros());
+                new &= new - 1;
+            }
+        }
+    }
     /// Whether exactly the properties `props_into` gave were read.
     pub fn same_props(&self, words: &[u64]) -> bool {
         self.props.len() == words.len() && self.props.iter().zip(words).all(|(a, b)| a.get() == *b)

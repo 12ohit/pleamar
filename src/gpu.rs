@@ -2014,6 +2014,7 @@ impl DrawList {
     /// Another scene: nothing of the one before holds, even if its
     /// instructions happen to be where those were and as many.
     pub fn new_scene(&mut self) {
+        self.checker = None;
         self.copy_key = None;
         self.shape_memo.clear();
         self.md_memo.clear();
@@ -2173,7 +2174,17 @@ impl DrawList {
             return Some("the marks (layers, blends, pictures, glass)".into());
         }
         if before.9 != after.9 {
-            return Some(format!("hidden: first different at {:?}", (0..before.9.len()).find(|k| before.9.get(*k) != after.9.get(*k))));
+            let at = (0..before.9.len().max(after.9.len())).find(|k| before.9.get(*k) != after.9.get(*k)).unwrap_or(0);
+            let place = self.plan.sequence.iter().position(|i| *i as usize == at).unwrap_or(usize::MAX) as u32;
+            let holding = |r: &[(u32, u32)]| r.iter().filter(|(a, b)| (*a..*b).contains(&place)).copied().collect::<Vec<_>>();
+            let piece = self.track.iter().filter_map(|w| self.kept.get(*w as usize)?.as_deref().map(|k| (*w, k))).find(|(_, k)| (k.from..k.to).contains(&(place as usize)));
+            let other = self.checker.as_deref();
+            return Some(format!(
+                "hidden: first different at {at} of {} ({:?} and whole {:?}), {} in all, at {place} of the walk ({}); in the ranges {:?} and whole {:?} ({} and {} of them, the same: {}); in the piece {:?}",
+                before.9.len(), before.9.get(at), after.9.get(at), (0..before.9.len()).filter(|k| before.9.get(*k) != after.9.get(*k)).count(), self.copy_off,
+                holding(&self.last_hidden_ranges), other.map(|o| holding(&o.last_hidden_ranges)), self.last_hidden_ranges.len(), other.map_or(0, |o| o.last_hidden_ranges.len()), other.is_some_and(|o| o.last_hidden_ranges == self.last_hidden_ranges),
+                piece.map(|(w, k)| (w, self.stretch_list.len(), k.from, k.to, holding(&k.hidden_ranges)))
+            ));
         }
         if before.10 != after.10 {
             return Some("the windows drawn".into());
@@ -3813,6 +3824,9 @@ impl DrawList {
     /// Invalidates cached shape/markdown memos and stretches for `range` after attaching or
     /// detaching a lazy branch slot, preserving base memos outside `range`.
     pub fn invalidate_range(&mut self, range: std::ops::Range<usize>, instrs: &[Instr]) {
+        if let Some(other) = &mut self.checker {
+            other.invalidate_range(range.clone(), instrs);
+        }
         let (instrs_ptr, new_len) = (instrs.as_ptr() as usize, instrs.len());
         // (Not worked out yet, or not up to here: `compose` does all of them.)
         if !self.parts.is_empty() && self.parts.len() >= range.start && range.end <= new_len {

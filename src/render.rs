@@ -6403,6 +6403,7 @@ pub fn run(
         // (Both taken: what arrived is in the drawing put together now.)
         let delivered = letters.take_delivered();
         let same_scene = !delivered
+            && !sleepers.owed(now)
             && !draw.timed
             && !draw.particles_alive
             && draw.wake_at.is_none()
@@ -6481,9 +6482,8 @@ pub fn run(
             // moves what it moves now, what reads that follows—, and the drawing put together
             // again, so that it is never shown a round behind.
             sleepers.patch(&scene.behaviors, &lazy_rt);
-            if sleepers.seen_for.as_ref().is_none_or(|w| !compose_seen.same_props(w)) {
-                onlookers.begin(&scene);
-                let woken = sleepers.work_out(&scene.behaviors, &awake.always, &mut onlookers, &compose_seen, scene.clock, &blinks, now, &awake.binds, lazy_rt.slot_props(&scene));
+            if sleepers.late || sleepers.seen_for.as_ref().is_none_or(|w| !compose_seen.same_props(w)) {
+                let woken = sleepers.look(&scene, &awake, &mut onlookers, &compose_seen, &blinks, now, &mut lazy_rt);
                 if !woken.is_empty() {
                     sleepers.woken += woken.len() as u32;
                     // The binds woken, worked out in their order once the blinks and waves have moved.
@@ -8623,12 +8623,15 @@ fn blink_due(behavior: &Behavior, (next, since): &(Instant, Option<Instant>)) ->
     })
 }
 
+/// The soonest it is found again which of those awake nobody sees (`Sleepers::look`).
+const WORK_OUT_EVERY: Duration = Duration::from_millis(200);
+
 /// The blinks and waves nobody sees: what each moves is read by nothing drawn, named by nothing
 /// outside the drawing and feeds nothing that is seen. They are left asleep instead of moving
 /// every hidden eyelid a round (ola: a face for each agent in each of its rows, every face it
 /// could wear drawn in each, all but one hidden: thirteen thousand blinks and waves a round, and
 /// as many properties written, for the one face on screen). Worked out again whenever the drawing
-/// reads other properties; one that something comes to see is woken in that round (`render`).
+/// reads other properties, once rows have stopped coming; one that something comes to see is woken in that round (`look`).
 /// A wave is where its clock says whenever it wakes; a blink goes on from its own appointments.
 #[derive(Default)]
 struct Sleepers {
@@ -8645,6 +8648,15 @@ struct Sleepers {
     bits: Vec<u64>,
     /// The properties the drawing read when they were worked out (`None`: not yet).
     seen_for: Option<Vec<u64>>,
+    /// What the conditions of the lazy branches read then.
+    held_for: Vec<u32>,
+    /// A part came or went since the last look.
+    came: bool,
+    /// Only what came to be seen has been looked at since they were worked out (`look`): some
+    /// awake may be seen by nothing any more.
+    late: bool,
+    /// When they were worked out.
+    worked_at: Option<Instant>,
     /// The appointments of the blinks asleep (when one starts or ends), soonest first; one that
     /// is no longer its blink's next is let go when it comes up.
     due: std::collections::BinaryHeap<std::cmp::Reverse<(Instant, u32)>>,
@@ -8669,6 +8681,7 @@ impl Sleepers {
         match rt.changes.since(&mut self.changes) {
             Some(parts) => {
                 for p in parts {
+                    self.came = true;
                     for k in p.block.behaviors.clone() {
                         if let Some(w) = self.bits.get_mut(k >> 6) {
                             *w &= !(1 << (k & 63));
@@ -8680,6 +8693,7 @@ impl Sleepers {
             }
             None => {
                 self.anew = true;
+                self.came = true;
                 self.writer.clear();
                 for k in 0..behaviors.len() {
                     self.note(behaviors, k);
@@ -8715,13 +8729,25 @@ impl Sleepers {
 
     /// All that makes what these read, each once: the behaviors, through the ones they read. Not
     /// past one `enough` says it is for.
-    fn makers(&self, behaviors: &[Behavior], mut reads: Vec<u32>, enough: impl Fn(usize) -> bool) -> std::collections::HashSet<usize> {
-        let (mut found, mut facts) = (std::collections::HashSet::new(), Vec::new());
+    fn makers(&self, behaviors: &[Behavior], mut reads: Vec<u32>, enough: impl Fn(usize) -> bool) -> Vec<usize> {
+        // (A bit for each gone by: the place of every row is read by thousands of others.)
+        let (mut gone, mut looked) = (vec![0u64; behaviors.len().div_ceil(64)], vec![0u64; self.writer.len().div_ceil(64)]);
+        let (mut found, mut facts) = (Vec::new(), Vec::new());
         while let Some(p) = reads.pop() {
-            if let Some(k) = self.made_by(behaviors, p)
-                && !enough(k)
-                && found.insert(k)
-            {
+            // (One nothing writes may be past the last one written.)
+            let Some(&k) = self.writer.get(p as usize) else { continue };
+            let k = k as usize;
+            let w = &mut looked[p as usize >> 6];
+            if *w >> (p & 63) & 1 == 1 {
+                continue;
+            }
+            *w |= 1 << (p & 63);
+            if gone.get(k >> 6).is_none_or(|w| w >> (k & 63) & 1 == 1) {
+                continue;
+            }
+            if self.made_by(behaviors, p).is_some() && !enough(k) {
+                gone[k >> 6] |= 1 << (k & 63);
+                found.push(k);
                 facts.clear();
                 reads_of_behavior(&behaviors[k], &mut reads, &mut facts);
             }
@@ -8755,19 +8781,25 @@ impl Sleepers {
         }
         if !self.asked.is_empty() {
             let asked = std::mem::take(&mut self.asked);
-            // (One awake that could sleep is seen by something, and so is all that makes it.)
-            let can_sleep = |k: usize| matches!(behaviors[k], Behavior::Bind { .. } | Behavior::Blink { .. } | Behavior::Wave { .. });
-            for k in self.makers(behaviors, asked, |k| can_sleep(k) && !self.asleep(k)) {
-                if self.asleep(k) {
-                    self.bits[k >> 6] &= !(1 << (k & 63));
-                    woken.push(k);
-                }
-            }
+            woken.extend(self.wake(behaviors, asked));
             woken.sort_unstable();
         }
         self.allowed = allowed;
         self.due_bits.clear();
         self.due_bits.resize(self.bits.len(), 0);
+        woken
+    }
+
+    /// Wakes those asleep that make what these read; which, in their order.
+    fn wake(&mut self, behaviors: &[Behavior], reads: Vec<u32>) -> Vec<usize> {
+        // (All that makes one awake that could sleep is awake.)
+        let can_sleep = |k: usize| matches!(behaviors[k], Behavior::Bind { .. } | Behavior::Blink { .. } | Behavior::Wave { .. });
+        let mut woken = self.makers(behaviors, reads, |k| can_sleep(k) && !self.asleep(k));
+        woken.retain(|&k| self.asleep(k));
+        woken.sort_unstable();
+        for &k in &woken {
+            self.bits[k >> 6] &= !(1 << (k & 63));
+        }
         woken
     }
 
@@ -8803,6 +8835,63 @@ impl Sleepers {
         self.bits.get(k >> 6).is_some_and(|w| w >> (k & 63) & 1 == 1)
     }
 
+    /// Whether it is time to find which of those awake nobody sees, put off while rows came.
+    fn owed(&self, now: Instant) -> bool {
+        self.late && self.worked_at.is_none_or(|t| now.saturating_duration_since(t) >= WORK_OUT_EVERY)
+    }
+
+    /// With the drawing that has just been put together, which reads other properties than the last
+    /// one looked at: returns those that were asleep and are seen now. Who may fall asleep is the
+    /// long part (every one of them, through all that reads it), and it changes nothing on screen:
+    /// while rows come and go, and at most every so often, only what came to be read is looked at.
+    #[allow(clippy::too_many_arguments)]
+    fn look(
+        &mut self,
+        scene: &Scene,
+        awake: &AwakeBehaviors,
+        onlookers: &mut Onlookers,
+        drawn: &Seen,
+        blinks: &std::collections::HashMap<usize, (Instant, Option<Instant>)>,
+        now: Instant,
+        rt: &mut crate::lazy::LazyRuntime,
+    ) -> Vec<usize> {
+        let came = std::mem::take(&mut self.came);
+        let soon = self.worked_at.is_some_and(|t| now.saturating_duration_since(t) < WORK_OUT_EVERY);
+        if !came && !(soon && self.seen_for.is_some()) {
+            self.late = false;
+            self.worked_at = Some(now);
+            onlookers.begin(scene);
+            return self.work_out(&scene.behaviors, &awake.always, onlookers, drawn, scene.clock, blinks, now, &awake.binds, rt.slot_props(scene));
+        }
+        self.late = true;
+        // (Not worked out yet: all awake.)
+        let Some(mut words) = self.seen_for.take() else { return Vec::new() };
+        let mut reads = Vec::new();
+        drawn.props_besides(&mut words, &mut reads);
+        self.seen_for = Some(words);
+        if came {
+            let conditions = rt.slot_props(scene);
+            reads.extend(conditions.iter().filter(|p| self.held_for.binary_search(p).is_err()));
+            self.held_for.clear();
+            self.held_for.extend_from_slice(conditions);
+        }
+        let woken = self.wake(&scene.behaviors, reads);
+        static CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("PLEAMAR_CHECK_SHORTCUTS").is_some());
+        if *CHECK {
+            onlookers.begin(scene);
+            onlookers.hold(rt.slot_props(scene));
+            for (k, b) in scene.behaviors.iter().enumerate().filter(|(k, _)| self.asleep(*k)) {
+                if let Behavior::Blink { prop, .. } | Behavior::Wave { prop, .. } | Behavior::Bind { prop, .. } = b
+                    && onlookers.seen(prop.0, drawn)
+                {
+                    eprintln!("check · behavior {k} is asleep and seen");
+                }
+            }
+            onlookers.hold(&[]);
+        }
+        woken
+    }
+
     /// Which of the blinks and waves (`always`, a bit for each) nobody sees, with the drawing
     /// that has just been put together; returns those that were asleep and are seen now.
     #[allow(clippy::too_many_arguments)]
@@ -8824,7 +8913,9 @@ impl Sleepers {
         }
         // What the conditions of the lazy branches read stays awake, with all that makes it: a
         // branch that is not there has nothing drawn that would wake it.
-        let held = self.makers(behaviors, conditions.to_vec(), |_| false);
+        onlookers.hold(conditions);
+        self.held_for.clear();
+        self.held_for.extend_from_slice(conditions);
         self.worked_out += 1;
         self.count = 0;
         for (w, &word) in always.iter().enumerate().take(self.bits.len()) {
@@ -8834,7 +8925,7 @@ impl Sleepers {
                 word &= word - 1;
                 let k = w * 64 + b;
                 let Some(Behavior::Blink { prop, .. } | Behavior::Wave { prop, .. }) = behaviors.get(k) else { continue };
-                let unseen = clock != Some(*prop) && !held.contains(&k) && !onlookers.seen(prop.0, drawn);
+                let unseen = clock != Some(*prop) && !onlookers.seen(prop.0, drawn);
                 let was = self.bits[w] >> b & 1 == 1;
                 if unseen {
                     self.bits[w] |= 1 << b;
@@ -8860,7 +8951,7 @@ impl Sleepers {
             let k = k as usize;
             let Some(Behavior::Bind { prop, .. }) = behaviors.get(k) else { continue };
             let (w, b) = (k >> 6, k & 63);
-            let unseen = !held.contains(&k) && !onlookers.seen(prop.0, drawn);
+            let unseen = !onlookers.seen(prop.0, drawn);
             let was = self.bits[w] >> b & 1 == 1;
             if unseen {
                 self.bits[w] |= 1 << b;
@@ -8872,6 +8963,7 @@ impl Sleepers {
                 }
             }
         }
+        onlookers.hold(&[]);
         let mut words = self.seen_for.take().unwrap_or_default();
         drawn.props_into(&mut words);
         self.seen_for = Some(words);
@@ -11447,6 +11539,8 @@ struct Onlookers {
     feeds: Vec<u32>,
     /// Extra read->write edges contributed by attached lazy branch slots (O(part) attach/detach).
     extra_feeds: std::collections::HashMap<u32, Vec<u32>, ByNumber>,
+    /// Seen too while it is being worked out who sleeps (`hold`).
+    held: std::collections::HashSet<u32, ByNumber>,
     /// This round's answers, and the way already walked to find one.
     answers: std::collections::HashMap<u32, bool, ByNumber>,
     walked: std::collections::HashSet<u32, ByNumber>,
@@ -11878,6 +11972,14 @@ impl Onlookers {
         self.of = Self::scene_id(scene);
     }
 
+    /// From here on those properties are seen, and so is all that feeds them (what the conditions
+    /// of the lazy branches read, for `Sleepers::work_out`); with none, as before.
+    fn hold(&mut self, props: &[u32]) {
+        self.held.clear();
+        self.held.extend(props.iter().copied());
+        self.answers.clear();
+    }
+
     /// Whether something sees that property: the drawing read it (`drawn`), something
     /// outside the drawing names it, or it feeds one of those through the behaviors.
     fn seen(&mut self, prop: u32, drawn: &crate::scene::Seen) -> bool {
@@ -11892,7 +11994,7 @@ impl Onlookers {
     }
 
     fn seen_by(&mut self, prop: u32, drawn: &crate::scene::Seen, own_drawn: bool) -> bool {
-        let Onlookers { outside, starts, feeds, extra_feeds, answers, walked, stack, .. } = self;
+        let Onlookers { outside, starts, feeds, extra_feeds, held, answers, walked, stack, .. } = self;
         // Read by nothing drawn, named by nothing outside, feeding nothing: unseen, with no walk
         // (most of what sleeps, see `Sleepers`).
         let p = prop as usize;
@@ -11903,6 +12005,7 @@ impl Onlookers {
             && drawn.read_prop(p) == Some(false)
             && starts[p] == starts[p + 1]
             && !extra_feeds.contains_key(&prop)
+            && !held.contains(&prop)
         {
             return false;
         }
@@ -11920,7 +12023,7 @@ impl Onlookers {
             while let Some(p) = stack.pop() {
                 let known = if p == prop { None } else { answers.get(&p).copied() };
                 let drawn_here = (own_drawn || p != prop) && drawn.read_prop(p as usize).unwrap_or(true);
-                if known == Some(true) || outside[p as usize] || drawn_here {
+                if known == Some(true) || outside[p as usize] || drawn_here || held.contains(&p) {
                     answer = true;
                     break;
                 }
@@ -13459,6 +13562,9 @@ mod changes_tests {
         // It reads what the second makes of what the first makes: both wake, in their order.
         assert_eq!(sleepers.fit(&behaviors, true), [0, 1]);
         assert_eq!(sleepers.bits, [0]);
+        // One that nothing writes, right after the last one written, is made by nobody.
+        assert!(sleepers.makers(&behaviors, vec![6, 900], |_| false).is_empty());
+        assert_eq!(sleepers.makers(&behaviors, vec![5, 5], |_| false), [2, 1, 0]);
     }
 }
 
