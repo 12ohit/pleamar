@@ -44,6 +44,35 @@ mod scene_heaps {
         fn mi_heap_malloc_aligned(heap: *mut c_void, size: usize, align: usize) -> *mut c_void;
         fn mi_heap_zalloc_aligned(heap: *mut c_void, size: usize, align: usize) -> *mut c_void;
         fn mi_heap_realloc_aligned(heap: *mut c_void, p: *mut c_void, size: usize, align: usize) -> *mut c_void;
+        fn mi_heap_visit_blocks(heap: *mut c_void, visit_blocks: bool, visitor: Visitor, arg: *mut c_void) -> bool;
+    }
+
+    type Visitor = extern "C" fn(heap: *const c_void, area: *const Area, block: *mut c_void, block_size: usize, arg: *mut c_void) -> bool;
+
+    /// A page of a heap: the start of mimalloc's `mi_heap_area_t` (the same in its v2 and v3).
+    #[repr(C)]
+    pub struct Area {
+        blocks: *mut c_void,
+        reserved: usize,
+        pub committed: usize,
+        pub used: usize,
+        block_size: usize,
+        pub full_block_size: usize,
+    }
+
+    /// `f`, with each page of a heap (null: the main one). Does not stop other threads: asked
+    /// while nothing is being allocated in it or freed from it, or only to measure.
+    pub fn each_page(heap: *mut c_void, f: &mut dyn FnMut(&Area)) {
+        extern "C" fn visit(_: *const c_void, area: *const Area, block: *mut c_void, _: usize, f: *mut c_void) -> bool {
+            if block.is_null() {
+                // SAFETY: given by mimalloc, and `f` is the one below.
+                unsafe { (*(f as *mut &mut dyn FnMut(&Area)))(&*area) };
+            }
+            true
+        }
+        let mut f = f;
+        // SAFETY: the main heap or one of ours not deleted yet, visited by pages only.
+        unsafe { mi_heap_visit_blocks(heap, false, visit, (&raw mut f).cast()) };
     }
 
     thread_local! {
@@ -125,6 +154,14 @@ mod scene_heaps {
             f()
         }
 
+        /// What its pages take, in bytes: what letting go of all it holds gives back. Asked
+        /// while nothing is being allocated in it or freed from it.
+        pub fn bytes(&self) -> Option<usize> {
+            let mut sum = 0;
+            each_page(self.0, &mut |page| sum += page.committed);
+            Some(sum)
+        }
+
         /// The heap goes; its pages with blocks still live go to the main heap.
         pub fn delete(self) {
             // SAFETY: made by `mi_heap_new`, deleted once (`self` is taken).
@@ -146,6 +183,9 @@ impl Arena {
     }
     pub fn within<R>(&self, f: impl FnOnce() -> R) -> R {
         f()
+    }
+    pub fn bytes(&self) -> Option<usize> {
+        None
     }
     pub fn delete(self) {}
 }
@@ -477,31 +517,13 @@ pub fn vec<T>(v: &[T], capacity: usize) -> usize {
 /// Visits the main heap's pages without stopping other threads: only to measure, at rest.
 #[cfg(feature = "mimalloc")]
 fn pages() -> String {
-    use std::ffi::c_void;
-    #[repr(C)]
-    struct Area {
-        blocks: *mut c_void,
-        reserved: usize,
-        committed: usize,
-        used: usize,
-        block_size: usize,
-        full_block_size: usize,
-        reserved1: *mut c_void,
-    }
-    unsafe extern "C" {
-        fn mi_heap_visit_blocks(heap: *mut c_void, visit_blocks: bool, visitor: extern "C" fn(*const c_void, *const Area, *mut c_void, usize, *mut c_void) -> bool, arg: *mut c_void) -> bool;
-    }
     #[derive(Default)]
     struct Sum {
         // by full block size: (pages, committed, used bytes, pages under a quarter used)
         by: std::collections::BTreeMap<usize, (usize, usize, usize, usize)>,
     }
-    extern "C" fn visit(_h: *const c_void, a: *const Area, block: *mut c_void, _size: usize, arg: *mut c_void) -> bool {
-        if !block.is_null() {
-            return true;
-        }
-        // SAFETY: given by mimalloc, and `arg` is the `Sum` below.
-        let (a, s) = unsafe { (&*a, &mut *(arg as *mut Sum)) };
+    let mut s = Sum::default();
+    scene_heaps::each_page(std::ptr::null_mut(), &mut |a| {
         let e = s.by.entry(a.full_block_size).or_default();
         let used = a.used * a.full_block_size;
         e.0 += 1;
@@ -510,11 +532,7 @@ fn pages() -> String {
         if used * 4 < a.committed {
             e.3 += 1;
         }
-        true
-    }
-    let mut s = Sum::default();
-    // SAFETY: the main heap (null), visited by areas only; mimalloc's own.
-    unsafe { mi_heap_visit_blocks(std::ptr::null_mut(), false, visit, &mut s as *mut Sum as *mut c_void) };
+    });
     let mb = |b: usize| b as f64 / (1024.0 * 1024.0);
     let (p, c, u, q) = s.by.values().fold((0, 0, 0, 0), |t, e| (t.0 + e.0, t.1 + e.1, t.2 + e.2, t.3 + e.3));
     let mut worst: Vec<_> = s.by.iter().map(|(b, e)| (e.1 - e.2.min(e.1), *b, *e)).collect();

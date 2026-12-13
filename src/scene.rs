@@ -3143,6 +3143,8 @@ impl Scene {
         exact(&mut self.facts);
         exact(&mut self.texts);
         exact(&mut self.zone_springs);
+        exact(&mut self.zblocks);
+        exact(&mut self.lazy.slots);
         exact(&mut self.behaviors);
         exact(&mut self.spans);
         exact(&mut self.copy_rules);

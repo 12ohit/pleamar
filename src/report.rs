@@ -325,7 +325,7 @@ fn cpu_model() -> Option<String> {
 }
 
 /// Total, available and swap in use, in GB.
-fn meminfo() -> Option<(f64, f64, f64)> {
+pub fn meminfo() -> Option<(f64, f64, f64)> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)).and_then(|r| r.trim().trim_end_matches("kB").trim().parse::<f64>().ok()).map(|v| v / 1024.0 / 1024.0);
     Some((kb("MemTotal:")?, kb("MemAvailable:")?, kb("SwapTotal:").unwrap_or(0.0) - kb("SwapFree:").unwrap_or(0.0)))

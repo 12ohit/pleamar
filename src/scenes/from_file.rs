@@ -326,6 +326,11 @@ fn read_noted(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
 /// (`render::prepare_readers`) and kept with it; a scene given back has it already, and it is
 /// only put in place again.
 pub fn prepare(e: &mut Scene) {
+    put_in_place(e);
+    carry_if_kept(e);
+}
+
+fn put_in_place(e: &mut Scene) {
     match e.origin.as_ref().and_then(|o| o.prepared.as_ref()) {
         Some(p) => crate::render::put_prepared(p, e),
         None => {
@@ -335,8 +340,11 @@ pub fn prepare(e: &mut Scene) {
             }
         }
     }
-    // Its copy is only for when it is given back (`kept`): a scene too big to be kept does not
-    // carry it (on ola's scene, tens of MB for as long as it is shown).
+}
+
+/// What a scene arrives with is only for when it is given back (`kept`): a scene too big to be
+/// kept does not carry it (on ola's scene, tens of MB for as long as it is shown).
+fn carry_if_kept(e: &mut Scene) {
     if !could_be_kept(e)
         && let Some(o) = e.origin.as_mut()
     {
@@ -419,11 +427,13 @@ fn later_on_scenes_thread(f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name("old scene".into()).spawn(job);
 }
 
-/// The heaps of the scenes alive (`alloc_report::Arena`), by their instructions' place.
-static SCENE_HEAPS: std::sync::Mutex<Vec<(usize, crate::alloc_report::Arena)>> = std::sync::Mutex::new(Vec::new());
+/// The heaps of the scenes alive (`alloc_report::Arena`), by the place of what each scene says of
+/// its reading (`Scene::origin`, which stays where it is: the lists move when rows are made at run
+/// time), and what their pages took when last looked at, in bytes.
+static SCENE_HEAPS: std::sync::Mutex<Vec<(usize, crate::alloc_report::Arena, usize)>> = std::sync::Mutex::new(Vec::new());
 
 fn heap_key(e: &Scene) -> Option<usize> {
-    (!e.instrs.is_empty()).then(|| e.instrs.as_ptr() as usize)
+    e.origin.as_deref().map(|o| std::ptr::from_ref(o) as usize)
 }
 
 /// A reading of the scene at `path` on the scenes thread, in a heap of its own (kept with the
@@ -448,10 +458,11 @@ fn read_on_scenes_thread(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>),
                 Some(k) => {
                     let mut heaps = SCENE_HEAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     // One at the same place is of a scene gone without `drop_scene` (a film server's).
-                    if let Some(at) = heaps.iter().position(|(h, _)| *h == k) {
+                    if let Some(at) = heaps.iter().position(|(h, ..)| *h == k) {
                         heaps.swap_remove(at).1.delete();
                     }
-                    heaps.push((k, h));
+                    let bytes = h.bytes().unwrap_or(0);
+                    heaps.push((k, h, bytes));
                 }
                 None => h.delete(),
             }
@@ -466,12 +477,16 @@ fn prepare_on_scenes_thread(e: Scene) -> Scene {
     on_scenes_thread(move || {
         let mut e = e;
         let key = heap_key(&e);
-        let heaps = SCENE_HEAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match heaps.iter().find(|(k, _)| Some(*k) == key) {
-            Some((_, h)) => h.within(|| prepare(&mut e)),
-            None => prepare(&mut e),
+        let mut heaps = SCENE_HEAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match heaps.iter_mut().find(|(k, ..)| Some(*k) == key) {
+            Some((_, h, bytes)) => {
+                h.within(|| put_in_place(&mut e));
+                *bytes = h.bytes().unwrap_or(0);
+            }
+            None => put_in_place(&mut e),
         }
         drop(heaps);
+        carry_if_kept(&mut e);
         e
     })
 }
@@ -482,7 +497,7 @@ fn drop_scene(e: Scene) {
     drop(e);
     let heap = key.and_then(|k| {
         let mut heaps = SCENE_HEAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let at = heaps.iter().position(|(h, _)| *h == k)?;
+        let at = heaps.iter().position(|(h, ..)| *h == k)?;
         Some(heaps.swap_remove(at).1)
     });
     if let Some(h) = heap {
@@ -548,7 +563,7 @@ fn kept_instrs() -> usize {
 }
 
 /// How big the kept scenes may be together, in MB of memory: `PLEAMAR_SCENES_KEPT_MB` (300).
-/// A scene's memory is reckoned by its instructions (`scene_bytes`). 300 keeps ola's factory
+/// What each takes is measured (`scene_bytes`). 300 keeps ola's factory
 /// window's two (some 340 000 instructions, ~140 MB each), and no scene bigger than ~700 000
 /// instructions: one of those kept was as much again as the window at rest, for ten minutes after
 /// every save, to save a compile only when the file was put back as it was. Both budgets hold.
@@ -562,11 +577,14 @@ fn could_be_kept(e: &Scene) -> bool {
     scenes_kept() > 0 && e.instrs.len() <= kept_instrs() && scene_bytes(e) <= kept_bytes()
 }
 
-/// What a scene takes in memory, reckoned: 420 bytes an instruction with what it holds (its
-/// payloads, its expressions, its share of properties, zones and rules), as ola's scene measured
-/// (`PLEAMAR_MEMORY=1`: 444 MB live for 1 094 635 instructions).
+/// What a scene takes in memory: what the pages of its own heap took when it was handed over
+/// (`read_on_scenes_thread`, `prepare_on_scenes_thread`) or kept (`pack`). One with no heap of its own (a program
+/// without mimalloc) is reckoned, 420 bytes an instruction, as ola's scene measured; others hold
+/// twice that for each (texts, zones and rules weigh more than what is drawn).
 pub fn scene_bytes(e: &Scene) -> usize {
-    e.instrs.len().saturating_mul(420)
+    let heaps = SCENE_HEAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let measured = heap_key(e).and_then(|key| heaps.iter().find(|(k, ..)| *k == key)).map_or(0, |(.., bytes)| *bytes);
+    if measured > 0 { measured } else { e.instrs.len().saturating_mul(420) }
 }
 
 /// How long a kept scene waits to be given back before it is let go: `PLEAMAR_SCENES_KEPT_FOR`,
@@ -577,8 +595,23 @@ fn kept_for() -> Duration {
     *S.get_or_init(|| Duration::from_secs_f64(std::env::var("PLEAMAR_SCENES_KEPT_FOR").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s >= 0.0).unwrap_or(600.0)))
 }
 
-/// The thread that lets go of the kept scenes past `kept_for`: it sleeps until the oldest is due,
-/// and parks while none is kept.
+/// How long this kept scene waits: `kept_for`, and a minute at most when the disk gives it back as
+/// good as at once (it only takes memory then) or when the system's memory is short.
+fn waits_for(e: &Scene, short: bool) -> Duration {
+    const SOON: Duration = Duration::from_secs(60);
+    // Under what a person sees as waiting, with the render going on meanwhile.
+    const AT_ONCE: Duration = Duration::from_millis(50);
+    let back = || e.origin.as_ref().and_then(|o| crate::scene_cache::would_take(o)).is_some_and(|d| d <= AT_ONCE);
+    if kept_for() > SOON && (short || back()) { SOON } else { kept_for() }
+}
+
+/// Less than a tenth of the system's memory is left to give (where it says it: Linux).
+fn memory_short() -> bool {
+    crate::report::meminfo().is_some_and(|(total, available, _)| available < total * 0.1)
+}
+
+/// The thread that lets go of the kept scenes past what they wait (`waits_for`): it sleeps until
+/// one is due, looking every half minute whether memory got short, and parks while none is kept.
 fn expire_kept() -> &'static std::thread::Thread {
     static T: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
     T.get_or_init(|| {
@@ -586,19 +619,30 @@ fn expire_kept() -> &'static std::thread::Thread {
             let (gone, next) = {
                 let mut k = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let now = std::time::Instant::now();
-                let (stay, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *k).into_iter().partition(|(_, at)| now.saturating_duration_since(*at) < kept_for());
+                let short = !k.is_empty() && memory_short();
+                let (mut stay, mut gone, mut next) = (Vec::new(), Vec::new(), None::<Duration>);
+                for (e, at) in std::mem::take(&mut *k) {
+                    match waits_for(&e, short).checked_sub(now.saturating_duration_since(at)).filter(|left| !left.is_zero()) {
+                        Some(left) => {
+                            next = Some(next.unwrap_or(Duration::from_secs(30)).min(left));
+                            stay.push((e, at));
+                        }
+                        None => gone.push((e, at)),
+                    }
+                }
                 *k = stay;
-                (gone, k.iter().map(|(_, at)| *at + kept_for()).min())
+                (gone, next)
             };
             if !gone.is_empty() {
-                println!("reload · {} kept scene(s) let go: not asked for in {:.0} s", gone.len(), kept_for().as_secs_f64());
+                let waited = gone.iter().map(|(_, at)| at.elapsed().as_secs_f64()).fold(0.0, f64::max);
+                println!("reload · {} kept scene(s) let go: not asked for in {waited:.0} s", gone.len());
             }
             if !gone.is_empty() {
                 // Let go where they were read (`on_scenes_thread`).
                 later_on_scenes_thread(move || gone.into_iter().for_each(|(e, _)| drop_scene(e)));
             }
             match next {
-                Some(due) => std::thread::park_timeout(due.saturating_duration_since(std::time::Instant::now())),
+                Some(left) => std::thread::park_timeout(left),
                 None => std::thread::park(),
             }
         });
@@ -609,9 +653,23 @@ fn expire_kept() -> &'static std::thread::Thread {
     })
 }
 
+/// A scene about to be kept, its lists made exact again in its own heap —rows made at run time had
+/// them grow, up to twice what they hold, outside it— and weighed as it is now.
+fn pack(e: &mut Scene) {
+    let key = heap_key(e);
+    let mut heaps = SCENE_HEAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match heaps.iter_mut().find(|(k, ..)| Some(*k) == key) {
+        Some((_, h, bytes)) if ON_SCENES_THREAD.with(std::cell::Cell::get) => {
+            h.within(|| e.shrink());
+            *bytes = h.bytes().unwrap_or(0);
+        }
+        _ => e.shrink(),
+    }
+}
+
 /// A scene the render has let go: kept, if it was read from a file, with the newest; the
 /// oldest past `PLEAMAR_SCENES_KEPT` is let go. Called where the render lets go of it, off its thread.
-pub fn keep(scene: Scene) {
+pub fn keep(mut scene: Scene) {
     // The disk entry is the host as read. Runtime name maps and assets are not reusable
     // as that host, because a later selection must validate the unit's source again.
     if scene.lazy.deferred_touched {
@@ -625,6 +683,12 @@ pub fn keep(scene: Scene) {
         drop_scene(scene);
         crate::alloc_report::collect();
         return;
+    }
+    pack(&mut scene);
+    if crate::gpu::timing_enabled() {
+        let back = scene.origin.as_ref().and_then(|o| crate::scene_cache::would_take(o));
+        let disk = back.map_or("the disk does not have it, or not timed yet".into(), |d| format!("the disk would give it back in {:.0} ms", d.as_secs_f32() * 1000.0));
+        println!("timing · a scene to keep: {:.1} MB; {disk}", scene_bytes(&scene) as f32 / (1 << 20) as f32);
     }
     let gone = {
         let mut k = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2449,6 +2513,30 @@ scene Headed {
         theme("#00ff00");
         assert_eq!(compiled(&super::kept(&path).expect("the other one").0), second);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kept scene weighs what its heap holds, not what its instructions are reckoned at, and
+    /// waits a minute instead of ten when memory is short.
+    #[test]
+    fn a_kept_scene_weighs_what_it_holds() {
+        let (e, _) = super::read_on_scenes_thread("tests/styles-kept-once.plm").unwrap();
+        let mut e = super::prepare_on_scenes_thread(e);
+        let lists = std::mem::size_of_val(&e.instrs[..]) + std::mem::size_of_val(&e.zones[..]);
+        let weight = super::scene_bytes(&e);
+        assert!(weight > lists, "{weight} bytes, and two of its lists are {lists}");
+        if cfg!(feature = "mimalloc") {
+            assert_ne!(weight, e.instrs.len() * 420, "measured");
+        }
+        // Rows made at run time move its lists: it is the same scene.
+        e.instrs.reserve(100_000);
+        assert_eq!(super::scene_bytes(&e), weight);
+        let e = super::on_scenes_thread(move || {
+            super::pack(&mut e);
+            e
+        });
+        assert_eq!(e.instrs.capacity(), e.instrs.len());
+        assert_eq!(super::waits_for(&e, true), std::time::Duration::from_secs(60));
+        super::drop_scene(e);
     }
 
     /// What a scene compiles to, list by list, as `examples/scene-fingerprint.rs` reads it.
