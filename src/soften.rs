@@ -86,14 +86,18 @@ pub struct Soften {
     warned: Cell<bool>,
 }
 
-/// A sheet's scratch pictures: at each size, from the whole down to 1/32, two
-/// —one is read while the other is written—. Made as they are first needed,
+/// A picture on the card, and its view.
+type Picture = (wgpu::Texture, wgpu::TextureView);
+
+/// A sheet's scratch pictures: at each size, from the whole down to 1/32, up to two
+/// —one is read while the other is written—. Each made as it is first needed (the whole
+/// size, the biggest by far, never needs its second),
 /// and let go after `IDLE_FOR` without a blur (a 1080p sheet's are
 /// some 13 MB of the card's, and a blur is often a moment: a panel coming in).
 #[derive(Default)]
 pub struct Levels {
     px: (u32, u32),
-    by_size: RefCell<Vec<Option<[(wgpu::Texture, wgpu::TextureView); 2]>>>,
+    by_size: RefCell<Vec<[Option<Picture>; 2]>>,
     /// When one of them was last used.
     used: Cell<Option<std::time::Instant>>,
 }
@@ -103,18 +107,17 @@ pub struct Levels {
 const IDLE_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Levels {
-    fn level(&self, d: &wgpu::Device, k: u32) -> [wgpu::TextureView; 2] {
+    fn level(&self, d: &wgpu::Device, k: u32, which: usize) -> wgpu::TextureView {
         self.used.set(Some(crate::clock::now()));
         let mut v = self.by_size.borrow_mut();
         if v.len() <= k as usize {
-            v.resize_with(k as usize + 1, || None);
+            v.resize_with(k as usize + 1, Default::default);
         }
-        let made = v[k as usize].get_or_insert_with(|| {
+        let made = v[k as usize][which].get_or_insert_with(|| {
             let size = ((self.px.0 >> k).max(1) + 1, (self.px.1 >> k).max(1) + 1);
-            let one = || crate::lens::texture(d, "blurred layer", size, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
-            [one(), one()]
+            crate::lens::texture(d, "blurred layer", size, wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
         });
-        [made[0].1.clone(), made[1].1.clone()]
+        made.1.clone()
     }
 }
 
@@ -278,7 +281,7 @@ impl Soften {
         // The box at each size: what covers the area, rounded outwards.
         let at = |j: u32| -> Box4 { [area[0] >> j, area[1] >> j, (area[2] + (1 << j) - 1) >> j, (area[3] + (1 << j) - 1) >> j] };
         if k == 0 {
-            let [a, _] = levels.level(d, 0);
+            let a = levels.level(d, 0, 0);
             go(enc, &self.scratch, layer, area, &a, area, 1, left);
             go(enc, &self.onto, &a, area, layer, area, 2, left);
             return;
@@ -286,18 +289,18 @@ impl Soften {
         // Down: the layer, then each half the one before.
         let mut from = layer.clone();
         for j in 1..=k {
-            let [a, _] = levels.level(d, j);
+            let a = levels.level(d, j, 0);
             go(enc, &self.scratch, &from, at(j - 1), &a, at(j), 0, 0.0);
             from = a;
         }
         // The gaussian at the smallest size, across into the other picture and down back.
-        let [a, b] = levels.level(d, k);
+        let (a, b) = (levels.level(d, k, 0), levels.level(d, k, 1));
         go(enc, &self.scratch, &a, at(k), &b, at(k), 1, left);
         go(enc, &self.scratch, &b, at(k), &a, at(k), 2, left);
         // Up: into the other picture of each size, and last onto the layer.
         let mut from = a;
         for j in (1..k).rev() {
-            let [_, b] = levels.level(d, j);
+            let b = levels.level(d, j, 1);
             go(enc, &self.scratch, &from, at(j + 1), &b, at(j), 3, 0.0);
             from = b;
         }
