@@ -113,13 +113,18 @@ impl Plan {
 /// The size a unit's prototype gives by its own `size:` at its written values, with the site's
 /// arguments, before any instance is stamped: for a content-driven height it is 0 (nothing laid out).
 fn proto_size_hint(p: &LazyProto, row_props: &[(u32, u32)], row_facts: &[(u32, u32)], props: &[Animated], facts: &[f32]) -> Option<[f32; 2]> {
-    let mut ps: Vec<Animated> = p.props.iter().map(|&(_, v, s)| Animated::at(v, s)).collect();
+    // Its own come after those it was read with: the row's, for a branch of it.
+    let mut ps: Vec<Animated> = props.iter().take(p.src_props).cloned().collect();
+    ps.resize_with(p.src_props, || Animated::at(0.0, Spring::INSTANT));
+    ps.extend(p.props.iter().map(|&(_, v, s)| Animated::at(v, s)));
     for &(a, b) in row_props {
         if let (Some(x), Some(v)) = (ps.get_mut(a as usize), props.get(b as usize)) {
             *x = v.clone();
         }
     }
-    let mut fs: Vec<f32> = p.facts.iter().map(|&(_, v)| v).collect();
+    let mut fs: Vec<f32> = facts.iter().take(p.src_facts).copied().collect();
+    fs.resize(p.src_facts, 0.0);
+    fs.extend(p.facts.iter().map(|&(_, v)| v));
     for &(a, b) in row_facts {
         if let (Some(x), Some(v)) = (fs.get_mut(a as usize), facts.get(b as usize)) {
             *x = *v;
@@ -277,7 +282,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         // Its record's words, where the prototype reads the first one's; put back below.
         for &(a, b) in &slot.row_texts { texts.swap(a as usize, b as usize); }
         for (ordinal, site) in sites.iter().enumerate() {
-            let size = site_size(scene, rt, r.slot, site, ordinal as u32, p.src_props, ps, fs, texts);
+            let size = site_size(scene, rt, r.slot, site, ordinal as u32, ps, fs, texts);
             for (id, v) in [(site.size_w, size[0]), (site.size_h, size[1])] {
                 if let Some(a) = ps.get_mut(id.0 as usize) {
                     *a = Animated::at(v, Spring::INSTANT);
@@ -370,7 +375,7 @@ const UNKNOWN_PIECE: f32 = 160.0;
 /// The size of a piece inside a row that is not stamped: what it had the last time this row was,
 /// or else the last one any instance of that piece had, or what its own `size:` gives.
 #[allow(clippy::too_many_arguments)]
-fn site_size(scene: &Scene, rt: &LazyRuntime, row: usize, site: &LazySlot, ordinal: u32, src_props: usize, ps: &[Animated], fs: &[f32], texts: &[String]) -> [f32; 2] {
+fn site_size(scene: &Scene, rt: &LazyRuntime, row: usize, site: &LazySlot, ordinal: u32, ps: &[Animated], fs: &[f32], texts: &[String]) -> [f32; 2] {
     let c = Ctx { props: ps, facts: fs, seen: None };
     let choices = scene.lazy.choices(site);
     let choice = if choices.is_empty() { None } else { picked_choice(site, choices, c, texts) };
@@ -383,6 +388,6 @@ fn site_size(scene: &Scene, rt: &LazyRuntime, row: usize, site: &LazySlot, ordin
     };
     rt.slots[row].site_sizes.iter().find(|s| (s.0, s.1) == (ordinal, proto)).map(|s| s.2)
         .or_else(|| rt.last_sizes.get(&proto).copied())
-        .or_else(|| scene.lazy.protos.get(proto as usize).and_then(|p| proto_size_hint(p, row_props, row_facts, &ps[..src_props.min(ps.len())], fs)).filter(|s| s[1] >= 0.5))
+        .or_else(|| scene.lazy.protos.get(proto as usize).and_then(|p| proto_size_hint(p, row_props, row_facts, ps, fs)).filter(|s| s[1] >= 0.5))
         .unwrap_or([0.0, UNKNOWN_PIECE])
 }

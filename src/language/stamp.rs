@@ -415,6 +415,10 @@ thread_local! {
 
 /// Whether stamping is forced on this thread (a test): its readings have to stay on it.
 pub fn forced_here() -> bool {
+    #[cfg(test)]
+    if crate::lazy::ROWS_OFF.with(std::cell::Cell::get) {
+        return true;
+    }
     FORCED.with(std::cell::Cell::get).is_some()
 }
 

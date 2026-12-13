@@ -42,7 +42,17 @@ pub fn keep_secs() -> f32 {
 /// list that scrolls is compiled once as a prototype and attached only while it is near what the list
 /// shows (`docs/design-deferred-include.md` §14). Off: nothing changes.
 pub fn rows_enabled() -> bool {
+    #[cfg(test)]
+    if ROWS_OFF.with(std::cell::Cell::get) {
+        return false;
+    }
     !std::env::var("PLEAMAR_LAZY_ROWS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "no")) && enabled()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Said by a test of the lists that still make their rows and read again for more.
+    pub static ROWS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A branch that cannot itself be stamped is made with its row. Above this

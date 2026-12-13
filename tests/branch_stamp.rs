@@ -51,7 +51,8 @@ fn film(branches: &str) -> (String, Vec<image::RgbaImage>) {
         .env("PLEAMAR_LET_GO", "rows")
         .env("PLEAMAR_BRANCH_MIN", "20")
         .env("PLEAMAR_BRANCHES", branches)
-        .env("PLEAMAR_LET_GO_BRANCH_SECS", "0.5");
+        .env("PLEAMAR_LET_GO_BRANCH_SECS", "0.5")
+        .env("PLEAMAR_LAZY_ROWS", "0"); // (Only the branches: `row_instances` films the rows.)
     let script = "emit:flip@500 70,90@800 click@900 150,380@1100 wheel-@1150 wheel-@1200 out@1300 emit:close@1600 emit:more@2600 emit:again@3200";
     c.arg("--scene").arg(&scene).arg("--film").arg(&frames).args(["--no-hud", "--seconds", "4", "--fps", &FPS.to_string(), "--mouse", script]);
     let done = c.output().expect("pleamar runs");

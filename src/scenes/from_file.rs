@@ -1020,7 +1020,11 @@ fn read_ahead() {
 /// The scene at `path` read again on a thread of its own, with the rows (and pages) asked for now,
 /// and sent as a saved one is (`GROWING` is held until it is sent).
 fn read_again(path: String, what: &'static str, said: Vec<String>, to_render: Sender<ToRender>, to_logic: Sender<Event>) {
+    #[cfg(test)]
+    let rows_off = crate::lazy::ROWS_OFF.with(std::cell::Cell::get);
     let spawned = std::thread::Builder::new().name("rows".into()).spawn(move || {
+        #[cfg(test)]
+        crate::lazy::ROWS_OFF.with(|o| o.set(rows_off));
         {
             let _turn = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let t0 = std::time::Instant::now();
@@ -1718,6 +1722,7 @@ mod tests {
     /// the layout's padding: a header above a chat's rows is not covered by them.
     #[test]
     fn keyed_copies_start_after_what_goes_before_them() {
+        crate::lazy::ROWS_OFF.with(|o| o.set(true));
         let dir = std::env::temp_dir().join(format!("pleamar-keyed-after-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("headed.plm");
@@ -2484,6 +2489,7 @@ scene Headed {
     /// read with all of them it is the scene read as before, list by list.
     #[test]
     fn a_big_list_makes_its_first_rows_and_all_of_them_when_asked() {
+        crate::lazy::ROWS_OFF.with(|o| o.set(true));
         let dir = std::env::temp_dir().join(format!("pleamar-rows-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("rows.plm");
@@ -2565,6 +2571,7 @@ scene Headed {
     /// deepest level too, and read with all of them it is the scene read as before.
     #[test]
     fn a_list_in_a_record_makes_its_first_rows_in_every_record_and_all_when_asked() {
+        crate::lazy::ROWS_OFF.with(|o| o.set(true));
         let dir = std::env::temp_dir().join(format!("pleamar-rows-inner-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("inner.plm");
@@ -2609,6 +2616,7 @@ scene Headed {
     /// the model's own rows stay as they were.
     #[test]
     fn a_list_in_a_record_past_its_rows_brings_the_scene_again_with_more() {
+        crate::lazy::ROWS_OFF.with(|o| o.set(true));
         let _turn = GROWING_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("pleamar-rows-inner-grow-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2649,6 +2657,7 @@ scene Headed {
     /// as a saved one does, with its facts and texts as they were named.
     #[test]
     fn a_list_past_its_rows_brings_the_scene_again_with_more() {
+        crate::lazy::ROWS_OFF.with(|o| o.set(true));
         let _turn = GROWING_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("pleamar-rows-grow-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

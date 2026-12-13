@@ -47,6 +47,7 @@ fn run_check(lazy: bool) -> String {
         .env("PLEAMAR_SCENE_CACHE", "off")
         .env("PLEAMAR_LET_GO", "rows")
         .env("PLEAMAR_BRANCH_MIN", "100")
+        .env("PLEAMAR_LAZY_ROWS", "0") // (Only the branches: the rows are a prototype too.)
         .env("PLEAMAR_BRANCHES", if lazy { "on" } else { "off" });
     c.arg("--check").arg(&scene);
     let done = c.output().expect("pleamar --check runs");
@@ -85,7 +86,8 @@ fn film(lazy: bool) -> (String, Vec<image::RgbaImage>) {
         .env("PLEAMAR_LET_GO", "rows")
         .env("PLEAMAR_BRANCH_MIN", "100")
         .env("PLEAMAR_BRANCHES", if lazy { "on" } else { "off" })
-        .env("PLEAMAR_LET_GO_BRANCH_SECS", "0.5");
+        .env("PLEAMAR_LET_GO_BRANCH_SECS", "0.5")
+        .env("PLEAMAR_LAZY_ROWS", "0"); // (Only the branches: `row_instances` films the rows.)
     // Script:
     //  500 ms: open row 2
     // 1000 ms: move over row 2's button and click it (row 1 is ~142 px tall + 6 gap + row 2 title + detail)

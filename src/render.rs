@@ -12882,7 +12882,12 @@ mod onlookers_tests {
     fn props_named_are_found_across_pieces() {
         use std::fmt::Write;
         let mut named = vec![false; 20];
-        let mut w = NamesProps { named: &mut named, matched: 0, number: None };
+        let note = |k: usize| {
+            if let Some(n) = named.get_mut(k) {
+                *n = true;
+            }
+        };
+        let mut w = NamesProps { note, matched: 0, number: None };
         for piece in ["Add(P(Prop", "Id(1", "2)), K(1.0)) PropId(3) PPropId(5) PropId(x) PropId(", "7) PropId(99)"] {
             w.write_str(piece).unwrap();
         }
@@ -12946,7 +12951,7 @@ mod rule_index_tests {
 mod motion_tests {
     use super::seen_at;
     use crate::scene::{Animated, Spring};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const REFRESH: Duration = Duration::from_nanos(16_666_667);
 
