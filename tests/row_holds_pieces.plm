@@ -1,0 +1,37 @@
+// expect: ok
+language 0.14
+// Rows as instances, each with a piece from the record (tests/row_holds.rs): a far piece is let go
+// whole (drawn nowhere, animating nothing) and its state is given back when its row comes near.
+// Filmed with PLEAMAR_LAZY_ROWS=1 and 0: the frames must be the same, and the events of a piece
+// must reach its record after records are added above and after it comes back.
+scene RowHoldsPieces {
+    surface { size: 420, 520 }
+    model said max 120 { id: number; body: text; piece: number }
+    fact picked = 0
+    event switch ->
+    event prepend ->
+    event add_bottom ->
+    box { from: 0, 0; size: 420, 520; color: #14171b }
+    column chat { at: 10, 10; view: 400, 480; gap: 6; padding: 4; stick: end; keep: visible; step: 120
+        for m in said key m.id {
+            column { gap: 2; padding: 3
+                text m.body { width: 360; size: 11; lines: 1; color: #e8eef4 }
+                // A fixed room for the piece, so a far row measures the same with it away while
+                // builder A changes the first measurement of rows.
+                group { size: 300, 40
+                    mount m.piece of {
+                        1: "units/value_room.plm" Piece(room: 300) as one
+                        2: "units/value_fixed.plm" Piece() as two
+                        3: "units/row_hold_piece.plm" Piece() as three
+                        4: "units/row_hold_live.plm" Piece(width: 300) as four
+                    } while m.piece > 0
+                }
+                on one.tell { picked = m.id }
+                on two.tell { picked = m.id }
+                on three.tell { picked = m.id }
+                on four.tell { picked = m.id }
+            }
+        }
+    }
+    text "picked {picked, 0} · n {four.count}" { at: 10, 500; size: 10; color: #cccccc }
+}

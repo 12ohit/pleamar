@@ -1,0 +1,17 @@
+// A piece with logic of its own, mounted in a row of `tests/row_holds_pieces.plm`: pressed, its
+// rule counts in a fact and tells; its `.luau` answers in a text (`caption`). The fact and the
+// text are the host's, so a far row that is let go keeps them; what its rules and springs had is
+// given back with it (tests/row_holds.rs).
+library RowHoldLive {
+    text caption = ""
+    fact count = 0
+    event tell ->
+    component Piece(width: number = 300) {
+        size: width, 24
+        box { from: 0, 0; size: width, 24; corner: 4; color: #4a3a6a }
+        text caption { at: 8, 12; anchor: left center; size: 10; color: #ffffff }
+        text "count {count, 0}" { at: width - 8, 12; anchor: right center; size: 9; color: #ffcc88 }
+        zone box face { from: 0, 0; size: width, 24; corner: 4; cursor: pointer }
+        on press face { count = count + 1; emit tell }
+    }
+}

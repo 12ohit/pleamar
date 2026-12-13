@@ -1,0 +1,22 @@
+// A piece with state of its own, mounted in a row of `tests/row_holds_pieces.plm`: pressed, it
+// toggles a fact (`on`, the host's, one per mount name) and tells the host; a spring follows it,
+// so where it stopped is state a far row must give back when it comes back (tests/row_holds.rs).
+library RowHoldPiece {
+    text title = "static"
+    fact on = 0
+    event tell ->
+    component Piece() {
+        size: 120, 30
+        prop lift = 0 ~180ms
+        follow lift = on
+        // A clock of its own, turning only just after a press: far away it must stop and come back
+        // where it stopped.
+        prop turn = 0
+        spin turn by if(on > 0 and turn < 12, 300, 0)
+        box pz { from: 0, 0; size: 120, 30; corner: 4; color: mix(#335577, #77aa55, lift) }
+        box { from: 112, 4; size: 4, 22; corner: 2; color: mix(#223344, #e0b050, mod(turn, 2)) }
+        text if(on > 0, "on", "off") { at: 8, 15; anchor: left center; size: 10; color: #ffffff }
+        zone box face { from: 0, 0; size: 120, 30; corner: 4; cursor: pointer }
+        on press face { toggle on; emit tell }
+    }
+}
