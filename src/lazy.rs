@@ -2032,19 +2032,23 @@ pub struct LazyRuntime {
     /// What an instance swapped had, by name, for the one attached in its place to start from:
     /// its properties (`x`, `v`, `target`) and its own facts.
     pub carry: HashMap<usize, Carried>,
-    /// What every slot's condition reads (properties, facts), worked out once per scene.
-    reads: Option<(Vec<u32>, Vec<u32>)>,
-    /// The last look at the slots that changed nothing: what their conditions read then, and when to
-    /// look again. While it is all the same, looking at every slot again would find the same.
-    idle: Option<IdleLook>,
+    /// What every slot's condition reads, worked out again when the slots change.
+    reads: Option<SlotReads>,
+    /// The last look at the slots that changed nothing: whether it was quiet, and when to look
+    /// again. While what they read is the same, looking at every slot again would find the same.
+    idle: Option<(bool, Option<Instant>)>,
+    written: Vec<u32>,
 }
 
-/// See `LazyRuntime::idle`.
-struct IdleLook {
-    /// The bits of each property read (its value and its velocity), then of each fact.
-    seen: Vec<u32>,
-    quiet: bool,
-    wake: Option<Instant>,
+/// The properties and the facts the slots' conditions read, in order, and what each was at the last
+/// look (the bits of a property's value and its velocity).
+struct SlotReads {
+    props: Vec<u32>,
+    facts: Vec<u32>,
+    props_at: Vec<(u32, u32)>,
+    facts_at: Vec<u32>,
+    /// One is chosen by a text, which can change without a fact or a property doing so.
+    by_text: bool,
 }
 
 /// An instance's own state by name, carried across a swap (`LazyRuntime::carry`).
@@ -2093,57 +2097,62 @@ impl LazyRuntime {
         self.idle = None;
     }
 
-    /// The bits of what the slots' conditions read, as they are now.
-    fn conditions_read(&mut self, scene: &Scene, props: &[crate::scene::Animated], facts: &[f32]) -> Vec<u32> {
-        let (ps, fs) = self.reads.get_or_insert_with(|| {
-            let (mut ps, mut fs) = (Vec::new(), Vec::new());
-            let (mut seen_p, mut seen_f) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-            for s in &scene.lazy.slots {
-                let (mut p, mut f) = (Vec::new(), Vec::new());
-                s.when.inputs(&mut p, &mut f);
-                // A mount chosen by a value also reads what picks its candidate.
-                if let Some(sel) = &s.selector {
-                    sel.inputs(&mut p, &mut f);
-                }
-                ps.extend(p.into_iter().filter(|k| seen_p.insert(*k)));
-                fs.extend(f.into_iter().filter(|k| seen_f.insert(*k)));
+    fn slot_reads(scene: &Scene) -> SlotReads {
+        let (mut props, mut facts) = (Vec::new(), Vec::new());
+        for s in &scene.lazy.slots {
+            s.when.inputs(&mut props, &mut facts);
+            // A mount chosen by a value also reads what picks its candidate.
+            if let Some(sel) = &s.selector {
+                sel.inputs(&mut props, &mut facts);
             }
-            (ps, fs)
-        });
-        let mut bits = Vec::with_capacity(ps.len() * 2 + fs.len());
-        for &k in ps.iter() {
-            let a = props.get(k as usize);
-            bits.push(a.map_or(0, |a| a.x.to_bits()));
-            bits.push(a.map_or(0, |a| a.v.to_bits()));
         }
-        for &k in fs.iter() {
-            bits.push(facts.get(k as usize).map_or(0, |f| f.to_bits()));
+        for v in [&mut props, &mut facts] {
+            v.sort_unstable();
+            v.dedup();
         }
-        bits
+        let by_text = scene.lazy.slots.iter().any(|s| s.text_selector.is_some());
+        SlotReads { props_at: Vec::with_capacity(props.len()), facts_at: Vec::with_capacity(facts.len()), props, facts, by_text }
     }
 
     /// Whether looking at every slot again would find what the last look did: nothing read by any
-    /// condition has changed, nothing is held differently, and it is not yet the time they said to
-    /// look again. Then it says when to look again, as the last look did.
-    pub fn looked_already(&mut self, scene: &Scene, props: &[crate::scene::Animated], facts: &[f32], quiet: bool, now: Instant) -> Option<Option<Instant>> {
-        if scene.lazy.slots.iter().any(|s| s.text_selector.is_some()) {
-            return None; // a text can change without a fact or property doing so
-        }
-        if self.idle.as_ref().is_none_or(|i| i.quiet != quiet || i.wake.is_some_and(|w| now >= w)) {
+    /// condition has changed (only what was written since is compared), nothing is held
+    /// differently, and it is not yet the time they said to look again. Then it says when to look
+    /// again, as the last look did.
+    pub(crate) fn looked_already(&mut self, props: &mut crate::render::Props, facts: &mut crate::render::Facts, quiet: bool, now: Instant) -> Option<Option<Instant>> {
+        let (was_quiet, wake) = self.idle?;
+        let reads = self.reads.as_ref().filter(|r| !r.by_text)?;
+        if was_quiet != quiet || wake.is_some_and(|w| now >= w) {
             return None;
         }
-        let bits = self.conditions_read(scene, props, facts);
-        let idle = self.idle.as_ref()?;
-        (idle.seen == bits).then_some(idle.wake)
+        props.take_written(crate::render::LOOK_SLOTS, &mut self.written);
+        let mut same = self.written.iter().all(|k| reads.props.binary_search(k).map_or(true, |i| reads.props_at[i] == (props[*k as usize].x.to_bits(), props[*k as usize].v.to_bits())));
+        facts.take_written(crate::render::FLOOK_SLOTS, &mut self.written);
+        same &= self.written.iter().all(|k| reads.facts.binary_search(k).map_or(true, |i| reads.facts_at[i] == facts[*k as usize].to_bits()));
+        if !same {
+            self.idle = None;
+            return None;
+        }
+        Some(wake)
     }
 
     /// A look at the slots that changed nothing (`looked_already`), or one that did.
-    pub fn looked(&mut self, scene: &Scene, props: &[crate::scene::Animated], facts: &[f32], quiet: bool, changed: bool, wake: Option<Instant>) {
-        self.idle = if changed { None } else { Some(IdleLook { seen: self.conditions_read(scene, props, facts), quiet, wake }) };
+    pub(crate) fn looked(&mut self, scene: &Scene, props: &mut crate::render::Props, facts: &mut crate::render::Facts, quiet: bool, changed: bool, wake: Option<Instant>) {
+        self.idle = (!changed).then_some((quiet, wake));
+        if changed {
+            return;
+        }
+        props.take_written(crate::render::LOOK_SLOTS, &mut self.written);
+        facts.take_written(crate::render::FLOOK_SLOTS, &mut self.written);
+        let reads = self.reads.get_or_insert_with(|| Self::slot_reads(scene));
+        reads.props_at.clear();
+        reads.props_at.extend(reads.props.iter().map(|k| props.get(*k as usize).map_or((0, 0), |a| (a.x.to_bits(), a.v.to_bits()))));
+        reads.facts_at.clear();
+        reads.facts_at.extend(reads.facts.iter().map(|k| facts.get(*k as usize).map_or(0, |f| f.to_bits())));
     }
 
     pub fn recheck(&mut self) {
         self.idle = None;
+        self.reads = None;
     }
 
     pub fn make_sites(&mut self, scene: &mut Scene, parent: usize) {

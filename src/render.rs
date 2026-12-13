@@ -512,8 +512,12 @@ pub fn run(
     let mut zone_memo = ZoneMemo::default();
     // The zones' hover and press springs, as they were last pointed (see where they are pointed).
     let mut zs = ZoneSprings::default();
+    // What the input regions were last made from (`ZoneMemo::version`, the closed surfaces, the zones that yield).
+    let mut regions_of: Option<(u64, Vec<[f32; 4]>, Vec<u32>)> = None;
     // The facts written since the drawing was last remembered (`ComposeMemo`).
     let mut memo_facts: Vec<u32> = Vec::new();
+    // The facts written since the drawing's memo was last brought up to date.
+    let mut memo_fact_pend: Vec<u32> = Vec::new();
     // The properties, too: the list, which of them are on it, and what was taken from `Props` this time.
     let (mut memo_pend, mut memo_marked, mut memo_take): (Vec<u32>, Vec<bool>, Vec<u32>) = Default::default();
     let mut draw_take: Vec<u32> = Vec::new();
@@ -674,7 +678,7 @@ pub fn run(
     let mut card_wants = crate::gpu::Wants::nothing();
     let mut props = Props::default();
     let mut facts = Facts::default();
-    let mut inside: Vec<bool> = Vec::new();
+    let mut inside = Under::default();
     // Whether each zone was alive last round: one that only moved under a
     // pointer that did not is not entered or left by it (see the zones, below).
     let mut was_live: Vec<bool> = Vec::new();
@@ -864,7 +868,12 @@ pub fn run(
     // The last `z:` values and the arrangement they gave.
     let mut z_memo: Option<(Vec<f32>, Option<crate::scene::ZArrangement>)> = None;
     // Where the windows' instructions are, by how many instructions there were.
-    let mut window_instrs: Option<(usize, Vec<usize>)> = None;
+    // Where the scene's windows and terminals are among the instructions, and for which of them it was looked.
+    let mut window_instrs: Option<((usize, bool, u64), Vec<usize>, Vec<usize>)> = None;
+    // The instructions and the behaviors that are not there this round (see `gaps`), and the rules asleep.
+    let mut absent: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut absent_behaviors: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut asleep_rules: Vec<std::ops::Range<usize>> = Vec::new();
     // The buffers copied this round, and the copy to wait for before handing them back.
     let mut nest_copied: (Vec<u64>, bool) = (Vec::new(), false);
     // Programs' buffers the card is still copying, by the work they went in:
@@ -1281,11 +1290,11 @@ pub fn run(
                         // More rows made: what the pointer is over stays so (its hover does not
                         // go out and come in again).
                         let was_inside = std::mem::take(&mut inside);
-                        inside = vec![false; fresh.zones.len()];
+                        inside = Under::new(fresh.zones.len());
                         if fresh.rows.grown {
                             for k in was_inside.iter().enumerate().filter(|(_, i)| **i).map(|(k, _)| k) {
                                 if let Some(n) = zone_again(k) {
-                                    inside[n] = true;
+                                    inside.set(n, true);
                                 }
                             }
                         }
@@ -1447,6 +1456,8 @@ pub fn run(
                     idle_paced = IdlePaced::default();
                     z_memo = None;
                     window_instrs = None;
+                    zs = ZoneSprings::default();
+                    regions_of = None;
                     sleepers = Sleepers::default();
                     draw.hidden.clear();
                     draw.new_scene();
@@ -2672,6 +2683,7 @@ pub fn run(
                     &mut draw,
                     &mut letters,
                     &mut zone_memo,
+                    &mut zs,
                     selection.as_ref().map(|s| s.at),
                     editing.as_ref().or(parked.as_ref()).map(|e| e.field),
                     drag.map(|d| d.0),
@@ -2804,7 +2816,6 @@ pub fn run(
                     z_memo = None;
                 }
                 compose_memo = None;
-                zs.of = (0, 0, 0);
                 agent_index = None;
             }
         }
@@ -3651,7 +3662,8 @@ pub fn run(
         // `input.idle`: the seconds since the person last moved the mouse over the scene,
         // pressed, scrolled or typed in it (anywhere, in a scene that names `cursor.x`, as
         // for `on idle`). Worked out in every round that happens; it is no reason for one.
-        if let Some(k) = names.fact(&scene, "input.idle") {
+        let idle_fact = names.fact(&scene, "input.idle");
+        if let Some(k) = idle_fact {
             facts[k] = now.saturating_duration_since(last_activity).as_secs_f32();
         }
         if debug_seen() {
@@ -3684,26 +3696,30 @@ pub fn run(
         // And the pages (`include … while`) whose condition does not hold: nothing of
         // theirs is there, as nothing of a copy whose monitor is not.
         let pages_asleep: Vec<&crate::scene::Page> = scene.pages_asleep(Ctx { props: &props, facts: &facts, seen: None });
-        let absent: Vec<std::ops::Range<usize>> = absent_spans
-            .iter()
-            .map(|t| t.instrs.clone())
-            .chain(pages_asleep.iter().map(|p| p.instrs.clone()))
-            .chain(lazy_rt.detached_instrs.iter().cloned())
-            .collect();
+        gaps(
+            &mut absent,
+            absent_spans
+                .iter()
+                .map(|t| t.instrs.clone())
+                .chain(pages_asleep.iter().map(|p| p.instrs.clone()))
+                .chain(lazy_rt.detached_instrs.iter().cloned()),
+        );
         // Nor do their `follow`s follow: nothing of theirs is seen. When the
         // monitor comes, they catch up with what changed meanwhile.
-        let absent_behaviors: Vec<std::ops::Range<usize>> = absent_spans
-            .iter()
-            .map(|t| t.behaviors.clone())
-            .chain(pages_asleep.iter().map(|p| p.behaviors.clone()))
-            .chain(lazy_rt.detached_behaviors.iter().cloned())
-            .collect();
+        gaps(
+            &mut absent_behaviors,
+            absent_spans
+                .iter()
+                .map(|t| t.behaviors.clone())
+                .chain(pages_asleep.iter().map(|p| p.behaviors.clone()))
+                .chain(lazy_rt.detached_behaviors.iter().cloned()),
+        );
         awake.update(&scene.behaviors, &absent_behaviors, lazy_rt.behavior_order.as_deref(), lazy_rt.generation);
         lap!(13);
         // Zones: who has the mouse over them.
         let mut edges: Vec<(bool, usize)> = Vec::new(); // (enters, zone)
         {
-            zone_memo.update(&scene, &facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
+            zone_memo.update(&scene, &mut facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
             let c = Ctx { props: &props, facts: &facts, seen: None };
             // Whatever it offered must still be there: a zone that went away —the panel closed,
             // the page changed, a row scrolled out— would be pressed blind, and its badge would
@@ -3731,21 +3747,33 @@ pub fn run(
             // entered or left at once.
             let pointer_news = pointer != last_pointer || !buttons.is_empty() || wheel != 0.0;
             was_live.resize(scene.zones.len(), false);
-            for (k, (z, was_inside)) in scene.zones.iter().zip(inside.iter_mut()).enumerate() {
+            inside.grow(scene.zones.len());
+            // With the pointer still, only those that came to life or stopped being have anything to say.
+            let turned = zone_memo.take_turned().filter(|_| !pointer_news);
+            if check_shortcuts && let Some(turned) = &turned {
+                let k = (0..scene.zones.len()).find(|&k| turned.binary_search(&(k as u32)).is_err() && (was_live[k] != zone_memo.live[k] || (inside[k] && !was_live[k])));
+                if let Some(k) = k {
+                    eprintln!("check  · a zone under a still pointer was not looked at and had something to say: '{}'", scene.zones[k].id);
+                }
+            }
+            let all = if turned.is_none() { 0..scene.zones.len() as u32 } else { 0..0 };
+            for k in all.chain(turned.into_iter().flatten()) {
+                let k = k as usize;
                 // Its box first: the shape is only measured when the mouse is in it.
                 let in_box = |x: f32, y: f32| zone_memo.bounds[k].is_some_and(|b| x >= b[0] - 1.0 && x <= b[2] + 1.0 && y >= b[1] - 1.0 && y <= b[3] + 1.0);
                 let live = zone_memo.live[k];
                 let moved_only = !pointer_news && live && was_live[k];
                 was_live[k] = live;
-                if moved_only {
+                if moved_only || (!live && !inside[k]) {
                     continue;
                 }
+                let z = &scene.zones[k];
                 // A row of a list with `view:`: only where it is in sight. Scrolled out, it
                 // is not drawn and does not take what is pressed above or below the list (#157).
                 let in_sight = |x: f32, y: f32| z.within.is_none() || scene.visible_part(k, |j| zone_memo.bounds[j]).is_some_and(|p| x >= p[0] && x <= p[2] && y >= p[1] && y <= p[3]);
                 let is_inside = live && pointer.is_some_and(|(x, y)| in_box(x, y) && z.contains(c, x, y) && in_sight(x, y));
-                if is_inside != *was_inside {
-                    *was_inside = is_inside;
+                if is_inside != inside[k] {
+                    inside.set(k, is_inside);
                     edges.push((is_inside, k));
                     let _ = to_logic.send(if is_inside { Event::Enter(z.id) } else { Event::Leave(z.id) });
                 }
@@ -3774,10 +3802,10 @@ pub fn run(
             z_memo.as_ref().and_then(|(_, a)| a.clone())
         };
         let hovered = match &arrangement {
-            Some(a) => inside.iter().enumerate().filter(|(_, d)| **d).max_by_key(|(k, _)| (a.zone_rank[*k], *k)).map(|(k, _)| k),
-            None => inside.iter().rposition(|d| *d),
+            Some(a) => inside.on.iter().map(|k| *k as usize).max_by_key(|k| (a.zone_rank[*k], *k)),
+            None => inside.on.last().map(|k| *k as usize),
         };
-        if std::env::var_os("PLEAMAR_DEBUG_ZONES").is_some() && !edges.is_empty() {
+        if !edges.is_empty() && std::env::var_os("PLEAMAR_DEBUG_ZONES").is_some() {
             let names: Vec<String> = inside
                 .iter()
                 .enumerate()
@@ -4135,50 +4163,7 @@ pub fn run(
 
         lap!(0);
         // Each zone's own springs: over it, and pressed on it.
-        // Pointed again only when what decides them changed (the pointer's zones, the drag) or
-        // someone else wrote one of them: otherwise each is already where this would point it.
-        props.take_written(LOOK_ZONE_SPRINGS, &mut zs.written);
-        let zs_id = (scene.zone_springs.as_ptr() as usize, scene.zone_springs.len(), props.len());
-        if zs.of != zs_id {
-            zs.of = zs_id;
-            zs.mask = vec![false; props.len()];
-            for (z, hover, pressed) in &scene.zone_springs {
-                if z.0 == u32::MAX {
-                    continue;
-                }
-                for p in [hover, pressed] {
-                    if let Some(m) = zs.mask.get_mut(p.0 as usize) {
-                        *m = true;
-                    }
-                }
-            }
-            zs.last = None;
-        }
-        let drag_zone = drag.map(|d| d.0);
-        let zs_same = zs.last.as_ref().is_some_and(|(i, d, g)| *i == inside && *d == drag_zone && *g == caught_glide) && !zs.written.iter().any(|p| zs.mask[*p as usize]);
-        if !zs_same {
-            for (z, hover, pressed) in &scene.zone_springs {
-                if z.0 == u32::MAX {
-                    continue;
-                }
-                let k = z.0 as usize;
-                props.set_target(hover.0 as usize, if inside.get(k).copied().unwrap_or(false) { 1.0 } else { 0.0 });
-                props.set_target(pressed.0 as usize, if drag.is_some_and(|d| d.0 == k) && !caught_glide { 1.0 } else { 0.0 });
-            }
-            zs.last = Some((inside.clone(), drag_zone, caught_glide));
-        } else if check_dirty {
-            for (z, hover, pressed) in &scene.zone_springs {
-                if z.0 == u32::MAX {
-                    continue;
-                }
-                let k = z.0 as usize;
-                let h = if inside.get(k).copied().unwrap_or(false) { 1.0f32 } else { 0.0 };
-                let p = if drag.is_some_and(|d| d.0 == k) && !caught_glide { 1.0f32 } else { 0.0 };
-                if props[hover.0 as usize].target.to_bits() != h.to_bits() || props[pressed.0 as usize].target.to_bits() != p.to_bits() {
-                    eprintln!("check dirty · a zone's springs left alone are not where they go: {}", scene.zones[k].id);
-                }
-            }
-        }
+        zs.point(&scene, &mut props, &mut inside, drag.map(|d| d.0), caught_glide, check_dirty);
 
         lap!(1);
         // The monitor the pointer is on —which copy of the scene it is over—:
@@ -4561,7 +4546,8 @@ pub fn run(
         // pleamar-wm took the keyboard going to a window on the other monitor
         // for one going to a window on the same one, and a maximized window
         // went back to its tile.
-        let facts_moved = facts_at_binds.sync(&mut facts);
+        let unread = idle_fact.filter(|k| readers.facts.len() == facts.len() && readers.facts[*k].is_empty());
+        let facts_moved = facts_at_binds.sync(&mut facts, unread);
         if std::mem::take(&mut force_binds) | facts_moved {
             follows.begin(&scene.behaviors);
             readers.look(0, &scene.behaviors, &mut facts, &mut props, &absent_behaviors);
@@ -4576,7 +4562,7 @@ pub fn run(
                     continue;
                 }
                 if let Behavior::Bind { prop, to } = behavior {
-                    if !readers.dirty[k] || absent_behaviors.iter().any(|r| r.contains(&k)) {
+                    if !readers.dirty[k] || in_gaps(&absent_behaviors, k) {
                         continue;
                     }
                     let v = follows.value(k, to, &props, &facts);
@@ -4585,11 +4571,11 @@ pub fn run(
                     }
                     props.set(prop.0 as usize, v);
                 } else if let Behavior::Sort { keys, ord, pos } = behavior {
-                    if readers.dirty[k] && !absent_behaviors.iter().any(|r| r.contains(&k)) {
+                    if readers.dirty[k] && !in_gaps(&absent_behaviors, k) {
                         run_sort(keys, ord, pos, props.some_mut(ord.iter().chain(pos).map(|p| p.0)), &facts, |p| readers.touch(p));
                     }
                 } else if let Behavior::Places { places, lengths, start, at } = behavior {
-                    if readers.dirty[k] && !absent_behaviors.iter().any(|r| r.contains(&k)) {
+                    if readers.dirty[k] && !in_gaps(&absent_behaviors, k) {
                         crate::scene::run_places(places, lengths, start, at, props.some_mut(at.iter().map(|p| p.0)), &facts, |p| readers.touch(p));
                     }
                 }
@@ -4604,12 +4590,14 @@ pub fn run(
             rule_index.build_ordered(&scene.rules, lazy_rt.rule_order.as_deref(), lazy_rt.generation);
         }
         rule_index.look(&facts, &mut props);
-        let asleep_rules: Vec<std::ops::Range<usize>> = asleep
-            .iter()
-            .map(|t| t.rules.clone())
-            .chain(pages_asleep.iter().map(|p| p.rules.clone()))
-            .chain(lazy_rt.detached_rules.iter().cloned())
-            .collect();
+        gaps(
+            &mut asleep_rules,
+            asleep
+                .iter()
+                .map(|t| t.rules.clone())
+                .chain(pages_asleep.iter().map(|p| p.rules.clone()))
+                .chain(lazy_rt.detached_rules.iter().cloned()),
+        );
         rule_index.wake(&asleep_rules, &scene.rules);
         // Under the pointer and not covered, for `hover … for` and `away`: the
         // topmost zone there is this one, or one drawn inside it (a button in
@@ -5836,7 +5824,7 @@ pub fn run(
                 continue;
             }
             if let Behavior::Bind { prop, to } = behavior {
-                if absent_behaviors.iter().any(|r| r.contains(&k)) {
+                if in_gaps(&absent_behaviors, k) {
                     continue;
                 }
                 let v = follows.kept_or_value(readers.dirty[k], k, to, &props, &facts);
@@ -5848,7 +5836,7 @@ pub fn run(
                 }
                 props.set(prop.0 as usize, v);
             } else if let Behavior::Sort { keys, ord, pos } = behavior {
-                if readers.dirty[k] && !absent_behaviors.iter().any(|r| r.contains(&k)) {
+                if readers.dirty[k] && !in_gaps(&absent_behaviors, k) {
                     let mut moved = false;
                     run_sort(keys, ord, pos, props.some_mut(ord.iter().chain(pos).map(|p| p.0)), &facts, |p| {
                         readers.touch(p);
@@ -5862,7 +5850,7 @@ pub fn run(
                     }
                 }
             } else if let Behavior::Places { places, lengths, start, at } = behavior {
-                if readers.dirty[k] && !absent_behaviors.iter().any(|r| r.contains(&k)) {
+                if readers.dirty[k] && !in_gaps(&absent_behaviors, k) {
                     let mut moved = false;
                     crate::scene::run_places(places, lengths, start, at, props.some_mut(at.iter().map(|p| p.0)), &facts, |p| {
                         readers.touch(p);
@@ -5878,7 +5866,7 @@ pub fn run(
             }
         }
         binds_walk.end(&mut readers);
-        facts_at_binds.sync(&mut facts);
+        facts_at_binds.sync(&mut facts, None);
         if !sleepers.allowed {
             for (name, reply_to) in pending_queries.drain(..) {
                 let _ = reply_to.send(query_answer(&scene, &facts, &texts, &props, name));
@@ -6001,7 +5989,6 @@ pub fn run(
                     z_memo = Some((zs_now, arrangement.clone()));
                 }
                 compose_memo = None;
-                zs.of = (0, 0, 0);
                 agent_index = None;
                 alive = true;
             }
@@ -6297,16 +6284,13 @@ pub fn run(
             }
             if let Some(send) = &nest {
                 // The size each window is told to have: only when it changes.
-                // (Only the windows' own instructions, found once per scene; and not
-                // those of the copies for monitors that are not there.)
-                if window_instrs.as_ref().is_none_or(|(n, _)| *n != to_paint.len()) {
-                    window_instrs = Some((to_paint.len(), to_paint.iter().enumerate().filter(|(_, i)| matches!(i, Instr::Window { .. })).map(|(k, _)| k).collect()));
-                }
-                let found = window_instrs.as_ref().map_or(&[][..], |(_, v)| v.as_slice());
+                // (Only the windows' own instructions; and not those of the
+                // copies for monitors that are not there.)
+                let found = placed(&mut window_instrs, to_paint, (warning.is_some(), lazy_rt.generation)).0;
                 // Not inside a hidden group either (`show:` false —the copy of
                 // another monitor—): it asked for another size too, and the
                 // window was told two sizes over and over (Discord, black).
-                for i in found.iter().filter(|k| !absent.iter().any(|r| r.contains(&**k)) && !draw.hidden.get(**k).copied().unwrap_or(false)).map(|k| &to_paint[*k]) {
+                for i in found.iter().filter(|k| !in_gaps(&absent, **k) && !draw.hidden.get(**k).copied().unwrap_or(false)).map(|k| &to_paint[*k]) {
                     let Instr::Window { slot, ask, alpha, maximized, .. } = i else { continue };
                     // Only where it is shown: with a copy of the scene per monitor,
                     // the copies where it is not would ask it for another size.
@@ -6387,6 +6371,13 @@ pub fn run(
         // The properties written since the drawing was last put together: of what it read, only
         // those can have changed (`memo_pend`, gathered until it is put together again).
         props.take_written(LOOK_COMPOSE_MEMO, &mut memo_take);
+        // (And of the facts.)
+        facts.take_written(FLOOK_COMPOSE_MEMO, &mut memo_facts);
+        memo_fact_pend.extend_from_slice(&memo_facts);
+        if memo_fact_pend.len() > 4096 {
+            memo_fact_pend.sort_unstable();
+            memo_fact_pend.dedup();
+        }
         // And the stretches of the drawing (`DrawList::compose`): gathered until it is put together.
         props.take_written(LOOK_DRAW, &mut draw_take);
         draw.written.extend_from_slice(&draw_take);
@@ -6409,9 +6400,14 @@ pub fn run(
             }
         }
         let props_hold = |m: &ComposeMemo| memo_pend.iter().all(|&k| m.seen.read_prop(k as usize) != Some(true) || m.props[k as usize] == (props[k as usize].x, props[k as usize].v));
+        #[allow(clippy::float_cmp)]
+        let facts_hold = |m: &ComposeMemo| memo_fact_pend.iter().all(|&k| m.seen.read_fact(k as usize) != Some(true) || m.facts[k as usize] == facts[k as usize]);
         if check_dirty
-            && let Some(m) = compose_memo.as_ref().filter(|m| m.props.len() == props.len())
+            && let Some(m) = compose_memo.as_ref().filter(|m| m.props.len() == props.len() && m.facts.len() == facts.len())
         {
+            if m.seen.facts().all(|k| m.facts[k] == facts[k]) != facts_hold(m) {
+                eprintln!("check dirty · whether the drawing's facts hold: by what was written {}, by all of them {}", facts_hold(m), !facts_hold(m));
+            }
             let full = m.seen.props().all(|k| m.props[k] == (props[k].x, props[k].v));
             if full != props_hold(m) {
                 eprintln!("check dirty · whether the drawing's properties hold: by what was written {}, by all of them {full}", !full);
@@ -6439,7 +6435,7 @@ pub fn run(
                     && m.signal_times == draw.signal_times
                     && m.facts.len() == facts.len()
                     && m.props.len() == props.len()
-                    && m.seen.facts().all(|k| m.facts[k] == facts[k])
+                    && facts_hold(m)
                     && props_hold(m)
             });
         let mut measured_in_frame = false;
@@ -6602,7 +6598,7 @@ pub fn run(
                 // The zones as they are now (only what changed since the round's start is
                 // worked out again), and the scene's lookups: a scene of ten thousand zones
                 // took a quarter of a second here, on the thread that paints, at every look.
-                zone_memo.update(&scene, &facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
+                zone_memo.update(&scene, &mut facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
                 let c = Ctx { props: &props, facts: &facts, seen: None };
                 let index = agent_index.get_or_insert_with(|| crate::agent::Index::new(&scene));
                 let sight = crate::agent::Sight {
@@ -6690,13 +6686,14 @@ pub fn run(
             m.views.clone_from(&draw.views);
             facts.take_written(FLOOK_COMPOSE_MEMO, &mut memo_facts);
             if m.facts.len() == facts.len() {
-                for &k in &memo_facts {
+                for &k in memo_fact_pend.iter().chain(&memo_facts) {
                     m.facts[k as usize] = facts[k as usize];
                 }
             } else {
                 m.facts.clear();
                 m.facts.extend_from_slice(&facts);
             }
+            memo_fact_pend.clear();
             let said_was = std::mem::replace(&mut m.said, texts.said);
             if said_was == texts.said && m.texts.len() == texts.len() {
                 // (None written since.)
@@ -6739,11 +6736,11 @@ pub fn run(
         // The terminals as the scene wants them now: started, ended, each at its
         // size; and what they say, told to the scene.
         if !draw.terminals.is_empty() || crate::terminal::with(|r| !r.sessions.is_empty()) {
-            let runs: Vec<(&'static str, bool)> = to_paint
+            let found = placed(&mut window_instrs, to_paint, (warning.is_some(), lazy_rt.generation)).1;
+            let runs: Vec<(&'static str, bool)> = found
                 .iter()
-                .enumerate()
-                .filter(|(k, _)| !absent.iter().any(|r| r.contains(k)))
-                .filter_map(|(_, i)| if let Instr::Terminal(t) = i { Some((t.name, t.run.eval(c) > 0.5)) } else { None })
+                .filter(|k| !in_gaps(&absent, **k))
+                .filter_map(|&k| if let Instr::Terminal(t) = &to_paint[k] { Some((t.name, t.run.eval(c) > 0.5)) } else { None })
                 .collect();
             crate::terminal::sync(&draw.terminals, &runs);
         }
@@ -7104,29 +7101,28 @@ pub fn run(
             .chain(scene.surfaces.iter().filter(|s| s.open.as_ref().is_some_and(|e| !e.is_true(c))).map(|s| [s.origin.0, s.origin.1, s.origin.0 + s.width.max(1) as f32, s.origin.1 + s.height.max(1) as f32]))
             .collect();
         // From the zones as they are now: the rules may have moved some since the mouse looked.
-        zone_memo.update(&scene, &facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
+        zone_memo.update(&scene, &mut facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
         let c = Ctx { props: &props, facts: &facts, seen: None };
         let open = |k: usize| scene.surfaces.get(k).and_then(|s| s.open.as_ref()).is_none_or(|e| e.is_true(c));
-        let boxes: Vec<[i32; 4]> = zone_memo
-            .bounds
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|b| !closed.iter().any(|v| b[0] < v[2] && b[2] > v[0] && b[1] < v[3] && b[3] > v[1]))
-            .map(|b| [(b[0] - 3.0).floor() as i32, (b[1] - 3.0).floor() as i32, (b[2] + 3.0).ceil() as i32, (b[3] + 3.0).ceil() as i32])
-            .collect();
         // Of those, the ones that yield (`yields:`): a window manager gives what is below them the press first.
-        let yielding: Vec<[i32; 4]> = zone_memo
-            .bounds
-            .iter()
-            .zip(&scene.zones)
-            .filter(|(_, z)| z.yields.as_ref().is_some_and(|e| e.is_true(c)))
-            .filter_map(|(b, _)| *b)
-            .filter(|b| !closed.iter().any(|v| b[0] < v[2] && b[2] > v[0] && b[1] < v[3] && b[3] > v[1]))
-            .map(|b| [(b[0] - 3.0).floor() as i32, (b[1] - 3.0).floor() as i32, (b[2] + 3.0).ceil() as i32, (b[3] + 3.0).ceil() as i32])
-            .collect();
+        let yields: Vec<u32> = zone_memo.yielders.iter().copied().filter(|&k| scene.zones.get(k as usize).and_then(|z| z.yields.as_ref()).is_some_and(|e| e.is_true(c))).collect();
+        // Made again only when a zone came, went or moved, or one of these did: they are what they are made from.
+        let of = (zone_memo.version, closed, yields);
+        let again = std::mem::take(&mut regions_again);
+        let held = !again && regions_of.as_ref() == Some(&of);
+        let (_, closed, yields) = &*regions_of.insert(of);
+        let in_sight = |b: &[f32; 4]| !closed.iter().any(|v| b[0] < v[2] && b[2] > v[0] && b[1] < v[3] && b[3] > v[1]);
+        let padded = |b: [f32; 4]| [(b[0] - 3.0).floor() as i32, (b[1] - 3.0).floor() as i32, (b[2] + 3.0).ceil() as i32, (b[3] + 3.0).ceil() as i32];
+        let (mut boxes, mut yielding): (Vec<[i32; 4]>, Vec<[i32; 4]>) = (Vec::new(), Vec::new());
+        if !held || check_shortcuts {
+            boxes.extend(zone_memo.bounds.iter().flatten().copied().filter(in_sight).map(padded));
+            yielding.extend(yields.iter().filter_map(|k| zone_memo.bounds[*k as usize]).filter(in_sight).map(padded));
+            if held && (boxes != region || yielding != region_yielding) {
+                eprintln!("check  · the input regions were taken as unchanged and are not");
+            }
+        }
         // (A surface that has just presented its first frame gets its region now.)
-        let region_changes = boxes != region || yielding != region_yielding || std::mem::take(&mut regions_again);
+        let region_changes = !held && (boxes != region || yielding != region_yielding || again);
         // `PLEAMAR_REGIONS=card`: and the zones whose name has that in it, with
         // where they are and whether a closed surface is hiding them.
         if region_changes {
@@ -8821,7 +8817,7 @@ fn rebind(behaviors: &[Behavior], awake: &AwakeBehaviors, walk: &mut BindsWalk, 
     while let Some(p) = walk.next(from, binds, readers) {
         from = p + 1;
         let k = binds[p] as usize;
-        if !readers.dirty[k] || sleepers.asleep(k) || absent.iter().any(|r| r.contains(&k)) {
+        if !readers.dirty[k] || sleepers.asleep(k) || in_gaps(absent, k) {
             continue;
         }
         match &behaviors[k] {
@@ -9686,7 +9682,7 @@ impl AwakeBehaviors {
         let mut visit = |k: usize| {
             let b = &behaviors[k];
             let owned = matches!(b, Behavior::Follow { .. } | Behavior::Bind { .. } | Behavior::Sort { .. } | Behavior::Places { .. });
-            if owned && absent.iter().any(|r| r.contains(&k)) {
+            if owned && in_gaps(absent, k) {
                 return;
             }
             self.all.push(k as u32);
@@ -9942,7 +9938,7 @@ impl RuleIndex {
         self.stale = false;
         self.woke = true;
         self.asleep = asleep.to_vec();
-        let awake = |k: &&u32| !asleep.iter().any(|r| r.contains(&(**k as usize)));
+        let awake = |k: &&u32| !in_gaps(asleep, **k as usize);
         self.awake_always = self.always.iter().filter(awake).copied().collect();
         self.awake_with_events = self.with_events.iter().filter(awake).copied().collect();
         let pure_change = |k: &u32| matches!(rules[*k as usize].when, Trigger::Change(_)) && self.inputs[*k as usize].is_some();
@@ -10398,7 +10394,8 @@ struct FactsAtBinds {
 
 impl FactsAtBinds {
     /// Whether the facts are not what they were (as `facts != at` said), and `at` brought up to date.
-    fn sync(&mut self, facts: &mut Facts) -> bool {
+    /// `unread`: one that nothing bound reads, which says nothing (`input.idle`, written every round).
+    fn sync(&mut self, facts: &mut Facts, unread: Option<usize>) -> bool {
         facts.take_written(FLOOK_AT_BINDS, &mut self.written);
         if self.at.len() != facts.len() {
             let differ = self.at[..] != **facts;
@@ -10412,7 +10409,7 @@ impl FactsAtBinds {
             let k = k as usize;
             let (a, b) = (facts[k], &mut self.at[k]);
             #[allow(clippy::float_cmp)]
-            if a != *b {
+            if a != *b && unread != Some(k) {
                 differ = true;
             }
             self.nan = self.nan + a.is_nan() as usize - b.is_nan() as usize;
@@ -10863,7 +10860,7 @@ impl std::ops::DerefMut for Said {
 /// readers (before the rules, the behaviors, after the springs), the rules' `on change`s, the
 /// zones' hover and press springs, the zones' boxes (`ZoneMemo`), the stretches of the drawing
 /// (`DrawList::compose`) and whether the drawing holds at all (`ComposeMemo`).
-const LOOKERS: usize = 9;
+const LOOKERS: usize = 10;
 const LOOK_RULES: usize = 3;
 const LOOK_ZONE_SPRINGS: usize = 4;
 const LOOK_ZONES: usize = 5;
@@ -10871,6 +10868,8 @@ const LOOK_DRAW: usize = 6;
 const LOOK_COMPOSE_MEMO: usize = 7;
 /// The heights of the rows not stamped (`row_size::measure`).
 const LOOK_ROWS: usize = 8;
+/// The conditions of the lazy slots (`LazyRuntime::looked_already`).
+pub(crate) const LOOK_SLOTS: usize = 9;
 
 /// The scene's properties, and which of them were written since each one that keeps an eye on
 /// them last looked. Whoever writes one goes through here (there is no other way to write them),
@@ -11139,12 +11138,14 @@ impl Props {
 /// (before the rules, the behaviors, after the springs: the same numbers as their passes), whether
 /// what is bound has to be brought up to date before the rules (`FACTS_AT_BINDS`), and the
 /// stretches of the drawing (`DrawList::compose`).
-const FACT_LOOKERS: usize = 7;
+const FACT_LOOKERS: usize = 9;
 const FLOOK_AT_BINDS: usize = 3;
 const FLOOK_DRAW: usize = 4;
 const FLOOK_ROWS: usize = 5;
 const FLOOK_COMPOSE_MEMO: usize = 6;
-const FACT_LISTED_ALL: u8 = ((1u16 << FACT_LOOKERS) - 1) as u8;
+const FLOOK_ZONES: usize = 7;
+pub(crate) const FLOOK_SLOTS: usize = 8;
+const FACT_LISTED_ALL: u16 = (1 << FACT_LOOKERS) - 1;
 
 /// The scene's facts, and which of them were written since each one that keeps an eye on them last
 /// looked, as `Props` does for the properties: whoever writes one goes through here (`facts[k] = v`,
@@ -11154,7 +11155,7 @@ const FACT_LISTED_ALL: u8 = ((1u16 << FACT_LOOKERS) - 1) as u8;
 pub struct Facts {
     all: Vec<f32>,
     /// For each fact, a bit for each looker that has it on its list.
-    listed: Vec<u8>,
+    listed: Vec<u16>,
     lists: [Vec<u32>; FACT_LOOKERS],
     /// `PLEAMAR_CHECK_DIRTY`: what each looker saw, all of it, to check that nothing off its list changed.
     check: Option<Box<[Vec<u32>; FACT_LOOKERS]>>,
@@ -11831,21 +11832,10 @@ impl ReadMemo {
 /// went through all of them (2600 in pleamar-wm's scene) to find the same.
 #[derive(Default)]
 struct ZoneMemo {
-    valid: bool,
-    seen: crate::scene::Seen,
-    read_facts: Vec<u32>,
-    read_props: Vec<u32>,
-    facts: Vec<f32>,
-    props: Vec<(f32, f32)>,
     /// The drawing's hidden instructions it was worked out with: their version and how many (`DrawList::hidden_version`).
     hidden: (u64, usize),
+    /// What was not there then (`gaps`: in order, joined).
     absent: Vec<std::ops::Range<usize>>,
-    /// The properties written since it last looked (`Props::take_written`); which of all the
-    /// properties it read (`read_props`), and what each of those was: only those written are
-    /// compared, no other can have changed.
-    written: Vec<u32>,
-    read_mask: Vec<bool>,
-    read_at: Vec<(f32, f32)>,
     live: Vec<bool>,
     bounds: Vec<Option<[f32; 4]>>,
     /// Each zone's own: whether it could be alive (not hidden, not absent),
@@ -11853,23 +11843,31 @@ struct ZoneMemo {
     /// changed, only the zones that read it are worked out again: a panel
     /// sliding in moves its own zones, not the other two thousand.
     each: Vec<OneZone>,
-}
-
-/// The zones' hover and press springs: for which scene, which properties they are, what they
-/// were last pointed from (the zones under the pointer, the zone dragged, a glide caught), and
-/// what was written since.
-#[derive(Default)]
-struct ZoneSprings {
-    of: (usize, usize, usize),
-    mask: Vec<bool>,
-    last: Option<(Vec<bool>, Option<usize>, bool)>,
+    /// The zones that read each property, and each fact (with `SEEN_FACT` on). One that no longer
+    /// reads it may still be there (it is found unchanged); how many are.
+    readers: std::collections::HashMap<u32, Vec<u32>>,
+    left: usize,
+    /// The properties and the facts written since it last looked: the zones that read those are
+    /// asked, no other can have changed.
     written: Vec<u32>,
+    written_facts: Vec<u32>,
+    /// Those to be worked out whatever they read: a block's, attached or let go.
+    again: Vec<u32>,
+    /// The ones with `yields:`, in order.
+    yielders: Vec<u32>,
+    /// Those that came to life or stopped being since the pointer last looked at them (`take_turned`);
+    /// all of them with a new scene.
+    turned: Vec<u32>,
+    all_turned: bool,
+    /// Goes up when any comes to life, stops being, or has another box.
+    version: u64,
+    seen: crate::scene::Seen,
 }
 
 #[derive(Default)]
 struct OneZone {
-    done: bool,
-    could: bool,
+    hidden: bool,
+    absent: bool,
     reads: Vec<u32>,
     values: Vec<(f32, f32)>,
 }
@@ -11878,36 +11876,48 @@ impl OneZone {
     fn heap(&self) -> usize {
         self.reads.capacity() * 4 + self.values.capacity() * 8
     }
+
+    /// What it read is what it was.
+    fn holds(&self, facts: &[f32], props: &[crate::scene::Animated]) -> bool {
+        self.reads.iter().zip(&self.values).all(|(r, v)| {
+            if r & crate::scene::SEEN_FACT != 0 {
+                facts.get((r & !crate::scene::SEEN_FACT) as usize).is_some_and(|f| f.to_bits() == v.0.to_bits())
+            } else {
+                props.get(*r as usize).is_some_and(|p| p.x.to_bits() == v.0.to_bits() && p.v.to_bits() == v.1.to_bits())
+            }
+        })
+    }
 }
 
 impl ZoneMemo {
-    /// Clears cached per-zone memo entries inside `range` (when a lazy branch slot is
-    /// detached or its zone indices are reused for a new instance).
+    /// The zones in `range` are other ones (a block attached, at the end or where another was, or
+    /// let go): dead until they are worked out.
     fn clear_range(&mut self, range: std::ops::Range<usize>) {
-        self.valid = false;
-        let end = range.end.min(self.each.len());
-        for k in range.start.min(end)..end {
+        if self.each.len() < range.start {
+            return; // (Never worked out yet: `update` will go through all of them.)
+        }
+        if self.each.len() < range.end {
+            self.each.resize_with(range.end, OneZone::default);
+            self.live.resize(range.end, false);
+            self.bounds.resize(range.end, None);
+        }
+        for k in range {
+            self.left += self.each[k].reads.len();
             self.each[k] = OneZone::default();
-            if let Some(l) = self.live.get_mut(k) {
-                *l = false;
+            self.live[k] = false;
+            if self.bounds[k].take().is_some() {
+                self.version += 1;
             }
-            if let Some(b) = self.bounds.get_mut(k) {
-                *b = None;
-            }
+            self.again.push(k as u32);
         }
     }
 
-    /// Whether what was worked out still holds.
-    fn holds(&self, facts: &[f32], props: &[crate::scene::Animated], hidden: (&[bool], u64), absent: &[std::ops::Range<usize>]) -> bool {
-        self.valid
-            && self.hidden == (hidden.1, hidden.0.len())
-            && self.absent == absent
-            && self.read_mask.len() == props.len()
-            && self.read_facts.iter().zip(&self.facts).all(|(k, v)| facts.get(*k as usize).is_some_and(|f| f.to_bits() == v.to_bits()))
-            && self.written.iter().all(|&k| {
-                let k = k as usize;
-                !self.read_mask[k] || (props[k].x.to_bits() == self.read_at[k].0.to_bits() && props[k].v.to_bits() == self.read_at[k].1.to_bits())
-            })
+    /// Those that came to life or stopped being since this was last asked, in order; `None`: any may have.
+    fn take_turned(&mut self) -> Option<Vec<u32>> {
+        let mut turned = std::mem::take(&mut self.turned);
+        turned.sort_unstable();
+        turned.dedup();
+        (!std::mem::take(&mut self.all_turned)).then_some(turned)
     }
 
     /// Each zone alive or not, and its box, as they are now.
@@ -11917,74 +11927,115 @@ impl ZoneMemo {
         (live, bounds)
     }
 
-    /// Worked out again, if something it read changed. `check`: when it holds, it
-    /// is worked out anyway and a difference is said.
-    fn update(&mut self, scene: &Scene, facts: &[f32], props: &mut Props, (hidden, hidden_version): (&[bool], u64), absent: &[std::ops::Range<usize>], check: bool) {
+    /// Worked out again those whose reads changed. `absent`: in order and joined (`gaps`). `check`:
+    /// all of them are worked out anyway and a difference is said.
+    fn update(&mut self, scene: &Scene, facts: &mut Facts, props: &mut Props, (hidden, hidden_version): (&[bool], u64), absent: &[std::ops::Range<usize>], check: bool) {
         props.take_written(LOOK_ZONES, &mut self.written);
-        let props: &[crate::scene::Animated] = props;
-        if self.holds(facts, props, (hidden, hidden_version), absent) {
-            if check {
-                let (live, bounds) = Self::fresh(scene, Ctx { props, facts, seen: None }, hidden, absent);
-                if live != self.live || bounds != self.bounds {
-                    let k = (0..live.len()).find(|k| live[*k] != self.live[*k] || bounds[*k] != self.bounds[*k]).unwrap_or(0);
-                    eprintln!("check  · the zones were taken as unchanged and are not: '{}' alive {} → {}, {:?} → {:?}", scene.zones[k].id, self.live[k], live[k], self.bounds[k], bounds[k]);
-                }
-            }
-            return;
-        }
-        self.seen.reset(facts.len(), props.len());
-        let c = Ctx { props, facts, seen: Some(&self.seen) };
+        facts.take_written(FLOOK_ZONES, &mut self.written_facts);
+        let (props, facts): (&[crate::scene::Animated], &[f32]) = (props, facts);
         let n = scene.zones.len();
-        if self.each.len() != n || self.live.len() != n || self.bounds.len() != n {
-            self.each.clear();
+        let mut todo = std::mem::take(&mut self.again);
+        if self.each.len() != n {
+            *self = ZoneMemo { version: self.version + 1, all_turned: true, ..Default::default() };
             self.each.resize_with(n, OneZone::default);
             self.live = vec![false; n];
             self.bounds = vec![None; n];
-        }
-        for (k, z) in scene.zones.iter().enumerate() {
-            let could = !hidden.get(z.at).copied().unwrap_or(false) && !absent.iter().any(|r| r.contains(&z.at));
-            let one = &mut self.each[k];
-            if !could {
-                (one.done, one.could) = (true, false);
-                one.reads.clear();
-                one.values.clear();
-                (self.live[k], self.bounds[k]) = (false, None);
-                continue;
+            todo = (0..n as u32).collect();
+            for (k, z) in scene.zones.iter().enumerate() {
+                self.each[k].absent = in_gaps(absent, z.at);
             }
-            let holds = one.done
-                && one.could
-                && one.reads.iter().zip(&one.values).all(|(r, v)| {
-                    if r & crate::scene::SEEN_FACT != 0 {
-                        facts.get((r & !crate::scene::SEEN_FACT) as usize).is_some_and(|f| f.to_bits() == v.0.to_bits())
-                    } else {
-                        props.get(*r as usize).is_some_and(|p| p.x.to_bits() == v.0.to_bits() && p.v.to_bits() == v.1.to_bits())
-                    }
-                });
-            if holds {
-                for r in &one.reads {
-                    if r & crate::scene::SEEN_FACT != 0 {
-                        self.seen.fact((r & !crate::scene::SEEN_FACT) as usize);
-                    } else {
-                        self.seen.prop(*r as usize);
+            self.absent = absent.to_vec();
+        } else {
+            let of_facts = self.written_facts.iter().map(|k| k | crate::scene::SEEN_FACT);
+            for r in self.written.iter().copied().chain(of_facts) {
+                for &k in self.readers.get(&r).map_or(&[][..], Vec::as_slice) {
+                    if !self.each[k as usize].holds(facts, props) {
+                        todo.push(k);
                     }
                 }
-                continue;
             }
-            self.seen.log_from_here();
-            let live = z.active.is_true(c);
-            self.bounds[k] = if live { z.bounds(c) } else { None };
-            self.live[k] = live;
-            self.seen.log_into(&mut one.reads);
+            for &k in &todo {
+                self.each[k as usize].absent = in_gaps(absent, scene.zones[k as usize].at);
+            }
+            if self.absent != absent {
+                // Only where one says and the other does not.
+                let differ = gaps_differ(&self.absent, absent);
+                for (k, z) in scene.zones.iter().enumerate() {
+                    if in_gaps(&differ, z.at) {
+                        self.each[k].absent = in_gaps(absent, z.at);
+                        todo.push(k as u32);
+                    }
+                }
+                self.absent.clear();
+                self.absent.extend_from_slice(absent);
+            }
+            if self.hidden != (hidden_version, hidden.len()) {
+                for (k, z) in scene.zones.iter().enumerate() {
+                    if hidden.get(z.at).copied().unwrap_or(false) != self.each[k].hidden {
+                        todo.push(k as u32);
+                    }
+                }
+            }
+        }
+        self.hidden = (hidden_version, hidden.len());
+        self.seen.reset(0, 0);
+        let c = Ctx { props, facts, seen: Some(&self.seen) };
+        let mut reads = Vec::new();
+        for &k in &todo {
+            let (z, k) = (&scene.zones[k as usize], k as usize);
+            let one = &mut self.each[k];
+            one.hidden = hidden.get(z.at).copied().unwrap_or(false);
+            let (mut live, mut bounds) = (false, None);
+            reads.clear();
+            if !one.hidden && !one.absent {
+                self.seen.log_from_here();
+                live = z.active.is_true(c);
+                bounds = if live { z.bounds(c) } else { None };
+                self.seen.log_into(&mut reads);
+                if z.yields.is_some()
+                    && let Err(at) = self.yielders.binary_search(&(k as u32))
+                {
+                    self.yielders.insert(at, k as u32);
+                }
+            }
+            if one.reads != reads {
+                for r in &reads {
+                    if one.reads.binary_search(r).is_err() {
+                        self.readers.entry(*r).or_default().push(k as u32);
+                    }
+                }
+                self.left += one.reads.iter().filter(|r| reads.binary_search(r).is_err()).count();
+                one.reads.clone_from(&reads);
+            }
             one.values.clear();
-            one.values.extend(one.reads.iter().map(|r| {
+            one.values.extend(reads.iter().map(|r| {
                 if r & crate::scene::SEEN_FACT != 0 {
                     (facts.get((r & !crate::scene::SEEN_FACT) as usize).copied().unwrap_or(f32::NAN), 0.0)
                 } else {
                     props.get(*r as usize).map_or((f32::NAN, 0.0), |p| (p.x, p.v))
                 }
             }));
-            (one.done, one.could) = (true, true);
+            if live != self.live[k] {
+                self.turned.push(k as u32);
+                self.version += 1;
+            }
+            if bounds != self.bounds[k] {
+                self.version += 1;
+            }
+            (self.live[k], self.bounds[k]) = (live, bounds);
         }
+        // More of what they no longer read than of what they do: made again.
+        if self.left > 4096 + 2 * self.each.len() {
+            self.left = 0;
+            self.readers.clear();
+            for (k, one) in self.each.iter().enumerate() {
+                for r in &one.reads {
+                    self.readers.entry(*r).or_default().push(k as u32);
+                }
+            }
+        }
+        todo.clear();
+        self.again = todo;
         if check {
             let (live, bounds) = Self::fresh(scene, Ctx { props, facts, seen: None }, hidden, absent);
             if live != self.live || bounds != self.bounds {
@@ -11992,25 +12043,190 @@ impl ZoneMemo {
                 eprintln!("check  · a zone was taken as unchanged and is not: '{}' alive {} → {}, {:?} → {:?}", scene.zones[k].id, self.live[k], live[k], self.bounds[k], bounds[k]);
             }
         }
-        for &k in &self.read_props {
-            if let Some(m) = self.read_mask.get_mut(k as usize) {
-                *m = false;
+    }
+}
+
+/// The windows and the terminals among the instructions: looked for once for each scene, and again
+/// when a row's part came in or went (`of`: whether a warning is painted over it, `LazyRuntime::generation`).
+fn placed<'a>(memo: &'a mut Option<((usize, bool, u64), Vec<usize>, Vec<usize>)>, instrs: &[Instr], (warned, generation): (bool, u64)) -> (&'a [usize], &'a [usize]) {
+    let of = (instrs.len(), warned, generation);
+    if memo.as_ref().is_none_or(|m| m.0 != of) {
+        let mut found = (of, Vec::new(), Vec::new());
+        for (k, i) in instrs.iter().enumerate() {
+            match i {
+                Instr::Window { .. } => found.1.push(k),
+                Instr::Terminal(_) => found.2.push(k),
+                _ => {}
             }
         }
-        self.seen.take(&mut self.read_facts, &mut self.read_props);
-        self.facts = self.read_facts.iter().map(|k| facts[*k as usize]).collect();
-        self.props = self.read_props.iter().map(|k| (props[*k as usize].x, props[*k as usize].v)).collect();
-        if self.read_mask.len() != props.len() {
-            self.read_mask = vec![false; props.len()];
-            self.read_at = vec![(0.0, 0.0); props.len()];
+        *memo = Some(found);
+    }
+    memo.as_ref().map_or((&[], &[]), |m| (&m.1, &m.2))
+}
+
+/// Parts of a list that are not there, in order and those that touch joined: asked for a place by
+/// halves (`in_gaps`), and compared with the round before's by going along both.
+fn gaps(into: &mut Vec<std::ops::Range<usize>>, all: impl Iterator<Item = std::ops::Range<usize>>) {
+    into.clear();
+    into.extend(all.filter(|r| !r.is_empty()));
+    into.sort_unstable_by_key(|r| r.start);
+    into.dedup_by(|next, r| {
+        let joined = next.start <= r.end;
+        if joined {
+            r.end = r.end.max(next.end);
         }
-        for (&k, &v) in self.read_props.iter().zip(&self.props) {
-            self.read_mask[k as usize] = true;
-            self.read_at[k as usize] = v;
+        joined
+    });
+}
+
+fn in_gaps(gaps: &[std::ops::Range<usize>], k: usize) -> bool {
+    gaps.get(gaps.partition_point(|r| r.end <= k)).is_some_and(|r| r.start <= k)
+}
+
+/// Where a place is in one of them and not in the other.
+fn gaps_differ(a: &[std::ops::Range<usize>], b: &[std::ops::Range<usize>]) -> Vec<std::ops::Range<usize>> {
+    // Each edge in one of them alone turns the answer over; an edge of both, twice.
+    let (mut edges, mut other) = (a.iter().flat_map(|r| [r.start, r.end]).peekable(), b.iter().flat_map(|r| [r.start, r.end]).peekable());
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut from = None;
+    loop {
+        let at = match (edges.peek(), other.peek()) {
+            (Some(x), Some(y)) if x == y => {
+                edges.next();
+                other.next();
+                continue;
+            }
+            (Some(x), Some(y)) if x < y => edges.next(),
+            (Some(_), None) => edges.next(),
+            (_, Some(_)) => other.next(),
+            (None, None) => break,
+        };
+        match (from.take(), at) {
+            (Some(start), Some(end)) => out.push(start..end),
+            (None, at) => from = at,
+            _ => {}
         }
-        self.hidden = (hidden_version, hidden.len());
-        self.absent = absent.to_vec();
-        self.valid = true;
+    }
+    out
+}
+
+/// The zones the pointer is over: a mark for each, which they are (in order), and those that
+/// changed since their springs were last pointed (`ZoneSprings`).
+#[derive(Default)]
+struct Under {
+    marks: Vec<bool>,
+    on: Vec<u32>,
+    turned: Vec<u32>,
+}
+
+impl std::ops::Deref for Under {
+    type Target = [bool];
+    fn deref(&self) -> &[bool] {
+        &self.marks
+    }
+}
+
+impl Under {
+    fn new(n: usize) -> Self {
+        Under { marks: vec![false; n], ..Default::default() }
+    }
+
+    fn set(&mut self, k: usize, yes: bool) {
+        if self.marks.get(k).is_none_or(|was| *was == yes) {
+            return;
+        }
+        self.marks[k] = yes;
+        self.turned.push(k as u32);
+        match self.on.binary_search(&(k as u32)) {
+            Ok(at) => _ = self.on.remove(at),
+            Err(at) => self.on.insert(at, k as u32),
+        }
+    }
+
+    fn grow(&mut self, n: usize) {
+        if self.marks.len() < n {
+            self.marks.resize(n, false);
+        }
+    }
+}
+
+/// The zones' hover and press springs, pointed where the zones say (`point`): each is where this
+/// left it until its zone changes or someone else writes it.
+#[derive(Default)]
+struct ZoneSprings {
+    /// How many of the scene's are in the two below.
+    known: usize,
+    /// The spring of each property that is one (its place and one; 0: none).
+    of_prop: Vec<u32>,
+    /// Those of each zone.
+    of_zone: std::collections::HashMap<u32, Vec<u32>>,
+    /// The zone dragged and whether a glide was caught, as they were last pointed.
+    drag: (Option<usize>, bool),
+    written: Vec<u32>,
+    todo: Vec<u32>,
+}
+
+impl ZoneSprings {
+    /// Those in `range` are other ones: a block attached (at the end, or where another was).
+    fn attach(&mut self, scene: &Scene, range: std::ops::Range<usize>) {
+        if self.known < range.start {
+            return; // (Not looked at yet: `point` will take them all.)
+        }
+        self.known = self.known.max(range.end);
+        self.of_prop.resize(scene.props.len().max(self.of_prop.len()), 0);
+        for i in range {
+            let (z, hover, pressed) = &scene.zone_springs[i];
+            if z.0 == u32::MAX {
+                continue;
+            }
+            let i = i as u32;
+            for p in [hover, pressed] {
+                if let Some(s) = self.of_prop.get_mut(p.0 as usize) {
+                    *s = i + 1;
+                }
+            }
+            let of = self.of_zone.entry(z.0).or_default();
+            if !of.contains(&i) {
+                of.push(i);
+            }
+            self.todo.push(i);
+        }
+    }
+
+    fn point(&mut self, scene: &Scene, props: &mut Props, inside: &mut Under, drag: Option<usize>, caught: bool, check: bool) {
+        if self.known < scene.zone_springs.len() {
+            self.attach(scene, self.known..scene.zone_springs.len());
+        }
+        props.take_written(LOOK_ZONE_SPRINGS, &mut self.written);
+        self.todo.extend(self.written.iter().filter_map(|p| self.of_prop.get(*p as usize)?.checked_sub(1)));
+        let mut zones = std::mem::take(&mut inside.turned);
+        if self.drag != (drag, caught) {
+            zones.extend([self.drag.0, drag].into_iter().flatten().map(|k| k as u32));
+            self.drag = (drag, caught);
+        }
+        for z in &zones {
+            self.todo.extend(self.of_zone.get(z).into_iter().flatten());
+        }
+        zones.clear();
+        inside.turned = zones;
+        let goes = |z: u32| {
+            let k = z as usize;
+            (if inside.get(k).copied().unwrap_or(false) { 1.0f32 } else { 0.0 }, if drag == Some(k) && !caught { 1.0f32 } else { 0.0 })
+        };
+        for i in self.todo.drain(..) {
+            let Some((z, hover, pressed)) = scene.zone_springs.get(i as usize).filter(|s| s.0.0 != u32::MAX) else { continue };
+            let (h, p) = goes(z.0);
+            props.set_target(hover.0 as usize, h);
+            props.set_target(pressed.0 as usize, p);
+        }
+        if check {
+            for (z, hover, pressed) in scene.zone_springs.iter().filter(|s| s.0.0 != u32::MAX) {
+                let (h, p) = goes(z.0);
+                if props[hover.0 as usize].target.to_bits() != h.to_bits() || props[pressed.0 as usize].target.to_bits() != p.to_bits() {
+                    eprintln!("check dirty · a zone's springs left alone are not where they go: {}", scene.zones[z.0 as usize].id);
+                }
+            }
+        }
     }
 }
 
@@ -12621,7 +12837,7 @@ fn memory_parts(draw: &crate::gpu::DrawList, props: &[Animated], facts: &[f32], 
     ));
     parts.push((
         "zones: boxes, aliveness and what each read",
-        zones.read_facts.capacity() * 4 + zones.read_props.capacity() * 4 + zones.facts.capacity() * 4 + zones.props.capacity() * 8 + zones.live.capacity() + zones.bounds.capacity() * size_of::<Option<[f32; 4]>>() + zones.each.capacity() * size_of::<OneZone>() + zones.each.iter().map(OneZone::heap).sum::<usize>() + zones.seen.heap(),
+        zones.readers.values().map(|v| 32 + v.capacity() * 4).sum::<usize>() + zones.live.capacity() + zones.bounds.capacity() * size_of::<Option<[f32; 4]>>() + zones.each.capacity() * size_of::<OneZone>() + zones.each.iter().map(OneZone::heap).sum::<usize>() + zones.seen.heap(),
     ));
     parts
 }
@@ -12882,6 +13098,38 @@ impl IdlePaced {
 /// the monitor's own.
 fn surface_rate(s: &crate::scene::Surface, c: Ctx) -> u32 {
     s.rate_while.iter().find(|(_, when)| when.is_true(c)).map_or(s.max_fps, |(low, _)| *low)
+}
+
+#[cfg(test)]
+mod gaps_tests {
+    use super::*;
+
+    #[test]
+    fn parts_that_are_not_there_are_joined_asked_and_compared() {
+        let made = |all: &[std::ops::Range<usize>]| {
+            let mut g = Vec::new();
+            gaps(&mut g, all.iter().cloned());
+            g
+        };
+        let a = made(&[30..40, 5..5, 2..4, 4..8, 35..36]);
+        assert_eq!(a, [2..8, 30..40]);
+        assert!([2, 7, 30, 39].iter().all(|k| in_gaps(&a, *k)) && ![0, 1, 8, 29, 40].iter().any(|k| in_gaps(&a, *k)));
+        let b = made(&[2..8, 10..12, 30..33, 38..50]);
+        assert_eq!(gaps_differ(&a, &b), [10..12, 33..38, 40..50]);
+        assert!((0..60).all(|k| in_gaps(&gaps_differ(&a, &b), k) == (in_gaps(&a, k) != in_gaps(&b, k))));
+        assert!(gaps_differ(&a, &a).is_empty());
+    }
+
+    #[test]
+    fn the_zones_under_the_pointer_are_listed_and_said_once() {
+        let mut u = Under::new(4);
+        u.set(3, true);
+        u.set(1, true);
+        u.set(1, true);
+        u.set(9, true);
+        u.set(3, false);
+        assert_eq!((&u.marks[..], &u.on[..], &u.turned[..]), (&[false, true, false, false][..], &[1][..], &[3, 1, 3][..]));
+    }
 }
 
 #[cfg(test)]
@@ -13150,7 +13398,7 @@ fn detach_slot(
     rt: &mut crate::lazy::LazyRuntime,
     props: &mut Props,
     rules: &mut Vec<RuleState>,
-    inside: &mut Vec<bool>,
+    inside: &mut Under,
     was_live: &mut Vec<bool>,
     keeps: &mut Vec<usize>,
     kept: &mut std::collections::HashMap<usize, (usize, f32)>,
@@ -13198,7 +13446,7 @@ fn detach_slot(
     readers.touch(size_w);
     readers.touch(size_h);
     for k in block.zones.clone() {
-        if let Some(i) = inside.get_mut(k) { *i = false; }
+        inside.set(k, false);
         if let Some(w) = was_live.get_mut(k) { *w = false; }
     }
     for k in block.rules.clone() {
@@ -13600,7 +13848,7 @@ fn sync_lazy_branches(
     live_texts: &[String],
     force_binds: &mut bool,
     rules: &mut Vec<RuleState>,
-    inside: &mut Vec<bool>,
+    inside: &mut Under,
     was_live: &mut Vec<bool>,
     keeps: &mut Vec<usize>,
     kept: &mut std::collections::HashMap<usize, (usize, f32)>,
@@ -13613,6 +13861,7 @@ fn sync_lazy_branches(
     draw: &mut crate::gpu::DrawList,
     letters: &mut crate::text::Texts,
     zone_memo: &mut ZoneMemo,
+    zs: &mut ZoneSprings,
     selected: Option<usize>,
     editing: Option<usize>,
     dragged: Option<usize>,
@@ -13660,7 +13909,7 @@ fn sync_lazy_branches(
     // Those rounds are work even when nothing else changed: the look that changes nothing cannot be reused.
     // (Not when an instance was swapped for a new compile of its unit just above: that is a change.)
     if !after_scroll && !changed && swapped.is_empty() && force.is_empty() {
-        if let Some(wake) = rt.looked_already(scene, props, facts, quiet, now) {
+        if let Some(wake) = rt.looked_already(props, facts, quiet, now) {
             return (false, wake);
         }
     }
@@ -13753,14 +14002,14 @@ fn sync_lazy_branches(
                     rules[k] = RuleState::default();
                 }
                 for k in block.zones.clone() {
-                    inside[k] = false;
+                    inside.set(k, false);
                     if let Some(w) = was_live.get_mut(k) {
                         *w = false;
                     }
                 }
             } else {
                 rules.resize_with(block.rules.end, RuleState::default);
-                inside.resize(block.zones.end, false);
+                inside.grow(block.zones.end);
                 was_live.resize(block.zones.end, false);
             }
             crate::lazy::LazyRuntime::write_into_scene(scene, &block, reused, stamped);
@@ -13805,6 +14054,7 @@ fn sync_lazy_branches(
             draw.invalidate_range(block.instrs.clone(), &scene.instrs);
             letters.forget_places_in(block.instrs.clone());
             zone_memo.clear_range(block.zones.clone());
+            zs.attach(scene, block.zone_springs.clone());
 
             // A block that comes back gets what it had of its own: a step opened, a spin's rest,
             // or a piece's counter. A site takes its share of its row's kept state.
