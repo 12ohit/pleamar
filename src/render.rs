@@ -499,6 +499,8 @@ pub fn run(
     let mut previous = crate::gpu::PreviousFrame::default();
     // What the last list was made from (see `same_scene`).
     let mut compose_memo: Option<ComposeMemo> = None;
+    // The drawing is put together in the next round even if nothing in it changed (see `for_nothing`).
+    let mut compose_again = false;
     // `PLEAMAR_CHECK_SHORTCUTS=1`: each shortcut a round takes (work skipped
     // because nothing it would look at changed) is checked against doing the
     // work, and a difference is said. To try them on a scene; slow.
@@ -1440,6 +1442,7 @@ pub fn run(
                     card_wants = crate::gpu::Wants::of(&scene);
                     lazy_rt.reset(&scene);
                     unit_loader.reset(scene.lazy.deferred_units.len());
+                    idle_paced = IdlePaced::default();
                     z_memo = None;
                     window_instrs = None;
                     sleepers = Sleepers::default();
@@ -2726,8 +2729,10 @@ pub fn run(
         macro_rules! measure_rows {
             ($rest:expr) => {{
                 let mut resized = false;
+                // (Turning the wheel, the round is for what comes into view.)
+                let turning = wheel_latch.is_some_and(|l| crate::clock::now().saturating_duration_since(l.at) < WHEEL_LATCH);
                 for _ in 0..5 {
-                    let done = row_size::measure(&scene, &mut lazy_rt, &mut props, &facts, &mut texts, &mut letters, &mut readers, $rest, filming && !*row_size::SLOWLY);
+                    let done = row_size::measure(&scene, &mut lazy_rt, &mut props, &facts, &mut texts, &mut letters, &mut readers, $rest, turning, filming && !*row_size::SLOWLY);
                     resized |= done.resized;
                     unit_measured |= done.rest_resized;
                     if $rest && done.left {
@@ -2786,11 +2791,14 @@ pub fn run(
                 attached_before.clear();
                 attached_before.extend(lazy_rt.slots.iter().map(|s| s.block.is_some()));
             }
+            let order_was = lazy_rt.generation;
             let (changed, wake) = sync_slots!(&mut start_plugins, quiet, false, reader, &forced_rows);
             take_new!(resources, start_plugins, changed);
             lazy_wake = match (lazy_wake, wake) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
             if changed {
-                z_memo = None;
+                if lazy_rt.generation != order_was {
+                    z_memo = None;
+                }
                 compose_memo = None;
                 zs.of = (0, 0, 0);
                 agent_index = None;
@@ -5942,6 +5950,7 @@ pub fn run(
         // true height moves the list, what is seen is looked at again (a round or two).
         if scene.lazy.slots.iter().any(|s| s.row) {
             let mut came_in = false;
+            let order_was = lazy_rt.generation;
             for _ in 0..8 {
                 let c = Ctx { props: &props, facts: &facts, seen: None };
                 let missing = scene.lazy.slots.iter().zip(&lazy_rt.slots).any(|(s, st)| s.row && st.block.is_none() && s.when.is_true(c));
@@ -5981,10 +5990,12 @@ pub fn run(
             }
             if came_in || !came.is_empty() {
                 // Where they go in the drawing: the order worked out above did not have them.
-                let c = Ctx { props: &props, facts: &facts, seen: None };
-                let zs_now: Vec<f32> = scene.zblocks.iter().map(|b| b.z.eval(c)).collect();
-                arrangement = lazy_rt.arrange(&scene, c);
-                z_memo = Some((zs_now, arrangement.clone()));
+                if lazy_rt.generation != order_was {
+                    let c = Ctx { props: &props, facts: &facts, seen: None };
+                    let zs_now: Vec<f32> = scene.zblocks.iter().map(|b| b.z.eval(c)).collect();
+                    arrangement = lazy_rt.arrange(&scene, c);
+                    z_memo = Some((zs_now, arrangement.clone()));
+                }
                 compose_memo = None;
                 zs.of = (0, 0, 0);
                 agent_index = None;
@@ -6402,7 +6413,8 @@ pub fn run(
                 eprintln!("check dirty · whether the drawing's properties hold: by what was written {}, by all of them {full}", !full);
             }
         }
-        let same_scene = !draw.timed
+        let same_scene = !std::mem::take(&mut compose_again)
+            && !draw.timed
             && !draw.particles_alive
             && draw.wake_at.is_none()
             && !draw.collect_texts
@@ -6485,7 +6497,11 @@ pub fn run(
             // worked out: worked out again, and one that something has come to see is woken —it
             // moves what it moves now, what reads that follows—, and the drawing put together
             // again, so that it is never shown a round behind.
-            if sleepers.seen_for.as_ref().is_none_or(|w| !compose_seen.same_props(w)) {
+            // (Not with all of them awake in a round that stamped a row: the next one wakes them all
+            // again, and works them out once the rows have stopped coming.)
+            let for_nothing = sleepers.of.2 != lazy_rt.generation && sleepers.bits.iter().all(|w| *w == 0);
+            compose_again = for_nothing;
+            if !for_nothing && sleepers.seen_for.as_ref().is_none_or(|w| !compose_seen.same_props(w)) {
                 onlookers.begin(&scene);
                 let woken = sleepers.work_out(&scene.behaviors, &awake.always, &mut onlookers, &compose_seen, scene.clock, &blinks, now, &awake.binds);
                 if !woken.is_empty() {
@@ -7370,6 +7386,17 @@ pub fn run(
         // what it took itself. Not the wait for the compositor's notice of a surface it shows: a compositor
         // that is late is a slow frame on screen, and the telltale is there to see it.
         let mut paced = Duration::ZERO;
+        // A frame's notice that came while this round waited for the workshop's letters was put aside
+        // for the next one, and the wait for it below would run out.
+        held_back.retain(|m| {
+            let ToRender::Frame(k) = m else { return true };
+            frame_ready |= frame_requested == Some(*k);
+            if !seen_again.contains(k) {
+                seen_again.push(*k);
+            }
+            in_flight.retain(|f| f.0 != *k);
+            false
+        });
         if !op.no_vsync && !op.naive {
             let right_now = crate::clock::now();
             if g.uses_mailbox() {
@@ -10702,7 +10729,7 @@ impl Readers {
 
     /// Incrementally registers the newly attached behaviors in `range` without rebuilding for the
     /// whole scene. Returns `(added_facts, added_props)` for O(part) detach.
-    fn attach_range(&mut self, behaviors: &[Behavior], range: std::ops::Range<usize>, n_facts: usize, n_props: usize) -> (Vec<u32>, Vec<u32>) {
+    fn attach_range(&mut self, behaviors: &[Behavior], range: std::ops::Range<usize>, reads: &crate::lazy::Reads, n_facts: usize, n_props: usize) -> (Vec<u32>, Vec<u32>) {
         if self.facts.len() < n_facts {
             self.facts.resize_with(n_facts, Vec::new);
         }
@@ -10724,68 +10751,21 @@ impl Readers {
                 s.props.resize(n_props, (f32::NAN, f32::NAN));
             }
         }
-        let mut local_bind_of: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
-        for k in range.clone() {
-            match &behaviors[k] {
-                Behavior::Bind { prop, .. } => { local_bind_of.insert(prop.0, k); }
-                Behavior::Sort { ord, pos, .. } => {
-                    for p in ord.iter().chain(pos) { local_bind_of.insert(p.0, k); }
-                }
-                Behavior::Places { at, .. } => {
-                    for p in at { local_bind_of.insert(p.0, k); }
-                }
-                _ => {}
-            }
-        }
-        let len = range.end - range.start;
-        let mut deep: Vec<Option<(Vec<u32>, Vec<u32>)>> = vec![None; len];
         let (mut added_facts, mut added_props) = (Vec::new(), Vec::new());
-        for (off, k) in range.clone().enumerate() {
-            let direct = match &behaviors[k] {
-                Behavior::Follow { to, .. } | Behavior::Bind { to, .. } => {
-                    let (mut p, mut f) = (Vec::new(), Vec::new());
-                    to.inputs(&mut p, &mut f);
-                    Some((f, p))
-                }
-                Behavior::Sort { keys, .. } => {
-                    let (mut p, mut f) = (Vec::new(), Vec::new());
-                    for e in keys.iter().flatten() { e.inputs(&mut p, &mut f); }
-                    Some((f, p))
-                }
-                Behavior::Places { places, lengths, start, .. } => {
-                    let (mut p, mut f) = (Vec::new(), Vec::new());
-                    for e in places.iter().chain(lengths).chain([start]) { e.inputs(&mut p, &mut f); }
-                    Some((f, p))
-                }
-                _ => None,
-            };
-            let Some((mut f, mut p)) = direct else { continue };
-            let orig_p = p.clone();
-            for q in &orig_p {
-                if let Some(&j) = local_bind_of.get(q).filter(|&&j| j < k)
-                    && let Some((jf, jp)) = &deep[j - range.start]
-                {
-                    f.extend_from_slice(jf);
-                    p.extend_from_slice(jp);
-                }
-            }
-            f.sort_unstable();
-            f.dedup();
-            p.sort_unstable();
-            p.dedup();
-            for &h in &f {
+        for (off, f, p) in &reads.behaviors {
+            let k = range.start + *off as usize;
+            for &h in f {
                 if let Some(r) = self.facts.get_mut(h as usize) {
                     r.push(k as u32);
                     added_facts.push(h);
                 }
             }
-            for &q in &p {
+            for &q in p {
                 if let Some(r) = self.props.get_mut(q as usize) {
                     r.push(k as u32);
                     added_props.push(q);
                 }
             }
-            deep[off] = Some((f, p));
             self.dirty[k] = true;
             self.bits[k >> 6] |= 1 << (k & 63);
         }
@@ -11258,12 +11238,15 @@ struct Onlookers {
     starts: Vec<u32>,
     feeds: Vec<u32>,
     /// Extra read->write edges contributed by attached lazy branch slots (O(part) attach/detach).
-    extra_feeds: std::collections::HashMap<u32, Vec<u32>>,
+    extra_feeds: std::collections::HashMap<u32, Vec<u32>, ByNumber>,
     /// This round's answers, and the way already walked to find one.
-    answers: std::collections::HashMap<u32, bool>,
-    walked: std::collections::HashSet<u32>,
+    answers: std::collections::HashMap<u32, bool, ByNumber>,
+    walked: std::collections::HashSet<u32, ByNumber>,
     stack: Vec<u32>,
 }
+
+/// A property's number looked up thousands of times a round.
+type ByNumber = std::hash::BuildHasherDefault<crate::scene::KeyHasher>;
 
 /// Worked out where the scene was read (`prepare_readers`): naming everything outside the
 /// drawing takes a while in a big scene, and the thread that paints should not wait for it.
@@ -11273,14 +11256,14 @@ static PREPARED_ONLOOKERS: std::sync::Mutex<Option<PreparedOnlookers>> = std::sy
 /// Notes every `PropId(n)` that goes by, as `{:?}` writes it: what anything of the
 /// scene names, whatever kind of thing it is and wherever in it, read or written
 /// (a written one taken as read only keeps a round going that might have rested).
-struct NamesProps<'a> {
-    named: &'a mut Vec<bool>,
+struct NamesProps<F: FnMut(usize)> {
+    note: F,
     /// How much of `PropId(` has just gone by, and the number after it.
     matched: usize,
     number: Option<u64>,
 }
 
-impl std::fmt::Write for NamesProps<'_> {
+impl<F: FnMut(usize)> std::fmt::Write for NamesProps<F> {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         const START: &[u8] = b"PropId(";
         for &b in s.as_bytes() {
@@ -11289,10 +11272,8 @@ impl std::fmt::Write for NamesProps<'_> {
                     self.number = Some(self.number.unwrap_or(0).saturating_mul(10).saturating_add((b - b'0') as u64));
                     continue;
                 }
-                if let (b')', Some(n)) = (b, self.number)
-                    && let Some(x) = self.named.get_mut(n as usize)
-                {
-                    *x = true;
+                if let (b')', Some(n)) = (b, self.number) {
+                    (self.note)(n as usize);
                 }
                 self.matched = 0;
                 self.number = None;
@@ -11307,6 +11288,130 @@ impl std::fmt::Write for NamesProps<'_> {
         }
         Ok(())
     }
+}
+
+/// What each behavior reads, with what the binds before it in the same stretch read for it, in
+/// their own order: for each that is worked out again only when that moves.
+fn reads_of_behaviors(behaviors: &[Behavior]) -> Vec<(u32, Vec<u32>, Vec<u32>)> {
+    let mut bind_of: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for (k, b) in behaviors.iter().enumerate() {
+        match b {
+            Behavior::Bind { prop, .. } => { bind_of.insert(prop.0, k); }
+            Behavior::Sort { ord, pos, .. } => {
+                for p in ord.iter().chain(pos) { bind_of.insert(p.0, k); }
+            }
+            Behavior::Places { at, .. } => {
+                for p in at { bind_of.insert(p.0, k); }
+            }
+            _ => {}
+        }
+    }
+    let mut deep: Vec<Option<(Vec<u32>, Vec<u32>)>> = vec![None; behaviors.len()];
+    for (k, b) in behaviors.iter().enumerate() {
+        let (mut p, mut f) = (Vec::new(), Vec::new());
+        match b {
+            Behavior::Follow { to, .. } | Behavior::Bind { to, .. } => to.inputs(&mut p, &mut f),
+            Behavior::Sort { keys, .. } => {
+                for e in keys.iter().flatten() { e.inputs(&mut p, &mut f); }
+            }
+            Behavior::Places { places, lengths, start, .. } => {
+                for e in places.iter().chain(lengths).chain([start]) { e.inputs(&mut p, &mut f); }
+            }
+            _ => continue,
+        }
+        for q in p.clone() {
+            if let Some(&j) = bind_of.get(&q).filter(|&&j| j < k)
+                && let Some((jf, jp)) = &deep[j]
+            {
+                f.extend_from_slice(jf);
+                p.extend_from_slice(jp);
+            }
+        }
+        f.sort_unstable();
+        f.dedup();
+        p.sort_unstable();
+        p.dedup();
+        deep[k] = Some((f, p));
+    }
+    deep.into_iter().enumerate().filter_map(|(k, d)| d.map(|(f, p)| (k as u32, f, p))).collect()
+}
+
+/// What the behaviors read and write: `(read, written)`, once for each behavior that does.
+fn feeds_of_behaviors(behaviors: &[Behavior]) -> Vec<(u32, u32)> {
+    let mut edges = Vec::new();
+    let (mut reads, mut facts) = (Vec::new(), Vec::new());
+    for b in behaviors {
+        reads.clear();
+        let writes: Vec<PropId> = match b {
+            Behavior::Blink { prop, .. } => vec![*prop],
+            Behavior::Wave { prop, amplitude, .. } => { amplitude.inputs(&mut reads, &mut facts); vec![*prop] }
+            Behavior::Follow { prop, to } | Behavior::Bind { prop, to } => { to.inputs(&mut reads, &mut facts); vec![*prop] }
+            Behavior::Advance { prop, per_second } => { per_second.inputs(&mut reads, &mut facts); vec![*prop] }
+            Behavior::Sort { keys, ord, pos } => {
+                for e in keys.iter().flatten() { e.inputs(&mut reads, &mut facts); }
+                ord.iter().chain(pos).copied().collect()
+            }
+            Behavior::Places { places, lengths, start, at } => {
+                for e in places.iter().chain(lengths).chain([start]) { e.inputs(&mut reads, &mut facts); }
+                at.clone()
+            }
+            Behavior::Keep { scroll, starts, lengths, until, .. } => {
+                for e in starts.iter().chain(lengths).chain([until]) { e.inputs(&mut reads, &mut facts); }
+                vec![*scroll]
+            }
+            Behavior::Stick { scroll, until, shown, .. } => {
+                until.inputs(&mut reads, &mut facts);
+                shown.inputs(&mut reads, &mut facts);
+                vec![*scroll]
+            }
+            Behavior::Gaze { x, y, center, rest, .. } => {
+                for e in [&center.0, &center.1, &rest.0, &rest.1] { e.inputs(&mut reads, &mut facts); }
+                vec![*x, *y]
+            }
+        };
+        facts.clear();
+        for &r in &reads {
+            edges.extend(writes.iter().filter(|w| w.0 != r).map(|w| (r, w.0)));
+        }
+    }
+    edges
+}
+
+/// What zones, `z:` blocks and rules name: all the time, and only when a rule fires.
+fn named_outside(zones: &[Zone], zblocks: &[crate::scene::ZBlock], zone_springs: &[(crate::scene::ZoneId, PropId, PropId)], rules: &[Rule]) -> (Vec<u32>, Vec<u32>) {
+    use std::fmt::Write;
+    let (mut always, mut firing) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    let name = |x: &dyn std::fmt::Debug, into: &mut std::collections::BTreeSet<u32>| {
+        let mut w = NamesProps { note: |n| { into.insert(n as u32); }, matched: 0, number: None };
+        let _ = write!(w, "{x:?} ");
+    };
+    for z in zones { name(z, &mut always); }
+    for z in zblocks { name(z, &mut always); }
+    name(&zone_springs, &mut always);
+    for r in rules {
+        name(&r.when, &mut always);
+        if let Some(g) = &r.guard { name(g, &mut firing); }
+        for e in &r.effects {
+            name(e, if matches!(e, Effect::Fling { .. } | Effect::Halt { .. }) { &mut always } else { &mut firing });
+        }
+    }
+    (always.into_iter().collect(), firing.into_iter().collect())
+}
+
+/// `lazy::Reads` of a prototype, in its own numbers.
+fn work_out_reads(p: &crate::lazy::LazyProto) -> crate::lazy::Reads {
+    let (named, named_firing) = named_outside(&p.zones, &p.zblocks, &p.zone_springs, &p.rules);
+    crate::lazy::Reads { behaviors: reads_of_behaviors(&p.behaviors), named, named_firing, feeds: feeds_of_behaviors(&p.behaviors) }
+}
+
+/// `PLEAMAR_LAZY_CHECK`: what was worked out from the prototype is what the instance itself says.
+fn check_reads(reads: &crate::lazy::Reads, stamped: &crate::lazy::Stamped, clock: Option<u32>) {
+    assert_eq!(reads.behaviors, reads_of_behaviors(&stamped.behaviors), "what an instance's behaviors read");
+    let sorted = |mut v: Vec<(u32, u32)>| { v.sort_unstable(); v };
+    assert_eq!(sorted(reads.feeds.clone()), sorted(feeds_of_behaviors(&stamped.behaviors)), "what an instance's behaviors feed");
+    let (always, firing) = named_outside(&stamped.zones, &stamped.zblocks, &stamped.zone_springs, &stamped.rules);
+    let all = |a: &[u32], b: &[u32]| a.iter().copied().chain(b.iter().copied().filter(|p| Some(*p) != clock)).collect::<std::collections::BTreeSet<u32>>();
+    assert_eq!(all(&reads.named, &reads.named_firing), all(&always, &firing), "what an instance's zones and rules name");
 }
 
 impl Onlookers {
@@ -11398,7 +11503,7 @@ impl Onlookers {
             fn name_all(named: &mut Vec<bool>, items: &[(&(dyn std::fmt::Debug + Sync), bool)], clock: Option<usize>) {
                 for (x, at_firing) in items {
                     let was = clock.and_then(|k| named.get(k).copied());
-                    let mut w = NamesProps { named: &mut *named, matched: 0, number: None };
+                    let mut w = NamesProps { note: |n| if let Some(x) = named.get_mut(n) { *x = true; }, matched: 0, number: None };
                     let _ = write!(w, "{x:?} ");
                     if let (true, Some(k), Some(was)) = (*at_firing, clock, was) {
                         named[k] = was;
@@ -11524,8 +11629,7 @@ impl Onlookers {
     }
 
     /// Incrementally updates `Onlookers` for an attached lazy branch block (O(part), no full scan).
-    fn attach_block(&mut self, scene: &Scene, block: &crate::lazy::SlotBlock) -> Vec<(u32, u32)> {
-        use std::fmt::Write;
+    fn attach_block(&mut self, scene: &Scene, reads: &crate::lazy::Reads) -> Vec<(u32, u32)> {
         let n = scene.props.len();
         if self.outside.len() < n {
             self.outside.resize(n, false);
@@ -11534,69 +11638,19 @@ impl Onlookers {
             let last = *self.starts.last().unwrap_or(&0);
             self.starts.resize(n + 1, last);
         }
-        let clock = scene.clock.map(|p| p.0 as usize);
-        let mut mark = |x: &dyn std::fmt::Debug, at_firing: bool| {
-            let was = clock.and_then(|k| self.outside.get(k).copied());
-            let mut w = NamesProps { named: &mut self.outside, matched: 0, number: None };
-            let _ = write!(w, "{x:?} ");
-            if let (true, Some(k), Some(was)) = (at_firing, clock, was) {
-                self.outside[k] = was;
-            }
-        };
-        for z in &scene.zones[block.zones.clone()] { mark(z, false); }
-        for zb in &scene.zblocks[block.zblocks.clone()] { mark(zb, false); }
-        mark(&&scene.zone_springs[block.zone_springs.clone()], false);
-        for r in &scene.rules[block.rules.clone()] {
-            mark(&r.when, false);
-            if let Some(g) = &r.guard { mark(g, true); }
-            for e in &r.effects {
-                mark(e, !matches!(e, Effect::Fling { .. } | Effect::Halt { .. }));
+        // (What a rule reads when it fires does not see the clock: see `work_out_now`.)
+        let clock = scene.clock.map(|p| p.0);
+        for &p in reads.named.iter().chain(reads.named_firing.iter().filter(|p| Some(**p) != clock)) {
+            if let Some(o) = self.outside.get_mut(p as usize) {
+                *o = true;
             }
         }
-        let mut edges = Vec::new();
-        let (mut reads, mut facts) = (Vec::new(), Vec::new());
-        for b in &scene.behaviors[block.behaviors.clone()] {
-            reads.clear();
-            let writes: Vec<PropId> = match b {
-                Behavior::Blink { prop, .. } => vec![*prop],
-                Behavior::Wave { prop, amplitude, .. } => { amplitude.inputs(&mut reads, &mut facts); vec![*prop] }
-                Behavior::Follow { prop, to } | Behavior::Bind { prop, to } => { to.inputs(&mut reads, &mut facts); vec![*prop] }
-                Behavior::Advance { prop, per_second } => { per_second.inputs(&mut reads, &mut facts); vec![*prop] }
-                Behavior::Sort { keys, ord, pos } => {
-                    for e in keys.iter().flatten() { e.inputs(&mut reads, &mut facts); }
-                    ord.iter().chain(pos).copied().collect()
-                }
-                Behavior::Places { places, lengths, start, at } => {
-                    for e in places.iter().chain(lengths).chain([start]) { e.inputs(&mut reads, &mut facts); }
-                    at.clone()
-                }
-                Behavior::Keep { scroll, starts, lengths, until, .. } => {
-                    for e in starts.iter().chain(lengths).chain([until]) { e.inputs(&mut reads, &mut facts); }
-                    vec![*scroll]
-                }
-                Behavior::Stick { scroll, until, shown, .. } => {
-                    until.inputs(&mut reads, &mut facts);
-                    shown.inputs(&mut reads, &mut facts);
-                    vec![*scroll]
-                }
-                Behavior::Gaze { x, y, center, rest, .. } => {
-                    for e in [&center.0, &center.1, &rest.0, &rest.1] { e.inputs(&mut reads, &mut facts); }
-                    vec![*x, *y]
-                }
-            };
-            facts.clear();
-            for &r in &reads {
-                for &w in &writes {
-                    if r != w.0 {
-                        edges.push((r, w.0));
-                        self.extra_feeds.entry(r).or_default().push(w.0);
-                    }
-                }
-            }
+        for &(r, w) in &reads.feeds {
+            self.extra_feeds.entry(r).or_default().push(w);
         }
         self.answers.clear();
         self.of = Self::scene_id(scene);
-        edges
+        reads.feeds.clone()
     }
 
     fn detach_block(&mut self, scene: &Scene, block: &crate::lazy::SlotBlock, edges: &[(u32, u32)]) {
@@ -12748,18 +12802,20 @@ fn touches(m: &ToRender) -> bool {
 /// wait out the slow step. Worked out once for each scene.
 #[derive(Default)]
 struct IdlePaced {
-    of: (usize, usize, usize, usize),
+    of: (usize, usize, usize),
     reads: bool,
 }
 
 impl IdlePaced {
     fn get(&mut self, scene: &Scene, names: &mut NameIndex) -> bool {
-        let of = (scene.surfaces.as_ptr() as usize, scene.surfaces.len(), scene.behaviors.as_ptr() as usize, scene.behaviors.len());
+        // (A surface reads only what the scene itself declares: a row coming in changes nothing here.)
+        let own = if scene.lazy.is_empty() { scene.behaviors.len() } else { scene.lazy.base_behaviors };
+        let of = (scene.surfaces.as_ptr() as usize, scene.surfaces.len(), own);
         if of != self.of {
             self.of = of;
             self.reads = names.fact(scene, "input.idle").is_some_and(|idle| {
                 let idle = idle as u32;
-                let lets: Vec<u32> = scene.behaviors.iter().filter_map(|b| match b {
+                let lets: Vec<u32> = scene.behaviors[..own].iter().filter_map(|b| match b {
                     Behavior::Bind { prop, to } if to.reads(|f| f.0 == idle) => Some(prop.0),
                     _ => None,
                 }).collect();
@@ -13106,7 +13162,7 @@ fn detach_slot(
     follows.sync_lazy(&scene.behaviors, block.behaviors.clone(), false);
     readers.detach_range(&scene.behaviors, block.behaviors.clone(), &rf, &rp);
     onlookers.detach_block(scene, &block, &oe);
-    draw.invalidate_range(block.instrs.clone(), scene.instrs.as_ptr() as usize, scene.instrs.len());
+    draw.invalidate_range(block.instrs.clone(), &scene.instrs);
     letters.forget_places_in(block.instrs.clone());
     zone_memo.clear_range(block.zones.clone());
 
@@ -13148,6 +13204,7 @@ fn name_in_rows(scene: &Scene, rt: &crate::lazy::LazyRuntime, name: &str) -> Opt
         }
     }
     // A row never stamped: its prototype's names, carried to its copy.
+    let mut counters_of: std::collections::HashMap<u32, std::collections::HashMap<String, (String, usize)>> = Default::default();
     for (i, st) in rt.slots.iter().enumerate() {
         let slot = &scene.lazy.slots[i];
         if !slot.row || st.block.is_some() {
@@ -13160,9 +13217,9 @@ fn name_in_rows(scene: &Scene, rt: &crate::lazy::LazyRuntime, name: &str) -> Opt
             format!("#{}{}", proto.row_var, slot.row_k),
             format!("{}.{}", proto.row_model, slot.row_k),
         ];
-        let counters: std::collections::HashMap<String, (String, usize)> = proto.counters.iter().map(|(p, n)| (format!("{p}{n}"), (p.clone(), *n))).collect();
+        let counters = counters_of.entry(slot.proto).or_insert_with(|| proto.counters.iter().map(|(p, n)| (format!("{p}{n}"), (p.clone(), *n))).collect());
         for (k, z) in proto.zones.iter().enumerate() {
-            let id = crate::language::carry_name(&z.id, &marks, &counters, proto.src_copies, proto.src_copies);
+            let id = crate::language::carry_name(&z.id, &marks, counters, proto.src_copies, proto.src_copies);
             if id == name {
                 return Some(NamedZone { root: i, slot: i, child: None, rel: k as u32 });
             }
@@ -13617,6 +13674,11 @@ fn sync_lazy_branches(
             let proto_idx = use_slot.proto as usize;
             let (block, reused) = rt.alloc_block(scene, proto_idx);
             let stamped = crate::lazy::stamp_instance(&scene.lazy.protos[proto_idx], &use_slot, &block);
+            let reads = rt.reads_of.entry(proto_idx as u32).or_insert_with(|| std::sync::Arc::new(work_out_reads(&scene.lazy.protos[proto_idx]))).clone();
+            let reads = crate::lazy::reads_of_instance(&reads, &scene.lazy.protos[proto_idx], &use_slot, &block);
+            if lazy_check() {
+                check_reads(&reads, &stamped, scene.clock.map(|p| p.0));
+            }
 
             // Extend or reset runtime parallel vectors before mutating `scene`.
             props.attach_range(block.props.clone(), &stamped.props, reused);
@@ -13686,9 +13748,9 @@ fn sync_lazy_branches(
 
             // Incremental updates (O(part)): Follows, Readers, Onlookers, DrawList, Texts, ZoneMemo.
             follows.sync_lazy(&scene.behaviors, block.behaviors.clone(), true);
-            let (reader_facts, reader_props) = readers.attach_range(&scene.behaviors, block.behaviors.clone(), facts.len(), props.len());
-            let onlooker_edges = onlookers.attach_block(scene, &block);
-            draw.invalidate_range(block.instrs.clone(), scene.instrs.as_ptr() as usize, scene.instrs.len());
+            let (reader_facts, reader_props) = readers.attach_range(&scene.behaviors, block.behaviors.clone(), &reads, facts.len(), props.len());
+            let onlooker_edges = onlookers.attach_block(scene, &reads);
+            draw.invalidate_range(block.instrs.clone(), &scene.instrs);
             letters.forget_places_in(block.instrs.clone());
             zone_memo.clear_range(block.zones.clone());
 
@@ -13762,7 +13824,6 @@ fn sync_lazy_branches(
             let (grace, min_live) = if is_row { let g = Duration::from_secs_f32(crate::lazy::row_keep_secs()); (g, g.min(Duration::from_secs(1))) } else { (grace, min_live) };
             let live_until = st.attached_at.unwrap_or(now) + min_live;
             let due = (since + grace).max(live_until);
-            if std::env::var_os("DBG_HELD").is_some() { eprintln!("DBG slot {slot_idx} row {is_row} due {} quiet {quiet} held {held}", now >= due); }
             if now >= due && quiet && !held {
                 if is_row {
                     // What a rule opened, or a spin left where it stopped, is the same when it comes back.

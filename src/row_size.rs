@@ -175,10 +175,11 @@ const REST_SHAPING: usize = 8;
 /// guess, the mean of those measured, and measured over the next rounds (`rest`), a few
 /// milliseconds each, nearest first: opening a conversation does not wait for all of it. A list
 /// without either would move under the eyes, so all its rows are measured at once; so are they
-/// with `whole` (a film does not depend on how fast the machine is).
+/// with `whole` (a film does not depend on how fast the machine is). While the wheel turns
+/// (`turning`) those out of sight wait.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, facts: &[f32], texts: &mut [String],
-                      letters: &mut crate::text::Texts, readers: &mut Readers, rest: bool, whole: bool) -> Done {
+                      letters: &mut crate::text::Texts, readers: &mut Readers, rest: bool, turning: bool, whole: bool) -> Done {
     let mut out = Done::default();
     if !scene.lazy.slots.iter().any(|s| s.row) {
         return out;
@@ -255,7 +256,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         let slot = &scene.lazy.slots[r.slot];
         let filling = r.list.is_some_and(|l| fill.get(&l).is_some_and(|f| *f > 0.0));
         let now = r.near || filling || !r.guess;
-        if !now && (out.waiting || !rest || shaping >= REST_SHAPING || started.elapsed() >= REST) {
+        if !now && (out.waiting || !rest || turning || shaping >= REST_SHAPING || started.elapsed() >= REST) {
             out.left = true;
             if !rt.slots[r.slot].sized { guessed.push(r.slot); }
             continue;

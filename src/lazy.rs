@@ -417,7 +417,10 @@ struct ProtoReloc<'a> {
     block: &'a SlotBlock,
     marks: [String; 4],
     counters: HashMap<String, (String, usize)>,
-    kids: HashMap<usize, Kid>,
+    kids: HashMap<usize, (Kid, bool), std::hash::BuildHasherDefault<crate::scene::KeyHasher>>,
+    /// Whether what was just copied names something that has another number in the copy: an
+    /// expression that does not is the prototype's own, shared by its instances.
+    moved: std::cell::Cell<bool>,
     named: HashMap<String, String>,
     /// Shaders given other numbers (`renumbered`): `(from, to)` sorted. Empty when stamping.
     shaders: Vec<(u32, u32)>,
@@ -439,7 +442,7 @@ impl<'a> ProtoReloc<'a> {
             ],
         };
         let counters = proto.counters.iter().map(|(p, n)| (format!("{p}{n}"), (p.clone(), *n))).collect();
-        ProtoReloc { proto, slot, block, marks, counters, kids: HashMap::new(), named: HashMap::new(), shaders: Vec::new() }
+        ProtoReloc { proto, slot, block, marks, counters, kids: HashMap::default(), moved: Default::default(), named: HashMap::new(), shaders: Vec::new() }
     }
 
     fn name(&mut self, s: &str) -> String {
@@ -460,6 +463,12 @@ impl<'a> ProtoReloc<'a> {
     }
 
     fn prop(&self, p: PropId) -> PropId {
+        let to = self.prop_of(p);
+        if to != p { self.moved.set(true); }
+        to
+    }
+
+    fn prop_of(&self, p: PropId) -> PropId {
         if p == SIZE_W_PLACEHOLDER {
             return self.slot.size_w;
         }
@@ -478,6 +487,12 @@ impl<'a> ProtoReloc<'a> {
     }
 
     fn fact(&self, f: FactId) -> FactId {
+        let to = self.fact_of(f);
+        if to != f { self.moved.set(true); }
+        to
+    }
+
+    fn fact_of(&self, f: FactId) -> FactId {
         if self.slot.instance.is_none() && f.0 & HOST_ID != 0 { return FactId(f.0 & !HOST_ID); }
         let x = f.0 as usize;
         if x >= self.proto.src_facts && x < self.proto.src_facts + self.proto.facts.len() {
@@ -543,6 +558,7 @@ impl<'a> ProtoReloc<'a> {
         if let (Some(count), Gt(a, b), None) = (self.proto.row_count, e, &self.slot.instance) {
             let reads_count = matches!(&*a.get(), H(h) if *h == count);
             if reads_count && b.constant() == Some(self.proto.row_k as f32 + 0.5) {
+                self.moved.set(true);
                 return H(count).gt(K(self.slot.row_k as f32 + 0.5));
             }
         }
@@ -582,11 +598,16 @@ impl<'a> ProtoReloc<'a> {
             },
             KidRef::Tree(e) => {
                 let at = e as *const Expr as usize;
-                if let Some(done) = self.kids.get(&at) {
+                if let Some((done, moved)) = self.kids.get(&at) {
+                    if *moved { self.moved.set(true); }
                     return done.clone();
                 }
-                let new = Kid::new(self.expr(e));
-                self.kids.insert(at, new.clone());
+                let before = self.moved.replace(false);
+                let new = self.expr(e);
+                let moved = self.moved.get();
+                let new = if moved { Kid::new(new) } else { k.clone() };
+                self.moved.set(before || moved);
+                self.kids.insert(at, (new.clone(), moved));
                 new
             }
         }
@@ -1053,6 +1074,42 @@ impl<'a> ProtoReloc<'a> {
         let facts = self.proto.facts.iter().map(|(n, v)| (self.sname(n), *v)).collect();
         let springs = self.proto.springs.iter().map(|(p, s)| (self.prop(*p), *s)).collect();
         Stamped { instrs, props, behaviors, zones, rules, zblocks, zone_springs, facts, springs }
+    }
+}
+
+/// What the render notes of an instance when it is stamped, worked out once per prototype in its own
+/// numbers: for each behavior that is worked out again when something it reads moves, what that is
+/// (`Readers`); and what its zones and rules name, and what feeds what (`Onlookers`).
+#[derive(Default)]
+pub struct Reads {
+    /// `(place of the behavior, facts, properties)`.
+    pub behaviors: Vec<(u32, Vec<u32>, Vec<u32>)>,
+    /// Properties named outside the drawing and the behaviors: all the time, and only when a rule fires.
+    pub named: Vec<u32>,
+    pub named_firing: Vec<u32>,
+    /// `(read, written)`.
+    pub feeds: Vec<(u32, u32)>,
+}
+
+/// `Reads` in the numbers of the instance of `proto` at `slot` in `block`.
+pub fn reads_of_instance(reads: &Reads, proto: &LazyProto, slot: &LazySlot, block: &SlotBlock) -> Reads {
+    let r = ProtoReloc::new(proto, slot, block);
+    let prop = |p: &u32| r.prop(PropId(*p)).0;
+    let fact = |f: &u32| r.fact(FactId(*f)).0;
+    let once = |mut v: Vec<u32>| { v.sort_unstable(); v.dedup(); v };
+    let mut named: Vec<u32> = reads.named.iter().map(prop).collect();
+    // A zone is under what its slot is under, and there while it is.
+    let mut around = IdCollector::default();
+    if !proto.zones.is_empty() {
+        for t in &slot.under { around.transform(t); }
+        around.opt(&slot.visible);
+    }
+    named.extend(around.props);
+    Reads {
+        behaviors: reads.behaviors.iter().map(|(k, f, p)| (*k, once(f.iter().map(fact).collect()), once(p.iter().map(prop).collect()))).collect(),
+        named: once(named),
+        named_firing: once(reads.named_firing.iter().map(prop).collect()),
+        feeds: reads.feeds.iter().map(|(a, b)| (prop(a), prop(b))).filter(|(a, b)| a != b).collect(),
     }
 }
 
@@ -1949,6 +2006,8 @@ pub struct LazyRuntime {
     pub last_sizes: HashMap<u32, [f32; 2]>,
     /// Whether the lists with rows as instances were placed once, after the first rows were measured (§14).
     pub(crate) plans: HashMap<u32, crate::render::row_size::Plan>,
+    /// What an instance of each prototype reads (`Reads`), the first time one is stamped.
+    pub reads_of: HashMap<u32, std::sync::Arc<Reads>>,
     /// Added by track H: slots of a unit swapped for a new compile of it (`crate::units::reload::swap_in`),
     /// with the proto their block (if attached) is of: detached on the next pass whatever their
     /// grace, and attached again from their new proto in the same pass.
@@ -2008,6 +2067,7 @@ impl LazyRuntime {
         self.stick_scrolls.clear();
         self.measure_scale = None;
         self.plans.clear();
+        self.reads_of.clear();
         self.swap_now.clear();
         self.carry.clear();
         self.reads = None;
@@ -2357,53 +2417,54 @@ impl LazyRuntime {
         let m = raw_order.len();
         let mut rank = vec![0usize; scene.zblocks.len()];
         let mut set_start = vec![0usize; scene.zblocks.len()];
-        let mut parents: Vec<u32> = active_zblocks.iter().map(|(_, _, p)| *p).collect();
-        parents.sort_unstable();
-        parents.dedup();
-        let mut drawn_at: HashMap<usize, Vec<(usize, Range<usize>)>> = HashMap::new();
-        let mut starts: HashMap<usize, usize> = HashMap::new();
-        for &(_, ref r, _) in &active_zblocks {
-            starts.insert(r.start, r.end);
+        // The groups by their parent, each set of siblings in the order they were declared.
+        let mut by_parent: Vec<usize> = (0..active_zblocks.len()).collect();
+        by_parent.sort_by_key(|&a| active_zblocks[a].2);
+        // For each place, what is drawn there (one more than its place in `drawn`) and where the group
+        // that starts there ends.
+        let mut drawn_at = vec![0u32; m + 1];
+        let mut drawn: Vec<Vec<Range<usize>>> = Vec::new();
+        let mut ends = vec![0u32; m + 1];
+        for (_, r, _) in &active_zblocks {
+            ends[r.start] = r.end as u32;
         }
-        for p in parents {
-            let mut set: Vec<(usize, Range<usize>)> = active_zblocks.iter().filter(|(_, _, par)| *par == p).map(|(k, r, _)| (*k, r.clone())).collect();
-            set.sort_by(|(a, _), (b, _)| scene.zblocks[*a].z.eval(c).total_cmp(&scene.zblocks[*b].z.eval(c)).then(a.cmp(b)));
+        for set in by_parent.chunk_by(|&a, &b| active_zblocks[a].2 == active_zblocks[b].2) {
+            let mut set: Vec<(f32, usize, Range<usize>)> = set.iter().map(|&a| (scene.zblocks[active_zblocks[a].0].z.eval(c), active_zblocks[a].0, active_zblocks[a].1.clone())).collect();
+            set.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             let mut at = 0usize;
-            for (r, (k, span)) in set.iter().enumerate() {
-                rank[*k] = r;
+            for (r, (_, k, span)) in set.into_iter().enumerate() {
+                rank[k] = r;
                 at = at.max(span.start);
-                set_start[*k] = at;
-                drawn_at.entry(at).or_default().push((*k, span.clone()));
+                set_start[k] = at;
+                if drawn_at[at] == 0 {
+                    drawn.push(Vec::new());
+                    drawn_at[at] = drawn.len() as u32;
+                }
+                drawn[drawn_at[at] as usize - 1].push(span);
             }
         }
         let mut order = Vec::with_capacity(m);
         let mut i = 0;
-        while i < m {
-            if let Some(here) = drawn_at.get(&i) {
-                for (_, span) in here {
-                    for p in span.clone() {
-                        order.push(raw_order[p]);
-                    }
+        while i <= m {
+            if drawn_at[i] != 0 {
+                for span in &drawn[drawn_at[i] as usize - 1] {
+                    order.extend_from_slice(&raw_order[span.clone()]);
                 }
             }
-            match starts.get(&i) {
-                Some(&end) => i = end.max(i + 1),
-                None => {
+            if i == m {
+                break;
+            }
+            match ends[i] {
+                0 => {
                     order.push(raw_order[i]);
                     i += 1;
                 }
+                end => i = (end as usize).max(i + 1),
             }
         }
-        if let Some(here) = drawn_at.get(&m) {
-            for (_, span) in here {
-                for p in span.clone() {
-                    order.push(raw_order[p]);
-                }
-            }
-        }
-        let mut span_start_of: HashMap<usize, usize> = HashMap::new();
+        let mut span_start_of = vec![usize::MAX; scene.zblocks.len()];
         for (k, r, _) in &active_zblocks {
-            span_start_of.insert(*k, r.start);
+            span_start_of[*k] = r.start;
         }
         let zone_rank = scene
             .zones
@@ -2414,7 +2475,7 @@ impl LazyRuntime {
                 if p == usize::MAX {
                     return (usize::MAX, 0, k);
                 }
-                match z.zblock.and_then(|b| span_start_of.get(&(b as usize)).map(|&s| (b as usize, s))) {
+                match z.zblock.and_then(|b| span_start_of.get(b as usize).filter(|s| **s != usize::MAX).map(|&s| (b as usize, s))) {
                     Some((b, s)) => (set_start[b], 1, rank[b] * 1_000_000 + p.saturating_sub(s)),
                     None => (p, 0, k),
                 }

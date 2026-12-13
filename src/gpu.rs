@@ -196,11 +196,11 @@ pub struct DrawList {
     kept: Vec<Option<Kept>>,
     last: LastFrame,
     copy_key: Option<CopyKey>,
-    /// The texts as the last composing saw them, and, for each text, the stretches whose
-    /// instructions name it (`texts_named`): a text that changes puts only those together
+    /// The texts as the last composing saw them, and, for each stretch, those its
+    /// instructions name (`texts_named`), in order: a text that changes puts only those together
     /// again. (A reply streaming in a chat made the whole scene again at every line.)
     copy_texts: Vec<String>,
-    text_stretches: Vec<Vec<u32>>,
+    stretch_names: Vec<Box<[u32]>>,
     /// What the whole drawing read, while each stretch's own reads are told apart.
     reads: Seen,
     one_stretch: Seen,
@@ -265,6 +265,13 @@ pub struct DrawList {
     /// asked, and what came out. Read again only when that changes, not on every frame (a long
     /// answer with a table cost its reading on each frame of a scroll).
     md_memo: Vec<Option<Box<MdMemo>>>,
+    /// What each instruction is to the plan (see `part`), and for which instructions: the walks over
+    /// all of them read a byte each, not the instruction. A row coming in changes only its own.
+    parts: Vec<u8>,
+    parts_for: (usize, usize),
+    /// The instructions written or left since the last composing, by a row that came in or went
+    /// (`invalidate_range`): the stretches with none of them are still what they were.
+    spliced: Vec<std::ops::Range<usize>>,
     /// While the scene captures, the pilot light pleamar draws over it (see `Pilot`).
     pub pilot: Option<Pilot>,
 }
@@ -733,6 +740,33 @@ enum OpacityGroup {
 struct Stretch {
     from: usize,
     to: usize,
+}
+
+/// What an instruction is to the plan of the drawing (`Plan`, `DrawList::find_stretches`).
+mod part {
+    use crate::scene::Instr;
+
+    /// Opens something a stretch can go from, or closes it.
+    pub const OPENS: u8 = 1;
+    pub const CLOSES: u8 = 2;
+    /// Opens a group that may be hidden, or closes one.
+    pub const HIDES: u8 = 4;
+    pub const SHOWS: u8 = 8;
+    pub const EMITTER: u8 = 16;
+    /// May name a text (`texts_named`).
+    pub const NAMES: u8 = 32;
+
+    pub fn of(i: &Instr) -> u8 {
+        match i {
+            Instr::Opacity(Some(_)) | Instr::Fade(_) | Instr::Effect(_) => OPENS | HIDES,
+            Instr::Transform(Some(_)) | Instr::Clip(Some(_)) | Instr::Group { .. } => OPENS,
+            Instr::Opacity(None) => CLOSES | SHOWS,
+            Instr::Transform(None) | Instr::Clip(None) | Instr::Fill { .. } => CLOSES,
+            Instr::Particles(_) => EMITTER,
+            Instr::Text { .. } | Instr::Field(_) | Instr::Image { .. } | Instr::Terminal(_) => NAMES,
+            _ => 0,
+        }
+    }
 }
 
 /// How long each of the lists a drawing makes is, at some point of it.
@@ -1634,6 +1668,8 @@ impl DrawList {
         self.copy_key = None;
         self.shape_memo.clear();
         self.md_memo.clear();
+        self.parts.clear();
+        self.spliced.clear();
     }
 
     /// A `markdown:` text read (see `md_memo`): the last reading of instruction `idx` when it
@@ -1867,43 +1903,40 @@ impl DrawList {
     /// those side by side —nothing opening or closing between them— joined, up
     /// to `RUN`: a window manager's drawing is a few big groups and, inside,
     /// hundreds of little ones, and a stretch copied costs a little however small.
-    fn find_stretches(instrs: &[Instr], sequence: &[u32]) -> Vec<Stretch> {
+    fn find_stretches(parts: &[u8], sequence: &[u32]) -> Vec<Stretch> {
         const MOST: usize = 2500;
         const LEAST: usize = 3;
+        let part_at = |p: usize| parts[sequence[p] as usize];
         let mut open: Vec<usize> = Vec::new();
-        let mut groups: Vec<Stretch> = Vec::new();
-        for (p, idx) in sequence.iter().enumerate() {
-            match &instrs[*idx as usize] {
-                // A body, from its first shape to its fill, is one too: a shell
-                // drawn out of loose bodies —a bar's pieces, each workspace
-                // dot— had thousands of instructions in none, put together
-                // again every frame anything moved (#137).
-                Instr::Opacity(Some(_)) | Instr::Fade(_) | Instr::Effect(_) | Instr::Transform(Some(_)) | Instr::Clip(Some(_)) | Instr::Group { .. } => open.push(p),
-                Instr::Opacity(None) | Instr::Transform(None) | Instr::Clip(None) | Instr::Fill { .. } => {
-                    if let Some(o) = open.pop() {
-                        groups.push(Stretch { from: o, to: p + 1 });
-                    }
-                }
-                _ => {}
+        // Where what opens at each place closes (0: nowhere, or it opens nothing).
+        let mut closes = vec![0u32; sequence.len()];
+        for p in 0..sequence.len() {
+            let part = part_at(p);
+            // A body, from its first shape to its fill, is one too: a shell
+            // drawn out of loose bodies —a bar's pieces, each workspace
+            // dot— had thousands of instructions in none, put together
+            // again every frame anything moved (#137).
+            if part & part::OPENS != 0 {
+                open.push(p);
+            } else if part & part::CLOSES != 0
+                && let Some(o) = open.pop()
+            {
+                closes[o] = p as u32 + 1;
             }
         }
-        groups.sort_by_key(|g| (g.from, usize::MAX - g.to));
         let mut chosen: Vec<Stretch> = Vec::new();
-        let mut past = 0;
-        for g in groups {
-            let n = g.to - g.from;
-            if g.from >= past && (LEAST..=MOST).contains(&n) {
-                past = g.to;
-                chosen.push(g);
+        let mut p = 0;
+        while p < closes.len() {
+            let to = closes[p] as usize;
+            if to > p && (LEAST..=MOST).contains(&(to - p)) {
+                chosen.push(Stretch { from: p, to });
+                p = to;
+            } else {
+                p += 1;
             }
         }
         const RUN: usize = 400;
-        let opens_or_closes = |p: usize| {
-            matches!(
-                &instrs[sequence[p] as usize],
-                Instr::Opacity(_) | Instr::Fade(_) | Instr::Effect(_) | Instr::Transform(_) | Instr::Clip(_) | Instr::Group { .. } | Instr::Fill { .. }
-            )
-        };
+        let opens_or_closes = |p: usize| part_at(p) & (part::OPENS | part::CLOSES) != 0;
         let mut runs: Vec<Stretch> = Vec::new();
         for s in chosen {
             if let Some(r) = runs.last_mut()
@@ -2777,7 +2810,18 @@ impl DrawList {
 
     /// Invalidates cached shape/markdown memos and stretches for `range` after attaching or
     /// detaching a lazy branch slot, preserving base memos outside `range`.
-    pub fn invalidate_range(&mut self, range: std::ops::Range<usize>, instrs_ptr: usize, new_len: usize) {
+    pub fn invalidate_range(&mut self, range: std::ops::Range<usize>, instrs: &[Instr]) {
+        let (instrs_ptr, new_len) = (instrs.as_ptr() as usize, instrs.len());
+        // (Not worked out yet, or not up to here: `compose` does all of them.)
+        if !self.parts.is_empty() && self.parts.len() >= range.start && range.end <= new_len {
+            self.parts.resize(new_len.max(self.parts.len()), 0);
+            for k in range.clone() {
+                self.parts[k] = part::of(&instrs[k]);
+            }
+            self.parts_for = (instrs_ptr, self.parts.len());
+        } else {
+            self.parts.clear();
+        }
         if self.shape_memo.len() < new_len {
             self.shape_memo.resize_with(new_len, || None);
             self.md_memo.resize_with(new_len, || None);
@@ -2788,12 +2832,43 @@ impl DrawList {
             self.md_memo[i] = None;
         }
         self.shape_memo_for = (instrs_ptr, new_len);
-        for k in &mut self.kept {
-            *k = None;
-        }
         self.plan.made_for = None;
         self.stretches_for = None;
-        self.copy_key = None;
+        if !range.is_empty() {
+            self.spliced.push(range);
+        }
+    }
+
+    /// Nothing kept of the stretches that name one of these texts (in order) is good any more.
+    fn forget_naming(&mut self, texts: &[u32]) {
+        if texts.is_empty() {
+            return;
+        }
+        for (k, names) in self.kept.iter_mut().zip(&self.stretch_names) {
+            if k.is_some() && names.iter().any(|t| texts.binary_search(t).is_ok()) {
+                *k = None;
+            }
+        }
+    }
+
+    /// Which kept stretches read each property and each fact, from what is kept.
+    fn read_by_kept(&mut self, c: Ctx) {
+        for (by, n) in [(&mut self.by_prop, c.props.len()), (&mut self.by_fact, c.facts.len())] {
+            by.iter_mut().for_each(Vec::clear);
+            by.resize_with(n, Vec::new);
+        }
+        (self.by_prop_entries, self.by_fact_entries) = (0, 0);
+        for (w, k) in self.kept.iter().enumerate() {
+            let Some(k) = k else { continue };
+            for &p in &k.props {
+                self.by_prop[p as usize].push(w as u32);
+            }
+            for &f in &k.facts {
+                self.by_fact[f as usize].push(w as u32);
+            }
+            self.by_prop_entries += k.props.len();
+            self.by_fact_entries += k.facts.len();
+        }
     }
 
     /// Which edges the surface is attached to, which whoever requests it knows.
@@ -2812,19 +2887,22 @@ impl DrawList {
         // knowing what is read.
         // (Compared where they are; copied only when they changed.)
         let instrs_id = (instrs.as_ptr() as usize, instrs.len());
-        let same_key = self.copy_key.as_ref().is_some_and(|k| {
-            k.instrs == instrs_id
-                && k.size == size
+        let alike = self.copy_key.as_ref().is_some_and(|k| {
+            k.size == size
                 && k.hud == hud
                 && k.scale == tip.scale()
                 && k.reduced_motion == self.reduced_motion
                 && k.selected == self.selected
                 && k.skip == self.skip
-                && k.order == self.order
                 && k.views == self.views
                 && k.window_tex == self.window_tex
         }) && self.copy_texts.len() == texts.len();
-        let copying = !self.no_copy && c.seen.is_some() && !self.collect_texts && same_key;
+        // A row came in or went since: the instructions are the same ones but for its own, in
+        // another order, and the stretches with none of its own are found again in it.
+        let spliced = std::mem::take(&mut self.spliced);
+        let respliced = alike && !spliced.is_empty();
+        let same_key = alike && spliced.is_empty() && self.copy_key.as_ref().is_some_and(|k| k.instrs == instrs_id && k.order == self.order);
+        let copying = !self.no_copy && c.seen.is_some() && !self.collect_texts && (same_key || respliced);
         self.copy_off = if copying { "copying" } else if self.no_copy { "no_copy" } else if c.seen.is_none() { "no seen" } else if self.collect_texts { "collect_texts" } else if let Some(k) = self.copy_key.as_ref() {
             if k.instrs != instrs_id { "instrs" } else if k.size != size { "size" } else if k.hud != hud { "hud" } else if k.scale != tip.scale() { "scale" } else if k.reduced_motion != self.reduced_motion { "reduced" } else if k.selected != self.selected { "selected" } else if k.skip != self.skip { "skip" } else if k.order != self.order { "order" } else if k.views != self.views { "views" } else if k.window_tex != self.window_tex { "window_tex" } else { "texts len" }
         } else { "no key" };
@@ -2842,6 +2920,11 @@ impl DrawList {
             self.md_memo.clear();
             self.md_memo.resize_with(instrs.len(), || None);
         }
+        if self.parts_for != instrs_id || self.parts.len() != instrs.len() {
+            self.parts_for = instrs_id;
+            self.parts.clear();
+            self.parts.extend(instrs.iter().map(part::of));
+        }
         if !same_key {
             self.copy_key = Some(CopyKey {
                 instrs: instrs_id,
@@ -2855,8 +2938,10 @@ impl DrawList {
                 views: self.views.clone(),
                 window_tex: self.window_tex.clone(),
             });
-            self.copy_texts.clear();
-            self.copy_texts.extend_from_slice(texts);
+            if !respliced {
+                self.copy_texts.clear();
+                self.copy_texts.extend_from_slice(texts);
+            }
         }
         // What this frame makes goes into the lists of two frames ago; the last one's are kept to copy from.
         std::mem::swap(&mut self.shapes, &mut self.last.shapes);
@@ -2923,6 +3008,7 @@ impl DrawList {
         // What is not looked at this frame, by instruction; and in which order
         // (groups with `z:` drawn over their siblings as it says).
         let mut plan = std::mem::take(&mut self.plan);
+        let was_sequence = if copying && respliced { std::mem::take(&mut plan.sequence) } else { Vec::new() };
         if plan.made_for.as_ref().is_none_or(|(i, o, s)| *i != instrs_id || *o != self.order || *s != self.skip) {
             plan.asleep = vec![false; instrs.len()];
             for r in &self.skip {
@@ -2942,28 +3028,27 @@ impl DrawList {
             // its drawing). Not one with an emitter inside: an emitter keeps
             // count of its own while hidden, so it does not burst late on appearing.
             plan.closes = vec![u32::MAX; plan.sequence.len()];
-            let emitters = instrs.iter().any(|i| matches!(i, Instr::Particles(_)));
+            let emitters = self.parts.iter().any(|p| p & part::EMITTER != 0);
             plan.emitters_before = if emitters { vec![0u32; plan.sequence.len() + 1] } else { Vec::new() };
             let mut open: Vec<usize> = Vec::new();
             for (p, idx) in plan.sequence.iter().enumerate() {
+                let what = self.parts[*idx as usize];
                 if emitters {
-                    plan.emitters_before[p + 1] = plan.emitters_before[p] + matches!(instrs[*idx as usize], Instr::Particles(_)) as u32;
+                    plan.emitters_before[p + 1] = plan.emitters_before[p] + (what & part::EMITTER != 0) as u32;
                 }
-                match &instrs[*idx as usize] {
-                    Instr::Opacity(Some(_)) | Instr::Fade(_) | Instr::Effect(_) => open.push(p),
-                    Instr::Opacity(None) => {
-                        if let Some(o) = open.pop() {
-                            plan.closes[o] = p as u32;
-                        }
-                    }
-                    _ => {}
+                if what & part::HIDES != 0 {
+                    open.push(p);
+                } else if what & part::SHOWS != 0
+                    && let Some(o) = open.pop()
+                {
+                    plan.closes[o] = p as u32;
                 }
             }
             plan.made_for = Some((instrs_id, self.order.clone(), self.skip.clone()));
         }
         let (asleep, sequence, closes, emitters_before) = (&plan.asleep, &plan.sequence, &plan.closes, &plan.emitters_before);
         if self.stretches_for.as_ref().is_none_or(|(i, o)| *i != instrs_id || *o != self.order) {
-            self.stretch_list = Self::find_stretches(instrs, sequence);
+            let was_list = std::mem::replace(&mut self.stretch_list, Self::find_stretches(&self.parts, sequence));
             if std::env::var_os("PLEAMAR_DEBUG_STRETCHES").is_some() {
                 let covered: usize = self.stretch_list.iter().map(|s| s.to - s.from).sum();
                 let mut sizes: Vec<usize> = self.stretch_list.iter().map(|s| s.to - s.from).collect();
@@ -2996,24 +3081,49 @@ impl DrawList {
             for (k, s) in self.stretch_list.iter().enumerate() {
                 self.stretch_at[s.from] = k as u32;
             }
-            self.kept = (0..self.stretch_list.len()).map(|_| None).collect();
-            self.text_stretches.clear();
-            let mut named = Vec::new();
+            let mut was_kept = std::mem::replace(&mut self.kept, (0..self.stretch_list.len()).map(|_| None).collect());
+            let mut was_names = std::mem::take(&mut self.stretch_names);
+            let mut names: Vec<Option<Box<[u32]>>> = vec![None; self.stretch_list.len()];
+            if !was_sequence.is_empty() {
+                // Each one that was, by the instruction it starts at: the texts it names are the same
+                // ones, and what it made is still good if it was kept.
+                let mut was_at: std::collections::HashMap<u32, usize, std::hash::BuildHasherDefault<crate::scene::KeyHasher>> = Default::default();
+                for (k, w) in was_list.iter().enumerate() {
+                    was_at.insert(was_sequence[w.from], k);
+                }
+                for (k, s) in self.stretch_list.iter().enumerate() {
+                    let own = &sequence[s.from..s.to];
+                    let Some(&w) = was_at.get(&own[0]) else { continue };
+                    let was = was_list[w];
+                    if was_sequence[was.from..was.to] != *own || spliced.iter().any(|r| own.iter().any(|i| r.contains(&(*i as usize)))) {
+                        continue;
+                    }
+                    names[k] = was_names.get_mut(w).map(std::mem::take);
+                    self.kept[k] = was_kept[w].take().map(|mut kept| {
+                        for (a, b) in &mut kept.hidden_ranges {
+                            *a = (*a as usize + s.from - was.from) as u32;
+                            *b = (*b as usize + s.from - was.from) as u32;
+                        }
+                        kept
+                    });
+                }
+                self.read_by_kept(c);
+            }
             for (k, s) in self.stretch_list.iter().enumerate() {
-                named.clear();
+                if names[k].is_some() {
+                    continue;
+                }
+                let mut named = Vec::new();
                 for &idx in &sequence[s.from..s.to] {
-                    texts_named(&instrs[idx as usize], tip, &mut named);
+                    if self.parts[idx as usize] & part::NAMES != 0 {
+                        texts_named(&instrs[idx as usize], tip, &mut named);
+                    }
                 }
                 named.sort_unstable();
                 named.dedup();
-                for &t in &named {
-                    let t = t as usize;
-                    if self.text_stretches.len() <= t {
-                        self.text_stretches.resize_with(t + 1, Vec::new);
-                    }
-                    self.text_stretches[t].push(k as u32);
-                }
+                names[k] = Some(named.into());
             }
+            self.stretch_names = names.into_iter().flatten().collect();
             self.stretches_for = Some((instrs_id, self.order.clone()));
         }
         if !copying {
@@ -3023,27 +3133,23 @@ impl DrawList {
         }
         // The texts that changed since the last composing: the stretches that name them are put
         // together again; every other one is still what it was.
-        if same_key {
+        if same_key || respliced {
+            let mut changed: Vec<u32> = Vec::new();
             for (t, (was, now)) in self.copy_texts.iter_mut().zip(texts).enumerate() {
                 if was != now {
                     was.clone_from(now);
-                    for &k in self.text_stretches.get(t).map_or(&[][..], Vec::as_slice) {
-                        self.kept[k as usize] = None;
-                    }
+                    changed.push(t as u32);
                 }
             }
+            self.forget_naming(&changed);
         }
         // The field being written in (its cursor, its selection, what an input method composes):
         // only the stretches that name its text, the one it was and the one it is, show it.
         // (A cursor blinking put the whole scene together again at every blink.)
         if self.kept_field != field {
-            for t in [self.kept_field.as_ref(), field.as_ref()].into_iter().flatten().map(|v| v.text) {
-                for &k in self.text_stretches.get(t).map_or(&[][..], Vec::as_slice) {
-                    if let Some(x) = self.kept.get_mut(k as usize) {
-                        *x = None;
-                    }
-                }
-            }
+            let mut named: Vec<u32> = [self.kept_field.as_ref(), field.as_ref()].into_iter().flatten().map(|v| v.text as u32).collect();
+            named.sort_unstable();
+            self.forget_naming(&named);
             self.kept_field.clone_from(&field);
         }
         // Which kept stretches read a property written since: only those have their properties compared.
@@ -3057,18 +3163,7 @@ impl DrawList {
             }
         } else if self.by_prop_entries > 4 * self.kept.iter().flatten().map(|k| k.props.len()).sum::<usize>() + 100_000 {
             // Too many that no longer read it: made again from what is kept.
-            for v in &mut self.by_prop {
-                v.clear();
-            }
-            self.by_prop_entries = 0;
-            for (w, k) in self.kept.iter().enumerate() {
-                if let Some(k) = k {
-                    for &p in &k.props {
-                        self.by_prop[p as usize].push(w as u32);
-                    }
-                    self.by_prop_entries += k.props.len();
-                }
-            }
+            self.read_by_kept(c);
         }
         // And the same for the facts.
         if self.by_fact.len() != c.facts.len() {
@@ -3078,18 +3173,7 @@ impl DrawList {
                 *k = None;
             }
         } else if self.by_fact_entries > 4 * self.kept.iter().flatten().map(|k| k.facts.len()).sum::<usize>() + 100_000 {
-            for v in &mut self.by_fact {
-                v.clear();
-            }
-            self.by_fact_entries = 0;
-            for (w, k) in self.kept.iter().enumerate() {
-                if let Some(k) = k {
-                    for &f in &k.facts {
-                        self.by_fact[f as usize].push(w as u32);
-                    }
-                    self.by_fact_entries += k.facts.len();
-                }
-            }
+            self.read_by_kept(c);
         }
         self.suspect.clear();
         self.suspect.resize(self.stretch_list.len(), !tracked);

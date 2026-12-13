@@ -638,7 +638,7 @@ impl NodeKey {
 
 /// Hashes a `NodeKey` (already a handful of words) the way rustc's maps do.
 #[derive(Default)]
-struct KeyHasher(u64);
+pub(crate) struct KeyHasher(u64);
 
 impl std::hash::Hasher for KeyHasher {
     fn finish(&self) -> u64 {
