@@ -511,6 +511,30 @@ pub(crate) fn grown_whole(asked: &str, capacity: usize) -> bool {
     let_go_rows() && LIMITS.with(|l| l.borrow().as_ref().is_some_and(|l| l.wanted.get(asked).is_some_and(|w| *w >= capacity)))
 }
 
+/// Whether a list is made whole from the start: its rows past the first ones, `weight` statements
+/// each, come to `LIGHT` or less. ola's list of models (128 rows of eight) was read again with the
+/// whole scene each time it was opened, and once more a minute after it was closed: seconds of a
+/// core to save 560 instructions of 130 000. `PLEAMAR_ROWS_LIGHT=0`: none is.
+pub(crate) fn light(capacity: usize, weight: usize) -> bool {
+    #[cfg(test)] // (the tests' lists are light, and tell of lists that grow)
+    if !LIGHT_ON.with(Cell::get) {
+        return false;
+    }
+    if !LIMITS.with(|l| l.borrow().is_some()) || std::env::var_os("PLEAMAR_ROWS").is_some() || std::env::var_os("PLEAMAR_ROWS_OF").is_some() {
+        return false;
+    }
+    let most = std::env::var("PLEAMAR_ROWS_LIGHT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(LIGHT);
+    capacity.saturating_sub(FIRST).saturating_mul(weight) <= most
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LIGHT_ON: Cell<bool> = const { Cell::new(false) };
+}
+
+/// See `light`: about one drawing in a hundred of a big scene's.
+const LIGHT: usize = 1200;
+
 /// How many rows a `for` over `model`, of `capacity` records, makes in this reading.
 pub(crate) fn rows_for(model: &str, capacity: usize) -> usize {
     if capacity <= CUT_ABOVE {

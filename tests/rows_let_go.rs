@@ -44,6 +44,7 @@ fn film(let_go: &str) -> (String, Vec<image::RgbaImage>) {
         .env("PLEAMAR_SOCKETS", home.join("run"))
         .env("PLEAMAR_NO_SKILL_REFRESH", "1")
         .env("PLEAMAR_LAZY_ROWS", "0") // Exercise the lists that still grow by reading again.
+        .env("PLEAMAR_ROWS_LIGHT", "0") // (its rows are light: whole from the start otherwise)
         .env("PLEAMAR_LET_GO", let_go)
         .env("PLEAMAR_LET_GO_ROWS_SECS", "0.5");
     c.arg("--scene").arg(&scene).arg("--film").arg(&frames).args(["--no-hud", "--seconds", "6", "--fps", &FPS.to_string(), "--mouse", "emit:g1@500 emit:g2@2500"]);

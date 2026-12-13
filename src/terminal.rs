@@ -830,7 +830,7 @@ fn expand(f: &str) -> std::path::PathBuf {
 /// What each one says, told to the scene where it declared it: `NAME.title`
 /// and `NAME.folder` (texts), `NAME.alive`, `NAME.bell`, `NAME.focus`, `NAME.cols`, `NAME.rows` and
 /// `NAME.pid`, its shell's process, and `NAME.back`, how many lines back through its history it is shown (facts).
-pub fn report(scene: &Scene, facts: &mut crate::render::Facts, texts: &mut [String], to_logic: &Sender<Event>, hands: &mut Hands) {
+pub(crate) fn report(scene: &Scene, facts: &mut crate::render::Facts, texts: &mut crate::render::Said, to_logic: &Sender<Event>, hands: &mut Hands) {
     let look_folders = hands.folders_at.elapsed() > Duration::from_millis(700);
     if look_folders {
         hands.folders_at = Instant::now();

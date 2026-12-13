@@ -2518,6 +2518,26 @@ scene Headed {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_light_list_is_whole_from_the_start_and_a_heavy_one_is_not() {
+        crate::lazy::ROWS_OFF.with(|o| o.set(true));
+        let dir = std::env::temp_dir().join(format!("pleamar-rows-light-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("light.plm");
+        let heavy: String = (0..40).map(|k| format!("box {{ from: {k}, 0; size: 4, 4; color: #ffffff }}\n")).collect();
+        std::fs::write(
+            &path,
+            format!("language 0.14\nscene L {{ surface {{ size: 100, 100 }}\nmodel names max 128 {{ t: text }}\nmodel cards max 128 {{ t: text }}\ncolumn {{ at: 0, 0\nfor n in names {{ group {{ size: 90, 20\ntext n.t {{ at: 0, 0; size: 10; color: #ffffff }} }} }} }}\ncolumn {{ at: 0, 0\nfor c in cards {{ group {{ size: 90, 20\n{heavy} }} }} }} }}"),
+        )
+        .unwrap();
+        crate::language::rows::LIGHT_ON.with(|l| l.set(true));
+        let (scene, _) = super::read_file(path.to_str().unwrap()).unwrap();
+        crate::language::rows::LIGHT_ON.with(|l| l.set(false));
+        let cut: Vec<(&str, usize, usize)> = scene.rows.cut.iter().map(|r| (r.model.as_str(), r.made, r.capacity)).collect();
+        assert_eq!(cut, vec![("cards", crate::language::rows::FIRST, 128)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// One reading with more rows at a time (`GROWING`): the tests that grow take turns.
     static GROWING_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

@@ -65,9 +65,6 @@ impl Plan {
     }
 
     fn key(&self, slot: &LazySlot, props: &[Animated], facts: &[f32], words: &[String]) -> u64 {
-        fn mapped(ids: &[(u32, u32)], i: u32) -> usize {
-            ids.binary_search_by_key(&i, |a| a.0).map_or(i, |k| ids[k].1) as usize
-        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for &i in &self.props { h.write_u32(props[mapped(&slot.row_props, i)].x.to_bits()); }
         for &i in &self.facts { h.write_u32(facts[mapped(&slot.row_facts, i)].to_bits()); }
@@ -183,7 +180,7 @@ const REST_SHAPING: usize = 8;
 /// with `whole` (a film does not depend on how fast the machine is). While the wheel turns
 /// (`turning`) those out of sight wait.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, facts: &[f32], texts: &mut [String],
+pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, facts: &mut Facts, texts: &mut Said,
                       letters: &mut crate::text::Texts, readers: &mut Readers, rest: bool, turning: bool, whole: bool) -> Done {
     let mut out = Done::default();
     if !scene.lazy.slots.iter().any(|s| s.row) {
@@ -191,6 +188,26 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
     }
     let scale = letters.scale().to_bits();
     rt.measure_scale = Some(scale);
+    // Every one had its size and nothing their sizes read was written since: there it ends, without
+    // reading the words of a hundred and fifty records, which standing still was 40 % of ola's CPU.
+    let as_now = (rt.generation, texts.said, scale);
+    if rest {
+        let LazyRuntime { rows_read, rows_written, .. } = rt;
+        let mut moved = false;
+        for k in 0..2 {
+            if k == 0 { props.take_written(LOOK_ROWS, rows_written); } else { facts.take_written(FLOOK_ROWS, rows_written); }
+            moved |= rows_read.as_ref().is_none_or(|r| {
+                let bits = if k == 0 { &r.0 } else { &r.1 };
+                rows_written.iter().any(|&i| bits.get(i as usize >> 6).is_some_and(|w| w & (1 << (i & 63)) != 0))
+            });
+        }
+        if !moved && rt.rows_sized == Some(as_now) {
+            return out;
+        }
+        rt.rows_sized = None;
+    }
+    let facts: &[f32] = facts;
+    let texts: &mut [String] = &mut texts.all;
     let c = Ctx { props, facts, seen: None };
     struct Row { slot: usize, key: u64, list: Option<u32>, near: bool, far: f32, guess: bool }
     let mut rows: Vec<Row> = Vec::new();
@@ -225,6 +242,12 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         rows.push(Row { slot: i, key, list, near: near && placed, far, guess: holds && !whole });
     }
     if rows.is_empty() {
+        if rest {
+            rt.rows_sized = Some(as_now);
+            if rt.rows_read.is_none() {
+                rt.rows_read = Some(rows_read(scene, &mut rt.plans));
+            }
+        }
         return out;
     }
     // The pieces stamped now say how tall their kind is.
@@ -354,6 +377,36 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         rt.slots[i].sized = true;
     }
     out
+}
+
+/// What the sizes of the rows read (`Plan::key`), and whether each is there: see `LazyRuntime::rows_read`.
+fn rows_read(scene: &Scene, plans: &mut std::collections::HashMap<u32, Plan>) -> (Vec<u64>, Vec<u64>) {
+    let mut bits = (Vec::new(), Vec::new());
+    let mut set = |facts: bool, i: usize| {
+        let b: &mut Vec<u64> = if facts { &mut bits.1 } else { &mut bits.0 };
+        if b.len() <= i >> 6 {
+            b.resize((i >> 6) + 1, 0);
+        }
+        b[i >> 6] |= 1 << (i & 63);
+    };
+    for slot in scene.lazy.slots.iter().filter(|s| s.row) {
+        let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
+        let plan = plans.entry(slot.proto).or_insert_with(|| Plan::new(&scene.lazy.protos[slot.proto as usize], sites));
+        let mut there = IdCollector::default();
+        there.opt(&slot.present);
+        for i in plan.props.iter().map(|&i| mapped(&slot.row_props, i)).chain(there.props.iter().map(|&i| i as usize)) {
+            set(false, i);
+        }
+        for i in plan.facts.iter().map(|&i| mapped(&slot.row_facts, i)).chain(there.facts.iter().map(|&i| i as usize)) {
+            set(true, i);
+        }
+    }
+    bits
+}
+
+/// A prototype's number, as this row has it.
+fn mapped(ids: &[(u32, u32)], i: u32) -> usize {
+    ids.binary_search_by_key(&i, |a| a.0).map_or(i, |k| ids[k].1) as usize
 }
 
 fn set_size(slot: &LazySlot, size: [f32; 2], props: &mut Props, readers: &mut Readers) -> bool {

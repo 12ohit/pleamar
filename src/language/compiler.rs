@@ -9644,7 +9644,7 @@ impl<'a> Compiler<'a> {
                 // Only the rows its list has reached (`rows`), a window the layout works out too: its
                 // copies past the slice the logic sent are not there either (`count`), and its window
                 // moves by the model's `max`, not by the copies made.
-                let made = self.rows_made(&model, capacity, &from);
+                let made = self.rows_made(&model, capacity, &from, n.body.as_deref().unwrap_or(&[]));
                 let from = auto.clone().unwrap_or(from);
                 for k in 0..made {
                     let mut it = self.for_iteration(&var, &model, k, &from, keyed);
@@ -10743,7 +10743,9 @@ impl<'a> Compiler<'a> {
     /// How many rows a `for` over `model` makes: in a scene read from a file, a big model's
     /// `for` makes the ones its list has reached so far (`rows`), and the scene says so.
     /// One that starts further on (`from`) is a window over its list: all of them.
-    fn rows_made(&mut self, model: &str, capacity: usize, from: &Expr) -> usize {
+    /// One whose rows are light all together is made whole: what they take is less than reading the
+    /// scene again each time the list grows and is let go (`rows::light`).
+    fn rows_made(&mut self, model: &str, capacity: usize, from: &Expr, body: &[Entry]) -> usize {
         if self.lazy.row_proto || from.literal_value() != Some(0.0) {
             return capacity;
         }
@@ -10751,6 +10753,12 @@ impl<'a> Compiler<'a> {
             return self.inner_rows_made(model, capacity);
         }
         let made = super::rows::rows_for(model, capacity);
+        if made < capacity || super::rows::grown_whole(model, capacity) {
+            let light = super::rows::light(capacity, self.weight(body, &mut Vec::new(), 0));
+            if light {
+                return capacity;
+            }
+        }
         // Grown to all its rows, it is still noted: so that they can be let go (`rows::shrunk`).
         if made < capacity || super::rows::grown_whole(model, capacity) {
             let Some(count) = self.facts.get(&format!("{model}.count")).copied() else { return capacity };
@@ -10807,7 +10815,7 @@ impl<'a> Compiler<'a> {
     /// A loose `for`, outside a stack: each iteration is painted where it says, if it exists.
     fn for_loop(&mut self, n: &'a Node, c: &mut Cur) -> R<()> {
         let (var, model, capacity, from, keyed) = self.for_head(c)?;
-        for k in 0..self.rows_made(&model, capacity, &from) {
+        for k in 0..self.rows_made(&model, capacity, &from, n.body.as_deref().unwrap_or(&[])) {
             let mark = self.rules.len();
             let env = self.for_iteration(&var, &model, k, &from, keyed);
             let is_present = env.visible.clone().unwrap();

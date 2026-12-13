@@ -512,8 +512,9 @@ pub fn run(
     let mut zone_memo = ZoneMemo::default();
     // The zones' hover and press springs, as they were last pointed (see where they are pointed).
     let mut zs = ZoneSprings::default();
-    // The properties written since the drawing was last remembered (`ComposeMemo`): the list, which
-    // of them are on it, and what was taken from `Props` this time.
+    // The facts written since the drawing was last remembered (`ComposeMemo`).
+    let mut memo_facts: Vec<u32> = Vec::new();
+    // The properties, too: the list, which of them are on it, and what was taken from `Props` this time.
     let (mut memo_pend, mut memo_marked, mut memo_take): (Vec<u32>, Vec<bool>, Vec<u32>) = Default::default();
     let mut draw_take: Vec<u32> = Vec::new();
     // Where a field's `.mention` text and `.mentioning` fact are (see where they are written).
@@ -651,7 +652,7 @@ pub fn run(
     // text and picture laid out; the logic then hears `shown` (`SCENES_SHOWN`).
     let mut scenes_placed = 0u64;
     let mut shown_pending: Option<(u64, Instant, std::time::Instant)> = None;
-    let mut texts: Vec<String> = Vec::new();
+    let mut texts = Said::default();
     // The language the texts are shown in right now (`locale`, with `translations`).
     let mut shown_locale: Option<usize> = None;
     let mut key_repeat: Option<(u32, u32)> = Some((400, 33));
@@ -1355,8 +1356,9 @@ pub fn run(
                             if fresh.surface().height == 0 { size.1 } else { fresh.surface().height as f32 + hud },
                         );
                     }
-                    let mut old_texts: std::collections::HashMap<&str, String> = scene.texts.iter().map(|t| t.0).zip(std::mem::take(&mut texts)).collect();
-                    texts = fresh.texts.iter().map(|(n, initial)| old_texts.remove(n).unwrap_or_else(|| initial.clone())).collect();
+                    let mut old_texts: std::collections::HashMap<&str, String> = scene.texts.iter().map(|t| t.0).zip(std::mem::take(&mut texts.all)).collect();
+                    texts.all = fresh.texts.iter().map(|(n, initial)| old_texts.remove(n).unwrap_or_else(|| initial.clone())).collect();
+                    texts.said += 1;
                     shown_locale = None;
                     // Read again with more rows, its pictures and fonts are the ones it had: what the
                     // workshop laid out and made stays (made again, every text was blank for a frame).
@@ -1645,7 +1647,8 @@ pub fn run(
                     if let Some(its_own) = scene.surfaces.get(n.view.surface).filter(|s| s.name.is_empty() || (no_main && s.name == first)) {
                         let k = its_own.instance;
                         if let Some(i) = scene.texts.iter().position(|t| t.0 == format!("screen.{k}.name")) {
-                            texts.resize(scene.texts.len().max(texts.len()), String::new());
+                            let many = scene.texts.len().max(texts.len());
+                            texts.resize(many, String::new());
                             texts[i] = n.name.clone();
                             let _ = to_logic.send(Event::Text(scene.texts[i].0, n.name.clone()));
                         }
@@ -2690,7 +2693,9 @@ pub fn run(
         }
         macro_rules! take_new {
             ($resources:ident, $plugins:ident, $changed:ident) => {
-                texts.extend(scene.texts[$resources.0..].iter().map(|(_, v)| v.clone()));
+                if scene.texts.len() > $resources.0 {
+                    texts.extend(scene.texts[$resources.0..].iter().map(|(_, v)| v.clone()));
+                }
                 if scene.signals.len() != $resources.1 {
                     crate::scene::LOGIC_HEARS.lock().unwrap().extend(scene.signals[$resources.1..].iter().filter(|s| s.1).map(|s| s.0));
                 }
@@ -2716,7 +2721,7 @@ pub fn run(
                     for (entry, &live) in fs.iter_mut().zip(facts.iter()) {
                         entry.1 = live;
                     }
-                    for (entry, live) in ts.iter_mut().zip(&texts) {
+                    for (entry, live) in ts.iter_mut().zip(texts.iter()) {
                         entry.1.clone_from(live);
                     }
                     let plugins: Vec<_> = plugins.into_iter().filter(|p| $plugins.contains(&p.name)).collect();
@@ -2732,7 +2737,7 @@ pub fn run(
                 // (Turning the wheel, the round is for what comes into view.)
                 let turning = wheel_latch.is_some_and(|l| crate::clock::now().saturating_duration_since(l.at) < WHEEL_LATCH);
                 for _ in 0..5 {
-                    let done = row_size::measure(&scene, &mut lazy_rt, &mut props, &facts, &mut texts, &mut letters, &mut readers, $rest, turning, filming && !*row_size::SLOWLY);
+                    let done = row_size::measure(&scene, &mut lazy_rt, &mut props, &mut facts, &mut texts, &mut letters, &mut readers, $rest, turning, filming && !*row_size::SLOWLY);
                     resized |= done.resized;
                     unit_measured |= done.rest_resized;
                     if $rest && done.left {
@@ -6423,7 +6428,7 @@ pub fn run(
                 m.size == size
                     && m.view == view
                     && m.views == draw.views
-                    && m.texts == texts
+                    && (m.said == texts.said || m.texts == *texts)
                     && m.window_tex == draw.window_tex
                     && m.terms == term_versions
                     && m.skip == draw.skip
@@ -6667,6 +6672,7 @@ pub fn run(
                 views: Vec::new(),
                 facts: Vec::new(),
                 texts: Vec::new(),
+                said: 0,
                 window_tex: Vec::new(),
                 terms: Vec::new(),
                 props: Vec::new(),
@@ -6679,10 +6685,20 @@ pub fn run(
             m.size = size;
             m.view = view;
             m.views.clone_from(&draw.views);
-            m.facts.clear();
-            m.facts.extend_from_slice(&facts);
-            if m.texts.len() == texts.len() {
-                for (a, b) in m.texts.iter_mut().zip(&texts) {
+            facts.take_written(FLOOK_COMPOSE_MEMO, &mut memo_facts);
+            if m.facts.len() == facts.len() {
+                for &k in &memo_facts {
+                    m.facts[k as usize] = facts[k as usize];
+                }
+            } else {
+                m.facts.clear();
+                m.facts.extend_from_slice(&facts);
+            }
+            let said_was = std::mem::replace(&mut m.said, texts.said);
+            if said_was == texts.said && m.texts.len() == texts.len() {
+                // (None written since.)
+            } else if m.texts.len() == texts.len() {
+                for (a, b) in m.texts.iter_mut().zip(texts.iter()) {
                     if a != b {
                         a.clone_from(b);
                     }
@@ -10818,16 +10834,40 @@ impl Readers {
     }
 }
 
+/// What the scene's texts say now, and how many times any may have been written (whoever asks for
+/// them to write counts as one).
+#[derive(Default)]
+pub(crate) struct Said {
+    all: Vec<String>,
+    said: u64,
+}
+
+impl std::ops::Deref for Said {
+    type Target = Vec<String>;
+    fn deref(&self) -> &Vec<String> {
+        &self.all
+    }
+}
+
+impl std::ops::DerefMut for Said {
+    fn deref_mut(&mut self) -> &mut Vec<String> {
+        self.said += 1;
+        &mut self.all
+    }
+}
+
 /// Those that keep an eye on what the properties are (`Props::take_written`): each pass of the
 /// readers (before the rules, the behaviors, after the springs), the rules' `on change`s, the
 /// zones' hover and press springs, the zones' boxes (`ZoneMemo`), the stretches of the drawing
 /// (`DrawList::compose`) and whether the drawing holds at all (`ComposeMemo`).
-const LOOKERS: usize = 8;
+const LOOKERS: usize = 9;
 const LOOK_RULES: usize = 3;
 const LOOK_ZONE_SPRINGS: usize = 4;
 const LOOK_ZONES: usize = 5;
 const LOOK_DRAW: usize = 6;
 const LOOK_COMPOSE_MEMO: usize = 7;
+/// The heights of the rows not stamped (`row_size::measure`).
+const LOOK_ROWS: usize = 8;
 
 /// The scene's properties, and which of them were written since each one that keeps an eye on
 /// them last looked. Whoever writes one goes through here (there is no other way to write them),
@@ -10837,7 +10877,7 @@ const LOOK_COMPOSE_MEMO: usize = 7;
 pub(crate) struct Props {
     all: Vec<Animated>,
     /// For each property, a bit for each looker that has it on its list.
-    listed: Vec<u8>,
+    listed: Vec<u16>,
     lists: [Vec<u32>; LOOKERS],
     /// Every property that is not exactly still is here (and some that are).
     moving: Vec<u32>,
@@ -10850,7 +10890,7 @@ pub(crate) struct Props {
     pub(crate) writers: std::collections::HashMap<&'static std::panic::Location<'static>, u64>,
 }
 
-const LISTED_ALL: u8 = ((1u16 << LOOKERS) - 1) as u8;
+const LISTED_ALL: u16 = (1 << LOOKERS) - 1;
 
 /// Exactly still: where it is going, with no speed. A spring like this is not stepped (`Animated::step`
 /// returns at once) and rests (`at_rest`); settling it changes nothing.
@@ -11096,9 +11136,11 @@ impl Props {
 /// (before the rules, the behaviors, after the springs: the same numbers as their passes), whether
 /// what is bound has to be brought up to date before the rules (`FACTS_AT_BINDS`), and the
 /// stretches of the drawing (`DrawList::compose`).
-const FACT_LOOKERS: usize = 5;
+const FACT_LOOKERS: usize = 7;
 const FLOOK_AT_BINDS: usize = 3;
 const FLOOK_DRAW: usize = 4;
+const FLOOK_ROWS: usize = 5;
+const FLOOK_COMPOSE_MEMO: usize = 6;
 const FACT_LISTED_ALL: u8 = ((1u16 << FACT_LOOKERS) - 1) as u8;
 
 /// The scene's facts, and which of them were written since each one that keeps an eye on them last
@@ -11981,6 +12023,8 @@ struct ComposeMemo {
     props: Vec<(f32, f32)>,
     seen: crate::scene::Seen,
     texts: Vec<String>,
+    /// `Said::said` then: while it is the same, so are they.
+    said: u64,
     window_tex: Vec<Option<crate::gpu::WindowTex>>,
     /// How each terminal's screen was (`crate::terminal::versions`).
     terms: Vec<(&'static str, u64)>,

@@ -2007,6 +2007,13 @@ pub struct LazyRuntime {
     /// The row lists whose first frame was measured: until then no row has a place yet.
     pub placed_lists: std::collections::HashSet<u32>,
     pub measure_scale: Option<u32>,
+    /// Every row that is there had its size when they were last looked at: while this is the same
+    /// —attached and let go, the texts written, the scale— and nothing in `rows_read` is written, it
+    /// has it still (`row_size::measure`).
+    pub(crate) rows_sized: Option<(u64, u64, u32)>,
+    /// What the rows' sizes and whether they are there read: a bit for each property, and each fact.
+    pub(crate) rows_read: Option<(Vec<u64>, Vec<u64>)>,
+    pub(crate) rows_written: Vec<u32>,
     /// The scrolls of the lists that hold what is seen where it is (`keep:`), and of those that
     /// follow their end (`stick:`) with the fact that says they do now.
     pub keep_scrolls: std::collections::HashSet<u32>,
@@ -2076,6 +2083,8 @@ impl LazyRuntime {
         self.keep_scrolls.clear();
         self.stick_scrolls.clear();
         self.measure_scale = None;
+        self.rows_sized = None;
+        self.rows_read = None;
         self.plans.clear();
         self.reads_of.clear();
         self.swap_now.clear();

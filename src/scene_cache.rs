@@ -37,6 +37,7 @@ const ENV: &[&str] = &[
     "PLEAMAR_LIVE_VALUES",
     "PLEAMAR_STAMP",
     "PLEAMAR_ROWS",
+    "PLEAMAR_ROWS_LIGHT",
     "PLEAMAR_LAZY_ROWS",
     "PLEAMAR_LET_GO",
     "PLEAMAR_LIB_PATH",
