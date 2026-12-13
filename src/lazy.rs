@@ -266,6 +266,12 @@ pub struct LazySlot {
     pub row_scroll: Option<PropId>,
     #[serde(default)]
     pub row_at: Option<Expr>,
+    /// A row as an instance: whether its span is inside what the list shows, and how much the list
+    /// shows along: the rows in sight are made exact before the paint, the rest over later frames.
+    #[serde(default)]
+    pub row_in_view: Option<Expr>,
+    #[serde(default)]
+    pub row_seen: Option<Expr>,
     /// What the slot is: `None`, a row's branch (made from its row's template: names carried from
     /// the prototype's row to `row_k`, its row presence read for `row_k`); `Some`, an instance of a
     /// unit mounted at a site (`crate::units::add_instance`), which may itself be inside a row. An
@@ -345,7 +351,7 @@ impl LazySlot {
 
     pub fn at_choice(&self) -> Self {
         Self {
-            row: false, present: None, row_scroll: None, row_at: None,
+            row: false, present: None, row_scroll: None, row_at: None, row_in_view: None, row_seen: None,
             proto: self.proto, row_k: self.row_k, when: self.when.clone(),
             at_instr: self.at_instr, at_behavior: self.at_behavior, at_rule: self.at_rule,
             size_w: self.size_w, size_h: self.size_h, under: self.under.clone(),
@@ -1085,7 +1091,7 @@ pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
         v
     };
     let slot = LazySlot {
-        row: false, present: None, row_scroll: None, row_at: None,
+        row: false, present: None, row_scroll: None, row_at: None, row_in_view: None, row_seen: None,
         proto: 0,
         row_k: proto.row_k,
         when: Expr::K(1.0),
@@ -1868,6 +1874,11 @@ pub struct SlotState {
     /// (measured again when they change while it is detached).
     pub measured: Option<u64>,
     pub seen_record: bool,
+    /// Its record was there when it was last looked at: one that just appeared is measured whole.
+    pub present_seen: bool,
+    /// Among its row's mount sites, which one it is (the row prototype's order), for the size a
+    /// row measured per site and candidate.
+    pub site: u32,
     pub text_sizes: Vec<(usize, f32)>,
 }
 
@@ -1893,6 +1904,17 @@ pub struct LazyRuntime {
     pub total_reuses: usize,
     pub total_detaches: usize,
     pub total_measures: usize,
+    /// The size a row measured for one of its sites and the candidate shown then: `(row key, site,
+    /// candidate)` -> size. A row seen once keeps exactly its height while far (`14.1`).
+    pub site_sizes: HashMap<u64, [f32; 2]>,
+    /// The lists whose first frame was measured (from the end while stuck), and the scroll each
+    /// row list had when it was last measured: idle frames measure nothing.
+    pub covered_scrolls: std::collections::HashSet<u32>,
+    /// The scroll property of every list with a `stick:`: its rows are attached after the stick has
+    /// put the scroll where this frame shows it, never before (or a chat at its end attaches its top).
+    pub stick_scrolls: std::collections::HashSet<u32>,
+    pub scroll_seen: HashMap<u32, f32>,
+    pub measure_scale: Option<u32>,
     pub first_sizes: Vec<(usize, [f32; 2], [f32; 2])>,
     /// The last size a prototype's instance measured, by proto: a row far from the view whose
     /// piece is not attached is measured with the one last known (§14).
@@ -1947,6 +1969,11 @@ impl LazyRuntime {
         self.first_sizes.clear();
         self.last_sizes.clear();
         self.total_measures = 0;
+        self.site_sizes.clear();
+        self.covered_scrolls.clear();
+        self.stick_scrolls.clear();
+        self.scroll_seen.clear();
+        self.measure_scale = None;
         self.plans.clear();
         self.swap_now.clear();
         self.carry.clear();
@@ -2013,7 +2040,7 @@ impl LazyRuntime {
         let Some(sites) = l.nested.get(&row.proto) else { return };
         let mut reloc = ProtoReloc::new(&l.protos[row.proto as usize], row, self.slots[parent].block.as_ref().unwrap());
         let made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize))).collect();
-        for site in made {
+        for (ordinal, site) in made.into_iter().enumerate() {
             let i = if let Some(i) = self.free_sites.pop() {
                 l.slots[i] = site;
                 i
@@ -2023,9 +2050,20 @@ impl LazyRuntime {
                 self.slots.len() - 1
             };
             self.slots[i].parent = Some(parent);
+            self.slots[i].site = ordinal as u32;
             self.slots[parent].children.push(i);
         }
         self.reads = None;
+    }
+
+    /// The key of one row-measured site size: the row's measured key, the site and the candidate.
+    pub fn site_key(row_key: u64, site: u32, proto: u32) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        row_key.hash(&mut h);
+        site.hash(&mut h);
+        proto.hash(&mut h);
+        h.finish()
     }
 
     pub fn drop_sites(&mut self, scene: &mut Scene, parent: usize) {

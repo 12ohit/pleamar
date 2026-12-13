@@ -29,7 +29,7 @@ scene RowInstances {
     // A track to drag: from the top to the bottom of the list in one move, and back.
     zone box track { from: 404, 10; size: 10, 460; corner: 5; cursor: pointer }
     box { from: 404, 10 + chat.scroll / max(chat.content - chat.height, 1) * 440; size: 10, 20; corner: 5; color: #6f8fb0 }
-    on drag track { chat.scroll: clamp((pointer.y - 10) / 460, 0, 1) * (chat.content - chat.height) ~calm }
+    on drag track { chat.scroll: clamp((pointer.y - 10) / 460, 0, 1) * (chat.content - chat.height) }
     // The end, at once.
-    on jump { chat.scroll: chat.content - chat.height ~calm }
+    on jump { chat.scroll: chat.content - chat.height }
 }

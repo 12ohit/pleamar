@@ -1,0 +1,10 @@
+// The other candidate: narrower and larger, so the same words take many more lines.
+library Narrow {
+    text body = ""
+    component Piece(body: text = "", room: number = 360) {
+        size: room, col.height
+        column col { size: room, col.height; padding: 8; gap: 2
+            text body { width: room / 2 - 16; size: 20; weight: 700; color: #f2e9d8; lines: 0 }
+        }
+    }
+}

@@ -9306,6 +9306,8 @@ impl<'a> Compiler<'a> {
                     sl.row = true;
                     sl.row_scroll = Some(*prop);
                     sl.row_at = Some(at.clone());
+                    sl.row_in_view = Some((at.clone() + len.clone()).gt(s.clone()) * (s.clone() + seen.clone()).gt(at.clone()));
+                    sl.row_seen = Some(seen.clone());
                 }
             }
             let shift = Expr::K(0.0) - prop.e().max(Expr::K(0.0)).min(until);

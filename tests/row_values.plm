@@ -1,0 +1,29 @@
+// expect: ok
+language 0.14
+// A list whose rows hold one of two pieces chosen by a value (as ola's chat does), each piece's
+// height coming from its wrapped text; some rows are never seen. With rows as instances a far row
+// uses the size its site measured when it was last seen (or the candidate's last), not another
+// row's: what is seen must not move when a far piece's estimate is corrected.
+scene RowValues {
+    surface { size: 440, 480 }
+    model said max 400 {
+        id: number
+        piece: number
+        body: text
+    }
+    event stop ->
+    box { from: 0, 0; size: 440, 480; color: #11161b }
+    column chat { at: 10, 10; view: 380, 460; step: 400; gap: 6; padding: 4; keep: visible
+        for m in said key m.id {
+            column { gap: 2
+                text "message {m.id}" { show: m.piece == 0; width: 372; size: 12; color: #e8edf2 }
+                column { show: m.piece > 0
+                    mount m.piece of {
+                        1: "values/wide.plm" as wide
+                        2: "values/narrow.plm" as narrow
+                    } Piece(body: m.body, room: 372)
+                }
+            }
+        }
+    }
+}

@@ -239,6 +239,8 @@ impl<'a> Compiler<'a> {
             present: None,
             row_scroll: None,
             row_at: None,
+            row_in_view: None,
+            row_seen: None,
         });
         self.lazy.slot_rule_nodes.push((slot_idx, at_rule_node));
         self.last_size = Some((size_w.e(), size_h.e()));
