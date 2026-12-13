@@ -202,6 +202,10 @@ pub struct DrawList {
     /// instructions name (`texts_named`), in order: a text that changes puts only those together
     /// again. (A reply streaming in a chat made the whole scene again at every line.)
     copy_texts: Vec<String>,
+    /// How many times the texts had been written, as whoever calls `compose` counts them, and when
+    /// `copy_texts` was last compared with them: the same, and there is nothing to compare.
+    pub texts_said: Option<u64>,
+    copy_said: Option<u64>,
     stretch_names: Vec<Box<[u32]>>,
     /// What the whole drawing read, while each stretch's own reads are told apart.
     reads: Seen,
@@ -613,13 +617,13 @@ pub struct FieldView {
 #[derive(Clone)]
 pub struct PlacedText {
     pub at: usize,
-    pub text: String,
+    pub text: std::sync::Arc<str>,
     pub layout: std::sync::Arc<crate::text::Layout>,
     pub origin: (f32, f32),
     pub affine: Affine,
     pub limit: Option<[f32; 4]>,
     /// Its pictures among the words: copied, each is its words.
-    pub pictures: Vec<crate::markdown::InlinePicture>,
+    pub pictures: std::sync::Arc<[crate::markdown::InlinePicture]>,
 }
 
 impl PlacedText {
@@ -1677,7 +1681,7 @@ impl DrawList {
             return;
         }
         for k in &mut self.kept {
-            if k.as_ref().is_some_and(|k| k.keys.iter().any(|w| matches!(w, crate::text::WorkingKey::Layout(l) if layouts.contains(l)))) {
+            if k.as_ref().is_some_and(|k| k.keys.iter().any(|w| matches!(w, crate::text::WorkingKey::Layout(l) if layouts.contains(&**l)))) {
                 *k = None;
             }
         }
@@ -3154,7 +3158,10 @@ impl DrawList {
         }
         // The texts that changed since the last composing: the stretches that name them are put
         // together again; every other one is still what it was.
-        if same_key || respliced {
+        let said = self.texts_said.take();
+        let as_they_were = said.is_some() && said == self.copy_said;
+        self.copy_said = said;
+        if (same_key || respliced) && !as_they_were {
             let mut changed: Vec<u32> = Vec::new();
             for (t, (was, now)) in self.copy_texts.iter_mut().zip(texts).enumerate() {
                 if was != now {
@@ -3476,7 +3483,6 @@ impl DrawList {
                         if k.any_hidden {
                             self.hidden_ranges.extend_from_slice(&k.hidden_ranges);
                         }
-                        tip.note_again(&k.keys);
                         for f in &k.facts {
                             self.reads.fact(*f as usize);
                         }
@@ -4495,7 +4501,7 @@ impl DrawList {
                                 });
                             }
                         }
-                        self.selectable.push(PlacedText { at: idx, text: text.to_owned(), layout: m.clone(), origin: (x0, y0), affine, limit, pictures: md_inline.to_vec() });
+                        self.selectable.push(PlacedText { at: idx, text: text.into(), layout: m.clone(), origin: (x0, y0), affine, limit, pictures: md_inline.into() });
                     }
                     // Its pictures among the words, each in the box its letter took: the cell of its
                     // sheet the clock is at (the first with less motion), woken for the next one.
