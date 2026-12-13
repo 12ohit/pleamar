@@ -60,6 +60,8 @@ pub enum Behind {
 /// numbers.
 #[derive(Default)]
 pub struct DrawList {
+    /// What composing changed and nobody took yet (`take_changes`).
+    changes: Changes,
     pub shapes: Vec<f32>,
     /// The box of each shape, in the scene's plane (empty, one that does not
     /// exist): when only some shapes of a body change, that is where it changed.
@@ -473,6 +475,20 @@ pub fn sole_window(elements: &[f32], groups: &[(Range<u32>, usize)], buffers: &[
         return Err("the window's buffer is not the monitor's size, pixel for pixel");
     }
     Ok(SoleWindow { buffer, opaque: e[2] == -2.0 })
+}
+
+/// Where the draw list may differ from what it was when somebody last took this: places in its lists,
+/// counted in floats (whole shapes, whole elements). `DrawList::compose` says it, as it knows what it
+/// put together and what it left as it was; the card writes those places and the damage is looked for
+/// in them alone. What is in no range is the same bit for bit and at the same place.
+#[derive(Default, Clone, Debug)]
+pub struct Changes {
+    /// Nothing is known: anything may have changed, its length too.
+    pub whole: bool,
+    pub shapes: Vec<Range<usize>>,
+    pub elements: Vec<Range<usize>>,
+    pub points: Vec<Range<usize>>,
+    pub stops: Vec<Range<usize>>,
 }
 
 /// The draw list of the previous frame, to know **where** something has changed.
@@ -1641,6 +1657,11 @@ impl DrawList {
 
     pub fn forget_kept(&mut self) {
         self.copy_key = None;
+    }
+
+    /// What may have changed since this was last asked, over as many composings as there were.
+    pub fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
     }
 
     /// What the workshop has delivered since the last composing: the stretches kept that asked
@@ -4690,6 +4711,7 @@ impl DrawList {
         if self.elements.is_empty() {
             self.elements.resize(PER_ELEMENT, 0.0);
         }
+        self.changes.whole = true;
         tip.end_frame();
         if let (Some(t0), Some(t1), Some(t2)) = (why_t0, why_t1, why_t2) {
             let t3 = std::time::Instant::now();
