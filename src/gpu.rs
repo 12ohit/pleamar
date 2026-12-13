@@ -43,6 +43,8 @@ const INITIAL_POINTS: usize = 1024;
 /// Floats (r, g, b, where) for the gradient stops.
 const INITIAL_STOPS: usize = 512;
 const INITIAL_ELEMENTS: usize = 1024;
+/// Two changed places of a store with fewer floats than this between them are written as one.
+const WRITTEN_TOGETHER: usize = 4096;
 
 /// What a region behind the surface is wanted for: glass the compositor
 /// blurs, glass that bends it (captured), or a shader that reads it (captured,
@@ -491,28 +493,97 @@ pub struct Changes {
     pub stops: Vec<Range<usize>>,
 }
 
+/// Where two lists of the same kind differ, in runs of whole `unit`s: looked for in the places `said`
+/// alone, or everywhere if nothing is known or one is longer than the other (then, its tail too).
+fn differing(old: &[f32], new: &[f32], said: Option<&[Range<usize>]>, unit: usize) -> Vec<Range<usize>> {
+    let (old, new): (&[u32], &[u32]) = (bytemuck::cast_slice(old), bytemuck::cast_slice(new));
+    let both = old.len().min(new.len()) / unit * unit;
+    let mut places = match said {
+        Some(said) if old.len() == new.len() => said.to_vec(),
+        _ => Vec::from([0..both]),
+    };
+    places.sort_unstable_by_key(|r| r.start);
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut add = |r: Range<usize>| match out.last_mut() {
+        Some(o) if o.end >= r.start => o.end = o.end.max(r.end),
+        _ => out.push(r),
+    };
+    let mut done = 0;
+    for r in places {
+        let (from, to) = ((r.start / unit * unit).max(done), r.end.next_multiple_of(unit).min(both));
+        if to <= from {
+            continue;
+        }
+        done = to;
+        if old[from..to] == new[from..to] {
+            continue;
+        }
+        for k in (from..to).step_by(unit) {
+            if old[k..k + unit] != new[k..k + unit] {
+                add(k..k + unit);
+            }
+        }
+    }
+    if new.len() > both {
+        add(both..new.len());
+    }
+    out
+}
+
 /// The draw list of the previous frame, to know **where** something has changed.
 /// Each surface pays for presenting a frame (~0.5 ms, see P11) even if nothing
 /// of its own changes: with one copy per monitor, the little ball breathing on
 /// one repainted the other too. Comparing bit by bit is much cheaper than that.
+/// It is also what the card holds (`Gpu::upload` is given what `differences` finds),
+/// so what is the same in both is not written again.
 #[derive(Default)]
 pub struct PreviousFrame {
     shapes: Vec<f32>,
     shape_bounds: Vec<[f32; 4]>,
     points: Vec<f32>,
+    tiles_from: usize,
     stops: Vec<f32>,
     elements: Vec<f32>,
     offscreen_groups: Vec<(Range<u32>, usize)>,
+    /// Which shapes changed, while they are looked at: kept so as not to ask for it every frame.
+    shape_changed: Vec<bool>,
     valid: bool,
 }
 
 impl PreviousFrame {
+    /// What is really different of what the drawing says may be (`DrawList::take_changes`): the
+    /// places the card has to be written, and where `changed_rects` looks. Exact, so never `whole`.
+    /// With `check`, what differs outside those places is told: the drawing left it out.
+    pub fn differences(&self, d: &DrawList, said: &Changes, check: bool) -> Changes {
+        let of = |known: bool| {
+            let places = |r: &'_ Vec<Range<usize>>| if known && !said.whole { Some(r.clone()) } else { None };
+            Changes {
+                whole: false,
+                shapes: differing(&self.shapes, &d.shapes, places(&said.shapes).as_deref(), PER_SHAPE),
+                elements: differing(&self.elements, &d.elements, places(&said.elements).as_deref(), PER_ELEMENT),
+                points: differing(&self.points, &d.points, places(&said.points).as_deref(), 1),
+                stops: differing(&self.stops, &d.stops, places(&said.stops).as_deref(), 4),
+            }
+        };
+        let found = of(true);
+        if check {
+            let all = of(false);
+            for (what, found, all) in [("shapes", &found.shapes, &all.shapes), ("elements", &found.elements, &all.elements), ("points", &found.points, &all.points), ("stops", &found.stops, &all.stops)] {
+                if found != all {
+                    eprintln!("check  · the drawing did not say all of what changed: {what} {all:?}, and it found {found:?}");
+                }
+            }
+            return all;
+        }
+        found
+    }
+
     /// The boxes —in the scene plane— of what has changed since the previous
     /// frame: the one from before and the one from now, because what leaves a
     /// surface also changes it. `false` if it cannot be known element by
     /// element —something has appeared or disappeared and the indices no
-    /// longer match—: then everything has changed.
-    pub fn changed_rects(&mut self, d: &DrawList, rects: &mut Vec<[f32; 4]>) -> bool {
+    /// longer match—: then everything has changed. `c`, what `differences` found.
+    pub fn changed_rects(&mut self, d: &DrawList, c: &Changes, rects: &mut Vec<[f32; 4]>) -> bool {
         rects.clear();
         fn bits(v: &[f32]) -> &[u32] {
             bytemuck::cast_slice(v)
@@ -520,27 +591,39 @@ impl PreviousFrame {
         // The bodies' tile tables at the end of `points` follow from the
         // shapes (`tile_bodies`), and so does where each starts (`a.w` of a
         // body's first shape): neither says anything the shapes do not.
-        let points = &d.points[..d.tiles_from.min(d.points.len())];
-        let same_layout = self.valid
+        let tiles_from = d.tiles_from.min(d.points.len());
+        let same_points = self.tiles_from == tiles_from && c.points.first().is_none_or(|r| r.start >= tiles_from);
+        let known = self.valid
             && self.shapes.len() == d.shapes.len()
-            && self.points.len() == points.len()
+            && self.tiles_from == tiles_from
             && self.stops.len() == d.stops.len()
             && self.elements.len() == d.elements.len()
             && self.offscreen_groups == d.offscreen_groups;
-        let known = same_layout && {
-            let same_points = bits(&self.points) == bits(points);
-            let same_stops = bits(&self.stops) == bits(&d.stops);
+        if known {
+            let same_stops = c.stops.is_empty();
             // A shape changes if its numbers change, or if it is a path and the points have changed.
-            let shape_changed: Vec<bool> = self
-                .shapes
-                .chunks_exact(PER_SHAPE)
-                .zip(d.shapes.chunks_exact(PER_SHAPE))
-                .map(|(a, b)| bits(&a[..3]) != bits(&b[..3]) || bits(&a[4..]) != bits(&b[4..]) || (!same_points && b[0] as u32 == 4))
-                .collect();
+            let shape_changed = &mut self.shape_changed;
+            shape_changed.clear();
+            shape_changed.resize(d.shapes.len() / PER_SHAPE, false);
+            let mut any = false;
+            for k in c.shapes.iter().flat_map(|r| r.start / PER_SHAPE..r.end / PER_SHAPE) {
+                let (a, b) = (&self.shapes[k * PER_SHAPE..(k + 1) * PER_SHAPE], &d.shapes[k * PER_SHAPE..(k + 1) * PER_SHAPE]);
+                let differs = bits(&a[..3]) != bits(&b[..3]) || bits(&a[4..]) != bits(&b[4..]);
+                shape_changed[k] = differs;
+                any |= differs;
+            }
+            if !same_points {
+                for (s, changed) in d.shapes.chunks_exact(PER_SHAPE).zip(shape_changed.iter_mut()) {
+                    if s[0] as u32 == 4 {
+                        (*changed, any) = (true, true);
+                    }
+                }
+            }
             let changed = |k: f32| k >= 0.0 && shape_changed.get(k as usize).copied().unwrap_or(true);
-            for (a, b) in self.elements.chunks_exact(PER_ELEMENT).zip(d.elements.chunks_exact(PER_ELEMENT)) {
+            let mut look = |k: usize, change: bool| {
+                let (a, b) = (&self.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT], &d.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT]);
                 // A clip is also a shape.
-                let change = bits(a) != bits(b) || b[32..36].iter().any(|&r| changed(r)) || (b[0] == 0.0 && !same_stops && b[15] > 0.5);
+                let change = change || b[32..36].iter().any(|&r| changed(r)) || (b[0] == 0.0 && !same_stops && b[15] > 0.5);
                 // A body is its shapes: if only some of them changed —a drawer
                 // that slides out of a bar the size of the screen—, it changed
                 // where they are, before and after, and as far as their melting
@@ -564,15 +647,40 @@ impl PreviousFrame {
                     rects.push([a[4], a[5], a[6], a[7]]);
                     rects.push([b[4], b[5], b[6], b[7]]);
                 }
+            };
+            let own = c.elements.iter().flat_map(|r| r.start / PER_ELEMENT..r.end / PER_ELEMENT);
+            if any || !same_stops {
+                // Any element may be made of what changed, so all of them are looked at.
+                let mut own = own.peekable();
+                for k in 0..d.element_count() {
+                    look(k, own.next_if_eq(&k).is_some());
+                }
+            } else {
+                own.for_each(|k| look(k, true));
             }
-            true
-        };
-        self.shapes.clone_from(&d.shapes);
-        self.shape_bounds.clone_from(&d.shape_bounds);
-        self.points.clear();
-        self.points.extend_from_slice(points);
-        self.stops.clone_from(&d.stops);
-        self.elements.clone_from(&d.elements);
+        }
+        // Only what differs is copied: the rest is the same already.
+        fn take(old: &mut Vec<f32>, new: &[f32], runs: &[Range<usize>]) {
+            old.resize(new.len(), 0.0);
+            for r in runs {
+                old[r.clone()].copy_from_slice(&new[r.clone()]);
+            }
+        }
+        take(&mut self.shapes, &d.shapes, &c.shapes);
+        take(&mut self.points, &d.points, &c.points);
+        take(&mut self.stops, &d.stops, &c.stops);
+        take(&mut self.elements, &d.elements, &c.elements);
+        // A path's box is its points', which its numbers do not say.
+        if same_points && self.shape_bounds.len() == d.shape_bounds.len() {
+            for k in c.shapes.iter().flat_map(|r| r.start / PER_SHAPE..r.end / PER_SHAPE) {
+                if let (Some(a), Some(b)) = (self.shape_bounds.get_mut(k), d.shape_bounds.get(k)) {
+                    *a = *b;
+                }
+            }
+        } else {
+            self.shape_bounds.clone_from(&d.shape_bounds);
+        }
+        self.tiles_from = tiles_from;
         self.offscreen_groups.clone_from(&d.offscreen_groups);
         self.valid = true;
         known
@@ -5116,6 +5224,8 @@ pub struct Gpu {
     capacity: (usize, usize, usize, usize),
     limit: usize,
     limit_warned: bool,
+    /// Which stores (shapes, elements, points, stops) were just made, with nothing in them yet.
+    store_new: [bool; 4],
     scene_group: wgpu::BindGroup,
     no_layers_group: wgpu::BindGroup,
     no_picture_view: wgpu::TextureView,
@@ -5817,7 +5927,7 @@ impl Gpu {
         }).create_view(&Default::default());
         let no_backdrop_group = Self::build_backdrop_group(&device, &pipeline, &nothing, &nothing, &sampler);
         #[allow(unused_mut)]
-        let mut g = Gpu { _gl_instance: gl_instance, effects_off, lens, blur, blur_sampler, blur_values: crate::blur::DEFAULT_VALUES, no_backdrop_group, can_copy, own_frames: Default::default(), adapter, device, queue, format, alpha, non_blocking, pipeline, late, veil: [veil_cut, veil_add], erase, soften, pipeline_layout, user_code: wants.code.clone(), lens_image: Default::default(), built_for_image: wants.picture, built_for_glass: wants.glass, lens_epoch: 0, shapes_buffer, elements_buffer, points_buffer, stops_buffer, atlas, atlas_view, glyphs, glyphs_view, windows, windows_view, windows_dims: (1, 1, 1), #[cfg(target_os = "linux")] dmabufs: Default::default(), #[cfg(target_os = "linux")] copies: Default::default(), #[cfg(target_os = "linux")] yuv: None, #[cfg(target_os = "linux")] thumbs: Default::default(), #[cfg(target_os = "linux")] fit: None, #[cfg(target_os = "linux")] hash: None, #[cfg(target_os = "linux")] summer: None, last_submission: Default::default(), render_modifiers: Vec::new(), sampler, backdrop_sampler, capacity: (INITIAL_SHAPES * PER_SHAPE, INITIAL_ELEMENTS * PER_ELEMENT, INITIAL_POINTS, INITIAL_STOPS), limit, limit_warned: false, scene_group, no_layers_group, no_picture_view, pictures: Default::default(), stream_planes: Default::default(), stream_yuv: None };
+        let mut g = Gpu { _gl_instance: gl_instance, effects_off, lens, blur, blur_sampler, blur_values: crate::blur::DEFAULT_VALUES, no_backdrop_group, can_copy, own_frames: Default::default(), adapter, device, queue, format, alpha, non_blocking, pipeline, late, veil: [veil_cut, veil_add], erase, soften, pipeline_layout, user_code: wants.code.clone(), lens_image: Default::default(), built_for_image: wants.picture, built_for_glass: wants.glass, lens_epoch: 0, shapes_buffer, elements_buffer, points_buffer, stops_buffer, atlas, atlas_view, glyphs, glyphs_view, windows, windows_view, windows_dims: (1, 1, 1), #[cfg(target_os = "linux")] dmabufs: Default::default(), #[cfg(target_os = "linux")] copies: Default::default(), #[cfg(target_os = "linux")] yuv: None, #[cfg(target_os = "linux")] thumbs: Default::default(), #[cfg(target_os = "linux")] fit: None, #[cfg(target_os = "linux")] hash: None, #[cfg(target_os = "linux")] summer: None, last_submission: Default::default(), render_modifiers: Vec::new(), sampler, backdrop_sampler, capacity: (INITIAL_SHAPES * PER_SHAPE, INITIAL_ELEMENTS * PER_ELEMENT, INITIAL_POINTS, INITIAL_STOPS), limit, limit_warned: false, store_new: [true; 4], scene_group, no_layers_group, no_picture_view, pictures: Default::default(), stream_planes: Default::default(), stream_yuv: None };
         #[cfg(target_os = "linux")]
         if first.is_none() {
             g.render_modifiers = g.bgra_modifiers(ash::vk::FormatFeatureFlags::COLOR_ATTACHMENT);
@@ -7125,17 +7235,19 @@ impl Gpu {
 
     /// What is going to be painted, to the card. If it does not fit, the
     /// stores grow to double —as many times as needed— and never shrink again.
-    pub fn upload(&mut self, d: &DrawList) {
+    /// Only what `c` (`PreviousFrame::differences`) says is not what the card has is
+    /// written, and a store just made whole. Whether anything was.
+    pub fn upload(&mut self, d: &DrawList, c: &Changes) -> bool {
         let wants = (d.shapes.len(), d.elements.len(), d.points.len(), d.stops.len());
         if wants.0 > self.capacity.0 || wants.1 > self.capacity.1 || wants.2 > self.capacity.2 || wants.3 > self.capacity.3 {
             let grow = |fits: usize, wants: usize| if wants > fits { wants.next_power_of_two() } else { fits }.min(self.limit);
             let new = (grow(self.capacity.0, wants.0) / PER_SHAPE * PER_SHAPE, grow(self.capacity.1, wants.1) / PER_ELEMENT * PER_ELEMENT, grow(self.capacity.2, wants.2) / 2 * 2, grow(self.capacity.3, wants.3) / 4 * 4);
             if new != self.capacity {
                 let store = |label, floats: usize| self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: (floats * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-                if new.0 != self.capacity.0 { self.shapes_buffer = store("shapes", new.0) }
-                if new.1 != self.capacity.1 { self.elements_buffer = store("elements", new.1) }
-                if new.2 != self.capacity.2 { self.points_buffer = store("points", new.2) }
-                if new.3 != self.capacity.3 { self.stops_buffer = store("stops", new.3) }
+                if new.0 != self.capacity.0 { (self.shapes_buffer, self.store_new[0]) = (store("shapes", new.0), true) }
+                if new.1 != self.capacity.1 { (self.elements_buffer, self.store_new[1]) = (store("elements", new.1), true) }
+                if new.2 != self.capacity.2 { (self.points_buffer, self.store_new[2]) = (store("points", new.2), true) }
+                if new.3 != self.capacity.3 { (self.stops_buffer, self.store_new[3]) = (store("stops", new.3), true) }
                 self.rebind();
                 self.capacity = new;
                 println!("render · the scene has grown: now {} shapes and {} elements fit", new.0 / PER_SHAPE, new.1 / PER_ELEMENT);
@@ -7144,11 +7256,41 @@ impl Gpu {
                 eprintln!("render · this card cannot take more than {} shapes and {} elements: the rest is not painted", self.capacity.0 / PER_SHAPE, self.capacity.1 / PER_ELEMENT);
             }
         }
-        let (f, e, pt, pa) = (wants.0.min(self.capacity.0), wants.1.min(self.capacity.1), wants.2.min(self.capacity.2), wants.3.min(self.capacity.3));
-        self.queue.write_buffer(&self.shapes_buffer, 0, bytemuck::cast_slice(&d.shapes[..f]));
-        self.queue.write_buffer(&self.elements_buffer, 0, bytemuck::cast_slice(&d.elements[..e]));
-        self.queue.write_buffer(&self.points_buffer, 0, bytemuck::cast_slice(&d.points[..pt]));
-        self.queue.write_buffer(&self.stops_buffer, 0, bytemuck::cast_slice(&d.stops[..pa]));
+        let mut wrote = false;
+        for (buffer, all, runs, fits, new) in [
+            (&self.shapes_buffer, &d.shapes, &c.shapes, self.capacity.0, 0),
+            (&self.elements_buffer, &d.elements, &c.elements, self.capacity.1, 1),
+            (&self.points_buffer, &d.points, &c.points, self.capacity.2, 2),
+            (&self.stops_buffer, &d.stops, &c.stops, self.capacity.3, 3),
+        ] {
+            let all = &all[..all.len().min(fits)];
+            let mut write = |r: Range<usize>| {
+                if let Some(v) = all.get(r.start..r.end.min(all.len())).filter(|v| !v.is_empty()) {
+                    self.queue.write_buffer(buffer, (r.start * 4) as u64, bytemuck::cast_slice(v));
+                    wrote = true;
+                }
+            };
+            if std::mem::take(&mut self.store_new[new]) {
+                write(0..all.len());
+                continue;
+            }
+            // Each write asks for memory of its own: what lies a little apart goes in the same one.
+            let mut run: Option<Range<usize>> = None;
+            for r in runs {
+                match &mut run {
+                    Some(o) if r.start <= o.end + WRITTEN_TOGETHER => o.end = r.end,
+                    _ => {
+                        if let Some(o) = run.replace(r.clone()) {
+                            write(o);
+                        }
+                    }
+                }
+            }
+            if let Some(o) = run {
+                write(o);
+            }
+        }
+        wrote
     }
 
     /// Paints the draw list on a sheet. Returns whether it got to be presented.
@@ -8850,5 +8992,76 @@ mod pilot_tests {
         assert!(three[0].0[2] > rim[2]);
         let zoomed = p.marks(surface, 2.0);
         assert_eq!(zoomed[0].0[3], 4.0);
+    }
+}
+
+#[cfg(test)]
+mod changes_tests {
+    use super::*;
+
+    /// Eight bodies of two shapes each (the last one a path), the third with a gradient and the fourth clipped.
+    fn list() -> DrawList {
+        let mut d = DrawList::default();
+        for k in 0..16usize {
+            let mut s = vec![0.0f32; PER_SHAPE];
+            s[0] = if k == 15 { 4.0 } else { 1.0 };
+            s[4] = k as f32 * 10.0;
+            d.shapes.extend(s);
+            d.shape_bounds.push([k as f32 * 10.0, 0.0, k as f32 * 10.0 + 8.0, 8.0]);
+        }
+        for k in 0..8usize {
+            let mut e = vec![0.0f32; PER_ELEMENT];
+            (e[1], e[2], e[3]) = (2.0 * k as f32, 2.0, 1.0);
+            e[4..8].copy_from_slice(&[k as f32 * 20.0, 0.0, k as f32 * 20.0 + 18.0, 8.0]);
+            e[32..36].copy_from_slice(&[if k == 3 { 0.0 } else { -1.0 }, -1.0, -1.0, -1.0]);
+            e[15] = (k == 2) as u8 as f32;
+            d.elements.extend(e);
+        }
+        d.points = vec![1.0; 10];
+        d.tiles_from = 6;
+        d.stops = vec![0.5; 8];
+        d
+    }
+
+    #[test]
+    fn only_what_is_said_is_looked_at_and_it_gives_the_same_boxes() {
+        let whole = Changes { whole: true, ..Default::default() };
+        let one = |r: Range<usize>| vec![r];
+        // What changes, what the drawing says may have (more than that), and how many boxes it is.
+        type Case = (fn(&mut DrawList), Changes, usize);
+        let cases: [Case; 6] = [
+            (|_| (), Changes { elements: one(0..PER_ELEMENT * 3), ..Default::default() }, 0),
+            (|d| d.elements[5 * PER_ELEMENT + 3] = 0.5, Changes { elements: vec![6 * PER_ELEMENT..7 * PER_ELEMENT, 4 * PER_ELEMENT..6 * PER_ELEMENT], ..Default::default() }, 2),
+            // The first body's shape, which the fourth is clipped to as well: two boxes of it, and the fourth's two.
+            (|d| d.shapes[4] = 3.0, Changes { shapes: one(0..PER_SHAPE), ..Default::default() }, 4),
+            (|d| d.stops[4] = 0.1, Changes { stops: one(4..8), ..Default::default() }, 2),
+            (|d| d.points[2] = 7.0, Changes { points: one(2..4), ..Default::default() }, 2),
+            // A tile table says nothing of its own.
+            (|d| d.points[8] = 7.0, Changes { points: one(6..10), ..Default::default() }, 0),
+        ];
+        for (n, (change, said, boxes)) in cases.into_iter().enumerate() {
+            let (mut a, mut b) = (PreviousFrame::default(), PreviousFrame::default());
+            let mut d = list();
+            let mut rects = Vec::new();
+            for p in [&mut a, &mut b] {
+                let c = p.differences(&d, &whole, false);
+                assert!(!p.changed_rects(&d, &c, &mut rects), "with nothing before, nothing is known");
+            }
+            change(&mut d);
+            let (said, all) = (a.differences(&d, &said, false), b.differences(&d, &whole, false));
+            let same = |a: &Changes, b: &Changes| (&a.shapes, &a.elements, &a.points, &a.stops) == (&b.shapes, &b.elements, &b.points, &b.stops);
+            assert!(same(&said, &all), "case {n}: {said:?} said, {all:?} in all");
+            let mut other = Vec::new();
+            assert!(a.changed_rects(&d, &said, &mut rects) && b.changed_rects(&d, &all, &mut other));
+            assert_eq!((&rects, rects.len()), (&other, boxes), "case {n}");
+            assert!(a.elements == d.elements && a.shapes == d.shapes && a.points == d.points && a.stops == d.stops, "case {n}: what was compared is kept");
+        }
+    }
+
+    #[test]
+    fn a_longer_list_is_written_where_it_differs_and_past_its_end() {
+        let runs = differing(&[1.0, 2.0, 3.0, 4.0], &[1.0, 2.0, 9.0, 4.0, 5.0, 6.0], Some(&[0..1]), 2);
+        assert_eq!(runs, vec![2..6]);
+        assert_eq!(differing(&[1.0, 2.0, 3.0], &[1.0], Some(&[]), 1), Vec::<Range<usize>>::new());
     }
 }

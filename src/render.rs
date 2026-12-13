@@ -6944,7 +6944,7 @@ pub fn run(
             draw.forget_kept();
         }
         // (What is written to the card waits in memory for the next thing submitted to it.)
-        let wrote = !letters.pending_upload.is_empty() || !letters.pending_masks.is_empty() || !letters.pending_pictures.is_empty() || !same_scene || !streams.is_empty();
+        let mut wrote = !letters.pending_upload.is_empty() || !letters.pending_masks.is_empty() || !letters.pending_pictures.is_empty() || !streams.is_empty();
         let (rows, letter_rows) = letters.rows_used();
         g.fit_atlas(rows);
         g.fit_glyphs(letter_rows);
@@ -6957,8 +6957,13 @@ pub fn run(
         #[cfg(not(target_os = "linux"))]
         letters.pending_fit.clear();
         lap!(22);
-        if !same_scene {
-            g.upload(&draw);
+        // (What the drawing says may have changed adds up over the composings until it is taken here.)
+        let differs = (!same_scene).then(|| {
+            let said = draw.take_changes();
+            previous.differences(&draw, &said, check_shortcuts)
+        });
+        if let Some(differs) = &differs {
+            wrote |= g.upload(&draw, differs);
         }
         lap!(23);
         // What has changed, and where. The frame graph always changes.
@@ -6982,18 +6987,19 @@ pub fn run(
         }
         // A list not composed again is the one compared last time: comparing it
         // whole, and copying it, was work for nothing in every round a window drew.
-        let known = if same_scene {
+        let known = if let Some(differs) = &differs {
+            previous.changed_rects(&draw, differs, &mut changed)
+        } else {
             let known = previous.unchanged(&mut changed);
             if check_shortcuts {
                 let mut full = Vec::new();
-                let full_known = previous.changed_rects(&draw, &mut full);
+                let differs = previous.differences(&draw, &crate::gpu::Changes { whole: true, ..Default::default() }, false);
+                let full_known = previous.changed_rects(&draw, &differs, &mut full);
                 if full_known != known || !full.is_empty() {
                     eprintln!("check  · the list was taken as unchanged and is not: known {known} → {full_known}, {} pieces changed", full.len());
                 }
             }
             known
-        } else {
-            previous.changed_rects(&draw, &mut changed)
         };
         // A press's light and its ripple are seen only on the glass that catches
         // them: those boxes change, not the whole of every open sheet (issue
