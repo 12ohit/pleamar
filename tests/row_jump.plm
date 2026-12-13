@@ -1,0 +1,26 @@
+// expect: ok
+language 0.14
+// A chat that sticks to its end and keeps what is seen, whose rows are as tall as their
+// text: gone through in jumps longer than what it shows, and with its thumb.
+scene RowJump {
+    surface { size: 440, 480 }
+    model said max 400 {
+        id: number
+        body: text
+    }
+    event append ->
+    event top ->
+    event bottom ->
+    box { from: 0, 0; size: 440, 480; color: #11161b }
+    column chat { at: 10, 10; view: 380, 460; step: 400; gap: 6; padding: 4; stick: end; keep: visible
+        for m in said key m.id {
+            column { gap: 2; padding: 2; fill: #1c242c
+                text "{m.id}: {m.body}" { width: 360; size: 12; lines: 0; markdown: true; color: #e8edf2 }
+            }
+        }
+    }
+    on top { chat.scroll: 0 }
+    on bottom { chat.scroll: chat.content - chat.height }
+    zone box track { from: 404, 10; size: 10, 460; corner: 5; cursor: pointer }
+    on drag track { chat.scroll: clamp((pointer.y - 10) / 460, 0, 1) * (chat.content - chat.height) }
+}

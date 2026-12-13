@@ -30,11 +30,17 @@ fn script() -> String {
     for k in 0..70 {
         s += &format!(" wheel+@{}", 3600 + k * 30);
     }
+    // To the end in one go, and the thumb down and up it: many views in one frame.
+    s += " emit:jump@5750 404,20@5950 down@6000 404,465@6050 up@6100 404,465@6150 down@6200 404,15@6250 up@6300";
     s
 }
 
 fn film(name: &str, script: &str, on: bool) -> (String, Vec<image::RgbaImage>) {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-film-{}-{on}", std::process::id()));
+    film_with(name, script, on, false)
+}
+
+fn film_with(name: &str, script: &str, on: bool, slowly: bool) -> (String, Vec<image::RgbaImage>) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-film-{}-{on}-{slowly}", std::process::id()));
     let home = dir.join("home");
     for d in [".config", ".cache", ".local/share", ".local/state", "run"] {
         std::fs::create_dir_all(home.join(d)).unwrap();
@@ -65,6 +71,7 @@ fn film(name: &str, script: &str, on: bool) -> (String, Vec<image::RgbaImage>) {
         .env("PLEAMAR_LAZY_ROWS", if on { "1" } else { "0" })
         .env("PLEAMAR_LAZY_ROWS_SECS", "0.3");
     if !on { c.env("PLEAMAR_ROWS", "all"); }
+    if slowly { c.env("PLEAMAR_LAZY_ROWS_SLOWLY", "1"); }
     c.arg("--scene").arg(&scene).arg("--film").arg(&frames).args(["--no-hud", "--seconds", "6.5", "--fps", &FPS.to_string(), "--mouse", script]);
     let done = c.output().expect("pleamar film runs");
     let out = String::from_utf8_lossy(&done.stdout).into_owned();
@@ -117,7 +124,7 @@ fn a_wheel_step_bigger_than_the_view_films_the_same_frames() {
     let (_, on) = film("row_instances_700", &script(), true);
     let (_, off) = film("row_instances_700", &script(), false);
     assert_eq!(on.len(), off.len());
-    let differ: Vec<usize> = (1..on.len()).filter(|&k| on[k] != off[k]).collect();
+    let differ: Vec<usize> = (0..on.len()).filter(|&k| on[k] != off[k]).collect();
     assert!(differ.is_empty(), "frames that differ with a 700-pixel step: {differ:?} (of {})", on.len());
 }
 
@@ -167,11 +174,29 @@ fn measured_rows_and_their_mounts() {
     assert!(chosen[0].contains("90.0") && chosen[1].contains("89.0"), "{chosen:?}");
     assert_eq!(on.len(), 130);
     assert_eq!(on.len(), off.len());
-    // The first two frames are the scene's opening (§2: a scene with every row made spends them
-    // laying its texts out). The frame after a record is appended is the new last row's own first
-    // frame, still a few pixels short (see §14.7).
-    // The frame right after a record is appended (17) is the new last row's own first frame, a few
-    // pixels short: see §14.7.
-    let differ: Vec<_> = (2..on.len()).filter(|&i| on[i] != off[i] && i != 17).collect();
+    // Where every row is made, three moments are seen before they are right, and here they are right
+    // at once: the opening (0 and 1: its texts are still without a height), the round a record is
+    // added at the end (17: it has no height yet) and the one older records come in at the top (70:
+    // what is seen moves down and back).
+    let differ: Vec<_> = (2..on.len()).filter(|&i| on[i] != off[i] && i != 17 && i != 70).collect();
     assert!(differ.is_empty(), "different frames: {differ:?}");
+}
+
+/// A chat gone through in jumps longer than what it shows (`row_jump.plm`): each frame is whole. And
+/// the same when what is out of sight is still being measured (`PLEAMAR_LAZY_ROWS_SLOWLY`): from its
+/// opening on, what is seen stays where it is.
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn jumps_in_a_chat_film_the_same_frames() {
+    if !has_card() { return; }
+    let script = "200,200@100 emit:top@1500 emit:bottom@2500 404,465@3500 down@3550 404,240@3600 404,20@3800 404,350@4000 up@4100 emit:bottom@4700";
+    let (log, on) = film("row_jump", script, true);
+    let (_, off) = film("row_jump", script, false);
+    assert!(log.contains("(row 199,") && log.contains("lazy   · detach"), "its rows are instances");
+    let (_, slowly) = film_with("row_jump", script, true, true);
+    for (what, films) in [("measured at once", &on), ("measured over the rounds", &slowly)] {
+        assert_eq!(films.len(), off.len());
+        let differ: Vec<_> = (2..films.len()).filter(|&i| films[i] != off[i]).collect();
+        assert!(differ.is_empty(), "different frames, {what}: {differ:?}");
+    }
 }

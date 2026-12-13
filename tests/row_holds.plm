@@ -1,0 +1,51 @@
+// expect: ok
+language 0.14
+// Rows as instances keep what a hand or the logic is using (tests/row_holds.rs): a selection, the
+// field being written in, a step a press opened, a tab of the row's own, and a spin still turning.
+// Filmed with PLEAMAR_LAZY_ROWS=1 and 0: the frames must be the same.
+scene RowHolds {
+    surface { size: 420, 520 }
+    model said max 81 { id: number; body: text; draft: text; open: number }
+    fact picked = 0
+    event turn(id) ->
+    event add_top ->
+    event add_bottom ->
+    event grow ->
+    // A record leaves and another takes its copy (the test says what a copy keeps of its own).
+    event leave ->
+    event take ->
+    box { from: 0, 0; size: 420, 520; color: #14171b }
+    column chat { at: 10, 10; view: 400, 480; gap: 6; padding: 4; stick: end; keep: visible; step: 120
+        for m in said key m.id {
+            column { gap: 4; padding: 6
+                prop glow = 0 ~160ms
+                follow glow = if(m.open > 0, 1, 0)
+                // A fact of the row's own, opened by a press: the same when the row comes back.
+                fact tab = 0
+                // A spin that turns while its row is opened, and stops after a while.
+                prop whir = 0
+                spin whir by if(m.open > 0 and whir < 800, 600, 0)
+                text m.body { width: 360; size: 12; lines: 2; markdown: true; selectable: true; selection: #628aaa; color: #e8eef4 }
+                row { gap: 6; align: center
+                    group { size: 96, 20
+                        zone box hit { from: 0, 0; size: 96, 20; corner: 5; label: "a step" }
+                        box { from: 0, 0; size: 96, 20; corner: 5; color: mix(#2e4a63, #6aa0d0, glow) }
+                        text if(m.open > 0, "open", "step") { at: 8, 10; anchor: left center; size: 10; color: #f0f4f8; lines: 1 }
+                    }
+                    group { size: 64, 20
+                        zone box tabz { from: 0, 0; size: 64, 20; corner: 5; label: "a tab" }
+                        box { from: 0, 0; size: 64, 20; corner: 5; color: mix(#3a4a5c, #7a9a5c, tab) }
+                        text if(tab > 0, "on", "tab") { at: 8, 10; anchor: left center; size: 10; color: #f0f4f8; lines: 1 }
+                    }
+                    group { size: 12, 12
+                        box { from: 0, 0; size: 12, 12; corner: 6; color: mix(#4a5a6c, #e0b050, mod(whir / 80, 2)) }
+                    }
+                    on press hit { picked = m.id; emit turn(m.id) }
+                    on press tabz { toggle tab }
+                }
+                input m.draft { at: 0, 0; width: 300; size: 11; color: #e8eef4; placeholder: "write here"; selection: #628aaa }
+            }
+        }
+    }
+    text "picked {picked, 0} · draft {said.79.draft}" { at: 10, 500; size: 11; color: #cccccc }
+}

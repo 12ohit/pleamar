@@ -1,10 +1,10 @@
-// The other candidate: narrower and larger, so the same words take many more lines.
+// A piece whose height is its wrapped text (nothing laid out when it is only guessed). It takes
+// numbers only: a row that hands a text to its piece is not an instance, and this would test nothing.
 library Narrow {
-    text body = ""
-    component Piece(body: text = "", room: number = 360) {
+    component Piece(n: number = 0, room: number = 360) {
         size: room, col.height
-        column col { size: room, col.height; padding: 8; gap: 2
-            text body { width: room / 2 - 16; size: 20; weight: 700; color: #f2e9d8; lines: 0 }
+        column col { size: room, col.height; padding: 6; gap: 2
+            text "narrow {n, 0}: the words of this piece are always these, and how many lines they take is a matter of how much room the row gives it, which is never the same for two rows in a row." { width: room - 12; size: 15; color: #e8edf2; lines: 0 }
         }
     }
 }

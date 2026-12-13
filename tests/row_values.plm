@@ -21,7 +21,7 @@ scene RowValues {
                     mount m.piece of {
                         1: "values/wide.plm" as wide
                         2: "values/narrow.plm" as narrow
-                    } Piece(body: m.body, room: 372)
+                    } Piece(n: m.id, room: 372 - mod(m.id, 7) * 34)
                 }
             }
         }
