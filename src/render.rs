@@ -1700,7 +1700,6 @@ pub fn run(
                 // (Which stretches of the drawing it changes is seen to before composing.)
                 ToRender::Workshop(p) => {
                     letters.receive(*p);
-                    compose_memo = None;
                 }
                 // A window someone stretches: the sheet changes, and with it what the
                 // scene reads in `screen.width` and `screen.height`.
@@ -6418,7 +6417,10 @@ pub fn run(
                 eprintln!("check dirty · whether the drawing's properties hold: by what was written {}, by all of them {full}", !full);
             }
         }
+        // (Both taken: what arrived is in the drawing put together now.)
+        let delivered = letters.take_delivered();
         let same_scene = !std::mem::take(&mut compose_again)
+            && !delivered
             && !draw.timed
             && !draw.particles_alive
             && draw.wake_at.is_none()
@@ -6475,6 +6477,7 @@ pub fn run(
                         m => held_back.push(m),
                     }
                 }
+                letters.take_delivered();
                 if workshop_came {
                     draw.forget_kept_for(letters.take_arrived());
                 }
@@ -6935,13 +6938,13 @@ pub fn run(
         g.answer_thumbnail_wants();
         #[cfg(target_os = "linux")]
         g.check_thumbnails();
-        // What was uploaded to the atlas may take the slot of something that is no longer there: with
-        // a new atlas, any letter may have changed without changing its `uv`.
-        // A picture of its own painted again keeps its number, and so its element.
-        if !letters.pending_upload.is_empty() || !letters.pending_masks.is_empty() || !letters.pending_fit.is_empty() || !letters.pending_pictures.is_empty() {
+        // What is uploaded over something in use changes it without changing its element: with a new
+        // atlas, any letter; a live picture painted again in its place. Then the frame before says
+        // nothing. A letter or a picture put in free room changes nothing already drawn: what asked
+        // for it was put together again above, and differs.
+        let over = letters.take_over();
+        if over {
             previous.forget();
-            compose_memo = None;
-            draw.forget_kept();
         }
         // (What is written to the card waits in memory for the next thing submitted to it.)
         let wrote = !letters.pending_upload.is_empty() || !letters.pending_masks.is_empty() || !letters.pending_pictures.is_empty() || !same_scene || !streams.is_empty();
@@ -6982,7 +6985,7 @@ pub fn run(
         }
         // A list not composed again is the one compared last time: comparing it
         // whole, and copying it, was work for nothing in every round a window drew.
-        let known = if same_scene {
+        let known = if same_scene && !over {
             let known = previous.unchanged(&mut changed);
             if check_shortcuts {
                 let mut full = Vec::new();
