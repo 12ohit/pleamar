@@ -167,6 +167,9 @@ pub(super) static SLOWLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|
 const REST: Duration = Duration::from_millis(3);
 /// The texts of rows out of sight being shaped at once: the ones in sight wait behind them.
 const REST_SHAPING: usize = 8;
+/// And while the wheel turns, only to ask for the texts of those this many screens around.
+const AHEAD: Duration = Duration::from_millis(1);
+const AHEAD_SCREENS: f32 = 4.0;
 
 /// Measures the rows that are not stamped and whose size is not known for what their record says
 /// now. At rest there is none, and a round only compares each row's key.
@@ -178,7 +181,7 @@ const REST_SHAPING: usize = 8;
 /// milliseconds each, nearest first: opening a conversation does not wait for all of it. A list
 /// without either would move under the eyes, so all its rows are measured at once; so are they
 /// with `whole` (a film does not depend on how fast the machine is). While the wheel turns
-/// (`turning`) those out of sight wait.
+/// (`turning`) those out of sight wait, with their texts asked for.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, facts: &mut Facts, texts: &mut Said,
                       letters: &mut crate::text::Texts, readers: &mut Readers, rest: bool, turning: bool, whole: bool) -> Done {
@@ -276,6 +279,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         }
     }
 
+    letters.need_anew();
     let started = std::time::Instant::now();
     let mut scratch: Option<(u32, Vec<Animated>, Vec<f32>)> = None;
     let mut shaping = 0;
@@ -284,7 +288,11 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         let slot = &scene.lazy.slots[r.slot];
         let filling = r.list.is_some_and(|l| fill.get(&l).is_some_and(|f| *f > 0.0));
         let now = r.near || filling || !r.guess;
-        if !now && (out.waiting || !rest || turning || shaping >= REST_SHAPING || started.elapsed() >= REST) {
+        // While the wheel turns, the texts of the rows it is coming to are asked for, once, and
+        // their heights are left for when it is their turn: by then nobody waits for the workshop.
+        let ahead = turning && rest && !now && rt.slots[r.slot].asked != Some(r.key)
+            && slot.row_seen.as_ref().is_some_and(|e| r.far < AHEAD_SCREENS * e.eval(Ctx { props, facts, seen: None }));
+        if !now && (out.waiting || !rest || (turning && !ahead) || shaping >= REST_SHAPING || started.elapsed() >= if ahead { AHEAD } else { REST }) {
             out.left = true;
             if !rt.slots[r.slot].sized { guessed.push(r.slot); }
             continue;
@@ -321,7 +329,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
                 let instr = &p.instrs[j];
                 let Instr::Text { measure: Some((w, h)), .. } = instr else { continue };
                 let k = crate::gpu::measured_key(instr, Ctx { props: ps, facts: fs, seen: None }, texts);
-                if let Some((x, y)) = letters.measure(k) {
+                if let Some((x, y)) = letters.measure(k, now) {
                     for (id, v) in [(*w, x), (*h, y)] {
                         let a = &mut ps[id.0 as usize];
                         again |= a.x != v;
@@ -336,6 +344,13 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         }
         for &(a, b) in slot.row_texts.iter().rev() { texts.swap(a as usize, b as usize); }
         rt.total_measures += 1;
+        if ahead {
+            rt.slots[r.slot].asked = Some(r.key);
+            out.left = true;
+            shaping += usize::from(pending);
+            if !rt.slots[r.slot].sized { guessed.push(r.slot); }
+            continue;
+        }
         if pending {
             if now { out.waiting = true; } else { out.left = true; shaping += 1; }
             if !rt.slots[r.slot].sized { guessed.push(r.slot); }

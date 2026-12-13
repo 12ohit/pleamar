@@ -1940,6 +1940,8 @@ pub struct SlotState {
     /// A row instance (§14): whether its size was measured, and the values of its record's facts then
     /// (measured again when they change while it is detached).
     pub measured: Option<u64>,
+    /// What its record said (as `measured`) when its texts were asked for ahead of its measuring.
+    pub asked: Option<u64>,
     /// It has a height to be placed with, measured or (while `measured` is none) a guess.
     pub sized: bool,
     /// Among its row's mount sites, which one it is (the row prototype's order), for the size a
@@ -2023,6 +2025,11 @@ pub struct LazyRuntime {
     pub last_sizes: HashMap<u32, [f32; 2]>,
     /// Whether the lists with rows as instances were placed once, after the first rows were measured (§14).
     pub(crate) plans: HashMap<u32, crate::render::row_size::Plan>,
+    /// The texts of each prototype, by their place among its instructions (`shape_texts_of_new_rows`).
+    pub(crate) proto_texts: HashMap<u32, Vec<u32>>,
+    /// Rows attached out of sight whose texts were asked for and have not all come: the round one
+    /// of them is seen waits for what it lacks.
+    pub(crate) unshaped: Vec<usize>,
     /// What an instance of each prototype reads (`Reads`), the first time one is stamped.
     pub reads_of: HashMap<u32, std::sync::Arc<Reads>>,
     /// Added by track H: slots of a unit swapped for a new compile of it (`crate::units::reload::swap_in`),
@@ -2090,6 +2097,8 @@ impl LazyRuntime {
         self.rows_sized = None;
         self.rows_read = None;
         self.plans.clear();
+        self.proto_texts.clear();
+        self.unshaped.clear();
         self.reads_of.clear();
         self.swap_now.clear();
         self.carry.clear();

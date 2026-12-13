@@ -2760,18 +2760,7 @@ pub fn run(
                     if !done.waiting {
                         break;
                     }
-                    crate::text::workshop_idle(if filming { Duration::from_secs(10) } else { Duration::from_millis(24) });
-                    let mut arrived = false;
-                    for m in rx.try_iter() {
-                        match m {
-                            ToRender::Workshop(p) => {
-                                letters.receive(*p);
-                                arrived = true;
-                            }
-                            m => held_back.push(m),
-                        }
-                    }
-                    if !arrived {
+                    if !wait_for_letters(&mut letters, &rx, &mut held_back, filming, Duration::from_millis(24)) {
                         break;
                     }
                     draw.forget_kept_for(letters.take_arrived());
@@ -5973,11 +5962,11 @@ pub fn run(
             let came: Vec<usize> = (0..scene.lazy.slots.len())
                 .filter(|&i| scene.lazy.slots[i].row && lazy_rt.slots[i].block.is_some() && !attached_before.get(i).copied().unwrap_or(false))
                 .collect();
-            if !came.is_empty() {
+            if !came.is_empty() || !lazy_rt.unshaped.is_empty() {
                 // Their texts were never shaped: done before this paint, or the first frame a row is
                 // seen would be its boxes with no words.
                 shape_texts_of_new_rows(
-                    &scene, &lazy_rt, &came, &props, &facts, &texts, &mut letters, &mut draw, &rx, &mut held_back, filming,
+                    &scene, &mut lazy_rt, &came, &props, &facts, &texts, &mut letters, &mut draw, &rx, &mut held_back, filming,
                 );
             }
             if came_in || !came.is_empty() {
@@ -6450,6 +6439,7 @@ pub fn run(
             let covers = |v: &crate::gpu::View| covers_its_monitor(&scene, v);
             draw.screen_edges = sheets.iter().any(|s| s.open) && sheets.iter().filter(|s| s.open).all(|s| covers(&s.view));
             draw.track_written = true;
+            letters.need_anew();
             draw.compose(to_paint, Ctx { seen: Some(&compose_seen), ..c }, &texts, &mut letters, view.clone(), size, op.hud);
             if !draw.clock_readers.is_empty() {
                 clock_debug_said(&scene, to_paint, &draw.clock_readers);
@@ -6462,17 +6452,7 @@ pub fn run(
             // under a millisecond—, so the row does not come out squashed and empty first.
             let mut workshop_came = false;
             if draw.measure_waiting {
-                let patience = if filming { Duration::from_secs(10) } else { MEASURE_PATIENCE };
-                crate::text::workshop_idle(patience);
-                for m in rx.try_iter() {
-                    match m {
-                        ToRender::Workshop(p) => {
-                            letters.receive(*p);
-                            workshop_came = true;
-                        }
-                        m => held_back.push(m),
-                    }
-                }
+                workshop_came = wait_for_letters(&mut letters, &rx, &mut held_back, filming, MEASURE_PATIENCE);
                 letters.take_delivered();
                 if workshop_came {
                     draw.forget_kept_for(letters.take_arrived());
@@ -13778,13 +13758,24 @@ fn settle_lists(
     true
 }
 
+/// Waits (up to `most`) for the texts that are needed (`Texts::wait_needed`); a film, for all that
+/// was asked, so that each frame has the same. Whether anything arrived.
+fn wait_for_letters(letters: &mut crate::text::Texts, rx: &Receiver<ToRender>, held_back: &mut Vec<ToRender>, filming: bool, most: Duration) -> bool {
+    if filming {
+        crate::text::workshop_idle(Duration::from_secs(10));
+    }
+    letters.wait_needed(rx, held_back, if filming { Duration::ZERO } else { most })
+}
+
 /// Rows attached by the round that follows a scroll were never drawn, so their texts were never
-/// shaped. Shape them now and wait for them, or their first frame would show the boxes and no
-/// words: a row must be complete in the frame it is first seen, at any wheel speed (`§14`).
+/// shaped. Those of the rows in sight are shaped now and waited for, or their first frame would show
+/// the boxes and no words: a row must be complete in the frame it is first seen, at any wheel speed
+/// (`§14`). Those of the rows around it are asked for, and looked at again (`unshaped`) until they
+/// are here: one that comes into sight before its texts is waited for in that round.
 #[allow(clippy::too_many_arguments)]
 fn shape_texts_of_new_rows(
     scene: &Scene,
-    rt: &crate::lazy::LazyRuntime,
+    rt: &mut crate::lazy::LazyRuntime,
     roots: &[usize],
     props: &Props,
     facts: &Facts,
@@ -13795,45 +13786,41 @@ fn shape_texts_of_new_rows(
     held_back: &mut Vec<ToRender>,
     filming: bool,
 ) {
-    let mut wanted = Vec::new();
-    let mut border = roots.to_vec();
-    while let Some(i) = border.pop() {
-        if let Some(block) = &rt.slots[i].block {
-            wanted.extend(block.instrs.clone());
-        }
-        border.extend(rt.slots[i].children.iter().copied());
-    }
-    wanted.sort_unstable();
-    wanted.dedup();
+    let c = Ctx { props, facts, seen: None };
+    let mut rows = std::mem::take(&mut rt.unshaped);
+    rows.extend_from_slice(roots);
+    rows.sort_unstable();
+    rows.dedup();
+    letters.ahead_anew();
     for _ in 0..5 {
+        letters.need_anew();
         let mut missing = false;
-        for &k in &wanted {
-            if matches!(scene.instrs.get(k), Some(Instr::Text { .. })) {
-                let key = crate::gpu::measured_key(&scene.instrs[k], Ctx { props, facts, seen: None }, texts);
-                if letters.measure(key).is_none() {
-                    missing = true;
+        rows.retain(|&root| {
+            let seen = filming || scene.lazy.slots[root].row_in_view.as_ref().is_none_or(|e| e.is_true(c));
+            let mut whole = true;
+            let mut border = vec![root];
+            while let Some(i) = border.pop() {
+                border.extend(rt.slots[i].children.iter().copied());
+                let (Some(block), Some(proto)) = (&rt.slots[i].block, rt.slots[i].proto) else { continue };
+                let its_texts = rt.proto_texts.entry(proto).or_insert_with(|| {
+                    let all = scene.lazy.protos[proto as usize].instrs.iter().enumerate();
+                    all.filter(|(_, x)| matches!(x, Instr::Text { .. })).map(|(k, _)| k as u32).collect()
+                });
+                for &k in its_texts.iter() {
+                    let instr = &scene.instrs[block.instrs.start + k as usize];
+                    let key = crate::gpu::measured_key(instr, c, texts);
+                    whole &= if seen { letters.measure(key, true).is_some() } else { letters.measure_ahead(key) };
                 }
             }
-        }
-        if !missing {
-            return;
-        }
-        crate::text::workshop_idle(if filming { Duration::from_secs(10) } else { Duration::from_millis(24) });
-        let mut arrived = false;
-        for m in rx.try_iter() {
-            match m {
-                ToRender::Workshop(p) => {
-                    letters.receive(*p);
-                    arrived = true;
-                }
-                m => held_back.push(m),
-            }
+            missing |= seen && !whole;
+            !whole
+        });
+        if !missing || !wait_for_letters(letters, rx, held_back, filming, Duration::from_millis(24)) {
+            break;
         }
         draw.forget_kept_for(letters.take_arrived());
-        if !arrived {
-            return;
-        }
     }
+    rt.unshaped = rows;
 }
 
 fn sync_lazy_branches(

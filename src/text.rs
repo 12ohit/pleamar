@@ -9,7 +9,7 @@
 
 use crate::scene::{ToRender, TextAlign, Style, ImageSource};
 use std::collections::HashSet;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use cosmic_text::{Align, Attrs, Buffer, CacheKey, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap};
 use std::collections::HashMap;
@@ -1595,6 +1595,10 @@ pub struct Texts {
     /// number: what they are read from, their grid, whether pixel art, and their declared size.
     sheets: HashMap<usize, (String, (u32, u32), bool, (u32, u32))>,
     arrived: Arrived,
+    /// The layouts this look at the scene cannot do without and that are not here (`wait_needed`).
+    needed: HashSet<LayoutKey>,
+    /// Those of rows attached out of sight, on their way: the drawing does not wait for them.
+    ahead: HashSet<LayoutKey>,
     /// Whether anything has arrived since the drawing was last put together (`take_delivered`).
     delivered: bool,
     /// Whether what waits to be uploaded is written over something in use (`take_over`).
@@ -1776,7 +1780,7 @@ impl Texts {
     }
 
     fn new(to_workshop: Sender<Job>) -> Self {
-        Texts { to_workshop, layouts: HashMap::new(), requested: HashSet::new(), last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: WorkingSet::default(), recording: None, exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), delivered: false, over: false }
+        Texts { to_workshop, layouts: HashMap::new(), requested: HashSet::new(), last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: WorkingSet::default(), recording: None, exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), needed: HashSet::new(), ahead: HashSet::new(), delivered: false, over: false }
     }
 
     pub fn scale(&self) -> f32 {
@@ -1867,6 +1871,8 @@ impl Texts {
         self.scale = scale;
         self.layouts.clear();
         self.requested.clear();
+        self.needed.clear();
+        self.ahead.clear();
         self.last.clear();
         self.images.clear();
         self.animations.clear();
@@ -1997,6 +2003,8 @@ impl Texts {
         match p.delivery {
             Delivery::Layout { key, layout, .. } => {
                 self.requested.remove(&key);
+                self.needed.remove(&key);
+                self.ahead.remove(&key);
                 if p.exhausted {
                     return; // keep the previous complete layout until the rebuild
                 }
@@ -2026,6 +2034,9 @@ impl Texts {
                     self.live_version.insert(key, version);
                 }
                 self.requested.clear();
+                // (What was waited for may be in it, or has to be asked for again.)
+                self.needed.clear();
+                self.ahead.clear();
                 self.live_requested.clear();
                 self.last.clear();
                 self.last_live.clear();
@@ -2131,17 +2142,63 @@ impl Texts {
         }
     }
 
-    /// A text's layout, if it is ready; if not, it is ordered and the last one
-    /// seen at that place is returned. `place` is the position in the draw list.
-    /// A measurement has no drawing place. Never return another record's last layout.
-    pub(crate) fn measure(&mut self, key: LayoutKey) -> Option<(f32, f32)> {
+    /// The size of a text's layout, if it is ready; if not, it is ordered. A measurement has no
+    /// drawing place: it never answers with another record's last layout. One that is `needed`
+    /// now is noted for `wait_needed`; any other is only asked for, ahead of time.
+    pub(crate) fn measure(&mut self, key: LayoutKey, needed: bool) -> Option<(f32, f32)> {
         if let Some(m) = self.layouts.get(&key) { return Some(m.size); }
         if !self.rebuilding && self.requested.insert(key.clone()) {
-            let _ = self.to_workshop_send(Job::Layout(key, self.generation));
+            let _ = self.to_workshop_send(Job::Layout(key.clone(), self.generation));
+        }
+        if needed {
+            self.ahead.remove(&key);
+            self.needed.insert(key);
         }
         None
     }
 
+    /// `measure` for a row attached out of sight: whether its text is here. If not, the drawing
+    /// does not wait for it either (`layout`).
+    pub(crate) fn measure_ahead(&mut self, key: LayoutKey) -> bool {
+        let here = self.measure(key.clone(), false).is_some();
+        if !here && !self.needed.contains(&key) {
+            self.ahead.insert(key);
+        }
+        here
+    }
+
+    /// From here on what is missing is noted anew (see `wait_needed`).
+    pub(crate) fn need_anew(&mut self) {
+        self.needed.clear();
+    }
+
+    /// The rows attached out of sight are looked at again from the start (`measure_ahead`).
+    pub(crate) fn ahead_anew(&mut self) {
+        self.ahead.clear();
+    }
+
+    /// Waits (up to `most`) for the layouts noted as needed and for no other job of the workshop:
+    /// each one wakes this up as it comes, through the render's own channel. What else comes by it
+    /// is left in `held_back`, in its order. Whether anything arrived from the workshop.
+    pub(crate) fn wait_needed(&mut self, rx: &Receiver<ToRender>, held_back: &mut Vec<ToRender>, most: std::time::Duration) -> bool {
+        let until = std::time::Instant::now() + most;
+        let mut arrived = false;
+        loop {
+            let left = if self.needed.is_empty() { std::time::Duration::ZERO } else { until.saturating_duration_since(std::time::Instant::now()) };
+            // (With nothing left to wait for, what is already here is taken all the same.)
+            match rx.recv_timeout(left) {
+                Ok(ToRender::Workshop(p)) => {
+                    self.receive(*p);
+                    arrived = true;
+                }
+                Ok(m) => held_back.push(m),
+                Err(_) => return arrived,
+            }
+        }
+    }
+
+    /// A text's layout, if it is ready; if not, it is ordered and the last one
+    /// seen at that place is returned. `place` is the position in the draw list.
     pub fn layout(&mut self, place: usize, key: LayoutKey) -> Option<Arc<Layout>> {
         if let Some(r) = &mut self.recording {
             r.push(WorkingKey::Layout(key.clone()));
@@ -2152,9 +2209,14 @@ impl Texts {
             return Some(m.clone());
         }
         if !self.rebuilding && self.requested.insert(key.clone()) {
-            let _ = self.to_workshop_send(Job::Layout(key, self.generation));
+            let _ = self.to_workshop_send(Job::Layout(key.clone(), self.generation));
         }
-        self.last.get(&place).cloned()
+        let last = self.last.get(&place).cloned();
+        // With nothing to show in its place, whoever waits for the drawing's texts waits for it.
+        if last.is_none() && !self.ahead.contains(&key) {
+            self.needed.insert(key);
+        }
+        last
     }
 
     /// Image number `k` at `clock` seconds: if it moves, the frame of that
@@ -3375,6 +3437,25 @@ mod tests {
         let second = texts.image(0, &["data:over?2".to_owned()]).unwrap();
         assert_eq!((first.x, first.y), (second.x, second.y));
         assert!(texts.take_over(), "its new version is painted in the same place");
+    }
+
+    #[test]
+    fn only_the_texts_needed_are_waited_for() {
+        let (send, jobs) = channel();
+        let mut texts = Texts::new(send);
+        let mut t = Typesetter::new();
+        let says = |text: &str| LayoutKey { text: text.into(), ..spanish() };
+        assert!(texts.measure(says("in sight"), true).is_none() && !texts.measure_ahead(says("further down")));
+        assert!(texts.layout(0, says("further down")).is_none());
+        // Of the two asked for, only the one in sight comes, with something else before it.
+        let (tell, told) = channel();
+        tell.send(ToRender::SheetGone(7)).unwrap();
+        tell.send(ToRender::Workshop(Box::new(t.work(jobs.recv().unwrap()).unwrap()))).unwrap();
+        let (mut held_back, before) = (Vec::new(), std::time::Instant::now());
+        assert!(texts.wait_needed(&told, &mut held_back, std::time::Duration::from_secs(60)));
+        assert!(before.elapsed() < std::time::Duration::from_secs(30), "what is out of sight is not waited for");
+        assert!(matches!(held_back[..], [ToRender::SheetGone(7)]));
+        assert!(texts.measure(says("in sight"), true).is_some() && !texts.measure_ahead(says("further down")));
     }
 
     #[test]
