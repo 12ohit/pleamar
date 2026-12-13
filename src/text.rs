@@ -9,7 +9,7 @@
 
 use crate::scene::{ToRender, TextAlign, Style, ImageSource};
 use std::collections::HashSet;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use cosmic_text::{Align, Attrs, Buffer, CacheKey, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap};
 use std::collections::HashMap;
@@ -1356,6 +1356,7 @@ impl Typesetter {
 
     fn work(&mut self, job: Job) -> Option<Parcel> {
         self.exhausted = false;
+        let mut over = false;
         let delivery = match job {
             Job::Clear(scale) => {
                 self.clear(scale);
@@ -1403,14 +1404,17 @@ impl Typesetter {
             }
             Job::Reload(name, size, into, generation) => {
                 let slot = self.held(|t| t.load_live(&name, size, Some(into))).flatten();
+                let place = |s: AtlasSlot| (s.page, s.x, s.y, s.width, s.height);
+                over = slot.is_some_and(|s| place(s) == place(into));
                 Delivery::Live { name, size, slot, generation }
             }
             Job::Rebuild(working, images, generation) => {
                 let snapshot = self.rebuild(&working, &images);
+                over = true;
                 Delivery::Rebuilt { snapshot, working, generation }
             }
         };
-        Some(Parcel { delivery, pending_upload: std::mem::take(&mut self.pending_upload), pending_masks: std::mem::take(&mut self.pending_masks), used: self.shelves.used(), mask_used: self.masks.used(), pending_fit: std::mem::take(&mut self.pending_fit), pending_pictures: std::mem::take(&mut self.pending_pictures), exhausted: self.exhausted, height: self.shelves.height, most: self.shelves.most })
+        Some(Parcel { delivery, pending_upload: std::mem::take(&mut self.pending_upload), pending_masks: std::mem::take(&mut self.pending_masks), used: self.shelves.used(), mask_used: self.masks.used(), pending_fit: std::mem::take(&mut self.pending_fit), pending_pictures: std::mem::take(&mut self.pending_pictures), over, exhausted: self.exhausted, height: self.shelves.height, most: self.shelves.most })
     }
 }
 
@@ -1492,6 +1496,31 @@ pub enum Delivery {
     Rebuilt { snapshot: Snapshot, working: WorkingSet, generation: u32 },
 }
 
+/// What has arrived from the workshop since the drawing last asked (`Texts::take_arrived`): the
+/// layouts and the live pictures, which change only the stretches that asked for them.
+#[derive(Default)]
+pub struct Arrived {
+    /// Something any stretch may have shown: the scene's images, the atlas made again.
+    pub all: bool,
+    layouts: HashSet<LayoutKey>,
+    live: HashSet<LiveKey>,
+}
+
+impl Arrived {
+    pub fn is_empty(&self) -> bool {
+        !self.all && self.layouts.is_empty() && self.live.is_empty()
+    }
+
+    /// Whether what a stretch noted has come, or come again.
+    pub fn holds(&self, key: &WorkingKey) -> bool {
+        match key {
+            WorkingKey::Layout(l) => self.layouts.contains(l),
+            // (Noted with its version; delivered without.)
+            WorkingKey::Live((name, size)) => self.live.iter().any(|(n, s)| s == size && n == live_name(name).0),
+        }
+    }
+}
+
 pub struct Parcel {
     pub delivery: Delivery,
     pub pending_upload: Vec<(AtlasSlot, Vec<u8>)>,
@@ -1502,6 +1531,9 @@ pub struct Parcel {
     pub mask_used: u32,
     pub pending_fit: Vec<Fit>,
     pub pending_pictures: Vec<(u32, (u32, u32), Vec<u8>)>,
+    /// That some of it was painted over what a drawing may be showing: the atlas made again, or a
+    /// new version of a live picture in the place of the one before. The rest went to free room.
+    pub over: bool,
     pub exhausted: bool,
     /// How tall the atlas the workshop paints into is, and the most it let it grow.
     pub height: u32,
@@ -1562,10 +1594,15 @@ pub struct Texts {
     /// wherever they are drawn): made cell by cell, as live sheets (`sheet_name`), by their
     /// number: what they are read from, their grid, whether pixel art, and their declared size.
     sheets: HashMap<usize, (String, (u32, u32), bool, (u32, u32))>,
-    /// What has arrived since the drawing last asked (`take_arrived`): the layouts, by their key,
-    /// or `true` when it was something every stretch kept may have shown (images, a live
-    /// picture, the atlas made again).
-    arrived: (bool, HashSet<LayoutKey>),
+    arrived: Arrived,
+    /// The layouts this look at the scene cannot do without and that are not here (`wait_needed`).
+    needed: HashSet<LayoutKey>,
+    /// Those of rows attached out of sight, on their way: the drawing does not wait for them.
+    ahead: HashSet<LayoutKey>,
+    /// Whether anything has arrived since the drawing was last put together (`take_delivered`).
+    delivered: bool,
+    /// Whether what waits to be uploaded is written over something in use (`take_over`).
+    over: bool,
 }
 
 /// An image declared `0, 0` that is only drawn with `fit: cover` or `fit: contain` (#161): it is not
@@ -1743,7 +1780,7 @@ impl Texts {
     }
 
     fn new(to_workshop: Sender<Job>) -> Self {
-        Texts { to_workshop, layouts: HashMap::new(), requested: HashSet::new(), last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: WorkingSet::default(), recording: None, exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: (false, HashSet::new()) }
+        Texts { to_workshop, layouts: HashMap::new(), requested: HashSet::new(), last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: WorkingSet::default(), recording: None, exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), needed: HashSet::new(), ahead: HashSet::new(), delivered: false, over: false }
     }
 
     pub fn scale(&self) -> f32 {
@@ -1834,6 +1871,8 @@ impl Texts {
         self.scale = scale;
         self.layouts.clear();
         self.requested.clear();
+        self.needed.clear();
+        self.ahead.clear();
         self.last.clear();
         self.images.clear();
         self.animations.clear();
@@ -1848,6 +1887,8 @@ impl Texts {
         self.pending_pictures.clear();
         self.unseen.clear();
         self.sweep_pictures();
+        // The atlas is filled from the start again, over what is being shown.
+        (self.arrived.all, self.delivered, self.over) = (true, true, true);
         self.working = WorkingSet::default();
         self.exhausted = false;
         self.rebuilding = false;
@@ -1950,15 +1991,22 @@ impl Texts {
         self.pending_fit.extend(p.pending_fit);
         self.pictures.extend(p.pending_pictures.iter().map(|(page, ..)| *page));
         self.pending_pictures.extend(p.pending_pictures);
+        self.over |= p.over;
+        self.delivered = true;
         match &p.delivery {
             Delivery::Layout { key, .. } => {
-                self.arrived.1.insert(key.clone());
+                self.arrived.layouts.insert(key.clone());
             }
-            _ => self.arrived.0 = true,
+            Delivery::Live { name, size, .. } => {
+                self.arrived.live.insert((name.clone(), *size));
+            }
+            Delivery::Images { .. } | Delivery::Rebuilt { .. } => self.arrived.all = true,
         }
         match p.delivery {
             Delivery::Layout { key, layout, .. } => {
                 self.requested.remove(&key);
+                self.needed.remove(&key);
+                self.ahead.remove(&key);
                 if p.exhausted {
                     return; // keep the previous complete layout until the rebuild
                 }
@@ -1988,6 +2036,9 @@ impl Texts {
                     self.live_version.insert(key, version);
                 }
                 self.requested.clear();
+                // (What was waited for may be in it, or has to be asked for again.)
+                self.needed.clear();
+                self.ahead.clear();
                 self.live_requested.clear();
                 self.last.clear();
                 self.last_live.clear();
@@ -2017,11 +2068,21 @@ impl Texts {
         }
     }
 
-    /// What has arrived from the workshop since the last time this was asked: whether it may
-    /// change any stretch of the drawing kept (images, a live picture, the atlas made again),
-    /// and the layouts that arrived, which change only the stretches that asked for them.
-    pub fn take_arrived(&mut self) -> (bool, HashSet<LayoutKey>) {
+    /// What has arrived from the workshop since the last time this was asked.
+    pub fn take_arrived(&mut self) -> Arrived {
         std::mem::take(&mut self.arrived)
+    }
+
+    /// Whether something arrived (or the atlas was started again) since the last time this was
+    /// asked: the drawing has to be put together again, even if nothing it read has changed.
+    pub fn take_delivered(&mut self) -> bool {
+        std::mem::take(&mut self.delivered)
+    }
+
+    /// Whether what is about to be uploaded falls on something that may be on screen: the same
+    /// piece of the atlas says something else then, and the list says nothing of it.
+    pub fn take_over(&mut self) -> bool {
+        std::mem::take(&mut self.over)
     }
 
     /// From now on, what is noted in the working set is also kept apart.
@@ -2083,17 +2144,63 @@ impl Texts {
         }
     }
 
-    /// A text's layout, if it is ready; if not, it is ordered and the last one
-    /// seen at that place is returned. `place` is the position in the draw list.
-    /// A measurement has no drawing place. Never return another record's last layout.
-    pub(crate) fn measure(&mut self, key: LayoutKey) -> Option<(f32, f32)> {
+    /// The size of a text's layout, if it is ready; if not, it is ordered. A measurement has no
+    /// drawing place: it never answers with another record's last layout. One that is `needed`
+    /// now is noted for `wait_needed`; any other is only asked for, ahead of time.
+    pub(crate) fn measure(&mut self, key: LayoutKey, needed: bool) -> Option<(f32, f32)> {
         if let Some(m) = self.layouts.get(&key) { return Some(m.size); }
         if !self.rebuilding && self.requested.insert(key.clone()) {
-            let _ = self.to_workshop_send(Job::Layout(key, self.generation));
+            let _ = self.to_workshop_send(Job::Layout(key.clone(), self.generation));
+        }
+        if needed {
+            self.ahead.remove(&key);
+            self.needed.insert(key);
         }
         None
     }
 
+    /// `measure` for a row attached out of sight: whether its text is here. If not, the drawing
+    /// does not wait for it either (`layout`).
+    pub(crate) fn measure_ahead(&mut self, key: LayoutKey) -> bool {
+        let here = self.measure(key.clone(), false).is_some();
+        if !here && !self.needed.contains(&key) {
+            self.ahead.insert(key);
+        }
+        here
+    }
+
+    /// From here on what is missing is noted anew (see `wait_needed`).
+    pub(crate) fn need_anew(&mut self) {
+        self.needed.clear();
+    }
+
+    /// The rows attached out of sight are looked at again from the start (`measure_ahead`).
+    pub(crate) fn ahead_anew(&mut self) {
+        self.ahead.clear();
+    }
+
+    /// Waits (up to `most`) for the layouts noted as needed and for no other job of the workshop:
+    /// each one wakes this up as it comes, through the render's own channel. What else comes by it
+    /// is left in `held_back`, in its order. Whether anything arrived from the workshop.
+    pub(crate) fn wait_needed(&mut self, rx: &Receiver<ToRender>, held_back: &mut Vec<ToRender>, most: std::time::Duration) -> bool {
+        let until = std::time::Instant::now() + most;
+        let mut arrived = false;
+        loop {
+            let left = if self.needed.is_empty() { std::time::Duration::ZERO } else { until.saturating_duration_since(std::time::Instant::now()) };
+            // (With nothing left to wait for, what is already here is taken all the same.)
+            match rx.recv_timeout(left) {
+                Ok(ToRender::Workshop(p)) => {
+                    self.receive(*p);
+                    arrived = true;
+                }
+                Ok(m) => held_back.push(m),
+                Err(_) => return arrived,
+            }
+        }
+    }
+
+    /// A text's layout, if it is ready; if not, it is ordered and the last one
+    /// seen at that place is returned. `place` is the position in the draw list.
     pub fn layout(&mut self, place: usize, key: LayoutKey) -> Option<Arc<Layout>> {
         if let Some(r) = &mut self.recording {
             r.push(WorkingKey::Layout(key.clone()));
@@ -2104,9 +2211,14 @@ impl Texts {
             return Some(m.clone());
         }
         if !self.rebuilding && self.requested.insert(key.clone()) {
-            let _ = self.to_workshop_send(Job::Layout(key, self.generation));
+            let _ = self.to_workshop_send(Job::Layout(key.clone(), self.generation));
         }
-        self.last.get(&place).cloned()
+        let last = self.last.get(&place).cloned();
+        // With nothing to show in its place, whoever waits for the drawing's texts waits for it.
+        if last.is_none() && !self.ahead.contains(&key) {
+            self.needed.insert(key);
+        }
+        last
     }
 
     /// Image number `k` at `clock` seconds: if it moves, the frame of that
@@ -3198,7 +3310,7 @@ mod tests {
         let (send, _jobs) = channel();
         let mut texts = Texts::new(send);
         texts.generation = 5;
-        texts.receive(Parcel { delivery: Delivery::Live { name: "x".into(), size: (1, 1), slot: None, generation: 4 }, pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), exhausted: false, height: 4096, most: ATLAS_SIZE });
+        texts.receive(Parcel { delivery: Delivery::Live { name: "x".into(), size: (1, 1), slot: None, generation: 4 }, pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), over: false, exhausted: false, height: 4096, most: ATLAS_SIZE });
         assert_eq!(texts.atlas_height(), 4096);
         texts.too_large = Some(WorkingSet::default());
         texts.allow_atlas(8192);
@@ -3208,7 +3320,7 @@ mod tests {
         texts.rebuilding = true;
         let snapshot = Snapshot { layouts: HashMap::new(), images: Vec::new(), animations: Vec::new(), live: HashMap::new() };
         let generation = texts.generation;
-        texts.receive(Parcel { delivery: Delivery::Rebuilt { snapshot, working: WorkingSet::default(), generation }, pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), exhausted: true, height: ATLAS_SIZE, most: ATLAS_SIZE });
+        texts.receive(Parcel { delivery: Delivery::Rebuilt { snapshot, working: WorkingSet::default(), generation }, pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), over: false, exhausted: true, height: ATLAS_SIZE, most: ATLAS_SIZE });
         assert!(texts.exhausted && texts.too_large.is_none() && !texts.rebuilding);
     }
 
@@ -3300,6 +3412,52 @@ mod tests {
         assert_eq!(texts.pending_upload.len(), uploads);
         assert!(Arc::ptr_eq(&texts.layout(0, spanish()).unwrap(), &complete));
         assert!(!texts.rebuilding);
+    }
+
+    #[test]
+    fn only_what_is_painted_over_something_in_use_is_said_to_be() {
+        let picture = |colour: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="{colour}"/></svg>"#).into_bytes();
+        let (send, jobs) = channel();
+        let mut texts = Texts::new(send);
+        let mut t = Typesetter::new();
+        texts.reset(1.0, &[(ImageSource::Live(crate::scene::TextId(0)), (8, 8))], &[]);
+        deliver(&mut t, &mut texts, &jobs);
+        assert!(texts.take_over() && texts.take_arrived().all, "another scene fills the atlas from the start");
+        put_data_image("over", picture("red"));
+        texts.begin_frame();
+        texts.layout(0, spanish());
+        texts.image(0, &["data:over?1".to_owned()]);
+        deliver(&mut t, &mut texts, &jobs);
+        assert!(texts.take_delivered() && !texts.take_over(), "new letters and a new picture go to free room");
+        let first = texts.image(0, &["data:over?1".to_owned()]).unwrap();
+        let arrived = texts.take_arrived();
+        assert!(!arrived.all && arrived.holds(&WorkingKey::Layout(spanish())) && arrived.holds(&WorkingKey::Live(("data:over?1".into(), (8, 8)))));
+        assert!(!arrived.holds(&WorkingKey::Live(("data:other".into(), (8, 8)))) && !arrived.holds(&WorkingKey::Layout(LayoutKey { text: "Other".into(), ..spanish() })));
+        put_data_image("over", picture("blue"));
+        texts.image(0, &["data:over?2".to_owned()]);
+        deliver(&mut t, &mut texts, &jobs);
+        let second = texts.image(0, &["data:over?2".to_owned()]).unwrap();
+        assert_eq!((first.x, first.y), (second.x, second.y));
+        assert!(texts.take_over(), "its new version is painted in the same place");
+    }
+
+    #[test]
+    fn only_the_texts_needed_are_waited_for() {
+        let (send, jobs) = channel();
+        let mut texts = Texts::new(send);
+        let mut t = Typesetter::new();
+        let says = |text: &str| LayoutKey { text: text.into(), ..spanish() };
+        assert!(texts.measure(says("in sight"), true).is_none() && !texts.measure_ahead(says("further down")));
+        assert!(texts.layout(0, says("further down")).is_none());
+        // Of the two asked for, only the one in sight comes, with something else before it.
+        let (tell, told) = channel();
+        tell.send(ToRender::SheetGone(7)).unwrap();
+        tell.send(ToRender::Workshop(Box::new(t.work(jobs.recv().unwrap()).unwrap()))).unwrap();
+        let (mut held_back, before) = (Vec::new(), std::time::Instant::now());
+        assert!(texts.wait_needed(&told, &mut held_back, std::time::Duration::from_secs(60)));
+        assert!(before.elapsed() < std::time::Duration::from_secs(30), "what is out of sight is not waited for");
+        assert!(matches!(held_back[..], [ToRender::SheetGone(7)]));
+        assert!(texts.measure(says("in sight"), true).is_some() && !texts.measure_ahead(says("further down")));
     }
 
     #[test]

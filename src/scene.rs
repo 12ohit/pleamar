@@ -554,6 +554,10 @@ impl Seen {
     pub fn read_prop(&self, k: usize) -> Option<bool> {
         self.props.get(k >> 6).map(|w| w.get() >> (k & 63) & 1 == 1)
     }
+    /// Whether that fact was read (`None`: there was no such one then).
+    pub fn read_fact(&self, k: usize) -> Option<bool> {
+        self.facts.get(k >> 6).map(|w| w.get() >> (k & 63) & 1 == 1)
+    }
     /// The properties read, a bit for each, into `out` (to tell later whether the same were read).
     pub fn props_into(&self, out: &mut Vec<u64>) {
         out.clear();

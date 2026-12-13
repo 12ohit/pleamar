@@ -1798,19 +1798,19 @@ impl DrawList {
     }
 
     /// What the workshop has delivered since the last composing: the stretches kept that asked
-    /// for one of these layouts are put together again (they showed the text before it, or none);
-    /// the rest are still what they were, and are copied. Anything else it delivered (images, a
-    /// live picture, the atlas made again) may be in any of them: none is copied.
-    pub fn forget_kept_for(&mut self, (all, layouts): (bool, std::collections::HashSet<LayoutKey>)) {
-        if all {
+    /// for one of these layouts or live pictures are put together again (they showed the one before
+    /// it, or none); the rest are still what they were, and are copied. Anything else it delivered
+    /// (the scene's images, the atlas made again) may be in any of them: none is copied.
+    pub fn forget_kept_for(&mut self, arrived: crate::text::Arrived) {
+        if arrived.all {
             self.forget_kept();
             return;
         }
-        if layouts.is_empty() {
+        if arrived.is_empty() {
             return;
         }
         for k in &mut self.kept {
-            if k.as_ref().is_some_and(|k| k.keys.iter().any(|w| matches!(w, crate::text::WorkingKey::Layout(l) if layouts.contains(l)))) {
+            if k.as_ref().is_some_and(|k| k.keys.iter().any(|w| arrived.holds(w))) {
                 *k = None;
             }
         }
