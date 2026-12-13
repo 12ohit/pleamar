@@ -195,8 +195,28 @@ pub struct DrawList {
     stretch_at: Vec<u32>,
     stretches_for: Option<((usize, usize), Option<std::sync::Arc<Vec<usize>>>)>,
     /// What each made last time (see `Kept`), and the frame they are copied from.
-    kept: Vec<Option<Kept>>,
+    /// The stretches first, by their number, and then the loose instructions between them.
+    kept: Vec<Option<Box<Kept>>>,
     last: LastFrame,
+    /// The pieces of the last walk, in order, by their place in `kept`; and whether one can be
+    /// put together again on its own (see `patch`).
+    track: Vec<u32>,
+    patchable: bool,
+    /// Where the walk is making a piece apart, at the end of the lists: the elements there were
+    /// before it, and where its own will go.
+    apart: Option<(usize, usize)>,
+    asides: Asides,
+    /// Of each body with a tile table: its element, and where in `points` the table is and how long.
+    tiles: Vec<(u32, u32, u32)>,
+    pilot_was: Option<Pilot>,
+    /// The lists that hold only what `pad` put in them: shapes, elements, stops.
+    padded: [bool; 3],
+    /// The texts named by the piece just made apart (`Kept::names`).
+    named: Vec<u32>,
+    /// Where `table_of` leaves a table, used again.
+    table: Vec<f32>,
+    /// Puts the drawing together whole, to compare (see `check_copy`).
+    checker: Option<Box<DrawList>>,
     copy_key: Option<CopyKey>,
     /// The texts as the last composing saw them, and, for each stretch, those its
     /// instructions name (`texts_named`), in order: a text that changes puts only those together
@@ -487,12 +507,62 @@ pub fn sole_window(elements: &[f32], groups: &[(Range<u32>, usize)], buffers: &[
 /// in them alone. What is in no range is the same bit for bit and at the same place.
 #[derive(Default, Clone, Debug)]
 pub struct Changes {
-    /// Nothing is known: anything may have changed, its length too.
+    /// Nothing is known: anything may have changed, its length too. Without it the shapes, the
+    /// elements and the stops are as many as they were, and so are the paths' points and the groups
+    /// on layers; only the tile tables at the end of `points` may be longer or shorter, and then what
+    /// there is of them from the first difference on is in a range.
     pub whole: bool,
     pub shapes: Vec<Range<usize>>,
     pub elements: Vec<Range<usize>>,
     pub points: Vec<Range<usize>>,
     pub stops: Vec<Range<usize>>,
+}
+
+impl Changes {
+    /// A place more in one of the lists, joined to the last one if it goes on from it.
+    fn add(list: &mut Vec<Range<usize>>, r: Range<usize>) {
+        match list.last_mut() {
+            Some(l) if l.start <= r.start && r.start <= l.end => l.end = l.end.max(r.end),
+            _ if r.is_empty() => {}
+            _ => list.push(r),
+        }
+    }
+
+    /// Where two lists as long as each other differ, in pieces of `unit` numbers.
+    fn between(was: &[f32], now: &[f32], unit: usize, at: usize, list: &mut Vec<Range<usize>>) {
+        let (a, b): (&[u32], &[u32]) = (bytemuck::cast_slice(was), bytemuck::cast_slice(now));
+        // (Most of it is the same: looked at a lot at a time first.)
+        const LOT: usize = 1024;
+        for (n, (a, b)) in a.chunks(LOT * unit).zip(b.chunks(LOT * unit)).enumerate() {
+            if a == b {
+                continue;
+            }
+            for (k, (a, b)) in a.chunks(unit).zip(b.chunks(unit)).enumerate() {
+                if a != b {
+                    let from = at + (n * LOT + k) * unit;
+                    Changes::add(list, from..from + a.len().max(b.len()));
+                }
+            }
+        }
+    }
+
+    /// With what had changed before and nobody had taken yet.
+    fn after(mut self, was: Changes) -> Changes {
+        self.whole |= was.whole;
+        for (mine, theirs) in [(&mut self.shapes, was.shapes), (&mut self.elements, was.elements), (&mut self.points, was.points), (&mut self.stops, was.stops)] {
+            if theirs.is_empty() {
+                continue;
+            }
+            mine.extend(theirs);
+            mine.sort_unstable_by_key(|r| r.start);
+            let mut joined: Vec<Range<usize>> = Vec::with_capacity(mine.len());
+            for r in mine.drain(..) {
+                Changes::add(&mut joined, r);
+            }
+            *mine = joined;
+        }
+        self
+    }
 }
 
 /// The draw list of the previous frame, to know **where** something has changed.
@@ -744,6 +814,7 @@ fn blur_spill(r: f32) -> f32 {
 }
 
 /// A group with opacity, while it is being filled.
+#[derive(Clone, Copy, PartialEq)]
 enum OpacityGroup {
     /// No layer needed: fully opaque, or there are no layers left. It multiplies and that is it.
     Multiply(f32),
@@ -835,16 +906,65 @@ impl Lens {
     }
 }
 
-/// What a stretch made the last time it was put together, and from what: if
-/// nothing it read changed and it comes in as it came in then, what it makes is
-/// what it made, number for number, only further along the lists if what came
-/// before it made more or less (its own indices are moved along with it, see
-/// `moved_along`). It is copied
-/// from the frame before instead of being put together again: a window's frame
-/// with an agent's light breathing in its title made all of a window manager's
-/// thirty thousand instructions again, every frame, for those few.
+/// What a piece of the drawing is under: what is open when it starts. Each transform is already
+/// the product of all those above it; each clip, the place of its shape in `shapes` and its box.
+#[derive(Clone, Default)]
+struct Under {
+    transforms: Vec<Affine>,
+    clips: Vec<(usize, [f32; 4])>,
+    groups: Vec<OpacityGroup>,
+}
+
+impl Under {
+    fn become_like(&mut self, o: &Under) {
+        self.transforms.clone_from(&o.transforms);
+        self.clips.clone_from(&o.clips);
+        self.groups.clone_from(&o.groups);
+    }
+
+    fn depth(&self) -> (usize, usize, usize) {
+        (self.transforms.len(), self.clips.len(), self.groups.len())
+    }
+
+    /// Whether something put together under `o` comes out the same under this; and whether this is
+    /// `o` altogether. They differ in what only matters to who closes a layer —its effects, and how
+    /// seen it is, unless what is under it has glass to weigh by that—.
+    fn against(&self, o: &Under, glass: bool) -> (bool, bool) {
+        let same_moves = self.transforms.len() == o.transforms.len()
+            && self.transforms.iter().zip(&o.transforms).all(|(a, b)| a.m.map(f32::to_bits) == b.m.map(f32::to_bits) && a.t.map(f32::to_bits) == b.t.map(f32::to_bits));
+        let same_clips = self.clips.len() == o.clips.len() && self.clips.iter().zip(&o.clips).all(|(a, b)| a.0 == b.0 && a.1.map(f32::to_bits) == b.1.map(f32::to_bits));
+        if !same_moves || !same_clips || self.groups.len() != o.groups.len() {
+            return (false, false);
+        }
+        let (mut alike, mut equal) = (true, true);
+        for (a, b) in self.groups.iter().zip(&o.groups) {
+            if a == b {
+                continue;
+            }
+            equal = false;
+            alike &= match (a, b) {
+                (OpacityGroup::Layer { alpha: a, index: i, first_element: f, .. }, OpacityGroup::Layer { alpha: b, index: j, first_element: g, .. }) => i == j && f == g && (!glass || a == b),
+                _ => false,
+            };
+        }
+        (alike, equal)
+    }
+}
+
+/// What a piece of the drawing made the last time it was put together, from what and under what: a
+/// stretch (`Stretch`), or the loose instructions between two. If nothing it read changed and it
+/// comes in as it came in then, what it makes is what it made, number for number, only further
+/// along the lists if what came before it made more or less (its own indices are moved along with
+/// it, see `moved_along`): it stays where it is, or it is copied from the frame before, instead of
+/// being put together again: a window's frame with an agent's light breathing in its title made all
+/// of a window manager's thirty thousand instructions again, every frame, for those few.
+#[derive(Default)]
 struct Kept {
+    /// Where it is in the walk.
+    from: usize,
+    to: usize,
     entry: u64,
+    under: Under,
     starts: Lens,
     ends: Lens,
     facts: Vec<u32>,
@@ -852,16 +972,29 @@ struct Kept {
     fact_values: Vec<f32>,
     prop_values: Vec<(f32, f32)>,
     keys: Vec<crate::text::WorkingKey>,
-    /// Some instruction in it was inside a hidden group.
-    any_hidden: bool,
+    /// Of loose instructions, the texts they name (a stretch's are in `stretch_names`).
+    names: Vec<u32>,
     /// Its hidden groups (see `DrawList::hidden_ranges`).
     hidden_ranges: Vec<(u32, u32)>,
-    /// Nothing in it changes by itself (particles, a shader that reads the
-    /// time, an image that moves) and it closes what it opens.
-    copyable: bool,
-    /// The clips it is under (their shapes' places in `shapes`), which its elements name: copied
-    /// under the same clips at other places, they are made to name those (see `moved_along`).
-    clips: Vec<u32>,
+    /// Something it showed is no longer what it was (a text written, a layout that arrived).
+    stale: bool,
+    /// Nothing in it changes by itself: no particles, no shader that reads the time, no terminal.
+    still: bool,
+    /// Every body and text it starts it ends, and (`level`) it closes what it opens.
+    closed: bool,
+    level: bool,
+    timed: bool,
+    particles: bool,
+    /// When an image of its own changes frame next: until then it is still.
+    wake: Option<f32>,
+    /// How it read the scene's clock (`Seen::clock_reads`).
+    clock: (bool, f32),
+    /// Its shadow, or itself, was seen cut (`Pending`).
+    cut: (bool, bool),
+    /// It asked how seen the layer it is on is, for its glass.
+    glass: bool,
+    /// It closes a layer that was open when it started: what is inside decides what it makes.
+    blends: bool,
 }
 
 /// The lists of the frame before, to copy kept stretches from.
@@ -919,20 +1052,42 @@ struct Plan {
     emitters_before: Vec<u32>,
 }
 
-/// A stretch being put together, to be kept when it closes.
+/// A piece being put together, to be kept when it closes.
 struct Open {
     which: usize,
     from: usize,
     to: usize,
     entry: u64,
     starts: Lens,
-    depth: (usize, usize, usize),
-    /// What the frame had of these before it: the stretch's own are told apart.
-    before: (bool, bool, Option<f32>, usize, usize),
+    under: Under,
+    /// What the frame had of these before it: the piece's own are told apart.
+    before: (Asides, usize, usize),
     /// Where its hidden groups start in `hidden_ranges`.
     hidden_from: usize,
-    /// The clips it is under (see `Kept::clips`).
-    clips: Vec<u32>,
+}
+
+/// What putting a piece together leaves noted besides its lists.
+#[derive(Clone, Copy, Default)]
+struct Asides {
+    timed: bool,
+    particles: bool,
+    wake: Option<f32>,
+    cut: (bool, bool),
+    emitter: bool,
+    glass: bool,
+    blends: bool,
+    /// (`PLEAMAR_DEBUG_CLOCK`) the clock read as it is, already noted apart.
+    steady: bool,
+}
+
+/// What the walk over the instructions goes by, the same for all of it.
+struct Walk<'a> {
+    instrs: &'a [Instr],
+    c: Ctx<'a>,
+    texts: &'a [String],
+    field: Option<&'a FieldView>,
+    plan: &'a Plan,
+    copying: bool,
 }
 
 /// A hash of numbers, by their bits: each one mixed in whole.
@@ -1003,7 +1158,7 @@ pub const PARTICLE_SLOTS: u32 = 4096;
 
 /// A group's effects, already evaluated for this frame: what goes into the
 /// element that blends its layer. See `Instr::Effect` and `shape.wgsl`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Fx {
     blur: f32,
     glow: (f32, f32, Option<[f32; 3]>),
@@ -1643,8 +1798,8 @@ impl DrawList {
         let f = |v: &Vec<f32>| vec(v, v.capacity());
         let memo: usize = self.shape_memo.capacity() * size_of::<Option<Box<ShapeMemo>>>()
             + self.shape_memo.iter().flatten().map(|m| size_of::<ShapeMemo>() + vec(&m.reads, m.reads.capacity()) + vec(&m.values, m.values.capacity()) + vec(&m.points, m.points.capacity())).sum::<usize>();
-        let kept: usize = self.kept.capacity() * size_of::<Option<Kept>>()
-            + self.kept.iter().flatten().map(|k| vec(&k.facts, k.facts.capacity()) + vec(&k.props, k.props.capacity()) + vec(&k.fact_values, k.fact_values.capacity()) + vec(&k.prop_values, k.prop_values.capacity()) + vec(&k.keys, k.keys.capacity())).sum::<usize>();
+        let kept: usize = self.kept.capacity() * size_of::<Option<Box<Kept>>>()
+            + self.kept.iter().flatten().map(|k| size_of::<Kept>() + vec(&k.facts, k.facts.capacity()) + vec(&k.props, k.props.capacity()) + vec(&k.fact_values, k.fact_values.capacity()) + vec(&k.prop_values, k.prop_values.capacity()) + vec(&k.keys, k.keys.capacity())).sum::<usize>();
         let l = &self.last;
         let last = f(&l.shapes) + vec(&l.shape_bounds, l.shape_bounds.capacity()) + f(&l.points) + f(&l.stops) + f(&l.elements) + vec(&l.hidden, l.hidden.capacity()) + vec(&l.fields, l.fields.capacity()) + vec(&l.selectable, l.selectable.capacity());
         vec![
@@ -1680,10 +1835,8 @@ impl DrawList {
         if layouts.is_empty() {
             return;
         }
-        for k in &mut self.kept {
-            if k.as_ref().is_some_and(|k| k.keys.iter().any(|w| matches!(w, crate::text::WorkingKey::Layout(l) if layouts.contains(&**l)))) {
-                *k = None;
-            }
+        for k in self.kept.iter_mut().flatten() {
+            k.stale |= k.keys.iter().any(|w| matches!(w, crate::text::WorkingKey::Layout(l) if layouts.contains(&**l)));
         }
     }
 
@@ -1784,24 +1937,40 @@ impl DrawList {
             self.measurements.iter().map(|(p, v)| (p.0, v.to_bits())).collect::<Vec<_>>(),
             self.fields.len(),
         );
-        self.no_copy = true;
-        compose(self);
-        self.no_copy = false;
+        // Put together apart, with what this one was given: what is in place here goes on being so.
+        let mut other = self.checker.take().unwrap_or_default();
+        other.skip.clone_from(&self.skip);
+        other.order.clone_from(&self.order);
+        other.views.clone_from(&self.views);
+        other.window_tex.clone_from(&self.window_tex);
+        other.signal_times.clone_from(&self.signal_times);
+        other.emitters.clone_from(&self.emitters);
+        other.cursor_glides.clone_from(&self.cursor_glides);
+        other.pilot.clone_from(&self.pilot);
+        (other.clock, other.reduced_motion, other.selected, other.screen_edges, other.attached_edges) = (self.clock, self.reduced_motion, self.selected, self.screen_edges, self.attached_edges);
+        (other.shadow.told, other.clipping.told, other.clips_warned, other.effects_warned) = (true, true, true, true);
+        other.no_copy = true;
+        compose(&mut other);
+        let reads = |d: &DrawList| (d.reads.facts().collect::<Vec<_>>(), d.reads.props().collect::<Vec<_>>());
+        let (read, read_whole) = (reads(self), reads(&other));
+        let moves = |d: &DrawList| (d.timed, d.particles_alive, d.wake_at.map(f32::to_bits), d.terminals.len(), d.layer_batches.clone(), d.particle_marks.clone());
+        let (moving, moving_whole) = (moves(self), moves(&other));
         let after = (
-            bits(&self.shapes),
-            self.shape_bounds.iter().map(|b| bits(b)).collect::<Vec<_>>(),
-            bits(&self.points),
-            bits(&self.stops),
-            bits(&self.elements),
-            self.offscreen_groups.clone(),
-            self.blend_marks.clone(),
-            self.picture_marks.clone(),
-            self.glass_marks.clone(),
-            self.hidden.clone(),
-            self.windows_drawn.iter().map(|(s, b, _)| (*s, bits(b))).collect::<Vec<_>>(),
-            self.measurements.iter().map(|(p, v)| (p.0, v.to_bits())).collect::<Vec<_>>(),
-            self.fields.len(),
+            bits(&other.shapes),
+            other.shape_bounds.iter().map(|b| bits(b)).collect::<Vec<_>>(),
+            bits(&other.points),
+            bits(&other.stops),
+            bits(&other.elements),
+            other.offscreen_groups.clone(),
+            other.blend_marks.clone(),
+            other.picture_marks.clone(),
+            other.glass_marks.clone(),
+            other.hidden.clone(),
+            other.windows_drawn.iter().map(|(s, b, _)| (*s, bits(b))).collect::<Vec<_>>(),
+            other.measurements.iter().map(|(p, v)| (p.0, v.to_bits())).collect::<Vec<_>>(),
+            other.fields.len(),
         );
+        self.checker = Some(other);
         let first = |a: &[u32], b: &[u32]| (0..a.len().max(b.len())).find(|k| a.get(*k) != b.get(*k));
         if before.4 != after.4 {
             let k = first(&before.4, &after.4).unwrap_or(0);
@@ -1832,6 +2001,12 @@ impl DrawList {
         if before.11 != after.11 || before.12 != after.12 {
             return Some("the measurements or the fields".into());
         }
+        if read != read_whole {
+            return Some(format!("what it read: {} facts and {} properties vs {} and {}", read.0.len(), read.1.len(), read_whole.0.len(), read_whole.1.len()));
+        }
+        if moving != moving_whole {
+            return Some(format!("what moves by itself, or its layers: {moving:?} vs {moving_whole:?}"));
+        }
         None
     }
 
@@ -1847,7 +2022,8 @@ impl DrawList {
     /// it lasted, on every monitor's copy (#137).
     /// And with `clips` (those it is under as it was kept, and as they are now), its elements that
     /// named one of those clips name it where it is now.
-    fn moved_along(&mut self, was: Lens, now: Lens, clips: Option<(&[u32], &[(usize, [f32; 4])])>) {
+    /// `at`: where in the lists what moves is now, from there to their ends.
+    fn moved_along(&mut self, at: Lens, was: Lens, now: Lens, clips: Option<(&[(usize, [f32; 4])], &[(usize, [f32; 4])])>) {
         fn by(from: usize, to: usize, unit: usize) -> (f32, f32) {
             ((from / unit) as f32, (to / unit) as f32 - (from / unit) as f32)
         }
@@ -1857,19 +2033,19 @@ impl DrawList {
         let stops = by(was.stops, now.stops, 4);
         let elements = (was.elements / PER_ELEMENT) as i64 - (now.elements / PER_ELEMENT) as i64;
         if points.1 != 0.0 {
-            for s in self.shapes[now.shapes..].chunks_exact_mut(PER_SHAPE) {
+            for s in self.shapes[at.shapes..].chunks_exact_mut(PER_SHAPE) {
                 if s[0] == 4.0 {
                     s[8] = shift(s[8], points);
                 }
             }
         }
-        for e in self.elements[now.elements..].chunks_exact_mut(PER_ELEMENT) {
+        for e in self.elements[at.elements..].chunks_exact_mut(PER_ELEMENT) {
             for j in 32..36 {
                 if e[j] >= shapes.0 {
                     e[j] += shapes.1;
                 } else if e[j] >= 0.0
                     && let Some((was, now)) = clips
-                    && let Some(i) = was.iter().position(|k| *k as f32 == e[j])
+                    && let Some(i) = was.iter().position(|k| k.0 as f32 == e[j])
                 {
                     e[j] = now[i].0 as f32;
                 }
@@ -1885,18 +2061,21 @@ impl DrawList {
         }
         if elements != 0 {
             let from = (was.elements / PER_ELEMENT) as u32;
-            let at = |v: u32| if v >= from { (v as i64 - elements) as u32 } else { v };
-            for (r, _) in &mut self.offscreen_groups[now.offscreen_groups..] {
-                *r = at(r.start)..at(r.end);
+            let to = |v: u32| if v >= from { (v as i64 - elements) as u32 } else { v };
+            for (r, _) in &mut self.offscreen_groups[at.offscreen_groups..] {
+                *r = to(r.start)..to(r.end);
             }
-            for m in &mut self.blend_marks[now.blend_marks..] {
-                m.0 = at(m.0);
+            for m in &mut self.particle_marks[at.particle_marks..] {
+                m.0 = to(m.0);
             }
-            for m in &mut self.picture_marks[now.picture_marks..] {
-                m.0 = at(m.0);
+            for m in &mut self.blend_marks[at.blend_marks..] {
+                m.0 = to(m.0);
             }
-            for m in &mut self.glass_marks[now.glass_marks..] {
-                *m = at(*m);
+            for m in &mut self.picture_marks[at.picture_marks..] {
+                m.0 = to(m.0);
+            }
+            for m in &mut self.glass_marks[at.glass_marks..] {
+                *m = to(*m);
             }
         }
     }
@@ -1976,55 +2155,558 @@ impl DrawList {
         runs
     }
 
-    /// A stretch just closed: what it made and read is kept, to copy it in the
-    /// frames where nothing it read has changed.
-    #[allow(clippy::too_many_arguments)]
-    fn keep(&mut self, o: Open, c: Ctx, tip: &mut Texts, stops: usize, depth: (usize, usize, usize), closed: bool, sequence: &[u32]) {
-        let ends = self.lens(stops);
-        let _ = sequence;
-        let hidden_ranges = self.hidden_ranges.get(o.hidden_from..).map_or_else(Vec::new, <[(u32, u32)]>::to_vec);
-        let any_hidden = !hidden_ranges.is_empty();
-        let (timed, particles, wake) = (self.timed, self.particles_alive, self.wake_at);
-        let copyable = closed
-            && depth == o.depth
-            && !timed
-            && !particles
-            && wake.is_none()
-            && self.texts_seen.len() == o.before.3
-            // (A terminal's screen is not something it read: it is never copied.)
-            && self.terminals.len() == o.before.4
-            && ends.particle_marks == o.starts.particle_marks;
-        // The frame's own again, with the stretch's added.
-        self.timed |= o.before.0;
-        self.particles_alive |= o.before.1;
-        self.wake_at = match (o.before.2, wake) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+    /// A piece just closed, at `to` and at `ends` of the lists: what it made and read is kept, for
+    /// the frames where nothing it read has changed. `was`, what there was of it: its lists are used again.
+    /// Says whether it read other things than then.
+    fn keep(&mut self, o: Open, was: Option<Box<Kept>>, c: Ctx, tip: &mut Texts, ends: Lens, depth: (usize, usize, usize), closed: bool) -> bool {
+        let registered = was.is_some();
+        let mut k = was.unwrap_or_default();
+        k.hidden_ranges.clear();
+        k.hidden_ranges.extend_from_slice(self.hidden_ranges.get(o.hidden_from..).unwrap_or(&[]));
+        let mut mine = std::mem::replace(&mut self.asides, o.before.0);
+        mine.cut = (std::mem::take(&mut self.shadow.this_frame), std::mem::take(&mut self.clipping.this_frame));
+        (k.from, k.to, k.entry, k.starts, k.ends) = (o.from, o.to, o.entry, o.starts, ends);
+        (k.stale, k.closed, k.level) = (false, closed, depth == o.under.depth());
+        k.under = o.under;
+        // (A terminal's screen is not something it read, nor what an emitter or an event of it is at.)
+        k.still = !mine.timed && !mine.particles && !mine.emitter && self.texts_seen.len() == o.before.1 && self.terminals.len() == o.before.2;
+        (k.timed, k.particles, k.wake, k.cut, k.glass, k.blends) = (mine.timed, mine.particles, mine.wake, mine.cut, mine.glass, mine.blends);
         let (mut facts, mut props) = (Vec::new(), Vec::new());
         if let Some(seen) = c.seen {
+            k.clock = seen.take_clock();
+            k.clock.0 |= mine.steady;
             self.one_stretch.reset(c.facts.len(), c.props.len());
             self.one_stretch.take_from(seen);
             seen.pass_to(&self.reads);
             self.one_stretch.take(&mut facts, &mut props);
         }
-        let keys = tip.recorded();
-        let fact_values = facts.iter().map(|k| c.facts.get(*k as usize).copied().unwrap_or(f32::NAN)).collect();
-        let prop_values = props.iter().map(|k| c.props.get(*k as usize).map_or((f32::NAN, f32::NAN), |p| (p.x, p.v))).collect();
-        if self.by_prop.len() == c.props.len() {
+        k.keys = tip.recorded();
+        k.fact_values.clear();
+        k.fact_values.extend(facts.iter().map(|k| c.facts.get(*k as usize).copied().unwrap_or(f32::NAN)));
+        k.prop_values.clear();
+        k.prop_values.extend(props.iter().map(|k| c.props.get(*k as usize).map_or((f32::NAN, f32::NAN), |p| (p.x, p.v))));
+        let (same_facts, same_props) = (registered && k.facts == facts, registered && k.props == props);
+        if !same_props && self.by_prop.len() == c.props.len() {
             for &p in &props {
                 self.by_prop[p as usize].push(o.which as u32);
             }
             self.by_prop_entries += props.len();
         }
-        if self.by_fact.len() == c.facts.len() {
+        if !same_facts && self.by_fact.len() == c.facts.len() {
             for &f in &facts {
                 self.by_fact[f as usize].push(o.which as u32);
             }
             self.by_fact_entries += facts.len();
         }
-        if let Some(slot) = self.kept.get_mut(o.which) {
-            *slot = Some(Kept { entry: o.entry, starts: o.starts, ends, facts, props, fact_values, prop_values, keys, any_hidden, hidden_ranges, copyable, clips: o.clips });
+        if !same_facts {
+            k.facts = facts;
+        }
+        if !same_props {
+            k.props = props;
+        }
+        if self.kept.len() <= o.which {
+            self.kept.resize_with(o.which + 1, || None);
+        }
+        self.kept[o.which] = Some(k);
+        !same_facts || !same_props
+    }
+
+    /// Whether what a piece kept read is what it read then, and nothing of it has moved on by itself.
+    /// Only those that read something written since (`suspect`) have it compared.
+    fn holds(&self, which: usize, k: &Kept, c: Ctx) -> bool {
+        if k.stale || !k.still || !k.closed || k.wake.is_some_and(|t| self.clock >= t) {
+            return false;
+        }
+        let clock = c.seen.and_then(Seen::clock);
+        let facts_same = || k.facts.iter().zip(&k.fact_values).all(|(f, v)| c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()));
+        let props_same = || {
+            k.props.iter().zip(&k.prop_values).all(|(p, v)| {
+                c.props.get(*p as usize).is_some_and(|x| {
+                    (x.x.to_bits() == v.0.to_bits() && x.v.to_bits() == v.1.to_bits())
+                        // The clock read only in steps: the same until the next one. (`clock_next` is
+                        // a little past it, so that who wakes for it finds it changed.)
+                        || (clock == Some(*p) && !k.clock.0 && x.x >= v.0 && x.x < k.clock.1 - 2e-4 - k.clock.1.abs() * 2e-6)
+                })
+            })
+        };
+        for (suspect, same, what) in [(&self.suspect_facts, &facts_same as &dyn Fn() -> bool, "facts"), (&self.suspect, &props_same, "properties")] {
+            if suspect.get(which).copied().unwrap_or(true) {
+                if !same() {
+                    return false;
+                }
+            } else if self.check_written && !same() {
+                eprintln!("check dirty · a piece none of whose {what} was written read something else: {which}");
+            }
+        }
+        true
+    }
+
+    /// The loose instructions being kept end at `to`.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_loose(&mut self, o: Open, to: usize, named: &mut Vec<u32>, c: Ctx, tip: &mut Texts, stops: usize, depth: (usize, usize, usize), closed: bool) {
+        let which = o.which;
+        let was = self.kept.get_mut(which).and_then(Option::take);
+        let ends = self.lens(stops);
+        self.keep(Open { to, ..o }, was, c, tip, ends, depth, closed);
+        named.sort_unstable();
+        named.dedup();
+        if let Some(Some(k)) = self.kept.get_mut(which) {
+            k.names.clone_from(named);
+        }
+        named.clear();
+    }
+
+    /// A piece starts to be put together: what it reads, shows and leaves noted is its own from here on.
+    fn open(&mut self, which: usize, span: Range<usize>, entry: u64, starts: Lens, under: Under, tip: &mut Texts) -> Open {
+        tip.record();
+        let before = (std::mem::take(&mut self.asides), self.texts_seen.len(), self.terminals.len());
+        Open { which, from: span.start, to: span.end, entry, starts, under, before, hidden_from: self.hidden_ranges.len() }
+    }
+
+    /// What a stretch comes in under, in a number: the same, and it makes the same.
+    fn entry_of(&self, transforms: &[Affine], clips: &[(usize, [f32; 4])], groups: &[OpacityGroup], clip_prints: &mut Vec<(usize, u64)>) -> u64 {
+        let mut h = Fnv(0xcbf29ce484222325);
+        let a = transforms.last().copied().unwrap_or(Affine::IDENTITY);
+        for v in a.m.iter().chain(&a.t) {
+            h.f(*v);
+        }
+        h.u(clips.len() as u64);
+        clip_prints.truncate(clips.len());
+        for (i, (k, r)) in clips.iter().enumerate() {
+            if clip_prints.get(i).is_none_or(|p| p.0 != *k) {
+                clip_prints.truncate(i);
+                let mut g = Fnv(0xcbf29ce484222325);
+                let shape = self.shapes.get(k * PER_SHAPE..(k + 1) * PER_SHAPE).unwrap_or(&[]);
+                // (A path's shape says where its points are, which moves too: such a
+                // clip still counts by where it is, as all of them did.)
+                if shape.first() == Some(&4.0) {
+                    g.u(*k as u64);
+                }
+                for v in shape {
+                    g.f(*v);
+                }
+                clip_prints.push((*k, g.0));
+            }
+            h.u(clip_prints[i].1);
+            for v in r {
+                h.f(*v);
+            }
+        }
+        h.u(groups.len() as u64);
+        for g in groups {
+            match g {
+                OpacityGroup::Multiply(a) => {
+                    h.u(1);
+                    h.f(*a);
+                }
+                OpacityGroup::Hidden => h.u(2),
+                OpacityGroup::Layer { alpha, .. } => {
+                    h.u(3);
+                    h.f(*alpha);
+                }
+            }
+        }
+        h.0
+    }
+
+    /// (`PLEAMAR_DEBUG_CLOCK`) The instruction just walked read the clock as it is.
+    fn note_clock(&mut self, c: Ctx, idx: usize) {
+        if let Some(s) = c.seen.filter(|s| s.clock_reads().0) {
+            self.clock_readers.push(idx);
+            self.asides.steady = true;
+            s.set_clock_steady(false);
+        }
+    }
+
+    /// What is hidden now: only where this frame's hidden groups differ from the last one's.
+    fn mark_hidden(&mut self, w: &Walk) {
+        let key = ((w.instrs.as_ptr() as usize, w.instrs.len()), self.order.clone());
+        let mark = |hidden: &mut [bool], ranges: &[(u32, u32)], v: bool| {
+            for &(a, b) in ranges {
+                for &i in w.plan.sequence.get(a as usize..b as usize).unwrap_or(&[]) {
+                    if let Some(h) = hidden.get_mut(i as usize) {
+                        *h = v;
+                    }
+                }
+            }
+        };
+        if self.hidden.len() != w.instrs.len() || self.hidden_for.as_ref() != Some(&key) {
+            self.hidden.clear();
+            self.hidden.resize(w.instrs.len(), false);
+            mark(&mut self.hidden, &self.hidden_ranges, true);
+            self.hidden_for = Some(key);
+            self.hidden_version += 1;
+        } else if self.hidden_ranges != self.last_hidden_ranges {
+            mark(&mut self.hidden, &self.last_hidden_ranges, false);
+            mark(&mut self.hidden, &self.hidden_ranges, true);
+            self.hidden_version += 1;
+        }
+        std::mem::swap(&mut self.hidden_ranges, &mut self.last_hidden_ranges);
+    }
+
+    /// What the frame as a whole is, out of what each piece is: whether it moves by itself, when it
+    /// wakes, what of it is cut, and how it reads the clock.
+    fn gather(&mut self, c: Ctx) {
+        let mut all = self.asides;
+        let mut clock = c.seen.map_or((false, f32::INFINITY), Seen::take_clock);
+        for &w in &self.track {
+            let Some(Some(k)) = self.kept.get(w as usize) else { continue };
+            all.timed |= k.timed;
+            all.particles |= k.particles;
+            all.wake = match (all.wake, k.wake) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            self.shadow.this_frame |= k.cut.0;
+            self.clipping.this_frame |= k.cut.1;
+            clock = (clock.0 || k.clock.0, clock.1.min(k.clock.1));
+        }
+        (self.timed, self.particles_alive, self.wake_at) = (all.timed, all.particles, all.wake);
+        if let Some(seen) = c.seen {
+            seen.put_clock(clock);
+        }
+    }
+
+    /// What every frame ends with, whole or in place.
+    fn end_frame(&mut self, tip: &mut Texts) {
+        for message in [self.shadow.end_frame(true), self.clipping.end_frame(false)].into_iter().flatten() {
+            eprintln!("{message}");
+        }
+        // The silhouettes nobody has used this frame are forgotten; the others
+        // start the count again.
+        self.glass_cache.retain(|_, (_, used)| std::mem::take(used));
+        self.neck_cache.retain(|_, (_, used)| std::mem::take(used));
+        tip.end_frame();
+    }
+
+    /// The lists as they are, and only the pieces that changed put together again, each in its
+    /// place: one that read something else, one that shows something new, and those that come in
+    /// under something else because of them. It costs what those cost, not what the drawing does.
+    ///
+    /// Each is made at the end of the lists, as it would be made where it goes; its own numbers are
+    /// moved along to there, and it is written over what it was. If it makes more or less than it
+    /// did, what comes after it moves over (`splice`). `false`: something changed that has to be
+    /// walked whole (a hidden group that shows whole stretches, too much at once); the pieces
+    /// already put in place are good, and are copied from there.
+    fn patch(&mut self, w: &Walk, tip: &mut Texts) -> bool {
+        // Moving what comes after a piece costs the whole lists: past these, walking them does too.
+        const MOST_SPLICED: usize = 8;
+        let c = w.c;
+        let Some(seen) = c.seen.filter(|_| self.patchable && self.pilot == self.pilot_was && self.offscreen_groups.len() < MAX_LAYERS) else { return false };
+        seen.take_clock();
+        self.asides = Asides::default();
+        let mut changes = Changes::default();
+        let groups_were = self.offscreen_groups.clone();
+        // What the next piece comes in under, when the one before it was made again.
+        let mut carry: Option<Under> = None;
+        // Something on the layer that is open changed: who closes it blends another thing.
+        let mut layer_changed = false;
+        let (mut reads_changed, mut hidden_changed) = (false, false);
+        let mut bodies: Vec<usize> = Vec::new();
+        let (mut made, mut spliced) = (0u32, 0usize);
+        let mut whole = true;
+        for n in 0..self.track.len() {
+            let which = self.track[n] as usize;
+            let Some(k) = self.kept.get(which).and_then(Option::as_deref) else {
+                whole = false;
+                break;
+            };
+            let mut again = (k.blends && layer_changed) || !self.holds(which, k, c);
+            if let Some(u) = carry.take() {
+                let (alike, equal) = u.against(&k.under, k.glass);
+                if !equal {
+                    again |= !alike || !k.level;
+                    let entry = if which < self.stretch_list.len() { self.entry_of(&u.transforms, &u.clips, &u.groups, &mut Vec::new()) } else { 0 };
+                    if let Some(k) = self.kept[which].as_deref_mut() {
+                        k.under.become_like(&u);
+                        k.entry = entry;
+                    }
+                    carry = Some(u);
+                }
+            }
+            if !again {
+                continue;
+            }
+            let Some(mut k) = self.kept[which].take() else { break };
+            // Made apart, at the end (a path says which pair of points it starts at: in pairs).
+            let real = self.lens(self.stops.len());
+            if self.points.len() % 2 != 0 {
+                self.points.push(0.0);
+            }
+            let base = self.lens(self.stops.len());
+            self.apart = Some((base.elements / PER_ELEMENT, k.starts.elements / PER_ELEMENT));
+            self.hidden_ranges.clear();
+            let mut under = carry.take().unwrap_or_default();
+            under.become_like(&k.under);
+            let o = self.open(which, k.from..k.to, k.entry, k.starts, std::mem::take(&mut k.under), tip);
+            let ended = self.walk(w, tip, &mut under, k.from..k.to, None, false);
+            self.apart = None;
+            let now = self.lens(self.stops.len());
+            let ends = k.starts.plus(now, base);
+            let fits = ends == k.ends;
+            if ended != Some((k.to, true)) || now.offscreen_groups >= MAX_LAYERS || k.starts.points % 2 != 0 || (now.points - base.points) % 2 != 0 || (!fits && spliced >= MOST_SPLICED) {
+                self.cut_to(real);
+                (k.under, k.stale) = (o.under, true);
+                self.kept[which] = Some(k);
+                self.asides = Asides::default();
+                tip.recorded();
+                seen.pass_to(&self.one_stretch);
+                seen.take_clock();
+                (self.shadow.this_frame, self.clipping.this_frame) = (false, false);
+                whole = false;
+                break;
+            }
+            made += 1;
+            self.moved_along(base, base, k.starts, None);
+            // And what it leaves open, where it goes.
+            let (shape, group) = (base.shapes / PER_SHAPE, base.offscreen_groups);
+            for (s, _) in &mut under.clips {
+                if *s >= shape {
+                    *s = *s - shape + k.starts.shapes / PER_SHAPE;
+                }
+            }
+            let mut left_open = None;
+            for g in &mut under.groups {
+                if let OpacityGroup::Layer { index, first_element, .. } = g {
+                    if *index >= group {
+                        *index = *index - group + k.starts.offscreen_groups;
+                        *first_element = *first_element - base.elements / PER_ELEMENT + k.starts.elements / PER_ELEMENT;
+                    }
+                    left_open = Some(*index);
+                }
+            }
+            let changed = if fits {
+                self.put_over(real, base, k.starts, left_open, &mut changes, &mut bodies)
+            } else {
+                spliced += 1;
+                changes.whole = true;
+                self.splice(real, base, k.starts, k.ends, ends, n + 1);
+                true
+            };
+            if k.blends {
+                layer_changed = false;
+            }
+            let on_layer = |gs: &[OpacityGroup]| gs.iter().any(|g| matches!(g, OpacityGroup::Layer { .. }));
+            layer_changed |= changed && (left_open.is_some() || (!k.blends && on_layer(&o.under.groups)));
+            let hidden_was = std::mem::take(&mut k.hidden_ranges);
+            reads_changed |= self.keep(o, Some(k), c, tip, ends, under.depth(), true);
+            if let Some(k) = self.kept[which].as_deref_mut() {
+                hidden_changed |= k.hidden_ranges != hidden_was;
+                if which >= self.stretch_list.len() {
+                    self.named.sort_unstable();
+                    self.named.dedup();
+                    k.names.clone_from(&self.named);
+                }
+            }
+            carry = Some(under);
+        }
+        if !whole {
+            self.changes = changes.after(std::mem::take(&mut self.changes));
+            return false;
+        }
+        if hidden_changed {
+            self.hidden_ranges.clear();
+            for &w in &self.track {
+                if let Some(Some(k)) = self.kept.get(w as usize) {
+                    self.hidden_ranges.extend_from_slice(&k.hidden_ranges);
+                }
+            }
+            self.mark_hidden(w);
+        }
+        if reads_changed {
+            self.reads.reset(c.facts.len(), c.props.len());
+            for &w in &self.track {
+                let Some(Some(k)) = self.kept.get(w as usize) else { continue };
+                k.facts.iter().for_each(|f| self.reads.fact(*f as usize));
+                k.props.iter().for_each(|p| self.reads.prop(*p as usize));
+            }
+        }
+        seen.take_from(&self.reads);
+        self.gather(c);
+        if made > 0 {
+            self.share_layers();
+            changes.whole |= groups_were != self.offscreen_groups;
+            if spliced > 0 {
+                self.tile_bodies(&mut changes);
+                self.pad();
+            } else if !bodies.is_empty() {
+                self.tile_again(&bodies, &mut changes);
+            }
+        }
+        self.changes = changes.after(std::mem::take(&mut self.changes));
+        self.copied = (self.track.len() as u32 - made, made);
+        true
+    }
+
+    /// The lists as long as that again.
+    fn cut_to(&mut self, l: Lens) {
+        self.shapes.truncate(l.shapes);
+        self.shape_bounds.truncate(l.shape_bounds);
+        self.points.truncate(l.points);
+        self.stops.truncate(l.stops);
+        self.elements.truncate(l.elements);
+        self.offscreen_groups.truncate(l.offscreen_groups);
+        self.particle_marks.truncate(l.particle_marks);
+        self.blend_marks.truncate(l.blend_marks);
+        self.picture_marks.truncate(l.picture_marks);
+        self.glass_marks.truncate(l.glass_marks);
+        self.glass_regions.truncate(l.glass_regions);
+        self.windows_drawn.truncate(l.windows_drawn);
+        self.fields.truncate(l.fields);
+        self.selectable.truncate(l.selectable);
+        self.links.truncate(l.links);
+        self.measurements.truncate(l.measurements);
+    }
+
+    /// A piece made at the end of the lists (from `base`; they were as long as `real`), over what it
+    /// was, as long as it is now (from `at`): only what differs is written, and said in `changes`.
+    /// The bodies whose tile table may no longer be theirs go to `bodies`. Not the group
+    /// `left_open`, whose elements only who closes it knows. Says whether any of it differed.
+    fn put_over(&mut self, real: Lens, base: Lens, at: Lens, left_open: Option<usize>, changes: &mut Changes, bodies: &mut Vec<usize>) -> bool {
+        fn over<T>(v: &mut [T], base: usize, at: usize) {
+            for k in 0..v.len() - base {
+                v.swap(at + k, base + k);
+            }
+        }
+        fn bits(v: &[f32]) -> &[u32] {
+            bytemuck::cast_slice(v)
+        }
+        // Two lists of numbers: where they differ, written and said.
+        fn numbers(v: &mut [f32], base: usize, at: usize, unit: usize, list: &mut Vec<Range<usize>>) -> bool {
+            let (kept, fresh) = v.split_at_mut(base);
+            let kept = &mut kept[at..at + fresh.len()];
+            let said = list.len();
+            Changes::between(kept, fresh, unit, at, list);
+            let differ = list.len() != said || bits(kept) != bits(fresh);
+            if differ {
+                kept.copy_from_slice(fresh);
+            }
+            differ
+        }
+        let points = numbers(&mut self.points, base.points, at.points, 2, &mut changes.points);
+        let stops = numbers(&mut self.stops, base.stops, at.stops, 4, &mut changes.stops);
+        let mut differ = points || stops;
+        // Of a shape, where its body's tiles are (`a.w`) is not its own: it is worked out again below.
+        let first = at.shapes / PER_SHAPE;
+        let mut shapes: Vec<bool> = Vec::with_capacity((self.shapes.len() - base.shapes) / PER_SHAPE);
+        {
+            let (kept, fresh) = self.shapes.split_at_mut(base.shapes);
+            let (kept_boxes, fresh_boxes) = self.shape_bounds.split_at_mut(base.shape_bounds);
+            for (k, new) in fresh.chunks_exact(PER_SHAPE).enumerate() {
+                let from = at.shapes + k * PER_SHAPE;
+                let old = &mut kept[from..from + PER_SHAPE];
+                let (old_box, new_box) = (&mut kept_boxes[at.shape_bounds + k], fresh_boxes[k]);
+                let other = bits(&old[..3]) != bits(&new[..3]) || bits(&old[4..]) != bits(&new[4..]) || bits(old_box) != bits(&new_box);
+                if other {
+                    old.copy_from_slice(new);
+                    *old_box = new_box;
+                    Changes::add(&mut changes.shapes, from..from + PER_SHAPE);
+                }
+                differ |= other;
+                shapes.push(other || (points && new[0] == 4.0));
+            }
+        }
+        for k in 0..(self.elements.len() - base.elements) / PER_ELEMENT {
+            let from = at.elements + k * PER_ELEMENT;
+            let (kept, fresh) = self.elements.split_at_mut(base.elements);
+            let (old, new) = (&mut kept[from..from + PER_ELEMENT], &mut fresh[k * PER_ELEMENT..(k + 1) * PER_ELEMENT]);
+            // (Which layer a group is blended from is given out at the end: `share_layers`.)
+            if old[0] == 2.0 && new[0] == 2.0 {
+                new[1] = old[1];
+            }
+            let other = bits(old) != bits(new);
+            if other {
+                if old[0] == 0.0 && old[2] > 0.0 && (new[0] != 0.0 || old[1] != new[1]) {
+                    let tiles = old[1] as usize * PER_SHAPE + 3;
+                    if self.shapes[tiles] != 0.0 {
+                        self.shapes[tiles] = 0.0;
+                        Changes::add(&mut changes.shapes, tiles - 3..tiles - 3 + PER_SHAPE);
+                    }
+                }
+                old.copy_from_slice(new);
+                Changes::add(&mut changes.elements, from..from + PER_ELEMENT);
+                differ = true;
+            }
+            if old[0] == 0.0 && (other || (0..old[2] as usize).any(|j| (old[1] as usize + j).checked_sub(first).and_then(|j| shapes.get(j)).is_none_or(|s| *s))) {
+                bodies.push(from / PER_ELEMENT);
+            }
+        }
+        for k in 0..self.offscreen_groups.len() - base.offscreen_groups {
+            if left_open != Some(at.offscreen_groups + k) {
+                self.offscreen_groups[at.offscreen_groups + k].0 = self.offscreen_groups[base.offscreen_groups + k].0.clone();
+            }
+        }
+        over(&mut self.particle_marks, base.particle_marks, at.particle_marks);
+        over(&mut self.blend_marks, base.blend_marks, at.blend_marks);
+        over(&mut self.picture_marks, base.picture_marks, at.picture_marks);
+        over(&mut self.glass_marks, base.glass_marks, at.glass_marks);
+        over(&mut self.glass_regions, base.glass_regions, at.glass_regions);
+        over(&mut self.windows_drawn, base.windows_drawn, at.windows_drawn);
+        over(&mut self.fields, base.fields, at.fields);
+        over(&mut self.selectable, base.selectable, at.selectable);
+        over(&mut self.links, base.links, at.links);
+        over(&mut self.measurements, base.measurements, at.measurements);
+        self.cut_to(real);
+        differ
+    }
+
+    /// A piece made at the end of the lists, in the place of what it was (`starts` to `ends`), when it
+    /// makes more or less than it did: it ends at `now`, and what comes after it —the rest of the
+    /// lists, and the pieces from the `rest`th on— moves over as much.
+    fn splice(&mut self, real: Lens, base: Lens, starts: Lens, ends: Lens, now: Lens, rest: usize) {
+        fn place<T>(v: &mut Vec<T>, real: usize, base: usize, gone: Range<usize>) {
+            let fresh = v.split_off(base);
+            v.truncate(real);
+            v.splice(gone, fresh);
+        }
+        // (What only fills an empty list is no part of it; nor are the tile tables, made again after.)
+        let real = Lens {
+            shapes: if self.padded[0] { 0 } else { real.shapes },
+            shape_bounds: if self.padded[0] { 0 } else { real.shape_bounds },
+            elements: if self.padded[1] { 0 } else { real.elements },
+            stops: if self.padded[2] { 0 } else { real.stops },
+            points: self.tiles_from,
+            ..real
+        };
+        self.padded = [false; 3];
+        place(&mut self.shapes, real.shapes, base.shapes, starts.shapes..ends.shapes);
+        place(&mut self.shape_bounds, real.shape_bounds, base.shape_bounds, starts.shape_bounds..ends.shape_bounds);
+        place(&mut self.points, real.points, base.points, starts.points..ends.points);
+        place(&mut self.stops, real.stops, base.stops, starts.stops..ends.stops);
+        place(&mut self.elements, real.elements, base.elements, starts.elements..ends.elements);
+        place(&mut self.offscreen_groups, real.offscreen_groups, base.offscreen_groups, starts.offscreen_groups..ends.offscreen_groups);
+        place(&mut self.particle_marks, real.particle_marks, base.particle_marks, starts.particle_marks..ends.particle_marks);
+        place(&mut self.blend_marks, real.blend_marks, base.blend_marks, starts.blend_marks..ends.blend_marks);
+        place(&mut self.picture_marks, real.picture_marks, base.picture_marks, starts.picture_marks..ends.picture_marks);
+        place(&mut self.glass_marks, real.glass_marks, base.glass_marks, starts.glass_marks..ends.glass_marks);
+        place(&mut self.glass_regions, real.glass_regions, base.glass_regions, starts.glass_regions..ends.glass_regions);
+        place(&mut self.windows_drawn, real.windows_drawn, base.windows_drawn, starts.windows_drawn..ends.windows_drawn);
+        place(&mut self.fields, real.fields, base.fields, starts.fields..ends.fields);
+        place(&mut self.selectable, real.selectable, base.selectable, starts.selectable..ends.selectable);
+        place(&mut self.links, real.links, base.links, starts.links..ends.links);
+        place(&mut self.measurements, real.measurements, base.measurements, starts.measurements..ends.measurements);
+        self.tiles_from = self.points.len();
+        self.tiles.clear();
+        self.moved_along(now, ends, now, None);
+        let (shape, shape_now) = (ends.shapes / PER_SHAPE, now.shapes / PER_SHAPE);
+        let (element, element_now) = (ends.elements / PER_ELEMENT, now.elements / PER_ELEMENT);
+        for &w in &self.track[rest..] {
+            let Some(Some(k)) = self.kept.get_mut(w as usize) else { continue };
+            k.starts = k.starts.plus(now, ends);
+            k.ends = k.ends.plus(now, ends);
+            for (s, _) in &mut k.under.clips {
+                if *s >= shape {
+                    *s = *s - shape + shape_now;
+                }
+            }
+            for g in &mut k.under.groups {
+                if let OpacityGroup::Layer { index, first_element, .. } = g
+                    && *index >= ends.offscreen_groups
+                {
+                    *index = *index - ends.offscreen_groups + now.offscreen_groups;
+                    *first_element = *first_element - element + element_now;
+                }
+            }
         }
     }
 
@@ -2619,13 +3301,10 @@ impl DrawList {
     /// so the shader only measures those, and a tile none reaches is not
     /// painted at all. The table goes at the end of `points`, and the body's
     /// first shape says where (`a.w`, one more than the place; 0: no table).
-    fn tile_bodies(&mut self) {
-        const BODY_TILE: f32 = 64.0;
-        const LEAST_SHAPES: usize = 6;
-        const LEAST_TILES: usize = 8;
-        const MOST_TILES: usize = 16384;
+    /// `changes`: where doing it left `points` and the shapes otherwise than they were.
+    fn tile_bodies(&mut self, changes: &mut Changes) {
         self.tiles_from = self.points.len();
-        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        self.tiles.clear();
         for k in 0..self.element_count() {
             let e = &self.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT];
             if e[0] != 0.0 {
@@ -2635,70 +3314,133 @@ impl DrawList {
             if n == 0 || (first + n) * PER_SHAPE > self.shapes.len() {
                 continue;
             }
-            self.shapes[first * PER_SHAPE + 3] = 0.0;
-            let b = [e[4], e[5], e[6], e[7]];
-            let (x0, y0) = ((b[0] / BODY_TILE).floor() * BODY_TILE, (b[1] / BODY_TILE).floor() * BODY_TILE);
-            let cols = (((b[2] - x0) / BODY_TILE).ceil().max(1.0)) as usize;
-            let rows = (((b[3] - y0) / BODY_TILE).ceil().max(1.0)) as usize;
-            if n < LEAST_SHAPES || cols * rows < LEAST_TILES || cols * rows > MOST_TILES {
+            let at = self.points.len();
+            let mut table = std::mem::take(&mut self.table);
+            let tiled = self.table_of(k, at, &mut table);
+            if tiled {
+                self.points.extend_from_slice(&table);
+                self.tiles.push((k as u32, at as u32, table.len() as u32));
+            }
+            self.table = table;
+            self.tiles_at(first, if tiled { at + 1 } else { 0 }, changes);
+        }
+    }
+
+    /// A body's first shape says where its table is: one more than the place, or 0.
+    fn tiles_at(&mut self, first: usize, at: usize, changes: &mut Changes) {
+        let slot = first * PER_SHAPE + 3;
+        if self.shapes[slot] != at as f32 {
+            self.shapes[slot] = at as f32;
+            Changes::add(&mut changes.shapes, first * PER_SHAPE..(first + 1) * PER_SHAPE);
+        }
+    }
+
+    /// The tables of only these bodies, over the ones they had; all of them, if one is no longer as long.
+    fn tile_again(&mut self, bodies: &[usize], changes: &mut Changes) {
+        for &k in bodies {
+            let (first, n) = (self.elements[k * PER_ELEMENT + 1] as usize, self.elements[k * PER_ELEMENT + 2] as usize);
+            if n == 0 || (first + n) * PER_SHAPE > self.shapes.len() {
                 continue;
             }
-            let shadow = (e[31] > 0.0).then_some((e[28], e[29], e[30].max(0.0)));
-            let dome = e[40] > 0.0 && e[55].abs() > 0.0005;
-            let melt = (first..first + n).map(|j| self.shapes[j * PER_SHAPE + 1].max(0.0)).fold(0.0f32, f32::max);
-            let seen = 4.0f32.max(shadow.map_or(0.0, |s| s.2 + 2.0)).max(if dome { 52.0 } else { 0.0 });
-            let reach = seen + 1.5 * melt + 4.0;
-            let tile_rect = |cx: usize, cy: usize| {
-                let (x, y) = (x0 + cx as f32 * BODY_TILE, y0 + cy as f32 * BODY_TILE);
-                [x, y, x + BODY_TILE, y + BODY_TILE]
-            };
-            pairs.clear();
-            for j in 0..n {
-                let s = &self.shapes[(first + j) * PER_SHAPE..(first + j + 1) * PER_SHAPE];
-                let Some(near) = shape_reach(s, reach) else { continue };
-                let near = match shadow {
-                    Some((sx, sy, _)) => [near[0].min(near[0] + sx), near[1].min(near[1] + sy), near[2].max(near[2] + sx), near[3].max(near[3] + sy)],
-                    None => near,
-                };
-                let c0 = (((near[0] - x0) / BODY_TILE).floor().max(0.0) as usize).min(cols);
-                let r0 = (((near[1] - y0) / BODY_TILE).floor().max(0.0) as usize).min(rows);
-                let c1 = (((near[2] - x0) / BODY_TILE).ceil().max(0.0) as usize).min(cols);
-                let r1 = (((near[3] - y0) / BODY_TILE).ceil().max(0.0) as usize).min(rows);
-                // An outline round a box or an ellipse (a frame's ring) reaches
-                // across the whole screen: its hole does not.
-                let hollow = s[2] > 0.0 && (s[0] as u32 == 0 || s[0] as u32 == 1) && (c1 - c0) * (r1 - r0) > 4;
-                for cy in r0..r1 {
-                    for cx in c0..c1 {
-                        if hollow {
-                            let t = tile_rect(cx, cy);
-                            let deep = deep_in_hole(s, t, reach) && shadow.is_none_or(|(sx, sy, _)| deep_in_hole(s, [t[0] - sx, t[1] - sy, t[2] - sx, t[3] - sy], reach));
-                            if deep {
-                                continue;
-                            }
-                        }
-                        pairs.push(((cy * cols + cx) as u32, j as u32));
-                    }
-                }
+            let had = self.tiles.binary_search_by_key(&(k as u32), |t| t.0).ok().map(|i| (self.tiles[i].1 as usize, self.tiles[i].2 as usize));
+            let mut table = std::mem::take(&mut self.table);
+            let tiled = self.table_of(k, had.map_or(0, |h| h.0), &mut table);
+            let same_room = had.map_or(0, |h| h.1) == if tiled { table.len() } else { 0 };
+            if same_room && let Some((at, len)) = had {
+                Changes::between(&self.points[at..at + len], &table, len, at, &mut changes.points);
+                self.points[at..at + len].copy_from_slice(&table);
             }
-            // In the order of the tiles, and within each in the body's own order: the smooth minimum depends on it.
-            pairs.sort_by_key(|p| p.0);
-            let at = self.points.len();
-            self.points.extend_from_slice(&[x0, y0, BODY_TILE, cols as f32, rows as f32]);
-            let slots = self.points.len();
-            self.points.resize(slots + cols * rows * 2, 0.0);
-            let mut i = 0;
-            while i < pairs.len() {
-                let tile = pairs[i].0 as usize;
-                let start = self.points.len();
-                while i < pairs.len() && pairs[i].0 as usize == tile {
-                    self.points.push(pairs[i].1 as f32);
-                    i += 1;
+            self.table = table;
+            if !same_room {
+                let was = self.points.len();
+                self.points.truncate(self.tiles_from);
+                let from = self.tiles_from;
+                self.tile_bodies(changes);
+                Changes::add(&mut changes.points, from..self.points.len().max(from));
+                // (None left at all: what fills an empty list again.)
+                if self.points.is_empty() {
+                    self.points.resize(2, 0.0);
+                    Changes::add(&mut changes.points, 0..2.min(was));
                 }
-                self.points[slots + tile * 2] = start as f32;
-                self.points[slots + tile * 2 + 1] = (self.points.len() - start) as f32;
+                return;
             }
-            self.shapes[first * PER_SHAPE + 3] = (at + 1) as f32;
+            self.tiles_at(first, had.map_or(0, |h| h.0 + 1), changes);
         }
+    }
+
+    /// The tile table of body `k`, to go at `at` of `points`; `false`, it needs none.
+    fn table_of(&self, k: usize, at: usize, table: &mut Vec<f32>) -> bool {
+        const BODY_TILE: f32 = 64.0;
+        const LEAST_SHAPES: usize = 6;
+        const LEAST_TILES: usize = 8;
+        const MOST_TILES: usize = 16384;
+        table.clear();
+        let e = &self.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT];
+        let (first, n) = (e[1] as usize, e[2] as usize);
+        if n < LEAST_SHAPES {
+            return false;
+        }
+        let b = [e[4], e[5], e[6], e[7]];
+        let (x0, y0) = ((b[0] / BODY_TILE).floor() * BODY_TILE, (b[1] / BODY_TILE).floor() * BODY_TILE);
+        let cols = (((b[2] - x0) / BODY_TILE).ceil().max(1.0)) as usize;
+        let rows = (((b[3] - y0) / BODY_TILE).ceil().max(1.0)) as usize;
+        if cols * rows < LEAST_TILES || cols * rows > MOST_TILES {
+            return false;
+        }
+        let shadow = (e[31] > 0.0).then_some((e[28], e[29], e[30].max(0.0)));
+        let dome = e[40] > 0.0 && e[55].abs() > 0.0005;
+        let melt = (first..first + n).map(|j| self.shapes[j * PER_SHAPE + 1].max(0.0)).fold(0.0f32, f32::max);
+        let seen = 4.0f32.max(shadow.map_or(0.0, |s| s.2 + 2.0)).max(if dome { 52.0 } else { 0.0 });
+        let reach = seen + 1.5 * melt + 4.0;
+        let tile_rect = |cx: usize, cy: usize| {
+            let (x, y) = (x0 + cx as f32 * BODY_TILE, y0 + cy as f32 * BODY_TILE);
+            [x, y, x + BODY_TILE, y + BODY_TILE]
+        };
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for j in 0..n {
+            let s = &self.shapes[(first + j) * PER_SHAPE..(first + j + 1) * PER_SHAPE];
+            let Some(near) = shape_reach(s, reach) else { continue };
+            let near = match shadow {
+                Some((sx, sy, _)) => [near[0].min(near[0] + sx), near[1].min(near[1] + sy), near[2].max(near[2] + sx), near[3].max(near[3] + sy)],
+                None => near,
+            };
+            let c0 = (((near[0] - x0) / BODY_TILE).floor().max(0.0) as usize).min(cols);
+            let r0 = (((near[1] - y0) / BODY_TILE).floor().max(0.0) as usize).min(rows);
+            let c1 = (((near[2] - x0) / BODY_TILE).ceil().max(0.0) as usize).min(cols);
+            let r1 = (((near[3] - y0) / BODY_TILE).ceil().max(0.0) as usize).min(rows);
+            // An outline round a box or an ellipse (a frame's ring) reaches
+            // across the whole screen: its hole does not.
+            let hollow = s[2] > 0.0 && (s[0] as u32 == 0 || s[0] as u32 == 1) && (c1 - c0) * (r1 - r0) > 4;
+            for cy in r0..r1 {
+                for cx in c0..c1 {
+                    if hollow {
+                        let t = tile_rect(cx, cy);
+                        let deep = deep_in_hole(s, t, reach) && shadow.is_none_or(|(sx, sy, _)| deep_in_hole(s, [t[0] - sx, t[1] - sy, t[2] - sx, t[3] - sy], reach));
+                        if deep {
+                            continue;
+                        }
+                    }
+                    pairs.push(((cy * cols + cx) as u32, j as u32));
+                }
+            }
+        }
+        // In the order of the tiles, and within each in the body's own order: the smooth minimum depends on it.
+        pairs.sort_by_key(|p| p.0);
+        table.extend_from_slice(&[x0, y0, BODY_TILE, cols as f32, rows as f32]);
+        let slots = table.len();
+        table.resize(slots + cols * rows * 2, 0.0);
+        let mut i = 0;
+        while i < pairs.len() {
+            let tile = pairs[i].0 as usize;
+            let start = table.len();
+            while i < pairs.len() && pairs[i].0 as usize == tile {
+                table.push(pairs[i].1 as f32);
+                i += 1;
+            }
+            table[slots + tile * 2] = (at + start) as f32;
+            table[slots + tile * 2 + 1] = (table.len() - start) as f32;
+        }
+        true
     }
 
     /// The pilot light (`Pilot`), last of all: outside every group, clip and transform.
@@ -2791,7 +3533,11 @@ impl DrawList {
             };
             self.offscreen_groups[g].1 = slot;
             if self.blends(&span) {
-                self.elements[span.end as usize * PER_ELEMENT + 1] = slot as f32;
+                let at = span.end as usize * PER_ELEMENT;
+                if self.elements[at + 1] != slot as f32 {
+                    self.elements[at + 1] = slot as f32;
+                    Changes::add(&mut self.changes.elements, at..at + PER_ELEMENT);
+                }
             }
         }
     }
@@ -2833,6 +3579,50 @@ impl DrawList {
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
     }
 
+    /// An empty store can be neither bound nor written.
+    fn pad(&mut self) {
+        self.padded = [self.shapes.is_empty(), self.elements.is_empty(), self.stops.is_empty()];
+        if self.stops.is_empty() {
+            self.stops.resize(4, 0.0);
+        }
+        if self.points.is_empty() {
+            self.points.resize(2, 0.0);
+        }
+        if self.shapes.is_empty() {
+            self.shapes.resize(PER_SHAPE, 0.0);
+            self.shape_bounds.push([0.0; 4]);
+        }
+        if self.elements.is_empty() {
+            self.elements.resize(PER_ELEMENT, 0.0);
+        }
+    }
+
+    /// Where what was just put together differs from the frame before (`last`, whose tile tables
+    /// started at `tiles_were`).
+    fn since_last(&self, tiles_were: usize) -> Changes {
+        let l = &self.last;
+        if l.shapes.len() != self.shapes.len() || l.elements.len() != self.elements.len() || l.stops.len() != self.stops.len() || tiles_were != self.tiles_from || l.offscreen_groups != self.offscreen_groups {
+            return Changes { whole: true, ..Changes::default() };
+        }
+        let mut c = Changes::default();
+        Changes::between(&l.shapes, &self.shapes, PER_SHAPE, 0, &mut c.shapes);
+        Changes::between(&l.elements, &self.elements, PER_ELEMENT, 0, &mut c.elements);
+        // (A path's box is its points', which its shape only names: it counts as that shape.)
+        let mut boxes = Changes::default();
+        for (k, (a, b)) in l.shape_bounds.iter().zip(&self.shape_bounds).enumerate() {
+            if a.map(f32::to_bits) != b.map(f32::to_bits) {
+                Changes::add(&mut boxes.shapes, k * PER_SHAPE..(k + 1) * PER_SHAPE);
+            }
+        }
+        c = c.after(boxes);
+        Changes::between(&l.stops, &self.stops, 4, 0, &mut c.stops);
+        Changes::between(&l.points, &self.points, 2, 0, &mut c.points);
+        if l.points.len() != self.points.len() {
+            Changes::add(&mut c.points, l.points.len().min(self.points.len()) / 2 * 2..self.points.len());
+        }
+        c
+    }
+
     /// Invalidates cached shape/markdown memos and stretches for `range` after attaching or
     /// detaching a lazy branch slot, preserving base memos outside `range`.
     pub fn invalidate_range(&mut self, range: std::ops::Range<usize>, instrs: &[Instr]) {
@@ -2869,10 +3659,10 @@ impl DrawList {
         if texts.is_empty() {
             return;
         }
-        for (k, names) in self.kept.iter_mut().zip(&self.stretch_names) {
-            if k.is_some() && names.iter().any(|t| texts.binary_search(t).is_ok()) {
-                *k = None;
-            }
+        for (w, k) in self.kept.iter_mut().enumerate() {
+            let Some(k) = k else { continue };
+            let names = self.stretch_names.get(w).map_or(&k.names[..], |n| &n[..]);
+            k.stale |= names.iter().any(|t| texts.binary_search(t).is_ok());
         }
     }
 
@@ -2902,6 +3692,44 @@ impl DrawList {
     }
 
     pub fn compose(&mut self, instrs: &[Instr], c: Ctx, texts: &[String], tip: &mut Texts, field: Option<FieldView>, size: (f32, f32), hud: bool) {
+        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*CHECK.get_or_init(|| std::env::var_os("PLEAMAR_CHECK_SHORTCUTS").is_some()) || self.no_copy {
+            return self.put_together(instrs, c, texts, tip, field, size, hud);
+        }
+        let was = [self.shapes.clone(), self.elements.clone(), self.points.clone(), self.stops.clone()];
+        let before = std::mem::take(&mut self.changes);
+        self.put_together(instrs, c, texts, tip, field, size, hud);
+        if let Some(what) = self.unsaid(&was) {
+            eprintln!("check  · the drawing changed where it says it did not: {what}");
+        }
+        self.changes = std::mem::take(&mut self.changes).after(before);
+    }
+
+    /// The first number that is not what it was and is in no range of `changes` (shapes, elements,
+    /// points, stops), if any.
+    fn unsaid(&self, was: &[Vec<f32>; 4]) -> Option<String> {
+        if self.changes.whole {
+            return None;
+        }
+        let c = &self.changes;
+        for (name, was, now, said) in [("shapes", &was[0], &self.shapes, &c.shapes), ("elements", &was[1], &self.elements, &c.elements), ("points", &was[2], &self.points, &c.points), ("stops", &was[3], &self.stops, &c.stops)] {
+            if was.len() != now.len() && name != "points" {
+                return Some(format!("{name}: they were {} numbers and are {}", was.len(), now.len()));
+            }
+            let mut next = 0;
+            let mut ranges: Vec<Range<usize>> = said.clone();
+            ranges.sort_unstable_by_key(|r| r.start);
+            for r in ranges.into_iter().chain(std::iter::once(now.len()..now.len())) {
+                if let Some(k) = (next..r.start.min(now.len())).find(|k| was.get(*k).map(|v| v.to_bits()) != Some(now[*k].to_bits())) {
+                    return Some(format!("{name}: number {k} of {}", now.len()));
+                }
+                next = next.max(r.end);
+            }
+        }
+        None
+    }
+
+    fn put_together(&mut self, instrs: &[Instr], c: Ctx, texts: &[String], tip: &mut Texts, field: Option<FieldView>, size: (f32, f32), hud: bool) {
         let inside_t0 = timing_enabled().then(std::time::Instant::now);
         tip.begin_frame();
         static WHY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2968,68 +3796,8 @@ impl DrawList {
                 self.copy_texts.extend_from_slice(texts);
             }
         }
-        // What this frame makes goes into the lists of two frames ago; the last one's are kept to copy from.
-        std::mem::swap(&mut self.shapes, &mut self.last.shapes);
-        std::mem::swap(&mut self.shape_bounds, &mut self.last.shape_bounds);
-        std::mem::swap(&mut self.points, &mut self.last.points);
-        std::mem::swap(&mut self.stops, &mut self.last.stops);
-        std::mem::swap(&mut self.elements, &mut self.last.elements);
-        std::mem::swap(&mut self.offscreen_groups, &mut self.last.offscreen_groups);
-        std::mem::swap(&mut self.particle_marks, &mut self.last.particle_marks);
-        std::mem::swap(&mut self.blend_marks, &mut self.last.blend_marks);
-        std::mem::swap(&mut self.picture_marks, &mut self.last.picture_marks);
-        std::mem::swap(&mut self.glass_marks, &mut self.last.glass_marks);
-        std::mem::swap(&mut self.glass_regions, &mut self.last.glass_regions);
-        std::mem::swap(&mut self.windows_drawn, &mut self.last.windows_drawn);
-        std::mem::swap(&mut self.fields, &mut self.last.fields);
-        std::mem::swap(&mut self.selectable, &mut self.last.selectable);
-        std::mem::swap(&mut self.links, &mut self.last.links);
-        std::mem::swap(&mut self.measurements, &mut self.last.measurements);
-        self.reads.reset(c.facts.len(), c.props.len());
-        let (mut copied, mut made) = (0u32, 0u32);
-        self.measurements.clear();
-        self.measure_waiting = false;
-        self.fields.clear();
-        self.terminals.clear();
-        self.selectable.clear();
-        self.links.clear();
-        self.texts_seen.clear();
         self.size = size;
         self.own_size = (size.0, size.1 - if hud { HUD_HEIGHT } else { 0.0 });
-        self.shapes.clear();
-        self.shape_bounds.clear();
-        self.points.clear();
-        self.elements.clear();
-        let mut placed_stops: Vec<f32> = Vec::new();
-        // A text's effects, waiting for the text they belong to.
-        let mut text_fx: Option<&TextFx> = None;
-        let mut text_select: Option<&Color> = None;
-        self.offscreen_groups.clear();
-        self.particle_marks.clear();
-        self.blend_marks.clear();
-        self.picture_marks.clear();
-        self.glass_marks.clear();
-        self.particles_alive = false;
-        self.wake_at = None;
-        self.glass_regions.clear();
-        self.windows_drawn.clear();
-        self.timed = false;
-        let mut clips: Vec<(usize, [f32; 4])> = Vec::new();
-        // Each clip of `clips` by what its shape is (not where it is in `shapes`, which moves when
-        // anything drawn before it gives one shape more or fewer), worked out once for each one.
-        let mut clip_prints: Vec<(usize, u64)> = Vec::new();
-        // Each entry is already the product of all those above it.
-        let mut transforms: Vec<Affine> = Vec::new();
-        let mut opacity_groups: Vec<OpacityGroup> = Vec::new();
-        let mut body: Option<OpenBody> = None;
-        let flatten = |f: &Shape, transforms: &[Affine], pts: &mut Vec<f32>| {
-            let mut p = f.flatten_into(c, pts);
-            p.affine = transforms.last().copied().unwrap_or(Affine::IDENTITY);
-            p
-        };
-        let color = |col: &Color| [col[0].eval(c), col[1].eval(c), col[2].eval(c)];
-        let tip_scale = tip.scale();
-
         // What is not looked at this frame, by instruction; and in which order
         // (groups with `z:` drawn over their siblings as it says).
         let mut plan = std::mem::take(&mut self.plan);
@@ -3071,7 +3839,7 @@ impl DrawList {
             }
             plan.made_for = Some((instrs_id, self.order.clone(), self.skip.clone()));
         }
-        let (asleep, sequence, closes, emitters_before) = (&plan.asleep, &plan.sequence, &plan.closes, &plan.emitters_before);
+        let sequence = &plan.sequence;
         if self.stretches_for.as_ref().is_none_or(|(i, o)| *i != instrs_id || *o != self.order) {
             let was_list = std::mem::replace(&mut self.stretch_list, Self::find_stretches(&self.parts, sequence));
             if std::env::var_os("PLEAMAR_DEBUG_STRETCHES").is_some() {
@@ -3106,6 +3874,7 @@ impl DrawList {
             for (k, s) in self.stretch_list.iter().enumerate() {
                 self.stretch_at[s.from] = k as u32;
             }
+            self.patchable = false;
             let mut was_kept = std::mem::replace(&mut self.kept, (0..self.stretch_list.len()).map(|_| None).collect());
             let mut was_names = std::mem::take(&mut self.stretch_names);
             let mut names: Vec<Option<Box<[u32]>>> = vec![None; self.stretch_list.len()];
@@ -3129,6 +3898,7 @@ impl DrawList {
                             *a = (*a as usize + s.from - was.from) as u32;
                             *b = (*b as usize + s.from - was.from) as u32;
                         }
+                        (kept.from, kept.to) = (s.from, s.to);
                         kept
                     });
                 }
@@ -3204,9 +3974,9 @@ impl DrawList {
             self.read_by_kept(c);
         }
         self.suspect.clear();
-        self.suspect.resize(self.stretch_list.len(), !tracked);
+        self.suspect.resize(self.kept.len(), !tracked);
         self.suspect_facts.clear();
-        self.suspect_facts.resize(self.stretch_list.len(), !tracked);
+        self.suspect_facts.resize(self.kept.len(), !tracked);
         if tracked {
             for &p in &self.written {
                 for &w in self.by_prop.get(p as usize).map_or(&[][..], Vec::as_slice) {
@@ -3226,7 +3996,181 @@ impl DrawList {
             self.written_facts.clear();
         }
         let why_t1 = self.why_debug.then(std::time::Instant::now);
+        self.measure_waiting = false;
+        self.terminals.clear();
+        self.texts_seen.clear();
+        let w = Walk { instrs, c, texts, field: field.as_ref(), plan: &plan, copying };
+        // Only what changed put together again, in its place; or else all of it walked.
+        if copying && same_key && self.patch(&w, tip) {
+            self.copy_off = "in place";
+            if let Some(t) = inside_t0 {
+                self.inside_ns[7] += t.elapsed().as_nanos() as u64;
+            }
+            self.plan = plan;
+            self.end_frame(tip);
+            return;
+        }
+        // What this frame makes goes into the lists of two frames ago; the last one's are kept to copy from.
+        std::mem::swap(&mut self.shapes, &mut self.last.shapes);
+        std::mem::swap(&mut self.shape_bounds, &mut self.last.shape_bounds);
+        std::mem::swap(&mut self.points, &mut self.last.points);
+        std::mem::swap(&mut self.stops, &mut self.last.stops);
+        std::mem::swap(&mut self.elements, &mut self.last.elements);
+        std::mem::swap(&mut self.offscreen_groups, &mut self.last.offscreen_groups);
+        std::mem::swap(&mut self.particle_marks, &mut self.last.particle_marks);
+        std::mem::swap(&mut self.blend_marks, &mut self.last.blend_marks);
+        std::mem::swap(&mut self.picture_marks, &mut self.last.picture_marks);
+        std::mem::swap(&mut self.glass_marks, &mut self.last.glass_marks);
+        std::mem::swap(&mut self.glass_regions, &mut self.last.glass_regions);
+        std::mem::swap(&mut self.windows_drawn, &mut self.last.windows_drawn);
+        std::mem::swap(&mut self.fields, &mut self.last.fields);
+        std::mem::swap(&mut self.selectable, &mut self.last.selectable);
+        std::mem::swap(&mut self.links, &mut self.last.links);
+        std::mem::swap(&mut self.measurements, &mut self.last.measurements);
+        let tiles_were = self.tiles_from;
+        let changed_before = std::mem::take(&mut self.changes);
+        self.measure_waiting = false;
+        self.reads.reset(c.facts.len(), c.props.len());
+        let mut counts = (0u32, 0u32);
+        self.measurements.clear();
+        self.fields.clear();
+        self.terminals.clear();
+        self.selectable.clear();
+        self.links.clear();
+        self.texts_seen.clear();
+        self.shapes.clear();
+        self.shape_bounds.clear();
+        self.points.clear();
+        self.stops.clear();
+        self.elements.clear();
+        self.offscreen_groups.clear();
+        self.particle_marks.clear();
+        self.blend_marks.clear();
+        self.picture_marks.clear();
+        self.glass_marks.clear();
+        self.glass_regions.clear();
+        self.windows_drawn.clear();
+        self.asides = Asides::default();
+        self.hidden_ranges.clear();
+        self.track.clear();
+        static CLOCK_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let clock_debug = *CLOCK_DEBUG.get_or_init(|| std::env::var_os("PLEAMAR_DEBUG_CLOCK").is_some());
+        let walk_t0 = timing_enabled().then(std::time::Instant::now);
+        if let Some(t) = walk_t0 {
+            self.inside_ns[0] += (t - inside_t0.unwrap()).as_nanos() as u64;
+        }
+        self.clock_readers.clear();
+        if let Some(seen) = c.seen {
+            seen.take_clock();
+        }
+        self.walk(&w, tip, &mut Under::default(), 0..plan.sequence.len(), Some(&mut counts), clock_debug);
+        self.mark_hidden(&w);
+        // What the whole drawing read: each stretch's, the copied ones', and what is between them.
+        if let Some(seen) = c.seen {
+            seen.pass_to(&self.reads);
+            seen.take_from(&self.reads);
+        }
+        self.gather(c);
+        if clock_debug && let Some(seen) = c.seen {
+            seen.set_clock_steady(!self.clock_readers.is_empty());
+        }
+        let why_t2 = self.why_debug.then(std::time::Instant::now);
+        self.copied = counts;
+        self.patchable = c.seen.is_some() && !self.collect_texts && !clock_debug;
+        if let Some(t) = walk_t0 {
+            self.inside_ns[3] += t.elapsed().as_nanos() as u64;
+        }
+        self.plan = plan;
+        self.share_layers();
+        self.draw_pilot(c);
+        self.pilot_was.clone_from(&self.pilot);
+        if hud {
+            // The instruments take the bottom strip, which was added for them.
+            self.element(9.0, [0.0, size.1 - HUD_HEIGHT, size.0, size.1], &[], |e| Affine::IDENTITY.encode(&mut e[44..52]));
+        }
+        self.tile_bodies(&mut Changes::default());
+        self.pad();
+        let changes = self.since_last(tiles_were);
+        self.changes = changes.after(changed_before);
+        self.end_frame(tip);
+        if let (Some(t0), Some(t1), Some(t2)) = (why_t0, why_t1, why_t2) {
+            let t3 = std::time::Instant::now();
+            self.why_time[0] += t1 - t0;
+            self.why_time[1] += t2 - t1;
+            self.why_time[2] += t3 - t2;
+            self.why_rounds += 1;
+            if self.why_rounds % 300 == 0 {
+                let n = 300.0;
+                let mut f: Vec<_> = self.why_facts.drain().collect();
+                f.sort_by_key(|x| std::cmp::Reverse(x.1));
+                f.truncate(8);
+                let mut p: Vec<_> = self.why_props.drain().collect();
+                p.sort_by_key(|x| std::cmp::Reverse(x.1));
+                p.truncate(8);
+                eprintln!(
+                    "why · per round: before {:.3} · loop {:.3} · after {:.3} ms · made because (count/instrs per round): not copying {:.1}/{:.0} · none {:.1}/{:.0} · not copyable {:.1}/{:.0} · entry {:.1}/{:.0} · pairs {:.1}/{:.0} · fits {:.1}/{:.0} · facts {:.1}/{:.0} · props {:.1}/{:.0} · same?! {:.1}/{:.0} · facts {:?} · props {:?} · stretches {}",
+                    self.why_time[0].as_secs_f64() * 1e3 / n,
+                    self.why_time[1].as_secs_f64() * 1e3 / n,
+                    self.why_time[2].as_secs_f64() * 1e3 / n,
+                    self.why[0] as f64 / n, self.why_len[0] as f64 / n,
+                    self.why[1] as f64 / n, self.why_len[1] as f64 / n,
+                    self.why[2] as f64 / n, self.why_len[2] as f64 / n,
+                    self.why[3] as f64 / n, self.why_len[3] as f64 / n,
+                    self.why[4] as f64 / n, self.why_len[4] as f64 / n,
+                    self.why[5] as f64 / n, self.why_len[5] as f64 / n,
+                    self.why[6] as f64 / n, self.why_len[6] as f64 / n,
+                    self.why[7] as f64 / n, self.why_len[7] as f64 / n,
+                    self.why[8] as f64 / n, self.why_len[8] as f64 / n,
+                    f, p, self.stretch_list.len(),
+                );
+                eprintln!("why · copied stretches read, per round: {:.0} facts, {:.0} properties, {:.0} texts · walked one by one {:.0} · lists: {} shapes, {} elements, {} points", self.why_reads[0] as f64 / n, self.why_reads[1] as f64 / n, self.why_reads[2] as f64 / n, self.why_reads[3] as f64 / n, self.shapes.len() / PER_SHAPE, self.elements.len() / PER_ELEMENT, self.points.len() / 2);
+                self.why_reads = [0; 4];
+                let mut kinds: Vec<_> = std::mem::take(&mut self.why_kinds).into_iter().collect();
+                kinds.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+                eprintln!("why · the walk by kind, per round: {}", kinds.iter().map(|(k, (t, c))| format!("{k} {:.3} ms/{:.0}", t.as_secs_f64() * 1e3 / n, *c as f64 / n)).collect::<Vec<_>>().join(" · "));
+                eprintln!("why · not copying: {:?} · entry parts changed (move, clip, opacity), all stretches looked at: {:?}", self.why_not, self.why_entry);
+                for m in self.why_moves.drain(..) {
+                    eprintln!("why · moved: stretch {} at instr {} from {:?} to {:?}", m.0, m.1, m.2, m.3);
+                }
+                self.why_not.clear();
+                self.why_entry = [0; 3];
+                self.why = [0; 9];
+                self.why_len = [0; 9];
+                self.why_time = Default::default();
+            }
+        }
+    }
+
+    /// Goes over the instructions `span` of the walk, under `under`, and puts together what they
+    /// draw at the end of the lists. With `counts`, the whole drawing: each stretch that is still what
+    /// it was is copied from the frame before, and each piece is kept (how many copied, how many
+    /// made). Without, one piece on its own. Says where it ended, and whether nothing was left half
+    /// done there; nothing, if the piece turned out to lead somewhere else.
+    fn walk(&mut self, w: &Walk, tip: &mut Texts, under: &mut Under, span: Range<usize>, mut counts: Option<&mut (u32, u32)>, clock_debug: bool) -> Option<(usize, bool)> {
+        let &Walk { instrs, c, texts, field, plan, copying } = w;
+        let (asleep, sequence, closes, emitters_before) = (&plan.asleep, &plan.sequence, &plan.closes, &plan.emitters_before);
+        let Under { transforms, clips, groups: opacity_groups } = under;
+        let mut placed_stops: Vec<f32> = std::mem::take(&mut self.stops);
+        // A text's effects, waiting for the text they belong to.
+        let mut text_fx: Option<&TextFx> = None;
+        let mut text_select: Option<&Color> = None;
+        // Each clip of `clips` by what its shape is (not where it is in `shapes`, which moves when
+        // anything drawn before it gives one shape more or fewer), worked out once for each one.
+        let mut clip_prints: Vec<(usize, u64)> = Vec::new();
+        let mut body: Option<OpenBody> = None;
+        let flatten = |f: &Shape, transforms: &[Affine], pts: &mut Vec<f32>| {
+            let mut p = f.flatten_into(c, pts);
+            p.affine = transforms.last().copied().unwrap_or(Affine::IDENTITY);
+            p
+        };
+        let color = |col: &Color| [col[0].eval(c), col[1].eval(c), col[2].eval(c)];
+        let tip_scale = tip.scale();
+        let whole = counts.is_some();
         let mut open_stretch: Option<Open> = None;
+        // The loose instructions being kept as a piece, the texts they name, and how many pieces of them.
+        let mut open_loose: Option<Open> = None;
+        let mut named: Vec<u32> = Vec::new();
+        let mut loose = 0usize;
         // Jumped over from `p` (an opening that turned out hidden): past its close.
         let jump = |p: usize| -> Option<usize> {
             let close = *closes.get(p)?;
@@ -3236,20 +4180,13 @@ impl DrawList {
         // A hidden group's instructions, from its opening to its close: they
         // are one stretch of the scene, wherever `z:` puts it.
         // (From just after its opening in walking order: works both for flat and spliced sequences.)
-        self.hidden_ranges.clear();
-        let mut next = 0usize;
-        static CLOCK_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let clock_debug = *CLOCK_DEBUG.get_or_init(|| std::env::var_os("PLEAMAR_DEBUG_CLOCK").is_some());
+        let mut layers_before = self.offscreen_groups.len();
+        let mut next = span.start;
         let mut last_idx = usize::MAX;
-        self.clock_readers.clear();
         let mut why_step: Option<(std::time::Instant, &'static str)> = None;
-        let timing_inside = timing_enabled();
-        let walk_t0 = timing_inside.then(std::time::Instant::now);
+        let timing_inside = timing_enabled() && whole;
         let mut open_t: Option<std::time::Instant> = None;
-        if let Some(t) = walk_t0 {
-            self.inside_ns[0] += (t - inside_t0.unwrap()).as_nanos() as u64;
-        }
-        while next < sequence.len() {
+        while next < span.end {
             let here = next;
             if self.why_debug {
                 self.why_reads[3] += 1;
@@ -3277,6 +4214,9 @@ impl DrawList {
                 };
                 why_step = Some((now, kind));
             }
+            if clock_debug {
+                self.note_clock(c, last_idx);
+            }
             // A stretch that has just closed is kept.
             if open_stretch.as_ref().is_some_and(|o| here >= o.to) {
                 if let Some(o) = open_stretch.take() {
@@ -3285,7 +4225,9 @@ impl DrawList {
                         self.inside_ns[6] += t.elapsed().as_nanos() as u64;
                     }
                     let t = timing_inside.then(std::time::Instant::now);
-                    self.keep(o, c, tip, placed_stops.len(), (transforms.len(), clips.len(), opacity_groups.len()), closed, sequence);
+                    let was = self.kept.get_mut(o.which).and_then(Option::take);
+                    let ends = self.lens(placed_stops.len());
+                    self.keep(o, was, c, tip, ends, (transforms.len(), clips.len(), opacity_groups.len()), closed);
                     if let Some(t) = t {
                         self.inside_ns[2] += t.elapsed().as_nanos() as u64;
                     }
@@ -3295,7 +4237,16 @@ impl DrawList {
             // read has changed, as it came in and where it started then;
             // otherwise put together, and kept.
             if open_stretch.is_none() && body.is_none() && text_fx.is_none() && text_select.is_none() {
-                if let Some(which) = self.stretch_at.get(here).copied().filter(|k| *k != u32::MAX).map(|k| k as usize) {
+                if let Some(which) = self.stretch_at.get(here).copied().filter(|k| *k != u32::MAX && (whole || here != span.start)).map(|k| k as usize) {
+                    if !whole {
+                        // Loose instructions that now lead into a stretch they jumped over.
+                        self.stops = placed_stops;
+                        return None;
+                    }
+                    if let Some(o) = open_loose.take() {
+                        self.keep_loose(o, here, &mut named, c, tip, placed_stops.len(), (transforms.len(), clips.len(), opacity_groups.len()), true);
+                    }
+                    self.track.push(which as u32);
                     let to = self.stretch_list[which].to;
                     if self.why_debug {
                         let mut parts = [0u64; 3];
@@ -3306,7 +4257,7 @@ impl DrawList {
                         }
                         parts[0] = h.0;
                         let mut h = Fnv(0xcbf29ce484222325);
-                        for (k, r) in &clips {
+                        for (k, r) in clips.iter() {
                             h.u(*k as u64);
                             for v in r {
                                 h.f(*v);
@@ -3314,7 +4265,7 @@ impl DrawList {
                         }
                         parts[1] = h.0;
                         let mut h = Fnv(0xcbf29ce484222325);
-                        for g in &opacity_groups {
+                        for g in opacity_groups.iter() {
                             match g {
                                 OpacityGroup::Multiply(a) => h.f(*a),
                                 OpacityGroup::Hidden => h.u(2),
@@ -3344,50 +4295,7 @@ impl DrawList {
                         self.why_parts[which] = parts;
                     }
                     let check_t = timing_inside.then(std::time::Instant::now);
-                    let entry = {
-                        let mut h = Fnv(0xcbf29ce484222325);
-                        let a = transforms.last().copied().unwrap_or(Affine::IDENTITY);
-                        for v in a.m.iter().chain(&a.t) {
-                            h.f(*v);
-                        }
-                        h.u(clips.len() as u64);
-                        clip_prints.truncate(clips.len());
-                        for (i, (k, r)) in clips.iter().enumerate() {
-                            if clip_prints.get(i).is_none_or(|p| p.0 != *k) {
-                                clip_prints.truncate(i);
-                                let mut g = Fnv(0xcbf29ce484222325);
-                                let shape = self.shapes.get(k * PER_SHAPE..(k + 1) * PER_SHAPE).unwrap_or(&[]);
-                                // (A path's shape says where its points are, which moves too: such a
-                                // clip still counts by where it is, as all of them did.)
-                                if shape.first() == Some(&4.0) {
-                                    g.u(*k as u64);
-                                }
-                                for v in shape {
-                                    g.f(*v);
-                                }
-                                clip_prints.push((*k, g.0));
-                            }
-                            h.u(clip_prints[i].1);
-                            for v in r {
-                                h.f(*v);
-                            }
-                        }
-                        h.u(opacity_groups.len() as u64);
-                        for g in &opacity_groups {
-                            match g {
-                                OpacityGroup::Multiply(a) => {
-                                    h.u(1);
-                                    h.f(*a);
-                                }
-                                OpacityGroup::Hidden => h.u(2),
-                                OpacityGroup::Layer { alpha, .. } => {
-                                    h.u(3);
-                                    h.f(*alpha);
-                                }
-                            }
-                        }
-                        h.0
-                    };
+                    let entry = self.entry_of(transforms, clips, opacity_groups, &mut clip_prints);
                     let starts = self.lens(placed_stops.len());
                     let last = &self.last;
                     let fits = |k: &Kept| {
@@ -3410,41 +4318,15 @@ impl DrawList {
                     };
                     // Where it starts in the lists need not be where it started:
                     // what it made is moved along (see `moved_along`).
-                    let props_same = |k: &Kept| k.props.iter().zip(&k.prop_values).all(|(p, v)| c.props.get(*p as usize).is_some_and(|x| x.x.to_bits() == v.0.to_bits() && x.v.to_bits() == v.1.to_bits()));
-                    let facts_same = |k: &Kept| k.facts.iter().zip(&k.fact_values).all(|(f, v)| c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()));
-                    let suspect = self.suspect.get(which).copied().unwrap_or(true);
-                    let suspect_facts = self.suspect_facts.get(which).copied().unwrap_or(true);
-                    let check_written = self.check_written;
-                    let same = |k: &Kept| {
-                        k.copyable
-                            && k.entry == entry
-                            // (Points go in pairs: a path says which pair it starts at.)
-                            && (k.starts.points + starts.points) % 2 == 0
-                            && fits(k)
-                            && if suspect_facts {
-                                facts_same(k)
-                            } else {
-                                if check_written && !facts_same(k) {
-                                    eprintln!("check dirty · a stretch none of whose facts was written read something else: stretch {which}");
-                                }
-                                true
-                            }
-                            && if suspect {
-                                props_same(k)
-                            } else {
-                                if check_written && !props_same(k) {
-                                    eprintln!("check dirty · a stretch none of whose properties was written read something else: stretch {which}");
-                                }
-                                true
-                            }
-                    };
+                    // (Points go in pairs: a path says which pair it starts at.)
+                    let same = |k: &Kept| k.level && k.entry == entry && k.starts.particle_marks == k.ends.particle_marks && (k.starts.points + starts.points) % 2 == 0 && fits(k) && self.holds(which, k, c);
                     let copy_t = timing_inside.then(std::time::Instant::now);
-                    if copying && self.kept.get(which).and_then(Option::as_ref).is_some_and(same) {
+                    if copying && self.kept.get(which).and_then(Option::as_deref).is_some_and(same) {
                         if let (Some(a), Some(b)) = (check_t, timing_inside.then(std::time::Instant::now)) {
                             self.inside_ns[4] += (b - a).as_nanos() as u64;
                         }
                         // Taken out while it is copied: the lists are moved along meanwhile.
-                        let k = self.kept[which].take().unwrap();
+                        let mut k = self.kept[which].take().unwrap();
                         if self.why_debug {
                             self.why_reads[0] += k.facts.len() as u64;
                             self.why_reads[1] += k.props.len() as u64;
@@ -3453,7 +4335,7 @@ impl DrawList {
                         let (a, b) = (k.starts, k.ends);
                         // Under the same clips at other places in `shapes` (something drawn before them gave
                         // one shape more or fewer): its elements are made to name them where they are now.
-                        let clips_moved = k.clips.len() == clips.len() && k.clips.iter().zip(&clips).any(|(was, now)| *was as usize != now.0);
+                        let clips_moved = k.under.clips.len() == clips.len() && k.under.clips.iter().zip(clips.iter()).any(|(was, now)| was.0 != now.0);
                         // (One that drew nothing —a face hidden in a row— has nothing to copy nor move along.)
                         if a != b {
                             let last = &self.last;
@@ -3474,15 +4356,13 @@ impl DrawList {
                             self.measurements.extend_from_slice(&last.measurements[a.measurements..b.measurements]);
                             if a != starts || clips_moved {
                                 let t = timing_inside.then(std::time::Instant::now);
-                                self.moved_along(a, starts, clips_moved.then_some((&k.clips[..], &clips[..])));
+                                self.moved_along(starts, a, starts, clips_moved.then_some((&k.under.clips[..], &clips[..])));
                                 if let Some(t) = t {
                                     self.inside_ns[5] += t.elapsed().as_nanos() as u64;
                                 }
                             }
                         }
-                        if k.any_hidden {
-                            self.hidden_ranges.extend_from_slice(&k.hidden_ranges);
-                        }
+                        self.hidden_ranges.extend_from_slice(&k.hidden_ranges);
                         for f in &k.facts {
                             self.reads.fact(*f as usize);
                         }
@@ -3490,17 +4370,17 @@ impl DrawList {
                             self.reads.prop(*p as usize);
                         }
                         // Next frame copies it from where it is in this one.
-                        let mut k = k;
                         if a != starts {
                             k.ends = starts.plus(b, a);
                             k.starts = starts;
                         }
-                        if clips_moved {
-                            k.clips.clear();
-                            k.clips.extend(clips.iter().map(|c| c.0 as u32));
-                        }
+                        k.under.transforms.clone_from(transforms);
+                        k.under.clips.clone_from(clips);
+                        k.under.groups.clone_from(opacity_groups);
                         self.kept[which] = Some(k);
-                        copied += 1;
+                        if let Some(n) = &mut counts {
+                            n.0 += 1;
+                        }
                         next = to;
                         if let Some(t) = copy_t {
                             self.inside_ns[1] += t.elapsed().as_nanos() as u64;
@@ -3508,10 +4388,10 @@ impl DrawList {
                         continue;
                     }
                     if self.why_debug {
-                        let r = match self.kept.get(which).and_then(Option::as_ref) {
+                        let r = match self.kept.get(which).and_then(Option::as_deref).filter(|k| !k.stale) {
                             _ if !copying => 0,
                             None => 1,
-                            Some(k) if !k.copyable => 2,
+                            Some(k) if !k.still || !k.closed || !k.level => 2,
                             Some(k) if k.entry != entry => 3,
                             Some(k) if (k.starts.points + starts.points) % 2 != 0 => 4,
                             Some(k) if !fits(k) => 5,
@@ -3540,29 +4420,34 @@ impl DrawList {
                     if let Some(seen) = c.seen {
                         seen.pass_to(&self.reads);
                     }
-                    tip.record();
-                    let before = (self.timed, self.particles_alive, self.wake_at, self.texts_seen.len(), self.terminals.len());
-                    (self.timed, self.particles_alive, self.wake_at) = (false, false, None);
-                    open_stretch = Some(Open { which, from: here, to, entry, starts, depth: (transforms.len(), clips.len(), opacity_groups.len()), before, hidden_from: self.hidden_ranges.len(), clips: clips.iter().map(|c| c.0 as u32).collect() });
+                    let under = Under { transforms: transforms.clone(), clips: clips.clone(), groups: opacity_groups.clone() };
+                    open_stretch = Some(self.open(which, here..to, entry, starts, under, tip));
                     open_t = timing_inside.then(std::time::Instant::now);
-                    made += 1;
+                    if let Some(n) = &mut counts {
+                        n.1 += 1;
+                    }
                 }
+            }
+            // And what is in none is kept too, as far as the next one: loose instructions.
+            if whole && open_stretch.is_none() && open_loose.is_none() && c.seen.is_some() {
+                let which = self.stretch_list.len() + loose;
+                loose += 1;
+                self.track.push(which as u32);
+                let under = Under { transforms: transforms.clone(), clips: clips.clone(), groups: opacity_groups.clone() };
+                let starts = self.lens(placed_stops.len());
+                layers_before = self.offscreen_groups.len();
+                open_loose = Some(self.open(which, here..here, 0, starts, under, tip));
             }
             let idx = sequence[here] as usize;
             next += 1;
-            if clock_debug {
-                if let Some(s) = c.seen {
-                    if s.clock_reads().0 {
-                        self.clock_readers.push(last_idx);
-                        s.set_clock_steady(false);
-                    }
-                }
-                last_idx = idx;
-            }
+            last_idx = idx;
             if asleep[idx] {
                 continue;
             }
             let i = &instrs[idx];
+            if (open_loose.is_some() || !whole) && self.parts[idx] & part::NAMES != 0 {
+                texts_named(i, tip, &mut named);
+            }
             let hidden = opacity_groups.iter().any(|g| matches!(g, OpacityGroup::Hidden));
             // What multiplies each element: the groups that have no layer of their own.
             let mult: f32 = opacity_groups.iter().map(|g| if let OpacityGroup::Multiply(a) = g { *a } else { 1.0 }).product();
@@ -3643,7 +4528,7 @@ impl DrawList {
                             for (slot, e) in v.iter_mut().zip(&g.values) {
                                 *slot = e.eval(c);
                             }
-                            self.timed |= g.time.is_some();
+                            self.asides.timed |= g.time.is_some();
                             (g.shader, v, g.time.as_ref().map_or(0.0, |e| e.eval(c)))
                         });
                         let fx = Fx {
@@ -3678,6 +4563,7 @@ impl DrawList {
                     }
                 }
                 Instr::Particles(pp) => {
+                    self.asides.emitter = true;
                     // With reduced motion there is nothing that carries itself: no particles.
                     if self.reduced_motion {
                         continue;
@@ -3714,7 +4600,7 @@ impl DrawList {
                     if !alive || a <= 0.001 || hidden {
                         continue;
                     }
-                    self.particles_alive = true;
+                    self.asides.particles = true;
                     let speed = (pp.speed.0.eval(c), pp.speed.1.eval(c));
                     let gravity = (pp.gravity.0.eval(c), pp.gravity.1.eval(c));
                     let size = (pp.size.0.eval(c).max(0.0), pp.size.1.eval(c).max(0.0));
@@ -3745,7 +4631,7 @@ impl DrawList {
                         now, start, stop, burst,
                         st.velocity.0, st.velocity.1, if pp.burst.is_some() { 1.0 } else { 0.0 },
                     ];
-                    self.element(4.0, b, &clips, |e| {
+                    self.element(4.0, b, clips, |e| {
                         e[1..3].copy_from_slice(&fields[0..2]);
                         e[3] = fields[2];
                         e[8..16].copy_from_slice(&fields[3..11]);
@@ -3775,9 +4661,15 @@ impl DrawList {
                 Instr::Opacity(None) => {
                     if let Some(OpacityGroup::Layer { alpha, index, first_element, fx }) = opacity_groups.pop() {
                         let end = self.element_count();
-                        self.offscreen_groups[index].0 = first_element as u32..end as u32;
+                        // (Of a piece made apart, its own elements are at the end and go where it goes.)
+                        let (outside, own, end_there) = match self.apart.filter(|(base, _)| first_element < *base) {
+                            Some((base, at)) => (first_element..at, base..end, at + end - base),
+                            None => (0..0, first_element..end, end),
+                        };
+                        self.asides.blends |= index < layers_before;
+                        self.offscreen_groups[index].0 = first_element as u32..end_there as u32;
                         // The group's box is the union of those inside.
-                        let bounds = (first_element..end).fold(None, |u, k| {
+                        let bounds = outside.chain(own).fold(None, |u, k| {
                             let e = &self.elements[k * PER_ELEMENT + 4..k * PER_ELEMENT + 8];
                             Some(union(u, [e[0], e[1], e[2], e[3]]))
                         });
@@ -3869,13 +4761,14 @@ impl DrawList {
                     // A visible glass asks for what is behind to be blurred, following its silhouette.
                     let v = glass_spec.as_ref().map_or(0.0, |v| v.amount.eval(c));
                     let lens = glass_spec.as_ref().is_some_and(|v| v.lens.is_true(c));
+                    self.asides.glass |= v > 0.0;
                     if v * a * layered > GLASS_VISIBLE {
-                        self.request_glass(&g.flats, &g.blends, &clips, lens);
+                        self.request_glass(&g.flats, &g.blends, clips, lens);
                         // Any glass: one that bends takes what the scene painted under it as what
                         // is behind, and one that does not frosts it (a veil, see `fs_veil_cut`).
                         self.glass_marks.push(self.element_count() as u32);
                     }
-                    self.element(0.0, bounds, &clips, |e| {
+                    self.element(0.0, bounds, clips, |e| {
                         affine.encode(&mut e[44..52]);
                         e[1] = g.first as f32;
                         e[2] = g.n as f32;
@@ -3928,19 +4821,20 @@ impl DrawList {
                     if a <= 0.001 {
                         continue; // what is invisible does not take up even a quad
                     }
-                    let p = crisp_stroke(flatten(shape, &transforms, &mut self.points), tip_scale);
+                    let p = crisp_stroke(flatten(shape, transforms, &mut self.points), tip_scale);
                     let Some(b) = p.bounds() else { continue };
                     let v = glass_spec.as_ref().map_or(0.0, |v| v.amount.eval(c).clamp(0.0, 1.0));
                     let lens = glass_spec.as_ref().is_some_and(|v| v.lens.is_true(c));
+                    self.asides.glass |= v > 0.0;
                     if v * a * layered > GLASS_VISIBLE {
-                        self.request_glass(&[p], &[], &clips, lens);
+                        self.request_glass(&[p], &[], clips, lens);
                         // Any glass: one that bends takes what the scene painted under it as what
                         // is behind, and one that does not frosts it (a veil, see `fs_veil_cut`).
                         self.glass_marks.push(self.element_count() as u32);
                     }
                     let k = self.push_shape(p, 0.0);
                     let rgb = color(col);
-                    self.element(0.0, [b[0] - 2.0, b[1] - 2.0, b[2] + 2.0, b[3] + 2.0], &clips, |e| {
+                    self.element(0.0, [b[0] - 2.0, b[1] - 2.0, b[2] + 2.0, b[3] + 2.0], clips, |e| {
                         affine.encode(&mut e[44..52]);
                         e[1] = k as f32;
                         e[2] = 1.0;
@@ -3973,7 +4867,7 @@ impl DrawList {
                     };
                     let Some(slot) = slot else { continue };
                     if let Some(t) = next {
-                        self.wake_at = Some(self.wake_at.map_or(t, |w| w.min(t)));
+                        self.asides.wake = Some(self.asides.wake.map_or(t, |w| w.min(t)));
                     }
                     let rgb = tint.as_deref().map(&color);
                     // One picture of a sheet: its piece of what the image takes in the atlas.
@@ -4001,7 +4895,7 @@ impl DrawList {
                     // Pixel art stays pixels however a group enlarges it.
                     let sharp = tip.is_pixel_art(image.0 as usize);
                     let at = self.element_count();
-                    self.sprite(d, uv, a, rgb, false, sharp, affine, &clips);
+                    self.sprite(d, uv, a, rgb, false, sharp, affine, clips);
                     // A cell is read only inside itself: the filter never reaches the next one.
                     if cell.is_some() && self.element_count() > at {
                         self.elements[at * PER_ELEMENT + 14] = 1.0;
@@ -4056,7 +4950,7 @@ impl DrawList {
                         }
                         let bounds = affine.bounds([x0, y0, x1, y1]);
                         let taps = minify_cap(&bounds);
-                        self.element(1.0, bounds, &clips, |e| {
+                        self.element(1.0, bounds, clips, |e| {
                             affine.encode(&mut e[44..52]);
                             e[13] = taps;
                             // −1: from the windows' texture, not the atlas (−2 if its
@@ -4092,7 +4986,7 @@ impl DrawList {
                     let over = (px >= d[0] && px <= d[0] + d[2] && py >= d[1] && py <= d[1] + d[3]) as u8 as f32;
                     let corner = corner.eval(c).max(0.0);
                     let emitted_before = self.elements.len();
-                    self.element(3.0, [b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0], &clips, |e| {
+                    self.element(3.0, [b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0], clips, |e| {
                         affine.encode(&mut e[44..52]);
                         e[1] = *shader as f32;
                         e[3] = a;
@@ -4113,7 +5007,7 @@ impl DrawList {
                     // surface —in a `screens: each` copy with no monitor, whose `show:`
                     // reads `screen.index`— kept the whole scene awake for nothing.
                     if self.elements.len() > emitted_before {
-                        self.timed |= time.is_some();
+                        self.asides.timed |= time.is_some();
                     }
                 }
                 Instr::Field(f) => {
@@ -4204,7 +5098,7 @@ impl DrawList {
                             }
                             let r = crate::shapes::FlatShape { cx: x0 + (b[0] + b[2]) * 0.5, cy: y0 - scroll_y + (b[1] + b[3]) * 0.5, mx: (b[2] - b[0]) * 0.5, my: (b[3] - b[1]) * 0.5, ..rect };
                             let (kf, bb) = (self.push_shape(r, 0.0), r.bounds().unwrap_or([0.0; 4]));
-                            self.element(0.0, bb, &clips, |e| {
+                            self.element(0.0, bb, clips, |e| {
                                 affine.encode(&mut e[44..52]);
                                 e[1] = kf as f32;
                                 e[2] = 1.0;
@@ -4218,7 +5112,7 @@ impl DrawList {
                             rect = crate::shapes::FlatShape { cx: x0 - scroll + (s0 + s1) * 0.5, mx: (s1 - s0) * 0.5, my: h * 0.5, ..rect };
                             let (kf, b) = (self.push_shape(rect, 0.0), rect.bounds().unwrap_or([0.0; 4]));
                             let sel = color(selection);
-                            self.element(0.0, b, &clips, |e| {
+                            self.element(0.0, b, clips, |e| {
                                 affine.encode(&mut e[44..52]);
                                 e[1] = kf as f32;
                                 e[2] = 1.0;
@@ -4245,7 +5139,7 @@ impl DrawList {
                             for b in boxes {
                                 let r = crate::shapes::FlatShape { cx: x0 - scroll + (b[0] + b[2]) * 0.5, cy: y0 - scroll_y + (b[1] + b[3]) * 0.5, mx: (b[2] - b[0]) * 0.5 + 3.0, my: (b[3] - b[1]) * 0.5 - 1.0, radius: ((b[3] - b[1]) * 0.5 - 1.0).max(0.0), ..rect };
                                 let (kf, bb) = (self.push_shape(r, 0.0), r.bounds().unwrap_or([0.0; 4]));
-                                self.element(0.0, bb, &clips, |e| {
+                                self.element(0.0, bb, clips, |e| {
                                     affine.encode(&mut e[44..52]);
                                     e[1] = kf as f32;
                                     e[2] = 1.0;
@@ -4260,7 +5154,7 @@ impl DrawList {
                         let (tx, ty) = (((x0 - scroll) * s).round() / s, ((y0 - scroll_y) * s).round() / s);
                         for g in &m.glyphs {
                             let d = [tx + g.rect[0], ty + g.rect[1], g.rect[2], g.rect[3]];
-                            self.sprite(d, g.uv, if empty { a * 0.4 } else { a }, if g.colored { None } else { Some(crate::text::colour_of(g, &paints, rgb)) }, true, false, affine, &clips);
+                            self.sprite(d, g.uv, if empty { a * 0.4 } else { a }, if g.colored { None } else { Some(crate::text::colour_of(g, &paints, rgb)) }, true, false, affine, clips);
                         }
                     }
                     // What is being composed, underlined.
@@ -4273,7 +5167,7 @@ impl DrawList {
                         for u in under {
                             rect = crate::shapes::FlatShape { cx: x0 - scroll + (u[0] + u[2]) * 0.5, cy: y0 - scroll_y + u[3] - 1.0, mx: (u[2] - u[0]) * 0.5, my: 0.5, ..rect };
                             let (kf, b) = (self.push_shape(rect, 0.0), rect.bounds().unwrap_or([0.0; 4]));
-                            self.element(0.0, [b[0], b[1] - 1.0, b[2], b[3] + 1.0], &clips, |e| {
+                            self.element(0.0, [b[0], b[1] - 1.0, b[2], b[3] + 1.0], clips, |e| {
                                 affine.encode(&mut e[44..52]);
                                 e[1] = kf as f32;
                                 e[2] = 1.0;
@@ -4286,7 +5180,7 @@ impl DrawList {
                         let (cx, top, bottom) = caret_xy(v);
                         rect = crate::shapes::FlatShape { cx: x0 - scroll + cx + 0.5, cy: y0 - scroll_y + (top + bottom) * 0.5, mx: 0.8, my: (bottom - top) * 0.5 - 1.0, ..rect };
                         let (kf, b) = (self.push_shape(rect, 0.0), rect.bounds().unwrap_or([0.0; 4]));
-                        self.element(0.0, [b[0] - 1.0, b[1], b[2] + 1.0, b[3]], &clips, |e| {
+                        self.element(0.0, [b[0] - 1.0, b[1], b[2] + 1.0, b[3]], clips, |e| {
                             affine.encode(&mut e[44..52]);
                             e[1] = kf as f32;
                             e[2] = 1.0;
@@ -4296,7 +5190,7 @@ impl DrawList {
                     }
                     clips.pop();
                 }
-                Instr::Terminal(t) => self.draw_terminal(idx, t, c, texts, tip, mult, affine, &mut clips),
+                Instr::Terminal(t) => self.draw_terminal(idx, t, c, texts, tip, mult, affine, clips),
                 Instr::TextFx(fx) => text_fx = Some(fx),
                 Instr::Selectable(col) => text_select = Some(col),
                 Instr::Text { content, at, anchor, width, style, alpha, measure } => {
@@ -4410,7 +5304,7 @@ impl DrawList {
                             }
                         }
                         let at = self.element_count();
-                        self.sprite(d, uv, a, None, false, false, affine, &clips);
+                        self.sprite(d, uv, a, None, false, false, affine, clips);
                         if slot.page > 0 && self.element_count() > at {
                             self.elements[at * PER_ELEMENT + 1] = slot.page as f32;
                             self.picture_marks.push((at as u32, slot.page));
@@ -4432,7 +5326,7 @@ impl DrawList {
                                 (plate((top + bottom) * 0.5 + y0, (bottom - top) * 0.5, 1.0), [1.0, 1.0, 1.0], 0.12),
                             ] {
                                 let (kf, bb) = (self.push_shape(shape, 0.0), shape.bounds().unwrap_or([0.0; 4]));
-                                self.element(0.0, bb, &clips, |e| {
+                                self.element(0.0, bb, clips, |e| {
                                     affine.encode(&mut e[44..52]);
                                     e[1] = kf as f32;
                                     e[2] = 1.0;
@@ -4456,7 +5350,7 @@ impl DrawList {
                             }
                             for (shape, alpha) in shapes {
                                 let (kf, bb) = (self.push_shape(shape, 0.0), shape.bounds().unwrap_or([0.0; 4]));
-                                self.element(0.0, bb, &clips, |e| {
+                                self.element(0.0, bb, clips, |e| {
                                     affine.encode(&mut e[44..52]);
                                     e[1] = kf as f32;
                                     e[2] = 1.0;
@@ -4492,7 +5386,7 @@ impl DrawList {
                             for b in m.spans(from.min(to), to.max(from)) {
                                 let rect = crate::shapes::FlatShape { kind: 1, cx: x0 + (b[0] + b[2]) * 0.5, cy: y0 + (b[1] + b[3]) * 0.5, mx: (b[2] - b[0]) * 0.5, my: (b[3] - b[1]) * 0.5, radius: 2.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine };
                                 let (kf, bounds) = (self.push_shape(rect, 0.0), rect.bounds().unwrap_or([0.0; 4]));
-                                self.element(0.0, bounds, &clips, |e| {
+                                self.element(0.0, bounds, clips, |e| {
                                     affine.encode(&mut e[44..52]);
                                     e[1] = kf as f32;
                                     e[2] = 1.0;
@@ -4525,7 +5419,7 @@ impl DrawList {
                             let Some(slot) = slot else { continue };
                             let (which, next) = p.cell(self.clock, self.reduced_motion);
                             if let Some(t) = next {
-                                self.wake_at = Some(self.wake_at.map_or(t, |w| w.min(t)));
+                                self.asides.wake = Some(self.asides.wake.map_or(t, |w| w.min(t)));
                             }
                             let mut uv = slot.uv();
                             let (cx, cy) = ((which % p.columns) as f32, (which / p.columns) as f32);
@@ -4537,7 +5431,7 @@ impl DrawList {
                             let (dw, dh) = (if slot.page > 0 || w < 1.0 { d[2] } else { w / k }, if slot.page > 0 || h < 1.0 { d[3] } else { h / k });
                             let d = [((d[0] + (d[2] - dw) * 0.5) * s).round() / s, ((d[1] + (d[3] - dh) * 0.5) * s).round() / s, dw, dh];
                             let at = self.element_count();
-                            self.sprite(d, uv, a, None, false, false, affine, &clips);
+                            self.sprite(d, uv, a, None, false, false, affine, clips);
                             if self.element_count() > at {
                                 // Read only inside its cell: never a sliver of the next frame.
                                 self.elements[at * PER_ELEMENT + 14] = 1.0;
@@ -4573,9 +5467,9 @@ impl DrawList {
                                 continue;
                             }
                             let d = [x0 + g.rect[0], y0 + g.rect[1], g.rect[2], g.rect[3]];
-                            self.sprite(d, g.uv, a, if g.colored { None } else { Some(tint(g)) }, true, false, affine, &clips);
+                            self.sprite(d, g.uv, a, if g.colored { None } else { Some(tint(g)) }, true, false, affine, clips);
                         }
-                        self.strike_through(&struck, (x0, y0), a, affine, &clips);
+                        self.strike_through(&struck, (x0, y0), a, affine, clips);
                         continue;
                     };
                     // With effects: what is the same for every letter, worked out once.
@@ -4612,15 +5506,15 @@ impl DrawList {
                         let (cxg, cyg) = (x0 + g.rect[0] + g.rect[2] * 0.5 + dx, y0 + g.rect[1] + g.rect[3] * 0.5 + dy);
                         let d = [cxg - w * 0.5, cyg - h * 0.5, w, h];
                         if a * opacity > 0.001 {
-                            self.sprite_with_effects(d, g.uv, a * opacity, tint(g), g.colored, &looks, pad, affine, &clips);
+                            self.sprite_with_effects(d, g.uv, a * opacity, tint(g), g.colored, &looks, pad, affine, clips);
                         }
                     }
                     LETTER.with(|l| l.set((0.0, 0.0)));
-                    self.strike_through(&struck, (x0, y0), a, affine, &clips);
+                    self.strike_through(&struck, (x0, y0), a, affine, clips);
                 }
                 Instr::Clip(Some(clip)) => {
                     let (shape, margin) = (&clip.0, &clip.1);
-                    let p = flatten(shape, &transforms, &mut self.points).shrink(*margin);
+                    let p = flatten(shape, transforms, &mut self.points).shrink(*margin);
                     let bounds = p.bounds().unwrap_or([0.0; 4]);
                     let k = self.push_shape(p, 0.0);
                     clips.push((k, [bounds[0] - 1.0, bounds[1] - 1.0, bounds[2] + 1.0, bounds[3] + 1.0]));
@@ -4640,131 +5534,34 @@ impl DrawList {
                 }
             }
         }
-        if let Some(o) = open_stretch.take() {
-            let closed = body.is_none() && text_fx.is_none() && text_select.is_none();
-            self.keep(o, c, tip, placed_stops.len(), (transforms.len(), clips.len(), opacity_groups.len()), closed, sequence);
-        }
-        // What is hidden now: only where this frame's hidden groups differ from the last one's.
-        {
-            let key = (instrs_id, self.order.clone());
-            let mark = |hidden: &mut [bool], ranges: &[(u32, u32)], v: bool| {
-                for &(a, b) in ranges {
-                    for &i in sequence.get(a as usize..b as usize).unwrap_or(&[]) {
-                        if let Some(h) = hidden.get_mut(i as usize) {
-                            *h = v;
-                        }
-                    }
-                }
-            };
-            if self.hidden.len() != instrs.len() || self.hidden_for.as_ref() != Some(&key) {
-                self.hidden.clear();
-                self.hidden.resize(instrs.len(), false);
-                mark(&mut self.hidden, &self.hidden_ranges, true);
-                self.hidden_for = Some(key);
-                self.hidden_version += 1;
-            } else if self.hidden_ranges != self.last_hidden_ranges {
-                mark(&mut self.hidden, &self.last_hidden_ranges, false);
-                mark(&mut self.hidden, &self.hidden_ranges, true);
-                self.hidden_version += 1;
-            }
-            std::mem::swap(&mut self.hidden_ranges, &mut self.last_hidden_ranges);
-        }
         if clock_debug {
-            if let Some(s) = c.seen {
-                if s.clock_reads().0 {
-                    self.clock_readers.push(last_idx);
+            self.note_clock(c, last_idx);
+        }
+        let closed = body.is_none() && text_fx.is_none() && text_select.is_none();
+        let depth = (transforms.len(), clips.len(), opacity_groups.len());
+        if let Some(o) = open_stretch.take() {
+            let was = self.kept.get_mut(o.which).and_then(Option::take);
+            let ends = self.lens(placed_stops.len());
+            self.keep(o, was, c, tip, ends, depth, closed);
+        }
+        if let Some(o) = open_loose.take() {
+            self.keep_loose(o, next, &mut named, c, tip, placed_stops.len(), depth, closed);
+        }
+        if whole {
+            self.kept.truncate(self.stretch_list.len() + loose);
+            // A stretch jumped over, inside a hidden group, is in no list to be copied from.
+            let mut visited = self.track.iter().filter(|w| (**w as usize) < self.stretch_list.len()).peekable();
+            for (w, k) in self.kept.iter_mut().enumerate().take(self.stretch_list.len()) {
+                if visited.next_if(|v| **v as usize == w).is_none() {
+                    *k = None;
                 }
-                s.set_clock_steady(!self.clock_readers.is_empty());
             }
         }
-        // What the whole drawing read: each stretch's, the copied ones', and what is between them.
-        if let Some(seen) = c.seen {
-            seen.pass_to(&self.reads);
-            seen.take_from(&self.reads);
-        }
-        let why_t2 = self.why_debug.then(std::time::Instant::now);
-        self.copied = (copied, made);
-        if let Some(t) = walk_t0 {
-            self.inside_ns[3] += t.elapsed().as_nanos() as u64;
-        }
-        self.plan = plan;
-        for message in [self.shadow.end_frame(true), self.clipping.end_frame(false)].into_iter().flatten() {
-            eprintln!("{message}");
-        }
-        // The silhouettes nobody has used this frame are forgotten; the others
-        // start the count again.
-        self.glass_cache.retain(|_, (_, used)| std::mem::take(used));
-        self.neck_cache.retain(|_, (_, used)| std::mem::take(used));
-        self.share_layers();
-        self.draw_pilot(c);
-        if hud {
-            // The instruments take the bottom strip, which was added for them.
-            self.element(9.0, [0.0, size.1 - HUD_HEIGHT, size.0, size.1], &[], |e| Affine::IDENTITY.encode(&mut e[44..52]));
+        if !whole {
+            self.named = named;
         }
         self.stops = placed_stops;
-        self.tile_bodies();
-        // An empty store can be neither bound nor written.
-        if self.stops.is_empty() {
-            self.stops.resize(4, 0.0);
-        }
-        if self.points.is_empty() {
-            self.points.resize(2, 0.0);
-        }
-        if self.shapes.is_empty() {
-            self.shapes.resize(PER_SHAPE, 0.0);
-            self.shape_bounds.push([0.0; 4]);
-        }
-        if self.elements.is_empty() {
-            self.elements.resize(PER_ELEMENT, 0.0);
-        }
-        self.changes.whole = true;
-        tip.end_frame();
-        if let (Some(t0), Some(t1), Some(t2)) = (why_t0, why_t1, why_t2) {
-            let t3 = std::time::Instant::now();
-            self.why_time[0] += t1 - t0;
-            self.why_time[1] += t2 - t1;
-            self.why_time[2] += t3 - t2;
-            self.why_rounds += 1;
-            if self.why_rounds % 300 == 0 {
-                let n = 300.0;
-                let mut f: Vec<_> = self.why_facts.drain().collect();
-                f.sort_by_key(|x| std::cmp::Reverse(x.1));
-                f.truncate(8);
-                let mut p: Vec<_> = self.why_props.drain().collect();
-                p.sort_by_key(|x| std::cmp::Reverse(x.1));
-                p.truncate(8);
-                eprintln!(
-                    "why · per round: before {:.3} · loop {:.3} · after {:.3} ms · made because (count/instrs per round): not copying {:.1}/{:.0} · none {:.1}/{:.0} · not copyable {:.1}/{:.0} · entry {:.1}/{:.0} · pairs {:.1}/{:.0} · fits {:.1}/{:.0} · facts {:.1}/{:.0} · props {:.1}/{:.0} · same?! {:.1}/{:.0} · facts {:?} · props {:?} · stretches {}",
-                    self.why_time[0].as_secs_f64() * 1e3 / n,
-                    self.why_time[1].as_secs_f64() * 1e3 / n,
-                    self.why_time[2].as_secs_f64() * 1e3 / n,
-                    self.why[0] as f64 / n, self.why_len[0] as f64 / n,
-                    self.why[1] as f64 / n, self.why_len[1] as f64 / n,
-                    self.why[2] as f64 / n, self.why_len[2] as f64 / n,
-                    self.why[3] as f64 / n, self.why_len[3] as f64 / n,
-                    self.why[4] as f64 / n, self.why_len[4] as f64 / n,
-                    self.why[5] as f64 / n, self.why_len[5] as f64 / n,
-                    self.why[6] as f64 / n, self.why_len[6] as f64 / n,
-                    self.why[7] as f64 / n, self.why_len[7] as f64 / n,
-                    self.why[8] as f64 / n, self.why_len[8] as f64 / n,
-                    f, p, self.stretch_list.len(),
-                );
-                eprintln!("why · copied stretches read, per round: {:.0} facts, {:.0} properties, {:.0} texts · walked one by one {:.0} · lists: {} shapes, {} elements, {} points", self.why_reads[0] as f64 / n, self.why_reads[1] as f64 / n, self.why_reads[2] as f64 / n, self.why_reads[3] as f64 / n, self.shapes.len() / PER_SHAPE, self.elements.len() / PER_ELEMENT, self.points.len() / 2);
-                self.why_reads = [0; 4];
-                let mut kinds: Vec<_> = std::mem::take(&mut self.why_kinds).into_iter().collect();
-                kinds.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-                eprintln!("why · the walk by kind, per round: {}", kinds.iter().map(|(k, (t, c))| format!("{k} {:.3} ms/{:.0}", t.as_secs_f64() * 1e3 / n, *c as f64 / n)).collect::<Vec<_>>().join(" · "));
-                eprintln!("why · not copying: {:?} · entry parts changed (move, clip, opacity), all stretches looked at: {:?}", self.why_not, self.why_entry);
-                for m in self.why_moves.drain(..) {
-                    eprintln!("why · moved: stretch {} at instr {} from {:?} to {:?}", m.0, m.1, m.2, m.3);
-                }
-                self.why_not.clear();
-                self.why_entry = [0; 3];
-                self.why = [0; 9];
-                self.why_len = [0; 9];
-                self.why_time = Default::default();
-            }
-        }
+        Some((next, closed))
     }
 }
 
