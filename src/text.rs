@@ -1578,6 +1578,8 @@ pub struct Texts {
     /// While a stretch of the drawing is being put together to be kept
     /// (`DrawList::compose`): what it shows, which is in use for as long as it is kept.
     recording: Option<Vec<WorkingKey>>,
+    /// See `layouts_made`.
+    layouts_made: u32,
     /// What was shown with nobody recording: in use until the next frame.
     unrecorded: Vec<WorkingKey>,
     exhausted: bool,
@@ -1774,7 +1776,7 @@ impl Texts {
     }
 
     fn new(to_workshop: Sender<Job>) -> Self {
-        Texts { to_workshop, layouts: HashMap::new(), requested: HashSet::new(), last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: InUse::default(), recording: None, unrecorded: Vec::new(), exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: (false, HashSet::new()) }
+        Texts { to_workshop, layouts: HashMap::new(), requested: HashSet::new(), last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: InUse::default(), recording: None, layouts_made: 0, unrecorded: Vec::new(), exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: (false, HashSet::new()) }
     }
 
     pub fn scale(&self) -> f32 {
@@ -1864,6 +1866,7 @@ impl Texts {
         self.generation += 1;
         self.scale = scale;
         self.layouts.clear();
+        self.layouts_made += 1;
         self.requested.clear();
         self.last.clear();
         self.images.clear();
@@ -2008,6 +2011,7 @@ impl Texts {
             }
             Delivery::Rebuilt { snapshot, working, .. } => {
                 self.layouts = snapshot.layouts;
+                self.layouts_made += 1;
                 self.images = snapshot.images;
                 self.animations = snapshot.animations;
                 self.live.clear();
@@ -2113,7 +2117,7 @@ impl Texts {
     }
 
     /// A layout shown: its key, shared if it was known, is held by what shows it.
-    fn in_use(&mut self, key: &LayoutKey) {
+    fn in_use(&mut self, key: &LayoutKey) -> Arc<LayoutKey> {
         let shared = match self.working.layouts.get(key) {
             Some(k) => k.clone(),
             None => {
@@ -2122,21 +2126,39 @@ impl Texts {
                 k
             }
         };
-        self.recording.as_mut().unwrap_or(&mut self.unrecorded).push(WorkingKey::Layout(shared));
+        self.layout_again(shared.clone());
+        shared
+    }
+
+    /// The layout of that key is shown, by who has it since `layout_and_key` gave it and knows it is
+    /// still the one there is (`layouts_made`): nothing is looked for.
+    pub fn layout_again(&mut self, key: Arc<LayoutKey>) {
+        self.recording.as_mut().unwrap_or(&mut self.unrecorded).push(WorkingKey::Layout(key));
+    }
+
+    /// Changes whenever every layout there was stops being good (the atlas made again, another scale).
+    pub fn layouts_made(&self) -> u32 {
+        self.layouts_made
     }
 
     /// A text's layout, if it is ready; if not, it is ordered and the last one
     /// seen at that place is returned. `place` is the position in the draw list.
     pub fn layout(&mut self, place: usize, key: LayoutKey) -> Option<Arc<Layout>> {
-        self.in_use(&key);
+        self.layout_and_key(place, key).0
+    }
+
+    /// The same, with the key as everybody shares it, and whether the layout is that key's own
+    /// and not the last one seen at that place.
+    pub fn layout_and_key(&mut self, place: usize, key: LayoutKey) -> (Option<Arc<Layout>>, Arc<LayoutKey>, bool) {
+        let shared = self.in_use(&key);
         if let Some(m) = self.layouts.get(&key) {
             self.last.insert(place, m.clone());
-            return Some(m.clone());
+            return (Some(m.clone()), shared, true);
         }
         if !self.rebuilding && self.requested.insert(key.clone()) {
             let _ = self.to_workshop_send(Job::Layout(key, self.generation));
         }
-        self.last.get(&place).cloned()
+        (self.last.get(&place).cloned(), shared, false)
     }
 
     /// Image number `k` at `clock` seconds: if it moves, the frame of that

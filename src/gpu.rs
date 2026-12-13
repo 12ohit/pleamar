@@ -291,6 +291,8 @@ pub struct DrawList {
     /// asked, and what came out. Read again only when that changes, not on every frame (a long
     /// answer with a table cost its reading on each frame of a scroll).
     md_memo: Vec<Option<Box<MdMemo>>>,
+    /// Each text's layout as it was last asked for, by instruction (see `TextMemo`).
+    text_memo: std::collections::HashMap<usize, TextMemo>,
     /// What each instruction is to the plan (see `part`), and for which instructions: the walks over
     /// all of them read a byte each, not the instruction. A row coming in changes only its own.
     parts: Vec<u8>,
@@ -1066,6 +1068,41 @@ struct Open {
     hidden_from: usize,
 }
 
+/// What a text's layout was asked with the last time, and what came out: while all of it is the same
+/// its key is the same one. A text put together again because it moved —each row of a list
+/// scrolled, every frame— made its key again, with a copy of all its words, and looked its layout up
+/// by them, twice.
+struct TextMemo {
+    /// What it said (of a `markdown:` text, the reading it comes from says it).
+    text: Box<str>,
+    read: Option<std::rc::Rc<crate::markdown::Read>>,
+    asked: TextAsked,
+    marks: Vec<TextMark>,
+    /// Not held: a text nobody draws any more is let go (`text::InUse`).
+    key: std::sync::Weak<LayoutKey>,
+    layout: std::sync::Arc<crate::text::Layout>,
+    /// `Texts::layouts_made` then.
+    made: u32,
+}
+
+/// The numbers a text's layout depends on, by their bits, and the family a text of the scene says:
+/// all that `text_layout_key` works out besides the words and their marks.
+#[derive(PartialEq)]
+struct TextAsked {
+    numbers: [Option<u32>; 4],
+    family: Option<Box<str>>,
+}
+
+impl TextAsked {
+    fn now(style: &Style, width: &Option<Kid>, c: Ctx, texts: &[String]) -> TextAsked {
+        let number = |e: &Option<Expr>| e.as_ref().map(|e| e.eval(c).to_bits());
+        TextAsked {
+            numbers: [width.as_ref().map(|w| w.eval(c).to_bits()), number(&style.size), number(&style.weight_of), number(&style.lines_of)],
+            family: style.family_from.and_then(|t| texts.get(t.0 as usize)).map(|f| f.trim().into()),
+        }
+    }
+}
+
 /// What putting a piece together leaves noted besides its lists.
 #[derive(Clone, Copy, Default)]
 struct Asides {
@@ -1808,6 +1845,7 @@ impl DrawList {
             ("drawing: points and gradient stops", f(&self.points) + f(&self.stops)),
             ("drawing: each shape's memo (shape_memo)", memo),
             ("drawing: stretches kept to copy (kept, stretch lists)", kept + vec(&self.stretch_list, self.stretch_list.capacity()) + vec(&self.stretch_at, self.stretch_at.capacity())),
+            ("drawing: each text's layout as last asked (text_memo)", self.text_memo.capacity() * size_of::<TextMemo>() + self.text_memo.values().map(|m| m.text.len() + vec(&m.marks, m.marks.capacity())).sum::<usize>()),
             ("drawing: the frame before (last)", last),
             ("drawing: hidden, plan and glass cache", vec(&self.hidden, self.hidden.capacity()) + vec(&self.plan.sequence, self.plan.sequence.capacity()) + vec(&self.plan.asleep, self.plan.asleep.capacity()) + vec(&self.plan.closes, self.plan.closes.capacity()) + vec(&self.plan.emitters_before, self.plan.emitters_before.capacity()) + self.glass_cache.capacity() * size_of::<(([u32; 12], u64), (Vec<[f32; 4]>, bool))>()),
             ("drawing: texts placed, fields, links", vec(&self.selectable, self.selectable.capacity()) + vec(&self.fields, self.fields.capacity()) + vec(&self.links, self.links.capacity()) + vec(&self.texts_seen, self.texts_seen.capacity())),
@@ -1846,6 +1884,7 @@ impl DrawList {
         self.copy_key = None;
         self.shape_memo.clear();
         self.md_memo.clear();
+        self.text_memo.clear();
         self.parts.clear();
         self.spliced.clear();
     }
@@ -1955,6 +1994,14 @@ impl DrawList {
         let (read, read_whole) = (reads(self), reads(&other));
         let moves = |d: &DrawList| (d.timed, d.particles_alive, d.wake_at.map(f32::to_bits), d.terminals.len(), d.layer_batches.clone(), d.particle_marks.clone());
         let (moving, moving_whole) = (moves(self), moves(&other));
+        let points = |d: &DrawList| {
+            let glass: Vec<_> = d.glass_regions.iter().map(|(b, how)| (bits(b), *how)).collect();
+            let links: Vec<_> = d.links.iter().map(|l| (bits(&l.rect), l.href.clone())).collect();
+            let words: Vec<_> = d.selectable.iter().map(|t| (t.at, t.text.clone(), bits(&[t.origin.0, t.origin.1]), t.limit.map(|l| bits(&l)))).collect();
+            let fields: Vec<_> = d.fields.iter().map(|f| (f.text, bits(&[f.x0, f.y0, f.scroll, f.scroll_y]), f.caret.map(|c| bits(&c)))).collect();
+            (glass, links, words, fields)
+        };
+        let (pointed, pointed_whole) = (points(self), points(&other));
         let after = (
             bits(&other.shapes),
             other.shape_bounds.iter().map(|b| bits(b)).collect::<Vec<_>>(),
@@ -2000,6 +2047,9 @@ impl DrawList {
         }
         if before.11 != after.11 || before.12 != after.12 {
             return Some("the measurements or the fields".into());
+        }
+        if pointed != pointed_whole {
+            return Some("the glass regions, the links, the texts to select or the fields".into());
         }
         if read != read_whole {
             return Some(format!("what it read: {} facts and {} properties vs {} and {}", read.0.len(), read.1.len(), read_whole.0.len(), read_whole.1.len()));
@@ -2106,9 +2156,11 @@ impl DrawList {
     /// one another (a group too big is looked into for smaller ones); and then
     /// those side by side —nothing opening or closing between them— joined, up
     /// to `RUN`: a window manager's drawing is a few big groups and, inside,
-    /// hundreds of little ones, and a stretch copied costs a little however small.
+    /// hundreds of little ones, and a stretch copied costs a little however small. (One left where it
+    /// is, `patch`, costs next to nothing, and one thing moving in it makes all of it again: they are
+    /// kept small. At 2500 and 400, a light blinking beside a list made a hundred texts again.)
     fn find_stretches(parts: &[u8], sequence: &[u32]) -> Vec<Stretch> {
-        const MOST: usize = 2500;
+        const MOST: usize = 600;
         const LEAST: usize = 3;
         let part_at = |p: usize| parts[sequence[p] as usize];
         let mut open: Vec<usize> = Vec::new();
@@ -2139,7 +2191,7 @@ impl DrawList {
                 p += 1;
             }
         }
-        const RUN: usize = 400;
+        const RUN: usize = 80;
         let opens_or_closes = |p: usize| part_at(p) & (part::OPENS | part::CLOSES) != 0;
         let mut runs: Vec<Stretch> = Vec::new();
         for s in chosen {
@@ -3646,6 +3698,7 @@ impl DrawList {
             self.shape_memo[i] = None;
             self.md_memo[i] = None;
         }
+        self.text_memo.retain(|k, _| !range.contains(k));
         self.shape_memo_for = (instrs_ptr, new_len);
         self.plan.made_for = None;
         self.stretches_for = None;
@@ -3772,6 +3825,7 @@ impl DrawList {
             self.shape_memo.resize_with(instrs.len(), || None);
             self.md_memo.clear();
             self.md_memo.resize_with(instrs.len(), || None);
+            self.text_memo.clear();
         }
         if self.parts_for != instrs_id || self.parts.len() != instrs.len() {
             self.parts_for = instrs_id;
@@ -5210,7 +5264,24 @@ impl DrawList {
                         (text, &[], &[], &[], &[], &[], &[])
                     };
                     let marks = text_marks(&text, style, c);
-                    let key = text_layout_key(&text, style, width, c, texts, &marks, md_marks, md_blocks, md_inline);
+                    // The layout it had, if it is asked for the same one (see `TextMemo`).
+                    let asked = TextAsked::now(style, width, c, texts);
+                    let made = tip.layouts_made();
+                    let known = self
+                        .text_memo
+                        .get(&idx)
+                        .filter(|m| {
+                            !self.no_copy
+                                && m.made == made
+                                && m.asked == asked
+                                && m.marks == marks
+                                && match (&m.read, &md_read) {
+                                    (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
+                                    (None, None) => *m.text == *text && md_inline.is_empty(),
+                                    _ => false,
+                                }
+                        })
+                        .and_then(|m| Some((m.key.upgrade()?, m.layout.clone())));
                     // And what is in a colour of its own: what the markdown marks, in the
                     // colours the text gives it, then each mark; where they meet, the last.
                     let mut paints: Vec<(u32, u32, [f32; 3])> = Vec::new();
@@ -5225,9 +5296,28 @@ impl DrawList {
                     }
                     paints.extend(marks.iter().filter_map(|m| m.2.map(|col| (m.0, m.1, col))));
                     let text: &str = &text;
-                    let (most_lines, left_aligned) = (key.max_lines(), key.left_aligned());
                     // It is ordered even if not visible: so that when it appears, it is already there.
-                    let Some(m) = tip.layout(idx, key) else {
+                    let (m, key) = match known {
+                        Some((key, m)) => {
+                            tip.layout_again(key.clone());
+                            (Some(m), key)
+                        }
+                        None => {
+                            let (m, key, its_own) = tip.layout_and_key(idx, text_layout_key(text, style, width, c, texts, &marks, md_marks, md_blocks, md_inline));
+                            match m.as_ref().filter(|_| its_own && (md_read.is_some() || md_inline.is_empty())) {
+                                Some(m) => {
+                                    let words = if md_read.is_some() { "" } else { text };
+                                    self.text_memo.insert(idx, TextMemo { text: words.into(), read: md_read.clone(), asked, marks: marks.clone(), key: std::sync::Arc::downgrade(&key), layout: m.clone(), made });
+                                }
+                                None => {
+                                    self.text_memo.remove(&idx);
+                                }
+                            }
+                            (m, key)
+                        }
+                    };
+                    let (most_lines, left_aligned) = (key.max_lines(), key.left_aligned());
+                    let Some(m) = m else {
                         self.measure_waiting |= measure.is_some();
                         continue;
                     };
