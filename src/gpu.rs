@@ -5325,13 +5325,30 @@ fn can_paint(adapter: &wgpu::Adapter) -> Result<(), String> {
 pub struct Late {
     ready: std::sync::OnceLock<Option<[wgpu::RenderPipeline; 3]>>,
     coming: std::sync::Mutex<Option<std::thread::JoinHandle<Result<[wgpu::RenderPipeline; 3], String>>>>,
+    /// With glass in the scene, the elements' pipeline as a scene without any has it (`ANY_GLASS`):
+    /// what is not glass is painted with it, without working out a glass's light for every pixel.
+    /// Nothing waits for it: until it is built —if it is—, all is painted with the other.
+    plain: std::sync::Arc<std::sync::OnceLock<wgpu::RenderPipeline>>,
 }
 
 impl Late {
     /// Particles, screen and multiply, built on a thread with the module and layout given.
-    fn build(d: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, format: wgpu::TextureFormat) -> Late {
-        let (d, layout, module) = (d.clone(), layout.clone(), module.clone());
+    /// And, given its source, the elements' without glass, on another.
+    fn build(d: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, format: wgpu::TextureFormat, plain: Option<String>) -> Late {
         let over = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let late = Late { ready: std::sync::OnceLock::new(), coming: std::sync::Mutex::new(None), plain: Default::default() };
+        if let Some(source) = plain {
+            let (d, layout, ready) = (d.clone(), layout.clone(), late.plain.clone());
+            let work = move || {
+                let made = shape_module(&d, source).and_then(|m| shape_pipeline(&d, &layout, &m, format, "elements, no glass", "vs", "fs", over));
+                match made {
+                    Ok(p) => _ = ready.set(p),
+                    Err(e) => println!("render · the pipeline without glass could not be built ({}): all is painted with the glass's", last_line(&e)),
+                }
+            };
+            _ = std::thread::Builder::new().name("pleamar pipelines".into()).stack_size(16 << 20).spawn(work);
+        }
+        let (d, layout, module) = (d.clone(), layout.clone(), module.clone());
         let work = move || -> Result<[wgpu::RenderPipeline; 3], String> {
             Ok([
                 shape_pipeline(&d, &layout, &module, format, "particles", "vs_particle", "fs_particle", over)?,
@@ -5339,7 +5356,6 @@ impl Late {
                 shape_pipeline(&d, &layout, &module, format, "multiply", "vs", "fs", BLENDS[1])?,
             ])
         };
-        let late = Late { ready: std::sync::OnceLock::new(), coming: std::sync::Mutex::new(None) };
         match std::thread::Builder::new().name("pleamar pipelines".into()).stack_size(16 << 20).spawn(work) {
             Ok(h) => *late.coming.lock().unwrap() = Some(h),
             // No thread to be had: built when first drawn with, on the render's.
@@ -5362,6 +5378,12 @@ impl Late {
             })
             .as_ref()
     }
+}
+
+/// Pleamar's shader, in error scopes, the internal errors too (a driver's translation that fails
+/// is one): a card that cannot build it is said and the next one tried (`Made`).
+fn shape_module(d: &wgpu::Device, source: String) -> Result<wgpu::ShaderModule, String> {
+    in_scopes(d, || d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shape"), source: wgpu::ShaderSource::Wgsl(source.into()) }))
 }
 
 /// One pipeline of pleamar's shader: with that stage's entry points and that blend.
@@ -6075,13 +6097,9 @@ impl Gpu {
         if picture {
             shape = shape.replace("const LENS_ALPHA: f32 = 0.88;", "const LENS_ALPHA: f32 = 1.0;");
         }
-        if !glass {
-            shape = shape.replace("const ANY_GLASS: bool = true;", "const ANY_GLASS: bool = false;");
-        }
-        let source = format!("{shape}{extra}");
-        // In error scopes, the internal errors too (a driver's translation that fails is one):
-        // a card that cannot build it is said and the next one tried (`Made`).
-        let module = in_scopes(d, || d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shape"), source: wgpu::ShaderSource::Wgsl(source.into()) }))?;
+        let without = shape.replace("const ANY_GLASS: bool = true;", "const ANY_GLASS: bool = false;");
+        let plain = glass.then(|| format!("{without}{extra}"));
+        let module = shape_module(d, format!("{}{extra}", if glass { shape } else { without }))?;
         // Each pipeline is the driver compiling the whole shader again for that stage and
         // blend: a couple of hundred milliseconds each when it has not seen it before (a cold
         // start, or a new pleamar); six one after the other were most of a cold start's 2 s.
@@ -6097,7 +6115,7 @@ impl Gpu {
             (elements, joined(cut), joined(add))
         });
         let eager = [elements?, cut?, add?];
-        Ok((eager, Late::build(d, layout, module, format)))
+        Ok((eager, Late::build(d, layout, module, format, plain)))
     }
 
     /// The blur in use.
@@ -7614,7 +7632,28 @@ impl Gpu {
             Some(own) => &own.group,
             None => l.lens.as_ref().and_then(|x| x.group.as_ref()).unwrap_or(&self.no_backdrop_group),
         };
+        // The elements that are not drawn with the rest, in order: the particles go where their
+        // emitter is among the elements, with their own pipeline, and so do the groups that blend
+        // another way; a picture of its own, with its texture bound; a glass that veils, after it.
+        let mut marks: Vec<(u32, Draw)> = d.particle_marks.iter().map(|&(at, n)| (at, Draw::Particles(n))).collect();
+        marks.extend(d.blend_marks.iter().map(|&(at, m)| (at, Draw::Blend(m))));
+        marks.extend(d.picture_marks.iter().map(|&(at, page)| (at, Draw::Picture(page))));
+        marks.extend(veils.iter().map(|&at| (at, Draw::Veiled)));
+        marks.sort_by_key(|m| m.0);
+        // (`PLEAMAR_FULL_REPAINT=1`: all with the glass's pipeline, and all of the list, to compare.)
+        let plain = self.late.plain.get().filter(|_| !full_repaint);
+        let in_view = l.view.bounds();
         let pass_to = |encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, layers: &wgpu::BindGroup, spans: &[Range<u32>], keep: bool, scissor: Option<[u32; 4]>, erase: bool| {
+            // Never beyond what was uploaded (only happens if the card could not take it all).
+            let uploaded = (self.capacity.1 / PER_ELEMENT) as u32;
+            let region = match scissor {
+                Some([x, y, w, h]) => [in_view[0] + x as f32 / l.scale, in_view[1] + y as f32 / l.scale, in_view[0] + (x + w.max(1)) as f32 / l.scale, in_view[1] + (y + h.max(1)) as f32 / l.scale],
+                None => in_view,
+            };
+            let draws = if full_repaint { draws_of(d, spans, uploaded, &marks, None, false) } else { draws_of(d, spans, uploaded, &marks, Some((region, l.scale)), plain.is_some()) };
+            if draws.is_empty() && keep && !erase {
+                return;
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -7638,63 +7677,53 @@ impl Gpu {
                 pass.set_pipeline(&self.erase);
                 pass.draw(0..3, 0..1);
             }
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.scene_group, &[]);
             pass.set_bind_group(1, layers, &[]);
             pass.set_bind_group(2, &l.uniform_group, &[]);
             pass.set_bind_group(3, backdrop_group, &[]);
-            // Never beyond what was uploaded (only happens if the card could not take it all).
-            let uploaded = (self.capacity.1 / PER_ELEMENT) as u32;
-            for t in spans.iter().map(|t| t.start.min(uploaded)..t.end.min(uploaded)).filter(|t| !t.is_empty()) {
-                // The particles go where their emitter is among the elements: the
-                // stretch is cut there, and they are drawn with their own pipeline.
-                // And the groups that blend another way, with their own pipeline.
-                let mut from = t.start;
-                let mut special: Vec<(u32, u32, u8)> = d.particle_marks.iter().filter(|(at, _)| t.contains(at)).map(|&(at, n)| (at, n, 0)).collect();
-                special.extend(d.blend_marks.iter().filter(|(at, _)| t.contains(at)).map(|&(at, m)| (at, 1, m)));
-                special.extend(d.picture_marks.iter().filter(|(at, _)| t.contains(at)).map(|&(at, page)| (at, page, 4)));
-                special.extend(veils.iter().filter(|at| t.contains(at)).map(|&at| (at, 1, 5)));
-                special.sort_by_key(|s| s.0);
-                for (at, count, how) in special {
-                    if at > from {
-                        pass.draw(0..6, from..at);
-                    }
-                    match how {
-                        0 => {
-                            if let Some([particles, ..]) = self.late.get() {
-                                pass.set_pipeline(particles);
-                                pass.draw(0..6, at * PARTICLE_SLOTS..at * PARTICLE_SLOTS + count);
-                            }
-                        }
-                        // A glass over what the scene painted: that, frosted in its place, then the glass.
-                        5 => {
-                            for veil in &self.veil {
-                                pass.set_pipeline(veil);
-                                pass.draw(0..6, at..at + 1);
-                            }
-                            pass.set_pipeline(&self.pipeline);
-                            pass.draw(0..6, at..at + 1);
-                        }
-                        // A picture of its own (`count`: which), with its texture bound.
-                        4 => {
-                            if let Some((.., group)) = self.pictures.get(&count) {
-                                pass.set_bind_group(0, group, &[]);
-                                pass.draw(0..6, at..at + 1);
-                                pass.set_bind_group(0, &self.scene_group, &[]);
-                            }
-                        }
-                        m => {
-                            if let Some([_, screen, multiply]) = self.late.get() {
-                                pass.set_pipeline(if m == 2 { screen } else { multiply });
-                                pass.draw(0..6, at..at + 1);
-                            }
-                        }
-                    }
-                    pass.set_pipeline(&self.pipeline);
-                    from = at + 1;
+            // Which of the two that paint elements is set, not to set it again.
+            let mut set = None;
+            for (range, how) in draws {
+                let elements = match how {
+                    Draw::Plain => plain.unwrap_or(&self.pipeline),
+                    _ => &self.pipeline,
+                };
+                if matches!(how, Draw::Glass | Draw::Plain | Draw::Picture(_)) && set != Some(elements) {
+                    pass.set_pipeline(elements);
+                    set = Some(elements);
                 }
-                if t.end > from {
-                    pass.draw(0..6, from..t.end);
+                match how {
+                    Draw::Glass | Draw::Plain => pass.draw(0..6, range),
+                    Draw::Particles(count) => {
+                        if let Some([particles, ..]) = self.late.get() {
+                            pass.set_pipeline(particles);
+                            pass.draw(0..6, range.start * PARTICLE_SLOTS..range.start * PARTICLE_SLOTS + count);
+                            set = None;
+                        }
+                    }
+                    // A glass over what the scene painted: that, frosted in its place, then the glass.
+                    Draw::Veiled => {
+                        for pipeline in self.veil.iter().chain([&self.pipeline]) {
+                            pass.set_pipeline(pipeline);
+                            pass.draw(0..6, range.clone());
+                        }
+                        set = Some(&self.pipeline);
+                    }
+                    // A picture of its own, with its texture bound.
+                    Draw::Picture(page) => {
+                        if let Some((.., group)) = self.pictures.get(&page) {
+                            pass.set_bind_group(0, group, &[]);
+                            pass.draw(0..6, range);
+                            pass.set_bind_group(0, &self.scene_group, &[]);
+                        }
+                    }
+                    Draw::Blend(m) => {
+                        if let Some([_, screen, multiply]) = self.late.get() {
+                            pass.set_pipeline(if m == 2 { screen } else { multiply });
+                            pass.draw(0..6, range);
+                            set = None;
+                        }
+                    }
                 }
             }
         };
@@ -7978,6 +8007,76 @@ impl Gpu {
         }
         true
     }
+}
+
+/// How a stretch of elements is drawn (`draws_of`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Draw {
+    /// With the elements' pipeline, the one that knows of glass.
+    Glass,
+    /// With the one that does not (`Late::plain`).
+    Plain,
+    /// An emitter's, how many.
+    Particles(u32),
+    /// Blended another way: 2 screen, 3 multiply.
+    Blend(u8),
+    /// A picture of its own, which.
+    Picture(u32),
+    /// A glass, after what the scene painted under it is frosted in place.
+    Veiled,
+}
+
+/// With fewer elements than this between two that are drawn the same way, those go too: they paint
+/// nothing —they are out of the region—, and cost the card less than another draw.
+const DRAWN_TOGETHER: u32 = 16;
+/// From how many real pixels painted an element that is not glass is worth changing to the pipeline
+/// without it, in the middle of a stretch of glass.
+const WORTH_PLAIN: f32 = 128.0 * 128.0;
+
+/// What has to be drawn of these spans of elements, in order: each stretch of them that touches the
+/// region (in the scene's plane, and the real pixels to a unit of it; `None`, all of them), with
+/// the `marks` —those that are drawn in their own way— where they are. An element paints nothing
+/// out of its box, whatever its shadow, its border or its blur: the box holds them. Only an
+/// emitter's particles fly out of it, so they are always drawn. With `plain`, what is not glass is
+/// told apart.
+fn draws_of(d: &DrawList, spans: &[Range<u32>], uploaded: u32, marks: &[(u32, Draw)], region: Option<([f32; 4], f32)>, plain: bool) -> Vec<(Range<u32>, Draw)> {
+    let mut out: Vec<(Range<u32>, Draw)> = Vec::new();
+    for t in spans.iter().map(|t| t.start.min(uploaded)..t.end.min(uploaded)).filter(|t| !t.is_empty()) {
+        let first = out.len();
+        let mut marks = marks[marks.partition_point(|m| m.0 < t.start)..].iter().take_while(|m| m.0 < t.end).peekable();
+        for (k, e) in t.clone().zip(d.elements[t.start as usize * PER_ELEMENT..].chunks_exact(PER_ELEMENT)) {
+            let painted = match region {
+                // Half a unit more on each side: what a box loses to rounding is not missed.
+                Some((r, scale)) => {
+                    if e[4] - 0.5 < r[2] && e[6] + 0.5 > r[0] && e[5] - 0.5 < r[3] && e[7] + 0.5 > r[1] {
+                        (e[6].min(r[2]) - e[4].max(r[0])).max(0.0) * (e[7].min(r[3]) - e[5].max(r[1])).max(0.0) * scale * scale
+                    } else {
+                        -1.0
+                    }
+                }
+                None => f32::MAX,
+            };
+            let mut marked = false;
+            while let Some((_, how)) = marks.next_if(|m| m.0 == k) {
+                marked = true;
+                if painted >= 0.0 || matches!(how, Draw::Particles(_)) {
+                    out.push((k..k + 1, *how));
+                }
+            }
+            if marked || painted < 0.0 {
+                continue;
+            }
+            let glass = e[0] == 0.0 && e[40] > 0.0;
+            let before = out.len() > first;
+            match out.last_mut() {
+                // With the stretch before, if it is near and what paints it paints this: the glass's
+                // pipeline paints anything, so a little that is not glass does not change it.
+                Some((r, how)) if before && k - r.end < DRAWN_TOGETHER && (*how == Draw::Glass && (glass || !plain || painted < WORTH_PLAIN) || *how == Draw::Plain && !glass) => r.end = k + 1,
+                _ => out.push((k..k + 1, if glass || !plain { Draw::Glass } else { Draw::Plain })),
+            }
+        }
+    }
+    out
 }
 
 /// At most this many pieces are painted again in a frame: each one is a
@@ -9063,5 +9162,29 @@ mod changes_tests {
         let runs = differing(&[1.0, 2.0, 3.0, 4.0], &[1.0, 2.0, 9.0, 4.0, 5.0, 6.0], Some(&[0..1]), 2);
         assert_eq!(runs, vec![2..6]);
         assert_eq!(differing(&[1.0, 2.0, 3.0], &[1.0], Some(&[]), 1), Vec::<Range<usize>>::new());
+    }
+
+    #[test]
+    fn only_what_touches_the_region_is_drawn_and_glass_on_its_own() {
+        let mut d = DrawList::default();
+        // Forty in a row, a hundred units apart; the 20th and 22nd are glass, and the 30th an emitter's.
+        for k in 0..40usize {
+            let mut e = vec![0.0f32; PER_ELEMENT];
+            e[4..8].copy_from_slice(&[k as f32 * 100.0, 0.0, k as f32 * 100.0 + 90.0, 400.0]);
+            e[40] = (k == 20 || k == 22) as u8 as f32;
+            d.elements.extend(e);
+        }
+        let marks = [(5, Draw::Blend(2)), (21, Draw::Picture(7)), (30, Draw::Particles(9))];
+        let at = |x0: f32, x1: f32| Some(([x0, 0.0, x1, 400.0], 1.0));
+        let all = [0..40];
+        assert_eq!(draws_of(&d, &all, 40, &marks, at(210.0, 320.0), true), vec![(2..4, Draw::Plain), (30..31, Draw::Particles(9))], "two of them, and the particles, which fly");
+        assert_eq!(
+            draws_of(&d, &all, 40, &marks, at(1900.0, 2350.0), true),
+            vec![(19..20, Draw::Plain), (20..21, Draw::Glass), (21..22, Draw::Picture(7)), (22..23, Draw::Glass), (23..24, Draw::Plain), (30..31, Draw::Particles(9))]
+        );
+        // Little of it painted, it goes with the glass; and near enough, what is in between too.
+        assert_eq!(draws_of(&d, &[0..21, 23..40], 40, &marks, at(2010.0, 2350.0), true)[..2], [(20..21, Draw::Glass), (23..24, Draw::Plain)]);
+        assert_eq!(draws_of(&d, &[22..40], 25, &[], at(2280.0, 2330.0), true), vec![(22..24, Draw::Glass)]);
+        assert_eq!(draws_of(&d, &all, 40, &marks, None, false), vec![(0..5, Draw::Glass), (5..6, Draw::Blend(2)), (6..21, Draw::Glass), (21..22, Draw::Picture(7)), (22..30, Draw::Glass), (30..31, Draw::Particles(9)), (31..40, Draw::Glass)], "all of them, as ever");
     }
 }
