@@ -1537,6 +1537,18 @@ impl<'c, 'a> Reloc<'c, 'a> {
         }
     }
 
+    /// A text's style in another row: the same one, unless something in it is the row's.
+    fn shared_style(&mut self, s: &std::sync::Arc<Style>) -> std::sync::Arc<Style> {
+        if !s.only_ink() {
+            return self.style(s).kept_once();
+        }
+        let color = self.color(&s.color);
+        if color.iter().zip(&s.color).all(|(a, b)| a.is(b)) {
+            return s.clone();
+        }
+        Style { color, ..(**s).clone() }.kept_once()
+    }
+
     fn image_source(&mut self, s: &ImageSource) -> ImageSource {
         match s {
             ImageSource::Live(t) => ImageSource::Live(self.text(*t)),
@@ -1624,7 +1636,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
                 at: Box::new(self.point(at)),
                 anchor: *anchor,
                 width: self.opt_kid(width),
-                style: Box::new(self.style(style)),
+                style: self.shared_style(style),
                 alpha: self.kid(alpha),
                 measure: measure.map(|(a, b)| (self.prop(a), self.prop(b))),
             },
@@ -1633,7 +1645,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
                 zone: self.sname(f.zone),
                 at: self.point(&f.at),
                 width: self.expr(&f.width),
-                style: Box::new(self.style(&f.style)),
+                style: self.shared_style(&f.style),
                 alpha: self.expr(&f.alpha),
                 placeholder: Box::new(self.content(&f.placeholder)),
                 selection: Box::new(self.color(&f.selection)),

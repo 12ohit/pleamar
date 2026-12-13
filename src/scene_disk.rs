@@ -139,6 +139,26 @@ pub mod shared {
     }
 }
 
+/// `shared`, for a list of `Arc<T>`.
+pub mod shared_each {
+    use super::*;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    #[derive(serde::Serialize)]
+    struct Out<'a, T: Serialize>(#[serde(with = "super::shared")] &'a Arc<T>);
+    #[derive(serde::Deserialize)]
+    #[serde(bound(deserialize = "T: Deserialize<'de> + 'static"))]
+    struct In<T>(#[serde(with = "super::shared")] Arc<T>);
+
+    pub fn serialize<T: Serialize, S: Serializer>(v: &[Arc<T>], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(Out))
+    }
+    pub fn deserialize<'de, T: Deserialize<'de> + 'static, D: Deserializer<'de>>(d: D) -> Result<Vec<Arc<T>>, D::Error> {
+        Ok(Vec::<In<T>>::deserialize(d)?.into_iter().map(|a| a.0).collect())
+    }
+}
+
 // ── writing ─────────────────────────────────────────────────────
 
 pub struct Writer {

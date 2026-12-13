@@ -1851,5 +1851,30 @@ scene W {
         assert_eq!(b[0], a[2] + 24.0, "b starts after the last of a: a {a:?}, b {b:?}");
         assert_eq!(b[1] - b[0], 34.0, "b: {b:?}");
     }
-}
 
+    /// Texts that say the same style hold one between them, rows of a `repeat` too, and a row made while
+    /// the scene runs holds its prototype's unless something in it is the row's own.
+    #[test]
+    fn equal_styles_are_kept_once() {
+        use std::sync::Arc;
+        let path = format!("{}/tests/styles-kept-once.plm", env!("CARGO_MANIFEST_DIR"));
+        let scene = crate::scenes::from_file::read(&path).unwrap();
+        use crate::scene::{Instr, Style};
+        fn styles(of: &[Instr]) -> Vec<Arc<Style>> {
+            of.iter().filter_map(|i| match i { Instr::Text { style, .. } => Some(style.clone()), _ => None }).collect()
+        }
+        let all = styles(&scene.instrs);
+        let mut said: Vec<String> = all.iter().map(|s| format!("{s:?}")).collect();
+        let mut held: Vec<_> = all.iter().map(Arc::as_ptr).collect();
+        assert!(said.len() >= 24, "{} texts", said.len());
+        (said.sort(), said.dedup(), held.sort(), held.dedup());
+        assert_eq!(held.len(), said.len(), "as many styles as there are different ones: {said:#?}");
+
+        let proto = scene.lazy.protos.first().expect("the list's rows are instances");
+        let (was, fact) = (styles(&proto.instrs), proto.ext_facts.iter().find(|f| f.1.ends_with(".on")).expect("the row's fact").0.0);
+        let row = styles(&crate::lazy::renumbered(proto, &crate::lazy::Renumber { facts: vec![(fact, fact + 1)], ..Default::default() }).instrs);
+        assert_eq!(was.len(), 2);
+        assert!(Arc::ptr_eq(&was[0], &row[0]), "the theme's colour is every row's");
+        assert!(!Arc::ptr_eq(&was[1], &row[1]) && format!("{:?}", was[1]) != format!("{:?}", row[1]), "one that reads its record is the row's own");
+    }
+}

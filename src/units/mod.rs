@@ -189,7 +189,9 @@ pub(crate) static CHECK_MOUNTS: std::sync::atomic::AtomicBool = std::sync::atomi
 pub struct UnitProto {
     pub key: UnitKey,
     pub iface: UnitIface,
-    pub proto: LazyProto,
+    /// Shared with the scenes that mount it (`LazyBranches::protos`).
+    #[serde(with = "crate::scene_disk::shared")]
+    pub proto: std::sync::Arc<LazyProto>,
     /// Added by track A: the events the proto's rules hear or emit (`Trigger::On`, `Effect::Signal`,
     /// `Effect::SignalWith`), as `(SignalId in the proto, name)`: the `LazyProto` has no list for
     /// them, and a unit's events are its interface (`iface.NAME`) or global (`demo`).

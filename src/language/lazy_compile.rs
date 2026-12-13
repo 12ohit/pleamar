@@ -773,7 +773,7 @@ impl<'a> Compiler<'a> {
             self.lazy.signals.insert(idx, (at_signals as u32..self.e.signals.len() as u32).collect());
         }
         self.lazy.late.extend(late);
-        self.e.lazy.protos.push(proto);
+        self.e.lazy.protos.push(std::sync::Arc::new(proto));
         Ok(idx)
     }
 
@@ -849,7 +849,7 @@ impl<'a> Compiler<'a> {
             self.zones.0.retain(|_, id| (id.0 as usize) < nz);
             let part = LazyProto { rules: self.e.rules.split_off(before), ..Default::default() };
             let mut rules = crate::lazy::renumbered(&part, &ids).rules;
-            let p = &mut self.e.lazy.protos[late.proto];
+            let p = std::sync::Arc::make_mut(&mut self.e.lazy.protos[late.proto]);
             let mut used = IdCollector::default();
             for r in &mut rules {
                 remap_rule_zones(r, nz, true).unwrap();

@@ -377,11 +377,11 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
         Some(k) => k,
         None => {
             let k = l.protos.len() as u32;
-            // Its shaders, numbered as the scene has them.
+            // The unit's own, shared; a copy only to number its shaders as the scene has them.
             let proto = if shader_map.is_empty() {
                 unit.proto.clone()
             } else {
-                crate::lazy::renumbered(&unit.proto, &crate::lazy::Renumber { props_at: unit.proto.src_props, facts_at: unit.proto.src_facts, shaders: shader_map, ..Default::default() })
+                std::sync::Arc::new(crate::lazy::renumbered(&unit.proto, &crate::lazy::Renumber { props_at: unit.proto.src_props, facts_at: unit.proto.src_facts, shaders: shader_map, ..Default::default() }))
             };
             l.protos.push(proto);
             l.units.push((unit.key, k));

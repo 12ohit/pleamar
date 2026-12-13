@@ -6099,7 +6099,7 @@ impl<'a> Compiler<'a> {
         if selectable {
             self.e.paint(Instr::Selectable(Box::new(selection)));
         }
-        self.e.paint(Instr::Text { content: Box::new(content), at: Box::new(at), anchor, width: width.map(Kid::from), style: style.into(), alpha: alpha.into(), measure });
+        self.e.paint(Instr::Text { content: Box::new(content), at: Box::new(at), anchor, width: width.map(Kid::from), style: style.kept_once(), alpha: alpha.into(), measure });
         Ok(())
     }
 
@@ -6328,7 +6328,7 @@ impl<'a> Compiler<'a> {
             active: None, visible: shown, under: self.under.clone(), forced: true, cursor: Cursor::Text, cursor_when: None, carries: None, carry_icon: None, label, reach, within: None, told: None, handle: None, yields: None,
         });
         self.last_size = Some((width.clone(), height));
-        self.e.paint(Instr::Field(Box::new(FieldInstr { text, zone: interned(&zone), at, width, style: style.into(), alpha, placeholder: Box::new(placeholder), selection: Box::new(selection), secret, passive, lines, height: height_of, send, mentions: mentions.map(Box::new), paste_to_logic })));
+        self.e.paint(Instr::Field(Box::new(FieldInstr { text, zone: interned(&zone), at, width, style: style.kept_once(), alpha, placeholder: Box::new(placeholder), selection: Box::new(selection), secret, passive, lines, height: height_of, send, mentions: mentions.map(Box::new), paste_to_logic })));
         Ok(())
     }
 

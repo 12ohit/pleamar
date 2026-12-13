@@ -212,7 +212,7 @@ fn every_unit_is_closed() {
 #[test]
 fn a_leak_is_said() {
     let mut u = compiled("card.plm");
-    let gone = u.proto.ext_props.pop().expect("it has a parameter").0;
+    let gone = std::sync::Arc::make_mut(&mut u.proto).ext_props.pop().expect("it has a parameter").0;
     let numbers: Vec<u32> = u.ext_signals.iter().map(|(k, _)| *k).collect();
     let leaked = pleamar::lazy::leaks(&u.proto, u.own_texts.len(), u.own_images.len(), &numbers, u.shaders.len());
     assert!(leaked.contains(&format!("property {}", gone.0)), "{leaked:?}");

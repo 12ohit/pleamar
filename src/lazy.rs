@@ -71,7 +71,10 @@ pub fn row_keep_secs() -> f32 {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct LazyBranches {
-    pub protos: Vec<LazyProto>,
+    /// Each prototype once, whoever else holds it (the unit it came from, kept by the unit cache; a
+    /// scene kept to be given back): nothing writes one after it is made.
+    #[serde(with = "crate::scene_disk::shared_each")]
+    pub protos: Vec<Arc<LazyProto>>,
     pub slots: Vec<LazySlot>,
     /// Sites written inside each row prototype. Their splice points are relative to the row.
     pub nested: HashMap<u32, Vec<LazySlot>>,
@@ -763,6 +766,15 @@ impl<'a> ProtoReloc<'a> {
         }
     }
 
+    /// A text's style: the one it has, shared, unless something in it is the row's own.
+    fn shared_style(&mut self, s: &Arc<Style>) -> Arc<Style> {
+        let before = self.moved.replace(false);
+        let new = self.style(s);
+        let moved = self.moved.get() || new.family_from != s.family_from;
+        self.moved.set(before || moved);
+        if moved { Arc::new(new) } else { s.clone() }
+    }
+
     fn instr(&mut self, i: &Instr) -> Instr {
         match i {
             Instr::Group { shadow } => Instr::Group { shadow: shadow.as_ref().map(|s| Box::new(self.shadow(s))) },
@@ -843,7 +855,7 @@ impl<'a> ProtoReloc<'a> {
                 at: Box::new(self.point(at)),
                 anchor: *anchor,
                 width: self.opt_kid(width),
-                style: Box::new(self.style(style)),
+                style: self.shared_style(style),
                 alpha: self.kid(alpha),
                 measure: measure.map(|(a, b)| (self.prop(a), self.prop(b))),
             },
@@ -852,7 +864,7 @@ impl<'a> ProtoReloc<'a> {
                 zone: self.sname(f.zone),
                 at: self.point(&f.at),
                 width: self.expr(&f.width),
-                style: Box::new(self.style(&f.style)),
+                style: self.shared_style(&f.style),
                 alpha: self.expr(&f.alpha),
                 placeholder: Box::new(self.content(&f.placeholder)),
                 selection: Box::new(self.color(&f.selection)),
@@ -2151,7 +2163,7 @@ impl LazyRuntime {
         let row = &l.slots[parent];
         let Some(sites) = l.nested.get(&row.proto) else { return };
         let mut reloc = ProtoReloc::new(&l.protos[row.proto as usize], row, self.slots[parent].block.as_ref().unwrap());
-        let made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize))).collect();
+        let made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize).map(|p| &**p))).collect();
         for (ordinal, site) in made.into_iter().enumerate() {
             let i = if let Some(i) = self.free_sites.pop() {
                 l.slots[i] = site;

@@ -1,0 +1,21 @@
+// expect: ok
+language 0.14
+// Equal styles are one (`equal_styles_are_kept_once`, src/language/mod.rs).
+scene StylesKeptOnce {
+    surface { size: 300, 300 }
+    model said max 40 { id: number; name: text; on: number }
+    fact dark = 1
+    let ink = mix(#101010, #f0f0f0, dark)
+    repeat i in 0..12 {
+        text "title {i}" { at: 0, i * 20; size: 14; weight: 600; color: ink }
+        text "said {i}" { at: 100, i * 20; size: 12; color: mix(ink, #5ef2b0, mod(i, 2)); markdown: true; link: #7ab8ff }
+    }
+    column chat { at: 0, 0; view: 300, 300; step: 20; keep: visible
+        for m in said key m.id {
+            column { gap: 2
+                text m.name { size: 12; color: ink }
+                text "on" { size: 12; color: mix(ink, #5ef2b0, m.on) }
+            }
+        }
+    }
+}

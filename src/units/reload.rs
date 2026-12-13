@@ -273,7 +273,7 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
     let proto = if shader_map.is_empty() {
         new.proto.clone()
     } else {
-        crate::lazy::renumbered(&new.proto, &crate::lazy::Renumber { props_at: new.proto.src_props, facts_at: new.proto.src_facts, shaders: shader_map, ..Default::default() })
+        std::sync::Arc::new(crate::lazy::renumbered(&new.proto, &crate::lazy::Renumber { props_at: new.proto.src_props, facts_at: new.proto.src_facts, shaders: shader_map, ..Default::default() }))
     };
     let l = &mut scene.lazy;
     l.protos.push(proto);

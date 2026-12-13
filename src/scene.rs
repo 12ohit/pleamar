@@ -751,6 +751,11 @@ thread_local! {
     static SHARED: std::cell::RefCell<(usize, NodeTable)> = std::cell::RefCell::new((0, NodeTable::default()));
 }
 
+thread_local! {
+    /// While a scene is read on this thread: its texts' styles, by what they say (`Style::kept_once`).
+    static STYLES: std::cell::RefCell<std::collections::HashMap<Vec<u64>, std::sync::Arc<Style>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// While it lives, the nodes made on this thread are shared by their shape (see `Kid`).
 /// The compiler holds one for as long as it reads a scene.
 pub struct SharingTrees(());
@@ -762,14 +767,20 @@ pub fn share_trees() -> SharingTrees {
 
 impl Drop for SharingTrees {
     fn drop(&mut self) {
-        let _ = SHARED.try_with(|t| {
+        let last = SHARED.try_with(|t| {
             let mut t = t.borrow_mut();
             t.0 -= 1;
             if t.0 == 0 {
                 // What was read keeps its nodes; the table that found them goes.
                 t.1 = NodeTable::default();
             }
+            t.0 == 0
         });
+        if last.unwrap_or(false) {
+            // Taken out before it goes: letting a style go lets its nodes go.
+            let styles = STYLES.try_with(|t| std::mem::take(&mut *t.borrow_mut()));
+            drop(styles);
+        }
     }
 }
 
@@ -884,6 +895,11 @@ impl Kid {
             Self::LETTER => KidRef::Leaf(Expr::Letter(value as u8)),
             _ => KidRef::Leaf(Expr::Payload),
         }
+    }
+
+    /// Whether both are the same leaf or the very same node.
+    pub(crate) fn is(&self, other: &Kid) -> bool {
+        self.0 == other.0
     }
 
     /// The expression, taken out: the node's own if this was its only holder, a copy
@@ -2339,6 +2355,89 @@ pub struct TextMark {
 pub const MOST_MARKS: usize = 16;
 
 impl Style {
+    /// The style, kept once: while a scene is being read (`share_trees`), one that says the same as
+    /// another already there is that one. A scene writes a handful of styles over thousands of texts,
+    /// and each was 240 bytes of its own.
+    pub fn kept_once(self) -> std::sync::Arc<Style> {
+        if SHARED.try_with(|t| t.borrow().0 == 0).unwrap_or(true) {
+            return std::sync::Arc::new(self);
+        }
+        let Some(key) = self.words() else { return std::sync::Arc::new(self) };
+        let found = STYLES.with(|t| t.borrow().get(&key).cloned());
+        found.unwrap_or_else(|| {
+            let made = std::sync::Arc::new(self);
+            STYLES.with(|t| t.borrow_mut().insert(key, made.clone()));
+            made
+        })
+    }
+
+    /// Whether nothing in it but its colour can read the scene.
+    pub(crate) fn only_ink(&self) -> bool {
+        self.size.is_none() && self.weight_of.is_none() && self.lines_of.is_none() && self.family_from.is_none() && self.marks.is_empty() && self.markdown_colors.is_none() && self.code_block.is_none()
+    }
+
+    /// Everything it says, as words: the same words, the same style. Its expressions by their kind
+    /// and their children's nodes, which it holds, so no other takes their place while it lives.
+    /// `None` if one of them is not told apart by that (a `pick`).
+    fn words(&self) -> Option<Vec<u64>> {
+        fn expr(e: &Expr, out: &mut Vec<u64>) -> Option<()> {
+            match e {
+                // A leaf is its own word: nothing is made for it.
+                Expr::K(_) | Expr::P(_) | Expr::H(_) | Expr::Vel(_) | Expr::Letter(_) | Expr::Payload => out.push(Kid::new(e.clone()).0.get() as u64),
+                _ => {
+                    let k = NodeKey::of(e)?;
+                    out.extend([8 * (k.kind as u64), k.op as u64, k.numbers]);
+                    out.extend(k.kids.map(|w| w as u64));
+                }
+            }
+            Some(())
+        }
+        fn color(c: &Color, out: &mut Vec<u64>) {
+            out.extend(c.iter().map(|k| k.0.get() as u64));
+        }
+        // Every field by name: one added to `Style` does not compile until it is told apart here.
+        let Style { family, px, weight, color: ink, line_height, align, max_lines, markdown, tight, size, size_exact, weight_exact, weight_of, lines_of, family_from, marks, markdown_colors, images, code_block, paragraph, list_indent } = self;
+        let some = |v: Option<u64>| [v.is_some() as u64, v.unwrap_or(0)];
+        let mut out = Vec::with_capacity(32);
+        // (A family is an interned name, the same one at the same address.)
+        out.extend(some(family.map(|f| f.as_ptr() as u64)));
+        out.extend([family.map_or(0, str::len) as u64, px.to_bits() as u64, *weight as u64, line_height.to_bits() as u64, *align as u64]);
+        out.push(*markdown as u64 | (*tight as u64) << 1 | (*size_exact as u64) << 2 | (*weight_exact as u64) << 3);
+        out.extend(some(max_lines.map(|n| n as u64)));
+        out.extend(some(family_from.map(|t| t.0 as u64)));
+        out.extend(some(images.map(|v| v.to_bits() as u64)));
+        out.extend(some(paragraph.map(|v| v.to_bits() as u64)));
+        out.push(*list_indent as u64);
+        color(ink, &mut out);
+        for e in [size, weight_of, lines_of] {
+            out.push(e.is_some() as u64);
+            if let Some(e) = e {
+                expr(e, &mut out)?;
+            }
+        }
+        out.push(code_block.is_some() as u64);
+        if let Some(c) = code_block {
+            color(c, &mut out);
+        }
+        out.push(markdown_colors.is_some() as u64);
+        for c in markdown_colors.iter().flat_map(|c| c.iter()) {
+            out.push(c.is_some() as u64);
+            if let Some(c) = c {
+                color(c, &mut out);
+            }
+        }
+        out.push(marks.len() as u64);
+        for m in marks {
+            expr(&m.from, &mut out)?;
+            expr(&m.to, &mut out)?;
+            out.extend([m.color.is_some() as u64, m.look as u64]);
+            if let Some(c) = &m.color {
+                color(c, &mut out);
+            }
+        }
+        Some(out)
+    }
+
     pub fn new(px: f32, color: Color) -> Self {
         Style { family: None, px, weight: 400, color, line_height: 1.3, align: TextAlign::Left, max_lines: None, markdown: false, tight: false, size: None, size_exact: false, weight_exact: false, weight_of: None, lines_of: None, family_from: None, marks: Vec::new(), markdown_colors: None, images: None, code_block: None, paragraph: None, list_indent: 0 }
     }
@@ -2442,7 +2541,7 @@ pub enum Instr {
     /// center. With `width` it is broken into lines; without it, it is a single one.
     /// `measure`, if given, are two properties where the render leaves how much space
     /// the text takes: with them a box can grow with its label.
-    Text { content: Box<Content>, at: Box<Point>, anchor: (f32, f32), width: Option<Kid>, style: Box<Style>, alpha: Kid, measure: Option<(PropId, PropId)> },
+    Text { content: Box<Content>, at: Box<Point>, anchor: (f32, f32), width: Option<Kid>, #[serde(with = "crate::scene_disk::shared")] style: std::sync::Arc<Style>, alpha: Kid, measure: Option<(PropId, PropId)> },
     /// A field to type into. It edits a live text; the cursor, the selection and the
     /// echo of each key are handled by the render, without waiting for the logic. `zone` is
     /// the name of the zone that focuses it when pressed.
@@ -2560,7 +2659,8 @@ pub struct FieldInstr {
     pub zone: &'static str,
     pub at: Point,
     pub width: Expr,
-    pub style: Box<Style>,
+    #[serde(with = "crate::scene_disk::shared")]
+    pub style: std::sync::Arc<Style>,
     pub alpha: Expr,
     pub placeholder: Box<Content>,
     pub selection: Box<Color>,
