@@ -547,6 +547,9 @@ pub struct PreviousFrame {
     stops: Vec<f32>,
     elements: Vec<f32>,
     offscreen_groups: Vec<(Range<u32>, usize)>,
+    /// Of each of the boxes `changed_rects` gave last, the element it is of: what is drawn before a
+    /// glass is under it, what is drawn after is not (`still_under`).
+    pub changed_of: Vec<u32>,
     /// Which shapes changed, while they are looked at: kept so as not to ask for it every frame.
     shape_changed: Vec<bool>,
     valid: bool,
@@ -587,6 +590,7 @@ impl PreviousFrame {
     /// longer match—: then everything has changed. `c`, what `differences` found.
     pub fn changed_rects(&mut self, d: &DrawList, c: &Changes, rects: &mut Vec<[f32; 4]>) -> bool {
         rects.clear();
+        self.changed_of.clear();
         fn bits(v: &[f32]) -> &[u32] {
             bytemuck::cast_slice(v)
         }
@@ -649,6 +653,7 @@ impl PreviousFrame {
                     rects.push([a[4], a[5], a[6], a[7]]);
                     rects.push([b[4], b[5], b[6], b[7]]);
                 }
+                self.changed_of.resize(rects.len(), k as u32);
             };
             let own = c.elements.iter().flat_map(|r| r.start / PER_ELEMENT..r.end / PER_ELEMENT);
             if any || !same_stops {
@@ -694,6 +699,7 @@ impl PreviousFrame {
     /// then, as for a list not known, all of it.
     pub fn unchanged(&mut self, rects: &mut Vec<[f32; 4]>) -> bool {
         rects.clear();
+        self.changed_of.clear();
         self.valid
     }
 
@@ -7407,7 +7413,8 @@ impl Gpu {
     /// (`None`, everything). A sheet whose frames are lent by the platform
     /// knows what each of them holds, and only what changed since that one was
     /// last painted is painted again; a swapchain's are unknown, and are painted whole.
-    pub fn paint(&self, l: &mut Sheet, d: &DrawList, uniforms: &[f32], request_frame: bool, damage: Option<&[[f32; 4]]>) -> bool {
+    /// `of`: the element each of those boxes is of, for as many as are known (`PreviousFrame::changed_of`).
+    pub fn paint(&self, l: &mut Sheet, d: &DrawList, uniforms: &[f32], request_frame: bool, damage: Option<&[[f32; 4]]>, of: &[u32]) -> bool {
         // Closed (`open:` false), it shows nothing, and keeps nothing for when it
         // opens: its canvas, its glass's, its layers. Where the platform can, it
         // shows nothing without frames of its own either (`Frames::rest`): kept,
@@ -7532,6 +7539,19 @@ impl Gpu {
             l.own = None;
         }
         let with_own = own_box.is_some() && (whole_screen || over_own);
+        // The glasses nothing changed under since it was taken for them: it is not taken again, nor
+        // frosted, and what changed on one —a letter typed, a light on a button— is all that is painted.
+        // Only with nothing of the desktop's behind: a capture may have brought something else.
+        let reaches = if with_own { glass_reaches(d, l.view.bounds(), l.scale, l.px) } else { Vec::new() };
+        let still = match (damage, l.own.as_ref().filter(|_| with_own)) {
+            (Some(damage), Some(own)) if l.lens.is_none() && !full_repaint && own.frosted_with.get() == self.blur_values => still_under(d, &reaches, &own.held.borrow(), damage, of, l.view.bounds(), l.scale),
+            _ => Vec::new(),
+        };
+        if let Some(own) = &l.own {
+            // The others are noted as they are taken.
+            own.held.borrow_mut().clone_from(&still);
+            own.frosted_with.set(self.blur_values);
+        }
         let mut u = uniforms.to_vec();
         u[3] = l.scale;
         // Where what is behind the glass is held: round the glass, what the
@@ -7675,7 +7695,7 @@ impl Gpu {
                 let now = match now {
                     Some(c) if with_own && l.own.is_some() => {
                         let px: Vec<[u32; 4]> = c.iter().map(|b| [b[0] as u32, b[1] as u32, (b[2] - b[0]) as u32, (b[3] - b[1]) as u32]).collect();
-                        grown_for_glass(px, d, v, l.scale, l.px).map(|g| g.iter().map(|b| [b[0] as f32, b[1] as f32, (b[0] + b[2]) as f32, (b[1] + b[3]) as f32]).collect())
+                        grown_for_glass(px, d, v, l.scale, l.px, &still).map(|g| g.iter().map(|b| [b[0] as f32, b[1] as f32, (b[0] + b[2]) as f32, (b[1] + b[3]) as f32]).collect())
                     }
                     c => c,
                 };
@@ -7716,7 +7736,7 @@ impl Gpu {
         // edges of a glass over glass came out one way in whole frames and
         // another in partial ones, flickering (issue 48).
         let cuts = match cuts {
-            Some(c) if with_own && l.own.is_some() => grown_for_glass(c, d, l.view.bounds(), l.scale, l.px),
+            Some(c) if with_own && l.own.is_some() => grown_for_glass(c, d, l.view.bounds(), l.scale, l.px, &still),
             c => c,
         };
         let view = frame_texture.create_view(&Default::default());
@@ -7866,8 +7886,9 @@ impl Gpu {
             let mut from = 0u32;
             // Painting a piece of it, the rest of what it held stays.
             let mut keep = scissor.is_some();
-            // The first pass onto the target empties the piece it paints.
-            let mut erase = keep;
+            // The first pass onto the target empties the piece it paints (if there is one: with
+            // nothing to paint, the corner pixel was emptied for it).
+            let mut erase = keep && scissor != Some([0, 0, 0, 0]);
             // Nothing to paint again: what that buffer holds is already this frame.
             let (total, groups): (u32, &[(Range<u32>, usize)]) = if scissor == Some([0, 0, 0, 0]) { (0, &[]) } else { (total, groups) };
             // Where it is painted, in the scene's plane: the piece that changed if
@@ -7906,13 +7927,20 @@ impl Gpu {
                 }
                 (r[2] > r[0] && r[3] > r[1]).then(|| (r[0], r[1], r[2] - r[0], r[3] - r[1]))
             };
-            let mut marks: Vec<u32> = if own.is_some() { d.glass_marks.clone() } else { Vec::new() };
+            let mut marks: Vec<u32> = if own.is_some() { d.glass_marks.iter().copied().filter(|k| !still.iter().any(|s| s.0 == *k)).collect() } else { Vec::new() };
             marks.sort_unstable();
             marks.dedup();
             // Whether something was painted on the target since it was last taken, and how many times it was.
             let (mut dirty, mut taken) = (true, 0u32);
-            const MOST_TAKEN: u32 = 6;
             // `then_take`: and after it, take it (a group with glass inside comes next).
+            // What is taken, noted: each glass that reads only there has what is under it, and one
+            // that reads there something taken before has it no more.
+            let note = |own: &crate::lens::Own, (x, y, w, h): (u32, u32, u32, u32), these: &mut dyn Iterator<Item = u32>| {
+                let these: Vec<u32> = these.collect();
+                let mut held = own.held.borrow_mut();
+                held.retain(|(_, g)| g[0] >= x + w || g[2] <= x || g[1] >= y + h || g[3] <= y);
+                held.extend(reaches.iter().filter(|(k, g)| these.contains(k) && g[0] >= x && g[1] >= y && g[2] <= x + w && g[3] <= y + h));
+            };
             let mut flush = |encoder: &mut wgpu::CommandEncoder, ranges: &[Range<u32>], keep: &mut bool, erase: &mut bool, then_take: Option<&Range<u32>>| {
                 let mut batch: Vec<Range<u32>> = Vec::new();
                 let paint = |encoder: &mut wgpu::CommandEncoder, batch: &mut Vec<Range<u32>>, keep: &mut bool, erase: &mut bool, dirty: &mut bool| {
@@ -7941,6 +7969,7 @@ impl Gpu {
                         if let (Some(own), Some(region)) = (own.filter(|_| taken < MOST_TAKEN), own_region(&mut these)) {
                             paint(encoder, &mut batch, keep, erase, &mut dirty);
                             own.take(self, &self.lens, encoder, target, behind, region, l.scale);
+                            note(own, region, &mut std::iter::once(m));
                             (dirty, taken) = (false, taken + 1);
                         }
                     }
@@ -7953,6 +7982,7 @@ impl Gpu {
                     let last = taken + 1 == MOST_TAKEN;
                     if let (Some(own), Some(region)) = (own, own_region(&mut marks.iter().copied().filter(|m| span.contains(m) || (last && *m >= span.start)))) {
                         own.take(self, &self.lens, encoder, target, behind, region, l.scale);
+                        note(own, region, &mut marks.iter().copied().filter(|m| span.contains(m)));
                         (dirty, taken) = (false, taken + 1);
                     }
                 }
@@ -8247,6 +8277,58 @@ fn glass_reach_box(d: &DrawList, view: [f32; 4], scale: f32, px: (u32, u32)) -> 
     (r[2] > r[0] && r[3] > r[1]).then_some(r)
 }
 
+/// Each glass on a surface of `px` (by its mark), in the order they are drawn, and the box of it
+/// (real pixels: x0, y0, x1, y1) it reads what is under it in: its own, with the margin its frosting reads.
+fn glass_reaches(d: &DrawList, view: [f32; 4], scale: f32, px: (u32, u32)) -> Vec<(u32, [u32; 4])> {
+    let m = crate::lens::margin();
+    let (pw, ph) = (px.0 as f32, px.1 as f32);
+    let mut marks: Vec<u32> = d.glass_marks.iter().copied().filter(|k| (*k as usize) < d.element_count()).collect();
+    marks.sort_unstable();
+    marks.dedup();
+    marks
+        .into_iter()
+        .map(|k| {
+            let e = &d.elements[k as usize * PER_ELEMENT + 4..k as usize * PER_ELEMENT + 8];
+            (k, [((e[0] - view[0] - m) * scale).floor().max(0.0), ((e[1] - view[1] - m) * scale).floor().max(0.0), ((e[2] - view[0] + m) * scale).ceil().min(pw), ((e[3] - view[1] + m) * scale).ceil().min(ph)])
+        })
+        .filter(|(_, g)| g[2] > g[0] && g[3] > g[1])
+        .map(|(k, g)| (k, [g[0] as u32, g[1] as u32, g[2] as u32, g[3] as u32]))
+        .collect()
+}
+
+/// The glasses whose taken background (`held`: for which of them, and where) is still what is under
+/// them: they are where they were, nothing drawn before them changed where they read it, and no other
+/// glass reads there (what is kept is one picture, and the last to take it has it).
+fn still_under(d: &DrawList, all: &[(u32, [u32; 4])], held: &[(u32, [u32; 4])], damage: &[[f32; 4]], of: &[u32], view: [f32; 4], scale: f32) -> Vec<(u32, [u32; 4])> {
+    // With more glasses than times it is taken, some see what another took.
+    if all.len() > MOST_TAKEN as usize {
+        return Vec::new();
+    }
+    let meet = |a: &[u32; 4], b: &[u32; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+    // Those inside a group on a layer are taken at once: the box round them all.
+    let taken_with = |k: u32, g: [u32; 4]| {
+        let Some((span, _)) = d.offscreen_groups.iter().find(|(span, _)| span.contains(&k)) else { return g };
+        all.iter().filter(|(k, _)| span.contains(k)).fold(g, |a, (_, b)| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    };
+    all.iter()
+        .filter(|(k, g)| {
+            held.contains(&(*k, *g))
+                && all.iter().all(|(other, o)| other == k || !meet(g, &taken_with(*other, *o)))
+                && damage.iter().enumerate().all(|(i, b)| {
+                    // (One of no element that is known, a window's new image, may be under any.)
+                    of.get(i).is_some_and(|of| of >= k) || {
+                        let b = [(b[0] - view[0]) * scale - 1.0, (b[1] - view[1]) * scale - 1.0, (b[2] - view[0]) * scale + 1.0, (b[3] - view[1]) * scale + 1.0];
+                        b[0] >= g[2] as f32 || b[2] <= g[0] as f32 || b[1] >= g[3] as f32 || b[3] <= g[1] as f32
+                    }
+                })
+        })
+        .copied()
+        .collect()
+}
+
+/// How many times a frame what is under the glass is taken, at most: the last one, for all those still to come.
+const MOST_TAKEN: u32 = 6;
+
 /// The box, in real pixels of the surface, round the glasses with `dome:` this frame, with the margin the
 /// frosting reads: there what is unknown behind is filled before it is frosted (`lens::Fill`, #158). A dome
 /// looks towards the middle of its shape, so what it reads is inside its box; the frosting, a margin round
@@ -8272,21 +8354,10 @@ fn dome_box(d: &DrawList, view: [f32; 4], scale: f32, px: (u32, u32)) -> Option<
     (r[2] > r[0] && r[3] > r[1]).then(|| (r[0], r[1], r[2] - r[0], r[3] - r[1]))
 }
 
-fn grown_for_glass(cuts: Vec<[u32; 4]>, d: &DrawList, view: [f32; 4], scale: f32, px: (u32, u32)) -> Option<Vec<[u32; 4]>> {
-    let m = crate::lens::margin();
+/// (Those `still` have what they read from before, and no piece grows for them.)
+fn grown_for_glass(cuts: Vec<[u32; 4]>, d: &DrawList, view: [f32; 4], scale: f32, px: (u32, u32), still: &[(u32, [u32; 4])]) -> Option<Vec<[u32; 4]>> {
     let (pw, ph) = (px.0 as f32, px.1 as f32);
-    let mut marks: Vec<usize> = d.glass_marks.iter().map(|k| *k as usize).filter(|k| *k < d.element_count()).collect();
-    marks.sort_unstable();
-    marks.dedup();
-    // In the order they are drawn.
-    let reach: Vec<[f32; 4]> = marks
-        .iter()
-        .map(|&k| {
-            let e = &d.elements[k * PER_ELEMENT + 4..k * PER_ELEMENT + 8];
-            [((e[0] - view[0] - m) * scale).floor().max(0.0), ((e[1] - view[1] - m) * scale).floor().max(0.0), ((e[2] - view[0] + m) * scale).ceil().min(pw), ((e[3] - view[1] + m) * scale).ceil().min(ph)]
-        })
-        .filter(|g| g[2] > g[0] && g[3] > g[1])
-        .collect();
+    let reach: Vec<[f32; 4]> = glass_reaches(d, view, scale, px).into_iter().filter(|g| !still.iter().any(|s| s.0 == g.0)).map(|(_, g)| [g[0] as f32, g[1] as f32, g[2] as f32, g[3] as f32]).collect();
 
     let meet = |a: &[f32; 4], b: &[f32; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
     let union = |a: [f32; 4], b: &[f32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
@@ -9376,5 +9447,31 @@ mod changes_tests {
         let mut low = Low(Some(crate::clock::now() - LOW_FOR));
         assert_eq!(Gpu::refit(2048, 100, 8192, &mut low), Some(256), "twice what is used");
         assert_eq!(Gpu::refit(256, 300, 8192, &mut low), Some(512));
+    }
+
+    #[test]
+    fn what_is_under_a_glass_is_kept_while_nothing_changes_there() {
+        let m = crate::lens::margin();
+        let mut d = DrawList::default();
+        // The wallpaper, a glass, a letter on it, and another glass far away.
+        for b in [[0.0, 0.0, 4000.0, 1000.0], [1000.0, 400.0, 1200.0, 500.0], [1050.0, 420.0, 1060.0, 440.0], [3000.0, 400.0, 3200.0, 500.0]] {
+            let mut e = vec![0.0f32; PER_ELEMENT];
+            e[4..8].copy_from_slice(&b);
+            d.elements.extend(e);
+        }
+        d.glass_marks = vec![1, 3];
+        let (view, px) = ([0.0, 0.0, 4000.0, 1000.0], (4000, 1000));
+        let all = glass_reaches(&d, view, 1.0, px);
+        let still = |d: &DrawList, all: &[(u32, [u32; 4])], b: [f32; 4], of: &[u32]| still_under(d, all, &all[..], &[b], of, view, 1.0).iter().map(|s| s.0).collect::<Vec<_>>();
+        assert_eq!(still(&d, &all, [1050.0, 420.0, 1060.0, 440.0], &[2]), [1, 3], "the letter is on it");
+        assert_eq!(still(&d, &all, [1050.0, 420.0, 1060.0, 440.0], &[0]), [3], "something under it");
+        assert_eq!(still(&d, &all, [1050.0, 420.0, 1060.0, 440.0], &[]), [3], "nobody knows what");
+        assert_eq!(still(&d, &all, [1200.0 + m - 4.0, 450.0, 1300.0 + m, 460.0], &[0]), [3], "beside it, where its frosting reads");
+        assert!(still_under(&d, &all, &[], &[], &[], view, 1.0).is_empty(), "never taken");
+        // The other comes near: what is taken for one is taken where the other reads.
+        let (from, to) = (3 * PER_ELEMENT + 4, 3 * PER_ELEMENT + 8);
+        d.elements[from..to].copy_from_slice(&[1210.0, 400.0, 1300.0, 500.0]);
+        let all = glass_reaches(&d, view, 1.0, px);
+        assert!(still(&d, &all, [0.0, 0.0, 1.0, 1.0], &[2]).is_empty());
     }
 }

@@ -1078,6 +1078,10 @@ pub struct Own {
     /// Where that box is on the surface this frame, in real pixels (`place`).
     pub at: std::cell::Cell<(u32, u32)>,
     at_buffer: wgpu::Buffer,
+    /// The glasses (by their element, and where each reads) it still has what is under them for, and the
+    /// blur's values it was frosted with: while nothing changes there, it is not taken again.
+    pub held: std::cell::RefCell<Vec<(u32, [u32; 4])>>,
+    pub frosted_with: std::cell::Cell<[f32; 8]>,
     sharp: (wgpu::Texture, wgpu::TextureView),
     frost: Frost,
     /// What the shapes shader reads.
@@ -1106,7 +1110,7 @@ impl Own {
         let frost = Frost::new(d, px, g.blur());
         let group = g.backdrop_group(&sharp.1, frost.result());
         let at_buffer = d.create_buffer(&wgpu::BufferDescriptor { label: Some("painted below the glass: where"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Own { px, at: std::cell::Cell::new((0, 0)), at_buffer, sharp, frost, group }
+        Own { px, at: std::cell::Cell::new((0, 0)), at_buffer, held: Default::default(), frosted_with: Default::default(), sharp, frost, group }
     }
 
     /// Whether it holds a box of `need` on a surface of `px` without being
@@ -1118,7 +1122,9 @@ impl Own {
 
     /// This frame, its box starts at `at` on the surface (real pixels).
     pub fn place(&self, g: &crate::gpu::Gpu, at: (u32, u32)) {
-        self.at.set(at);
+        if self.at.replace(at) != at {
+            self.held.borrow_mut().clear();
+        }
         g.queue.write_buffer(&self.at_buffer, 0, bytemuck::cast_slice(&[at.0 as f32, at.1 as f32, 0.0, 0.0]));
     }
 

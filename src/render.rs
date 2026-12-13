@@ -7811,7 +7811,7 @@ pub fn run(
             l.owed_damage.clear();
             // A nudge says the whole sheet changed: presented with nothing changed, the compositor has nothing to paint
             // again, so it does not paint the monitor, and the capture the nudge is for is never answered (#118).
-            let was_painted = g.paint(l, &draw, &uniforms, asks || others || fifo, (knows_where && l.painted == Some(where_) && !nudge).then(|| with_owed.as_deref().unwrap_or(&changed[..])));
+            let was_painted = g.paint(l, &draw, &uniforms, asks || others || fifo, (knows_where && l.painted == Some(where_) && !nudge).then(|| with_owed.as_deref().unwrap_or(&changed[..])), &previous.changed_of);
             if was_painted {
                 l.rate_last = Some(crate::clock::now());
                 // What the scene painted itself (not what a capture taken in owed): where the next capture may
