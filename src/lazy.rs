@@ -1984,8 +1984,57 @@ pub struct Kept {
     pub order: u32,
 }
 
+/// A part that came in or went: its ranges, and the properties outside it that what came in reads.
+pub struct Change {
+    pub block: SlotBlock,
+    pub reads: Vec<u32>,
+}
+
+/// The parts that came in and went, in order. Who keeps something worked out for the whole scene
+/// (the rules by when they fire, the behaviors awake, who sleeps…) remembers up to which of these it
+/// has seen, and looks again only at those that came after: a row costs that row.
+pub struct Changes {
+    /// The number of the first one kept. (From 1: whoever has seen none looks at everything.)
+    from: u64,
+    kept: std::collections::VecDeque<Change>,
+}
+
+/// How many are kept: whoever is further behind looks at everything.
+const CHANGES_KEPT: usize = 1024;
+
+impl Default for Changes {
+    fn default() -> Self {
+        Changes { from: 1, kept: Default::default() }
+    }
+}
+
+impl Changes {
+    pub fn note(&mut self, block: SlotBlock, reads: Vec<u32>) {
+        if self.kept.len() == CHANGES_KEPT {
+            self.kept.pop_front();
+            self.from += 1;
+        }
+        self.kept.push_back(Change { block, reads });
+    }
+
+    /// Another scene: everyone looks at all of it.
+    fn all_anew(&mut self) {
+        self.from += self.kept.len() as u64 + 1;
+        self.kept.clear();
+    }
+
+    /// Those that came after `seen`, which is brought up to now; `None`: everything is to be looked
+    /// at. What a range holds is asked of the scene (a part may have gone again, or another be there).
+    pub fn since(&self, seen: &mut u64) -> Option<std::collections::vec_deque::Iter<'_, Change>> {
+        let now = self.from + self.kept.len() as u64;
+        let was = std::mem::replace(seen, now);
+        (self.from..=now).contains(&was).then(|| self.kept.range((was - self.from) as usize..))
+    }
+}
+
 #[derive(Default)]
 pub struct LazyRuntime {
+    pub changes: Changes,
     pub slots: Vec<SlotState>,
     free_sites: Vec<usize>,
     /// Per-prototype free list of identically sized `SlotBlock`s (no compaction needed).
@@ -2079,6 +2128,7 @@ impl LazyRuntime {
         self.free_lists = (0..scene.lazy.protos.len()).map(|_| Vec::new()).collect();
         self.next_zparent = scene.lazy.next_zparent;
         self.next_copies = 1_000_000;
+        self.changes.all_anew();
         self.detached_instrs.clear();
         self.detached_behaviors.clear();
         self.detached_rules.clear();
@@ -2121,6 +2171,15 @@ impl LazyRuntime {
         }
         let by_text = scene.lazy.slots.iter().any(|s| s.text_selector.is_some());
         SlotReads { props_at: Vec::with_capacity(props.len()), facts_at: Vec::with_capacity(facts.len()), props, facts, by_text }
+    }
+
+    /// The properties the slots' conditions read.
+    pub(crate) fn slot_props(&mut self, scene: &Scene) -> &[u32] {
+        if self.reads.is_none() {
+            // (What they were worth is not noted: the next look is a whole one.)
+            self.idle = None;
+        }
+        &self.reads.get_or_insert_with(|| Self::slot_reads(scene)).props
     }
 
     /// Whether looking at every slot again would find what the last look did: nothing read by any

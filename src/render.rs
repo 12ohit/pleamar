@@ -499,8 +499,6 @@ pub fn run(
     let mut previous = crate::gpu::PreviousFrame::default();
     // What the last list was made from (see `same_scene`).
     let mut compose_memo: Option<ComposeMemo> = None;
-    // The drawing is put together in the next round even if nothing in it changed (see `for_nothing`).
-    let mut compose_again = false;
     // `PLEAMAR_CHECK_SHORTCUTS=1`: each shortcut a round takes (work skipped
     // because nothing it would look at changed) is checked against doing the
     // work, and a difference is said. To try them on a scene; slow.
@@ -869,7 +867,7 @@ pub fn run(
     let mut z_memo: Option<(Vec<f32>, Option<crate::scene::ZArrangement>)> = None;
     // Where the windows' instructions are, by how many instructions there were.
     // Where the scene's windows and terminals are among the instructions, and for which of them it was looked.
-    let mut window_instrs: Option<((usize, bool, u64), Vec<usize>, Vec<usize>)> = None;
+    let mut window_instrs = Placed::default();
     // The instructions and the behaviors that are not there this round (see `gaps`), and the rules asleep.
     let mut absent: Vec<std::ops::Range<usize>> = Vec::new();
     let mut absent_behaviors: Vec<std::ops::Range<usize>> = Vec::new();
@@ -1414,6 +1412,7 @@ pub fn run(
                     // instructions with their sums) took a quarter of a second here, on the thread that paints.
                     let grown = fresh.rows.grown;
                     let gone = std::mem::replace(&mut scene, fresh);
+                    names = NameIndex::default();
                     // A page asked for (`include … while`): how long it took to come.
                     if let Some((at, def)) = let_go.asked_at
                         && let Some(p) = scene.pages.iter().find(|p| p.def == def && !p.out)
@@ -1455,7 +1454,7 @@ pub fn run(
                     unit_loader.reset(scene.lazy.deferred_units.len());
                     idle_paced = IdlePaced::default();
                     z_memo = None;
-                    window_instrs = None;
+                    window_instrs = Placed::default();
                     zs = ZoneSprings::default();
                     regions_of = None;
                     sleepers = Sleepers::default();
@@ -3703,7 +3702,8 @@ pub fn run(
                 .chain(pages_asleep.iter().map(|p| p.behaviors.clone()))
                 .chain(lazy_rt.detached_behaviors.iter().cloned()),
         );
-        awake.update(&scene.behaviors, &absent_behaviors, lazy_rt.behavior_order.as_deref(), lazy_rt.generation);
+        awake.update(&scene.behaviors, &absent_behaviors, &lazy_rt);
+        sleepers.patch(&scene.behaviors, &lazy_rt);
         lap!(13);
         // Zones: who has the mouse over them.
         let mut edges: Vec<(bool, usize)> = Vec::new(); // (enters, zone)
@@ -4575,10 +4575,8 @@ pub fn run(
         lap!(3);
         // Rules: all of this happens here, whatever state the logic is in.
         // Only the ones that can fire this round (see `RuleIndex`).
-        if rule_index.of != (scene.rules.as_ptr() as usize, scene.rules.len()) || rule_index.epoch != lazy_rt.generation {
-            rule_index.build_ordered(&scene.rules, lazy_rt.rule_order.as_deref(), lazy_rt.generation);
-        }
-        rule_index.look(&facts, &mut props);
+        rule_index.build(&scene.rules, &lazy_rt);
+        rule_index.look(&mut facts, &mut props);
         gaps(
             &mut asleep_rules,
             asleep
@@ -4587,7 +4585,7 @@ pub fn run(
                 .chain(pages_asleep.iter().map(|p| p.rules.clone()))
                 .chain(lazy_rt.detached_rules.iter().cloned()),
         );
-        rule_index.wake(&asleep_rules, &scene.rules);
+        rule_index.wake(&asleep_rules);
         // Under the pointer and not covered, for `hover … for` and `away`: the
         // topmost zone there is this one, or one drawn inside it (a button in
         // its panel). A page laid over it —another part of the scene, a
@@ -5412,7 +5410,7 @@ pub fn run(
         // The blinks, waves and binds nobody sees stay asleep (see `Sleepers`).
         sleepers.hold = sleepers.hold.saturating_sub(1);
         let sleep_allowed = waits.is_empty() && watchers.is_empty() && op.trace.is_empty() && sleepers.hold == 0 && pending_queries.is_empty();
-        let fit_woken = sleepers.fit(&scene.behaviors, lazy_rt.generation, sleep_allowed);
+        let fit_woken = sleepers.fit(&scene.behaviors, sleep_allowed);
         if timing {
             round_sleep = (fit_woken.len(), sleep_allowed, waits.len() + watchers.len() + pending_queries.len(), sleepers.hold);
         }
@@ -6275,7 +6273,7 @@ pub fn run(
                 // The size each window is told to have: only when it changes.
                 // (Only the windows' own instructions; and not those of the
                 // copies for monitors that are not there.)
-                let found = placed(&mut window_instrs, to_paint, (warning.is_some(), lazy_rt.generation)).0;
+                let found = &window_instrs.look(to_paint, warning.is_some(), &lazy_rt).windows;
                 // Not inside a hidden group either (`show:` false —the copy of
                 // another monitor—): it asked for another size too, and the
                 // window was told two sizes over and over (Discord, black).
@@ -6404,8 +6402,7 @@ pub fn run(
         }
         // (Both taken: what arrived is in the drawing put together now.)
         let delivered = letters.take_delivered();
-        let same_scene = !std::mem::take(&mut compose_again)
-            && !delivered
+        let same_scene = !delivered
             && !draw.timed
             && !draw.particles_alive
             && draw.wake_at.is_none()
@@ -6481,13 +6478,10 @@ pub fn run(
             // worked out: worked out again, and one that something has come to see is woken —it
             // moves what it moves now, what reads that follows—, and the drawing put together
             // again, so that it is never shown a round behind.
-            // (Not with all of them awake in a round that stamped a row: the next one wakes them all
-            // again, and works them out once the rows have stopped coming.)
-            let for_nothing = sleepers.of.2 != lazy_rt.generation && sleepers.bits.iter().all(|w| *w == 0);
-            compose_again = for_nothing;
-            if !for_nothing && sleepers.seen_for.as_ref().is_none_or(|w| !compose_seen.same_props(w)) {
+            sleepers.patch(&scene.behaviors, &lazy_rt);
+            if sleepers.seen_for.as_ref().is_none_or(|w| !compose_seen.same_props(w)) {
                 onlookers.begin(&scene);
-                let woken = sleepers.work_out(&scene.behaviors, &awake.always, &mut onlookers, &compose_seen, scene.clock, &blinks, now, &awake.binds);
+                let woken = sleepers.work_out(&scene.behaviors, &awake.always, &mut onlookers, &compose_seen, scene.clock, &blinks, now, &awake.binds, lazy_rt.slot_props(&scene));
                 if !woken.is_empty() {
                     sleepers.woken += woken.len() as u32;
                     // The binds woken, worked out in their order once the blinks and waves have moved.
@@ -6716,7 +6710,7 @@ pub fn run(
         // The terminals as the scene wants them now: started, ended, each at its
         // size; and what they say, told to the scene.
         if !draw.terminals.is_empty() || crate::terminal::with(|r| !r.sessions.is_empty()) {
-            let found = placed(&mut window_instrs, to_paint, (warning.is_some(), lazy_rt.generation)).1;
+            let found = &window_instrs.look(to_paint, warning.is_some(), &lazy_rt).terminals;
             let runs: Vec<(&'static str, bool)> = found
                 .iter()
                 .filter(|k| !in_gaps(&absent, **k))
@@ -8628,8 +8622,15 @@ fn blink_due(behavior: &Behavior, (next, since): &(Instant, Option<Instant>)) ->
 /// A wave is where its clock says whenever it wakes; a blink goes on from its own appointments.
 #[derive(Default)]
 struct Sleepers {
-    /// The behaviors they were worked out for (where, how many, and the lazy branches' generation).
-    of: (usize, usize, u64),
+    /// Up to which of the parts that came and went they have seen (`lazy::Changes`).
+    changes: u64,
+    /// They were looked at whole (`patch`): all awake until worked out again.
+    anew: bool,
+    /// The last behavior seen to write each property (`u32::MAX`: none; the one there may be
+    /// another since, see `made_by`).
+    writer: Vec<u32>,
+    /// What the parts that came in read from outside: what makes it wakes before they are gone by.
+    asked: Vec<u32>,
     /// A bit for each behavior asleep.
     bits: Vec<u64>,
     /// The properties the drawing read when they were worked out (`None`: not yet).
@@ -8652,14 +8653,79 @@ struct Sleepers {
 }
 
 impl Sleepers {
-    /// Lazy branches attached or let go, or something outside reading values (`allowed` false):
-    /// all awake until worked out again. Returns those that were asleep, to be woken (a blink
-    /// writes what it moves as it stands, a bind is worked out again).
-    fn fit(&mut self, behaviors: &[Behavior], generation: u64, allowed: bool) -> Vec<usize> {
-        let of = (behaviors.as_ptr() as usize, behaviors.len(), generation);
+    /// The parts that came and went since: what is there now is awake (what was there may have
+    /// been asleep), and what it reads will be too (`fit`). The rest sleeps on.
+    fn patch(&mut self, behaviors: &[Behavior], rt: &crate::lazy::LazyRuntime) {
+        match rt.changes.since(&mut self.changes) {
+            Some(parts) => {
+                for p in parts {
+                    for k in p.block.behaviors.clone() {
+                        if let Some(w) = self.bits.get_mut(k >> 6) {
+                            *w &= !(1 << (k & 63));
+                        }
+                        self.note(behaviors, k);
+                    }
+                    self.asked.extend_from_slice(&p.reads);
+                }
+            }
+            None => {
+                self.anew = true;
+                self.writer.clear();
+                for k in 0..behaviors.len() {
+                    self.note(behaviors, k);
+                }
+            }
+        }
+        self.bits.resize(behaviors.len().div_ceil(64), 0);
+        self.due_bits.resize(self.bits.len(), 0);
+    }
+
+    /// What behavior `k` writes now.
+    fn note(&mut self, behaviors: &[Behavior], k: usize) {
+        // (What a part that went leaves in its place.)
+        if matches!(behaviors[k], Behavior::Bind { prop: PropId(0), to: Expr::K(_) }) {
+            return;
+        }
+        for_each_written(&behaviors[k], |p| {
+            let at = p.0 as usize;
+            if self.writer.len() <= at {
+                self.writer.resize(at + 1, u32::MAX);
+            }
+            self.writer[at] = k as u32;
+        });
+    }
+
+    /// The behavior that writes that property.
+    fn made_by(&self, behaviors: &[Behavior], prop: u32) -> Option<usize> {
+        let k = *self.writer.get(prop as usize)? as usize;
+        let mut writes = false;
+        for_each_written(behaviors.get(k)?, |p| writes |= p.0 == prop);
+        writes.then_some(k)
+    }
+
+    /// All that makes what these read, each once: the behaviors, through the ones they read. Not
+    /// past one `enough` says it is for.
+    fn makers(&self, behaviors: &[Behavior], mut reads: Vec<u32>, enough: impl Fn(usize) -> bool) -> std::collections::HashSet<usize> {
+        let (mut found, mut facts) = (std::collections::HashSet::new(), Vec::new());
+        while let Some(p) = reads.pop() {
+            if let Some(k) = self.made_by(behaviors, p)
+                && !enough(k)
+                && found.insert(k)
+            {
+                facts.clear();
+                reads_of_behavior(&behaviors[k], &mut reads, &mut facts);
+            }
+        }
+        found
+    }
+
+    /// Those to wake before the behaviors go by (a blink writes what it moves as it stands, a bind
+    /// is worked out again), in their order: what a part that came in reads, with all that makes
+    /// it; and every one, until worked out again, with another scene or something outside
+    /// reading values (`allowed` false).
+    fn fit(&mut self, behaviors: &[Behavior], allowed: bool) -> Vec<usize> {
         let mut woken = Vec::new();
-        if self.of != of || (!allowed && self.seen_for.is_some()) {
-            self.of = of;
+        if std::mem::take(&mut self.anew) || (!allowed && self.seen_for.is_some()) {
             for (w, &word) in self.bits.iter().enumerate() {
                 let mut word = word;
                 while word != 0 {
@@ -8670,12 +8736,24 @@ impl Sleepers {
                     }
                 }
             }
-            self.bits.clear();
-            self.bits.resize(behaviors.len().div_ceil(64), 0);
+            self.bits.fill(0);
             self.seen_for = None;
             self.count = 0;
             self.binds_count = 0;
             self.due.clear();
+            self.asked.clear();
+        }
+        if !self.asked.is_empty() {
+            let asked = std::mem::take(&mut self.asked);
+            // (One awake that could sleep is seen by something, and so is all that makes it.)
+            let can_sleep = |k: usize| matches!(behaviors[k], Behavior::Bind { .. } | Behavior::Blink { .. } | Behavior::Wave { .. });
+            for k in self.makers(behaviors, asked, |k| can_sleep(k) && !self.asleep(k)) {
+                if self.asleep(k) {
+                    self.bits[k >> 6] &= !(1 << (k & 63));
+                    woken.push(k);
+                }
+            }
+            woken.sort_unstable();
         }
         self.allowed = allowed;
         self.due_bits.clear();
@@ -8728,11 +8806,15 @@ impl Sleepers {
         blinks: &std::collections::HashMap<usize, (Instant, Option<Instant>)>,
         now: Instant,
         binds: &[u32],
+        conditions: &[u32],
     ) -> Vec<usize> {
         let mut woken = Vec::new();
         if self.bits.len() != behaviors.len().div_ceil(64) || !self.allowed {
             return woken;
         }
+        // What the conditions of the lazy branches read stays awake, with all that makes it: a
+        // branch that is not there has nothing drawn that would wake it.
+        let held = self.makers(behaviors, conditions.to_vec(), |_| false);
         self.worked_out += 1;
         self.count = 0;
         for (w, &word) in always.iter().enumerate().take(self.bits.len()) {
@@ -8742,7 +8824,7 @@ impl Sleepers {
                 word &= word - 1;
                 let k = w * 64 + b;
                 let Some(Behavior::Blink { prop, .. } | Behavior::Wave { prop, .. }) = behaviors.get(k) else { continue };
-                let unseen = clock != Some(*prop) && !onlookers.seen(prop.0, drawn);
+                let unseen = clock != Some(*prop) && !held.contains(&k) && !onlookers.seen(prop.0, drawn);
                 let was = self.bits[w] >> b & 1 == 1;
                 if unseen {
                     self.bits[w] |= 1 << b;
@@ -8768,7 +8850,7 @@ impl Sleepers {
             let k = k as usize;
             let Some(Behavior::Bind { prop, .. }) = behaviors.get(k) else { continue };
             let (w, b) = (k >> 6, k & 63);
-            let unseen = !onlookers.seen(prop.0, drawn);
+            let unseen = !held.contains(&k) && !onlookers.seen(prop.0, drawn);
             let was = self.bits[w] >> b & 1 == 1;
             if unseen {
                 self.bits[w] |= 1 << b;
@@ -9628,8 +9710,11 @@ impl LayerState {
 /// were spent finding behaviors to skip.
 #[derive(Default)]
 struct AwakeBehaviors {
-    of: (usize, usize),
+    /// Up to which of the parts that came and went it has seen (`lazy::Changes`), and the orders then.
+    changes: u64,
     epoch: u64,
+    /// What each one is (`OWNED`, `ALWAYS`, `BIND`, `FOLLOW`).
+    kinds: Vec<u8>,
     absent: Vec<std::ops::Range<usize>>,
     all: Vec<u32>,
     binds: Vec<u32>,
@@ -9645,13 +9730,36 @@ struct AwakeBehaviors {
 }
 
 impl AwakeBehaviors {
-    fn update(&mut self, behaviors: &[Behavior], absent: &[std::ops::Range<usize>], order: Option<&[u32]>, epoch: u64) {
-        let of = (behaviors.as_ptr() as usize, behaviors.len());
-        if self.of == of && self.epoch == epoch && self.absent == absent {
-            return;
+    const OWNED: u8 = 1;
+    const ALWAYS: u8 = 2;
+    const BIND: u8 = 4;
+    const FOLLOW: u8 = 8;
+
+    fn kind(b: &Behavior) -> u8 {
+        match b {
+            Behavior::Bind { .. } | Behavior::Sort { .. } | Behavior::Places { .. } => Self::OWNED | Self::BIND,
+            Behavior::Follow { .. } => Self::OWNED | Self::FOLLOW,
+            Behavior::Blink { .. } | Behavior::Wave { .. } | Behavior::Advance { .. } | Behavior::Gaze { .. } => Self::ALWAYS,
+            _ => 0,
         }
-        self.of = of;
-        self.epoch = epoch;
+    }
+
+    fn update(&mut self, behaviors: &[Behavior], absent: &[std::ops::Range<usize>], rt: &crate::lazy::LazyRuntime) {
+        let same = self.epoch == rt.generation && self.absent == absent;
+        match rt.changes.since(&mut self.changes) {
+            Some(parts) if self.kinds.len() <= behaviors.len() => {
+                if same && parts.len() == 0 && self.kinds.len() == behaviors.len() {
+                    return;
+                }
+                let known = self.kinds.len();
+                self.kinds.extend(behaviors[known..].iter().map(Self::kind));
+                for k in parts.flat_map(|p| p.block.behaviors.clone()).filter(|k| *k < known) {
+                    self.kinds[k] = Self::kind(&behaviors[k]);
+                }
+            }
+            _ => self.kinds = behaviors.iter().map(Self::kind).collect(),
+        }
+        self.epoch = rt.generation;
         self.made += 1;
         self.absent = absent.to_vec();
         self.all.clear();
@@ -9659,25 +9767,30 @@ impl AwakeBehaviors {
         self.bits = vec![0; behaviors.len().div_ceil(64)];
         self.always = vec![0; behaviors.len().div_ceil(64)];
         self.follows.clear();
+        let mut gone = vec![false; behaviors.len()];
+        for r in absent {
+            if let Some(g) = gone.get_mut(r.clone()) {
+                g.fill(true);
+            }
+        }
         let mut visit = |k: usize| {
-            let b = &behaviors[k];
-            let owned = matches!(b, Behavior::Follow { .. } | Behavior::Bind { .. } | Behavior::Sort { .. } | Behavior::Places { .. });
-            if owned && in_gaps(absent, k) {
+            let kind = self.kinds[k];
+            if kind & Self::OWNED != 0 && gone[k] {
                 return;
             }
             self.all.push(k as u32);
             self.bits[k >> 6] |= 1 << (k & 63);
-            if matches!(b, Behavior::Blink { .. } | Behavior::Wave { .. } | Behavior::Advance { .. } | Behavior::Gaze { .. }) {
+            if kind & Self::ALWAYS != 0 {
                 self.always[k >> 6] |= 1 << (k & 63);
             }
-            if let Behavior::Follow { prop, .. } = b {
-                self.follows.push((prop.0, k as u32));
-            }
-            if matches!(b, Behavior::Bind { .. } | Behavior::Sort { .. } | Behavior::Places { .. }) {
+            if kind & Self::BIND != 0 {
                 self.binds.push(k as u32);
             }
+            if let (true, Behavior::Follow { prop, .. }) = (kind & Self::FOLLOW != 0, &behaviors[k]) {
+                self.follows.push((prop.0, k as u32));
+            }
         };
-        match order {
+        match rt.behavior_order.as_deref() {
             Some(ord) => {
                 for &k in ord {
                     let k = k as usize;
@@ -9826,7 +9939,10 @@ fn fling_speed(trail: &[(Instant, f32, f32)], now: Instant) -> Option<(f32, f32)
 /// when the scene changes.
 #[derive(Default)]
 struct NameIndex {
-    of: (usize, usize, usize, usize),
+    /// The texts it was made for (where, how many), and how many facts it has gone through: a
+    /// branch attached adds its own at the end, and only those are looked at.
+    of: (usize, usize),
+    known: usize,
     facts: std::collections::HashMap<&'static str, usize>,
     texts: std::collections::HashMap<&'static str, usize>,
     /// The facts the render writes every round from the mouse and the keys
@@ -9840,20 +9956,21 @@ const POINTER_FACTS: &[&str] = &["pointer.x", "pointer.y", "cursor.x", "cursor.y
 
 impl NameIndex {
     fn fresh(&mut self, scene: &Scene) {
-        let of = (scene.facts.as_ptr() as usize, scene.facts.len(), scene.texts.as_ptr() as usize, scene.texts.len());
-        if of != self.of {
-            self.of = of;
-            // The first of a name, as a search from the start would find.
-            self.facts.clear();
-            for (k, h) in scene.facts.iter().enumerate() {
-                self.facts.entry(h.0).or_insert(k);
-            }
-            self.pointer = scene.facts.iter().enumerate().filter(|(_, h)| POINTER_FACTS.contains(&h.0)).map(|(k, h)| (k, h.0)).collect();
-            self.texts.clear();
+        let of = (scene.texts.as_ptr() as usize, scene.texts.len());
+        if of != self.of || scene.facts.len() < self.known {
+            *self = NameIndex { of, ..NameIndex::default() };
             for (k, t) in scene.texts.iter().enumerate() {
                 self.texts.entry(t.0).or_insert(k);
             }
         }
+        // The first of a name, as a search from the start would find.
+        for (k, h) in scene.facts.iter().enumerate().skip(self.known) {
+            self.facts.entry(h.0).or_insert(k);
+            if POINTER_FACTS.contains(&h.0) {
+                self.pointer.push((k, h.0));
+            }
+        }
+        self.known = scene.facts.len();
     }
     fn fact(&mut self, scene: &Scene, name: &str) -> Option<usize> {
         self.fresh(scene);
@@ -9867,8 +9984,11 @@ impl NameIndex {
 
 #[derive(Default)]
 struct RuleIndex {
-    of: (usize, usize),
+    /// Up to which of the parts that came and went it has seen (`lazy::Changes`), and the orders then.
+    changes: u64,
     epoch: u64,
+    /// What each rule is (`EVERY_ROUND`, `WITH_EVENTS`, `CHANGE`).
+    kinds: Vec<u8>,
     /// Rules that can fire in any round (watching a value or a clock), in order.
     always: Vec<u32>,
     /// Rules that fire only with some event, in order; and all but the signals', in order.
@@ -9878,7 +9998,8 @@ struct RuleIndex {
     /// The round each one was last looked at (to know whether "unchanged since last round" holds).
     looked: Vec<u64>,
     round: u64,
-    /// Facts and properties at the rules of the round before, and what changed since.
+    /// Facts and properties at the rules of the round before (kept up to date while some `on change`
+    /// or `on still` reads them), and what changed since.
     facts: Vec<f32>,
     props: Vec<(f32, f32)>,
     changed_facts: Vec<bool>,
@@ -9894,14 +10015,16 @@ struct RuleIndex {
     awake_quiet: Vec<u32>,
     /// Those `on change`s, for the checks.
     awake_pure_changes: Vec<u32>,
-    /// The facts and properties some `on change` / `on still` reads (`inputs`): only
+    /// How many `on change` / `on still` read each fact and each property (`inputs`): only
     /// these are compared, nothing else can make one of them fire.
-    input_facts: Vec<u32>,
-    input_props: Vec<u32>,
-    /// The properties written since the rules last looked (`Props::take_written`), and those
-    /// marked changed in `changed_props` (cleared the next round).
+    fact_reads: Vec<u32>,
+    prop_reads: Vec<u32>,
+    /// The facts and the properties written since the rules last looked (`take_written`), and those
+    /// marked changed in `changed_facts` and `changed_props` (cleared the next round).
     written: Vec<u32>,
+    written_facts: Vec<u32>,
     changed_list: Vec<u32>,
+    changed_fact_list: Vec<u32>,
     /// Something they read changed this round (`look`), or what is awake did (`wake`).
     any_changed: bool,
     woke: bool,
@@ -9910,7 +10033,7 @@ struct RuleIndex {
 }
 
 impl RuleIndex {
-    fn wake(&mut self, asleep: &[std::ops::Range<usize>], rules: &[crate::scene::Rule]) {
+    fn wake(&mut self, asleep: &[std::ops::Range<usize>]) {
         self.woke = false;
         if !self.stale && self.asleep == asleep {
             return;
@@ -9921,128 +10044,149 @@ impl RuleIndex {
         let awake = |k: &&u32| !in_gaps(asleep, **k as usize);
         self.awake_always = self.always.iter().filter(awake).copied().collect();
         self.awake_with_events = self.with_events.iter().filter(awake).copied().collect();
-        let pure_change = |k: &u32| matches!(rules[*k as usize].when, Trigger::Change(_)) && self.inputs[*k as usize].is_some();
+        let pure_change = |k: &u32| self.kinds[*k as usize] & Self::CHANGE != 0 && self.inputs[*k as usize].is_some();
         self.awake_quiet = self.awake_always.iter().copied().filter(|k| !pure_change(k)).collect();
         self.awake_pure_changes = self.awake_always.iter().copied().filter(|k| pure_change(k)).collect();
     }
 
-    #[cfg(test)]
-    fn build(&mut self, rules: &[crate::scene::Rule]) {
-        self.build_ordered(rules, None, 0);
-    }
+    const EVERY_ROUND: u8 = 1;
+    const WITH_EVENTS: u8 = 2;
+    const CHANGE: u8 = 4;
 
-    fn build_ordered(&mut self, rules: &[crate::scene::Rule], order: Option<&[u32]>, epoch: u64) {
-        self.of = (rules.as_ptr() as usize, rules.len());
-        self.epoch = epoch;
+    /// Reads the rules of the parts that came and went since (all of them, in another scene), and
+    /// makes the lists again in the order there is now.
+    fn build(&mut self, rules: &[crate::scene::Rule], rt: &crate::lazy::LazyRuntime) {
+        match rt.changes.since(&mut self.changes) {
+            Some(parts) if self.kinds.len() <= rules.len() => {
+                if parts.len() == 0 && self.epoch == rt.generation && self.kinds.len() == rules.len() {
+                    return;
+                }
+                let known = self.kinds.len();
+                self.make_room(rules.len());
+                for k in parts.flat_map(|p| p.block.rules.clone()).filter(|k| *k < known).chain(known..rules.len()) {
+                    self.read(k, &rules[k]);
+                }
+            }
+            _ => {
+                *self = RuleIndex { changes: self.changes, round: self.round, ..RuleIndex::default() };
+                self.make_room(rules.len());
+                for (k, r) in rules.iter().enumerate() {
+                    self.read(k, r);
+                }
+            }
+        }
+        self.epoch = rt.generation;
         self.always.clear();
         self.with_events.clear();
-        self.inputs.clear();
-        for r in rules {
-            let watched = match &r.when {
-                Trigger::Change(x) => Some(x),
-                Trigger::Still { value, .. } => Some(value),
-                _ => None,
-            };
-            self.inputs.push(watched.filter(|x| x.only_inputs()).map(|x| {
-                let (mut props, mut facts) = (Vec::new(), Vec::new());
-                x.inputs(&mut props, &mut facts);
-                (facts, props)
-            }));
-        }
-        let mut push_rule = |k: usize| {
-            let r = &rules[k];
-            let every_round = matches!(
-                r.when,
-                Trigger::Change(_) | Trigger::Still { .. } | Trigger::Hold { .. } | Trigger::Above { .. } | Trigger::Away { .. } | Trigger::Idle { .. } | Trigger::Every { .. }
-            );
-            if every_round {
+        let mut push = |k: usize| {
+            if self.kinds[k] & Self::EVERY_ROUND != 0 {
                 self.always.push(k as u32);
             }
-            if !matches!(r.when, Trigger::On(_)) {
+            if self.kinds[k] & Self::WITH_EVENTS != 0 {
                 self.with_events.push(k as u32);
             }
         };
-        match order {
-            Some(ord) => {
-                for &k in ord {
-                    let k = k as usize;
-                    if k < rules.len() {
-                        push_rule(k);
-                    }
-                }
-            }
-            None => {
-                for k in 0..rules.len() {
-                    push_rule(k);
-                }
-            }
+        match rt.rule_order.as_deref() {
+            Some(order) => order.iter().map(|k| *k as usize).filter(|k| *k < rules.len()).for_each(&mut push),
+            None => (0..rules.len()).for_each(&mut push),
         }
-        let (mut facts, mut props): (Vec<u32>, Vec<u32>) = self.inputs.iter().flatten().fold((Vec::new(), Vec::new()), |(mut f, mut p), (rf, rp)| {
-            f.extend_from_slice(rf);
-            p.extend_from_slice(rp);
-            (f, p)
-        });
-        facts.sort_unstable();
-        facts.dedup();
-        props.sort_unstable();
-        props.dedup();
-        (self.input_facts, self.input_props) = (facts, props);
-        self.looked = vec![0; rules.len()];
-        self.asleep.clear();
-        self.awake_always.clear();
-        self.awake_with_events.clear();
         self.stale = true;
-        self.facts.clear();
-        self.props.clear();
+    }
+
+    fn make_room(&mut self, n: usize) {
+        self.kinds.resize(n, 0);
+        self.inputs.resize_with(n, || None);
+        self.looked.resize(n, 0);
+    }
+
+    /// What rule `k` is and what it reads, and not what was there before.
+    fn read(&mut self, k: usize, r: &crate::scene::Rule) {
+        if let Some((facts, props)) = self.inputs[k].take() {
+            for h in facts { self.fact_reads[h as usize] -= 1; }
+            for p in props { self.prop_reads[p as usize] -= 1; }
+        }
+        // (Never looked at: worked out when it is its turn.)
+        self.looked[k] = 0;
+        let every_round = matches!(
+            r.when,
+            Trigger::Change(_) | Trigger::Still { .. } | Trigger::Hold { .. } | Trigger::Above { .. } | Trigger::Away { .. } | Trigger::Idle { .. } | Trigger::Every { .. }
+        );
+        self.kinds[k] = u8::from(every_round) * Self::EVERY_ROUND
+            + u8::from(!matches!(r.when, Trigger::On(_))) * Self::WITH_EVENTS
+            + u8::from(matches!(r.when, Trigger::Change(_))) * Self::CHANGE;
+        let watched = match &r.when {
+            Trigger::Change(x) => Some(x),
+            Trigger::Still { value, .. } => Some(value),
+            _ => None,
+        };
+        let Some(x) = watched.filter(|x| x.only_inputs()) else { return };
+        let (mut props, mut facts) = (Vec::new(), Vec::new());
+        x.inputs(&mut props, &mut facts);
+        // One nobody read was not compared: not a number, so the next time it is written it has changed.
+        for &h in &facts {
+            let h = h as usize;
+            if self.fact_reads.len() <= h {
+                self.fact_reads.resize(h + 1, 0);
+            }
+            if self.fact_reads[h] == 0 && let Some(x) = self.facts.get_mut(h) {
+                *x = f32::NAN;
+            }
+            self.fact_reads[h] += 1;
+        }
+        for &p in &props {
+            let p = p as usize;
+            if self.prop_reads.len() <= p {
+                self.prop_reads.resize(p + 1, 0);
+            }
+            if self.prop_reads[p] == 0 && let Some(x) = self.props.get_mut(p) {
+                *x = (f32::NAN, f32::NAN);
+            }
+            self.prop_reads[p] += 1;
+        }
+        self.inputs[k] = Some((facts, props));
     }
 
     /// What changed since the rules of the round before.
-    fn look(&mut self, facts: &[f32], props: &mut Props) {
+    fn look(&mut self, facts: &mut Facts, props: &mut Props) {
         self.round += 1;
         props.take_written(LOOK_RULES, &mut self.written);
+        facts.take_written(FLOOK_RULES, &mut self.written_facts);
         let props: &Props = props;
-        let fresh = self.facts.len() != facts.len() || self.props.len() != props.len();
-        if fresh {
-            self.facts = facts.to_vec();
-            self.props = props.iter().map(|a| (a.x, a.v)).collect();
-            self.changed_facts = vec![true; facts.len()];
-            self.changed_props = vec![true; props.len()];
-            self.changed_list.clone_from(&self.input_props);
-            self.any_changed = true;
-            return;
-        }
+        // (What a branch attached brings is written too: it is compared below.)
+        self.facts.resize(facts.len(), f32::NAN);
+        self.props.resize(props.len(), (f32::NAN, f32::NAN));
+        self.changed_facts.resize(facts.len(), false);
+        self.changed_props.resize(props.len(), false);
         // Only what the `on change`s and `on still`s read: `unchanged` asks about nothing else,
-        // and a round where none of it changed is quiet for them, whatever else moved.
-        let mut any = false;
-        for &h in &self.input_facts {
-            let (Some(before), Some(now), Some(changed)) = (self.facts.get_mut(h as usize), facts.get(h as usize), self.changed_facts.get_mut(h as usize)) else { continue };
-            *changed = before.to_bits() != now.to_bits();
-            if *changed {
-                *before = *now;
-                any = true;
-            }
+        // and a round where none of it changed is quiet for them, whatever else moved. And of
+        // that, only what was written since the round before can have changed: what was
+        // marked changed then is unmarked, and what was written compared.
+        for k in self.changed_fact_list.drain(..) {
+            self.changed_facts[k as usize] = false;
         }
-        // Of the properties, only those written since the round before can have changed: the
-        // ones marked changed then are unmarked, and those written compared.
-        for &p in &self.changed_list {
-            if let Some(c) = self.changed_props.get_mut(p as usize) {
-                *c = false;
-            }
+        for k in self.changed_list.drain(..) {
+            self.changed_props[k as usize] = false;
         }
-        self.changed_list.clear();
-        for &p in &self.written {
-            if self.input_props.binary_search(&p).is_err() {
+        for &h in &self.written_facts {
+            let k = h as usize;
+            if self.fact_reads.get(k).is_none_or(|n| *n == 0) || self.facts[k].to_bits() == facts[k].to_bits() {
                 continue;
             }
-            let (Some(before), Some(now), Some(changed)) = (self.props.get_mut(p as usize), props.get(p as usize), self.changed_props.get_mut(p as usize)) else { continue };
-            *changed = before.0.to_bits() != now.x.to_bits() || before.1.to_bits() != now.v.to_bits();
-            if *changed {
-                *before = (now.x, now.v);
-                self.changed_list.push(p);
-                any = true;
-            }
+            self.facts[k] = facts[k];
+            self.changed_facts[k] = true;
+            self.changed_fact_list.push(h);
         }
-        self.any_changed = any;
+        for &p in &self.written {
+            let k = p as usize;
+            let now = (props[k].x, props[k].v);
+            if self.prop_reads.get(k).is_none_or(|n| *n == 0) || (self.props[k].0.to_bits() == now.0.to_bits() && self.props[k].1.to_bits() == now.1.to_bits()) {
+                continue;
+            }
+            self.props[k] = now;
+            self.changed_props[k] = true;
+            self.changed_list.push(p);
+        }
+        self.any_changed = !self.changed_fact_list.is_empty() || !self.changed_list.is_empty();
     }
 
     /// A quiet round: none of what the `on change`s read changed, so each one worked out
@@ -10263,6 +10407,8 @@ struct Readers {
     /// saw last time: the facts, each property's value and speed, and the
     /// parts asleep.
     seen: [Seen3; 3],
+    /// The behaviors that came in since each pass last looked: to be worked out, whatever they read.
+    fresh: [Vec<std::ops::Range<usize>>; 3],
     /// This pass: whether each behavior reads something that changed.
     dirty: Vec<bool>,
     /// The same, a bit for each (to go only through those).
@@ -10639,8 +10785,8 @@ impl Readers {
     }
 
     /// Marks, for this pass, the behaviors that read something that changed
-    /// since it last looked: all of them the first time, with a new scene, or
-    /// when what is asleep is not what it was (what wakes has to catch up).
+    /// since it last looked: all of them the first time or with a new scene, and
+    /// besides, those that wake (what wakes has to catch up) or have just come in.
     fn look(&mut self, pass: usize, behaviors: &[Behavior], facts: &mut Facts, props: &mut Props, absent: &[std::ops::Range<usize>]) {
         props.take_written(pass, &mut self.written);
         facts.take_written(pass, &mut self.written_facts);
@@ -10657,9 +10803,9 @@ impl Readers {
             self.of = id;
             self.seen = Default::default();
         }
-        let Readers { facts: by_fact, props: by_prop, seen, dirty, bits, written, written_facts, .. } = self;
+        let Readers { facts: by_fact, props: by_prop, seen, fresh, dirty, bits, written, written_facts, .. } = self;
         let s = &mut seen[pass];
-        let all = s.facts.len() != facts.len() || s.props.len() != props.len() || s.absent != absent;
+        let all = s.facts.len() != facts.len() || s.props.len() != props.len();
         dirty.clear();
         dirty.resize(behaviors.len(), all);
         bits.clear();
@@ -10703,9 +10849,19 @@ impl Readers {
                 }
             }
         }
+        let mut mark = |k: usize| {
+            if let Some(d) = dirty.get_mut(k) {
+                *d = true;
+                bits[k >> 6] |= 1 << (k & 63);
+            }
+        };
         if s.absent != absent {
+            for r in gaps_differ(&s.absent, absent) {
+                r.filter(|&k| !in_gaps(absent, k)).for_each(&mut mark);
+            }
             s.absent = absent.to_vec();
         }
+        fresh[pass].drain(..).flatten().for_each(mark);
     }
 
     /// Ensures `Readers` is built for the current base scene (consuming `PREPARED_READERS` if
@@ -10750,20 +10906,35 @@ impl Readers {
         let (mut added_facts, mut added_props) = (Vec::new(), Vec::new());
         for (off, f, p) in &reads.behaviors {
             let k = range.start + *off as usize;
+            // (What nobody read was not kept up to date in what each pass saw: not a number, so
+            // that the next time it is written it is taken as changed.)
             for &h in f {
                 if let Some(r) = self.facts.get_mut(h as usize) {
+                    if r.is_empty() {
+                        for s in &mut self.seen {
+                            if let Some(x) = s.facts.get_mut(h as usize) { *x = f32::NAN; }
+                        }
+                    }
                     r.push(k as u32);
                     added_facts.push(h);
                 }
             }
             for &q in p {
                 if let Some(r) = self.props.get_mut(q as usize) {
+                    if r.is_empty() {
+                        for s in &mut self.seen {
+                            if let Some(x) = s.props.get_mut(q as usize) { *x = (f32::NAN, f32::NAN); }
+                        }
+                    }
                     r.push(k as u32);
                     added_props.push(q);
                 }
             }
             self.dirty[k] = true;
             self.bits[k >> 6] |= 1 << (k & 63);
+        }
+        for fresh in &mut self.fresh {
+            fresh.push(range.clone());
         }
         added_facts.sort_unstable();
         added_facts.dedup();
@@ -11118,13 +11289,14 @@ impl Props {
 /// (before the rules, the behaviors, after the springs: the same numbers as their passes), whether
 /// what is bound has to be brought up to date before the rules (`FACTS_AT_BINDS`), and the
 /// stretches of the drawing (`DrawList::compose`).
-const FACT_LOOKERS: usize = 9;
+const FACT_LOOKERS: usize = 10;
 const FLOOK_AT_BINDS: usize = 3;
 const FLOOK_DRAW: usize = 4;
 const FLOOK_ROWS: usize = 5;
 const FLOOK_COMPOSE_MEMO: usize = 6;
 const FLOOK_ZONES: usize = 7;
 pub(crate) const FLOOK_SLOTS: usize = 8;
+const FLOOK_RULES: usize = 9;
 const FACT_LISTED_ALL: u16 = (1 << FACT_LOOKERS) - 1;
 
 /// The scene's facts, and which of them were written since each one that keeps an eye on them last
@@ -11362,42 +11534,40 @@ fn reads_of_behaviors(behaviors: &[Behavior]) -> Vec<(u32, Vec<u32>, Vec<u32>)> 
     deep.into_iter().enumerate().filter_map(|(k, d)| d.map(|(f, p)| (k as u32, f, p))).collect()
 }
 
+/// Each property that behavior writes.
+fn for_each_written(b: &Behavior, mut each: impl FnMut(PropId)) {
+    match b {
+        Behavior::Blink { prop, .. } | Behavior::Wave { prop, .. } | Behavior::Follow { prop, .. } | Behavior::Bind { prop, .. } | Behavior::Advance { prop, .. } => each(*prop),
+        Behavior::Sort { ord, pos, .. } => ord.iter().chain(pos).copied().for_each(each),
+        Behavior::Places { at, .. } => at.iter().copied().for_each(each),
+        Behavior::Keep { scroll, .. } | Behavior::Stick { scroll, .. } => each(*scroll),
+        Behavior::Gaze { x, y, .. } => [*x, *y].into_iter().for_each(each),
+    }
+}
+
+/// What that behavior reads.
+fn reads_of_behavior(b: &Behavior, reads: &mut Vec<u32>, facts: &mut Vec<u32>) {
+    match b {
+        Behavior::Blink { .. } => {}
+        Behavior::Wave { amplitude: e, .. } | Behavior::Follow { to: e, .. } | Behavior::Bind { to: e, .. } | Behavior::Advance { per_second: e, .. } => e.inputs(reads, facts),
+        Behavior::Sort { keys, .. } => keys.iter().flatten().for_each(|e| e.inputs(reads, facts)),
+        Behavior::Places { places, lengths, start, .. } => places.iter().chain(lengths).chain([start]).for_each(|e| e.inputs(reads, facts)),
+        Behavior::Keep { starts, lengths, until, .. } => starts.iter().chain(lengths).chain([until]).for_each(|e| e.inputs(reads, facts)),
+        Behavior::Stick { until, shown, .. } => [until, shown].into_iter().for_each(|e| e.inputs(reads, facts)),
+        Behavior::Gaze { center, rest, .. } => [&center.0, &center.1, &rest.0, &rest.1].into_iter().for_each(|e| e.inputs(reads, facts)),
+    }
+}
+
 /// What the behaviors read and write: `(read, written)`, once for each behavior that does.
 fn feeds_of_behaviors(behaviors: &[Behavior]) -> Vec<(u32, u32)> {
     let mut edges = Vec::new();
     let (mut reads, mut facts) = (Vec::new(), Vec::new());
     for b in behaviors {
         reads.clear();
-        let writes: Vec<PropId> = match b {
-            Behavior::Blink { prop, .. } => vec![*prop],
-            Behavior::Wave { prop, amplitude, .. } => { amplitude.inputs(&mut reads, &mut facts); vec![*prop] }
-            Behavior::Follow { prop, to } | Behavior::Bind { prop, to } => { to.inputs(&mut reads, &mut facts); vec![*prop] }
-            Behavior::Advance { prop, per_second } => { per_second.inputs(&mut reads, &mut facts); vec![*prop] }
-            Behavior::Sort { keys, ord, pos } => {
-                for e in keys.iter().flatten() { e.inputs(&mut reads, &mut facts); }
-                ord.iter().chain(pos).copied().collect()
-            }
-            Behavior::Places { places, lengths, start, at } => {
-                for e in places.iter().chain(lengths).chain([start]) { e.inputs(&mut reads, &mut facts); }
-                at.clone()
-            }
-            Behavior::Keep { scroll, starts, lengths, until, .. } => {
-                for e in starts.iter().chain(lengths).chain([until]) { e.inputs(&mut reads, &mut facts); }
-                vec![*scroll]
-            }
-            Behavior::Stick { scroll, until, shown, .. } => {
-                until.inputs(&mut reads, &mut facts);
-                shown.inputs(&mut reads, &mut facts);
-                vec![*scroll]
-            }
-            Behavior::Gaze { x, y, center, rest, .. } => {
-                for e in [&center.0, &center.1, &rest.0, &rest.1] { e.inputs(&mut reads, &mut facts); }
-                vec![*x, *y]
-            }
-        };
         facts.clear();
+        reads_of_behavior(b, &mut reads, &mut facts);
         for &r in &reads {
-            edges.extend(writes.iter().filter(|w| w.0 != r).map(|w| (r, w.0)));
+            for_each_written(b, |w| if w.0 != r { edges.push((r, w.0)) });
         }
     }
     edges
@@ -12026,22 +12196,41 @@ impl ZoneMemo {
     }
 }
 
-/// The windows and the terminals among the instructions: looked for once for each scene, and again
-/// when a row's part came in or went (`of`: whether a warning is painted over it, `LazyRuntime::generation`).
-fn placed<'a>(memo: &'a mut Option<((usize, bool, u64), Vec<usize>, Vec<usize>)>, instrs: &[Instr], (warned, generation): (bool, u64)) -> (&'a [usize], &'a [usize]) {
-    let of = (instrs.len(), warned, generation);
-    if memo.as_ref().is_none_or(|m| m.0 != of) {
-        let mut found = (of, Vec::new(), Vec::new());
-        for (k, i) in instrs.iter().enumerate() {
-            match i {
-                Instr::Window { .. } => found.1.push(k),
-                Instr::Terminal(_) => found.2.push(k),
-                _ => {}
-            }
+/// The windows and the terminals among the instructions, in order: looked for once for each scene, and
+/// then only in the parts that came in or went (`warned`: with a warning painted over it, all are
+/// counted from another place, and looked for again when it goes).
+#[derive(Default)]
+struct Placed {
+    changes: u64,
+    warned: bool,
+    windows: Vec<usize>,
+    terminals: Vec<usize>,
+}
+
+impl Placed {
+    fn look(&mut self, instrs: &[Instr], warned: bool, rt: &crate::lazy::LazyRuntime) -> &Self {
+        let mut came = Vec::new();
+        match rt.changes.since(&mut self.changes) {
+            Some(parts) if self.warned == warned && (!warned || parts.len() == 0) => gaps(&mut came, parts.map(|p| p.block.instrs.clone())),
+            _ => came.push(0..instrs.len()),
         }
-        *memo = Some(found);
+        self.warned = warned;
+        if !came.is_empty() {
+            for list in [&mut self.windows, &mut self.terminals] {
+                list.retain(|k| !in_gaps(&came, *k) && *k < instrs.len());
+            }
+            for k in came.into_iter().flatten() {
+                match &instrs[k] {
+                    Instr::Window { .. } => self.windows.push(k),
+                    Instr::Terminal(_) => self.terminals.push(k),
+                    _ => {}
+                }
+            }
+            self.windows.sort_unstable();
+            self.terminals.sort_unstable();
+        }
+        self
     }
-    memo.as_ref().map_or((&[], &[]), |m| (&m.1, &m.2))
 }
 
 /// Parts of a list that are not there, in order and those that touch joined: asked for a place by
@@ -13212,13 +13401,52 @@ mod rule_index_tests {
     fn a_scene_with_only_event_rules_looks_at_them() {
         let (scene, _) = crate::language::read_file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/press-alone.plm")).unwrap();
         let mut index = RuleIndex::default();
-        index.build(&scene.rules);
-        index.wake(&[], &scene.rules);
+        index.build(&scene.rules, &crate::lazy::LazyRuntime::default());
+        index.wake(&[]);
         assert_eq!(index.awake_with_events.len(), 1);
         // Waking again with nothing asleep changes nothing, and keeps it.
-        index.wake(&[], &scene.rules);
+        index.wake(&[]);
         assert!(!index.woke);
         assert_eq!(index.awake_with_events.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod changes_tests {
+    use super::*;
+
+    /// A part that comes and goes is read alone, and what is known is what reading all of it says.
+    #[test]
+    fn a_part_that_changes_is_looked_at_and_no_more() {
+        let rule = |x: Expr| crate::scene::Rule { when: Trigger::Change(x), guard: None, effects: Vec::new() };
+        let bind = |p: u32, x: Expr| Behavior::Bind { prop: PropId(p), to: x };
+        let mut rt = crate::lazy::LazyRuntime::default();
+        let mut rules = vec![rule(Expr::H(FactId(0))), rule(Expr::P(PropId(1))), rule(Expr::P(PropId(1)))];
+        let mut behaviors = vec![bind(1, Expr::P(PropId(0))), bind(2, Expr::P(PropId(1))), bind(3, Expr::P(PropId(0)))];
+        let (mut index, mut awake, mut sleepers) = (RuleIndex::default(), AwakeBehaviors::default(), Sleepers::default());
+        index.build(&rules, &rt);
+        awake.update(&behaviors, &[], &rt);
+        sleepers.patch(&behaviors, &rt);
+        assert!(sleepers.fit(&behaviors, true).is_empty());
+        sleepers.bits[0] = 0b111;
+        // The last of each goes, and another comes to its place and to the end.
+        rules[2] = rule(Expr::H(FactId(4)));
+        rules.push(Rule { when: Trigger::FocusGained, guard: None, effects: Vec::new() });
+        behaviors[2] = bind(5, Expr::P(PropId(2)));
+        let block = crate::lazy::SlotBlock { instrs: 0..0, props: 5..6, behaviors: 2..3, zones: 0..0, rules: 2..4, zblocks: 0..0, zone_springs: 0..0, facts: 0..0, zparent_base: 0, copies_base: 0 };
+        rt.changes.note(block, vec![2]);
+        index.build(&rules, &rt);
+        awake.update(&behaviors, &[], &rt);
+        sleepers.patch(&behaviors, &rt);
+        let (mut all, mut all_awake) = (RuleIndex::default(), AwakeBehaviors::default());
+        all.build(&rules, &rt);
+        all_awake.update(&behaviors, &[], &rt);
+        assert_eq!((&index.kinds, &index.inputs, &index.always, &index.with_events), (&all.kinds, &all.inputs, &all.always, &all.with_events));
+        assert!(index.fact_reads == [1, 0, 0, 0, 1] && index.prop_reads == [0, 1]);
+        assert_eq!((&awake.kinds, &awake.binds, &awake.bits), (&all_awake.kinds, &all_awake.binds, &all_awake.bits));
+        // It reads what the second makes of what the first makes: both wake, in their order.
+        assert_eq!(sleepers.fit(&behaviors, true), [0, 1]);
+        assert_eq!(sleepers.bits, [0]);
     }
 }
 
@@ -13446,6 +13674,7 @@ fn detach_slot(
     letters.forget_places_in(block.instrs.clone());
     zone_memo.clear_range(block.zones.clone());
 
+    rt.changes.note(block.clone(), Vec::new());
     rt.free_lists[proto_idx].push(block);
     rt.total_detaches += 1;
     println!("lazy   · detach slot {slot_idx} ({what}) -> free list ({} free)", rt.free_lists[proto_idx].len());
@@ -14076,6 +14305,9 @@ fn sync_lazy_branches(
                 block.props.len()
             );
 
+            let mut outer: Vec<u32> = reads.behaviors.iter().flat_map(|b| &b.2).chain(&reads.named).chain(&reads.named_firing).copied().collect();
+            outer.retain(|p| !block.props.contains(&(*p as usize)));
+            rt.changes.note(block.clone(), outer);
             let st = &mut rt.slots[slot_idx];
             st.proto = Some(proto_idx as u32);
             st.choice = choice;
