@@ -260,6 +260,12 @@ pub struct LazySlot {
     pub row: bool,
     #[serde(default)]
     pub present: Option<Expr>,
+    /// A row as an instance: the list's scroll it is placed against and where it starts (its `at`
+    /// in the layout), so the rows nearest to what the list shows are measured first.
+    #[serde(default)]
+    pub row_scroll: Option<PropId>,
+    #[serde(default)]
+    pub row_at: Option<Expr>,
     /// What the slot is: `None`, a row's branch (made from its row's template: names carried from
     /// the prototype's row to `row_k`, its row presence read for `row_k`); `Some`, an instance of a
     /// unit mounted at a site (`crate::units::add_instance`), which may itself be inside a row. An
@@ -339,7 +345,7 @@ impl LazySlot {
 
     pub fn at_choice(&self) -> Self {
         Self {
-            row: false, present: None,
+            row: false, present: None, row_scroll: None, row_at: None,
             proto: self.proto, row_k: self.row_k, when: self.when.clone(),
             at_instr: self.at_instr, at_behavior: self.at_behavior, at_rule: self.at_rule,
             size_w: self.size_w, size_h: self.size_h, under: self.under.clone(),
@@ -1079,7 +1085,7 @@ pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
         v
     };
     let slot = LazySlot {
-        row: false, present: None,
+        row: false, present: None, row_scroll: None, row_at: None,
         proto: 0,
         row_k: proto.row_k,
         when: Expr::K(1.0),
@@ -1861,7 +1867,6 @@ pub struct SlotState {
     /// A row instance (§14): whether its size was measured, and the values of its record's facts then
     /// (measured again when they change while it is detached).
     pub measured: Option<u64>,
-    pub has_piece: bool,
     pub seen_record: bool,
     pub text_sizes: Vec<(usize, f32)>,
 }
@@ -1889,6 +1894,9 @@ pub struct LazyRuntime {
     pub total_detaches: usize,
     pub total_measures: usize,
     pub first_sizes: Vec<(usize, [f32; 2], [f32; 2])>,
+    /// The last size a prototype's instance measured, by proto: a row far from the view whose
+    /// piece is not attached is measured with the one last known (§14).
+    pub last_sizes: HashMap<u32, [f32; 2]>,
     /// Whether the lists with rows as instances were placed once, after the first rows were measured (§14).
     pub(crate) plans: HashMap<u32, crate::render::row_size::Plan>,
     /// Added by track H: slots of a unit swapped for a new compile of it (`crate::units::reload::swap_in`),
@@ -1937,6 +1945,7 @@ impl LazyRuntime {
         self.total_reuses = 0;
         self.total_detaches = 0;
         self.first_sizes.clear();
+        self.last_sizes.clear();
         self.total_measures = 0;
         self.plans.clear();
         self.swap_now.clear();

@@ -2673,8 +2673,10 @@ pub fn run(
             unit_loader.begin_frame();
             let mut resized = false;
             if scene.lazy.slots.iter().any(|s| s.row) {
+                // Rows are measured nearest to what each list shows first (from the end of a list
+                // stuck there); a row with a far piece takes that piece's last size, not a stamp.
                 for _ in 0..5 {
-                    let (changed, pending) = row_size::measure(&scene, &mut lazy_rt, &mut props, &facts, &texts, &mut letters, &mut readers);
+                    let (changed, pending, _more) = row_size::measure(&scene, &mut lazy_rt, &mut props, &facts, &texts, &mut letters, &mut readers);
                     resized |= changed;
                     if !pending { break; }
                     crate::text::workshop_idle(if filming { Duration::from_secs(10) } else { Duration::from_millis(24) });
@@ -5848,9 +5850,23 @@ pub fn run(
         // since the first look. Stamp the missing rows before this same paint.
         // Live mounts and branches have already come in with their rows above.
         let c = Ctx { props: &props, facts: &facts, seen: None };
-        if scene.lazy.slots.iter().zip(&lazy_rt.slots).any(|(s, st)| s.row && st.block.is_none() && s.when.is_true(c)) {
+        let new_rows: Vec<usize> = scene
+            .lazy
+            .slots
+            .iter()
+            .zip(&lazy_rt.slots)
+            .enumerate()
+            .filter(|(_, (s, st))| s.row && st.block.is_none() && s.when.is_true(c))
+            .map(|(i, _)| i)
+            .collect();
+        if !new_rows.is_empty() {
             let (changed, _) = sync_slots!(&mut Vec::new(), false, false, true);
             if changed {
+                // The texts of these rows have never been shaped: shape them before this
+                // paint so the row is whole the first frame it is seen.
+                shape_texts_of_new_rows(
+                    &scene, &lazy_rt, &new_rows, &props, &facts, &texts, &mut letters, &mut draw, &rx, &mut held_back, filming,
+                );
                 z_memo = None;
                 compose_memo = None;
                 zs.of = (0, 0, 0);
@@ -12986,6 +13002,64 @@ fn picked_choice(slot: &crate::lazy::LazySlot, choices: &[crate::lazy::SlotChoic
     None
 }
 
+/// Rows attached by the round that follows a scroll were never drawn, so their texts were never
+/// shaped. Shape them now and wait for them, or their first frame would show the boxes and no
+/// words: a row must be complete in the frame it is first seen, at any wheel speed (`§14`).
+#[allow(clippy::too_many_arguments)]
+fn shape_texts_of_new_rows(
+    scene: &Scene,
+    rt: &crate::lazy::LazyRuntime,
+    roots: &[usize],
+    props: &Props,
+    facts: &Facts,
+    texts: &[String],
+    letters: &mut crate::text::Texts,
+    draw: &mut crate::gpu::DrawList,
+    rx: &Receiver<ToRender>,
+    held_back: &mut Vec<ToRender>,
+    filming: bool,
+) {
+    let mut wanted = Vec::new();
+    let mut border = roots.to_vec();
+    while let Some(i) = border.pop() {
+        if let Some(block) = &rt.slots[i].block {
+            wanted.extend(block.instrs.clone());
+        }
+        border.extend(rt.slots[i].children.iter().copied());
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+    for _ in 0..5 {
+        let mut missing = false;
+        for &k in &wanted {
+            if matches!(scene.instrs.get(k), Some(Instr::Text { .. })) {
+                let key = crate::gpu::measured_key(&scene.instrs[k], Ctx { props, facts, seen: None }, texts);
+                if letters.measure(key).is_none() {
+                    missing = true;
+                }
+            }
+        }
+        if !missing {
+            return;
+        }
+        crate::text::workshop_idle(if filming { Duration::from_secs(10) } else { Duration::from_millis(24) });
+        let mut arrived = false;
+        for m in rx.try_iter() {
+            match m {
+                ToRender::Workshop(p) => {
+                    letters.receive(*p);
+                    arrived = true;
+                }
+                m => held_back.push(m),
+            }
+        }
+        draw.forget_kept_for(letters.take_arrived());
+        if !arrived {
+            return;
+        }
+    }
+}
+
 fn sync_lazy_branches(
     scene: &mut Scene,
     rt: &mut crate::lazy::LazyRuntime,
@@ -13117,7 +13191,7 @@ fn sync_lazy_branches(
             let slot = &scene.lazy.slots[slot_idx];
             let c = Ctx { props, facts, seen: None };
             let view = if slot.row && !layout.is_empty() { Ctx { props: &layout, ..c } } else { c };
-            let when = slot.when.is_true(view) || rt.slots[slot_idx].has_piece;
+            let when = slot.when.is_true(view);
             let choices = scene.lazy.choices(slot);
             let choice = if choices.is_empty() { Some(usize::MAX) } else { picked_choice(slot, choices, c, live_texts) };
             (when && choice.is_some(), choice)
@@ -13232,6 +13306,10 @@ fn sync_lazy_branches(
                     }
                 }
             }
+            // The size this instance measured, for the rows far from it whose piece is not attached
+            // (`row_size::measure` uses it instead of stamping a piece only to learn its height).
+            let size = [props[use_slot.size_w.0 as usize].x, props[use_slot.size_h.0 as usize].x];
+            rt.last_sizes.insert(proto_idx as u32, size);
 
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let what = use_slot.what();
@@ -13246,7 +13324,6 @@ fn sync_lazy_branches(
             st.proto = Some(proto_idx as u32);
             st.choice = choice;
             st.measured = None;
-            st.has_piece = false;
             st.block = Some(block);
             st.hidden_since = None;
             st.attached_at = Some(now);

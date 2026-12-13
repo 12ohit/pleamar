@@ -30,6 +30,10 @@ fn script() -> String {
     for k in 0..70 {
         s += &format!(" wheel+@{}", 3600 + k * 30);
     }
+    // The end at once, then the track dragged from one end to the other and back in one move.
+    s += " emit:jump@5800";
+    s += " 404,20@6000 down@6050 404,465@6100 up@6150";
+    s += " 404,465@6250 down@6300 404,15@6350 up@6400";
     s
 }
 

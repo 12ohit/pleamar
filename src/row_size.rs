@@ -1,8 +1,13 @@
 //! Measure a row without stamping it. Evaluate the prototype in its original numbering,
 //! with this record's inputs in place of the first one's. Only the scratch arrays change.
+//!
+//! A row whose piece is far is not attached to learn its height: the last size an instance of
+//! that piece measured is used instead (`LazyRuntime::last_sizes`, or the one the unit's own
+//! `size:` gives). Rows are measured nearest to what the list shows first, from the end while it
+//! is stuck there, so the texts the first frame needs are the ones shaped first.
 use super::*;
 use crate::lazy::{IdCollector, LazyProto, LazyRuntime, LazySlot, SIZE_H_PLACEHOLDER, SIZE_W_PLACEHOLDER};
-use crate::scene::{Animated, Behavior, Ctx, Instr, PropId, Scene};
+use crate::scene::{Animated, Behavior, Ctx, Instr, PropId, Scene, Spring};
 use std::hash::{Hash, Hasher};
 
 #[derive(Default)]
@@ -110,19 +115,88 @@ impl Plan {
     }
 }
 
+/// The size a unit's prototype gives by its own `size:` at its written values, with the site's
+/// arguments, before any instance is stamped: for a content-driven height it is 0 (nothing laid out).
+fn proto_size_hint(p: &LazyProto, site: &LazySlot, props: &[Animated], facts: &[f32]) -> Option<[f32; 2]> {
+    let mut ps: Vec<Animated> = p.props.iter().map(|&(_, v, s)| Animated::at(v, s)).collect();
+    for &(a, b) in &site.row_props {
+        if let (Some(x), Some(v)) = (ps.get_mut(a as usize), props.get(b as usize)) {
+            *x = v.clone();
+        }
+    }
+    let mut fs: Vec<f32> = p.facts.iter().map(|&(_, v)| v).collect();
+    for &(a, b) in &site.row_facts {
+        if let (Some(x), Some(v)) = (fs.get_mut(a as usize), facts.get(b as usize)) {
+            *x = *v;
+        }
+    }
+    let mut size = [0.0f32; 2];
+    let mut found = false;
+    for b in &p.behaviors {
+        if let Behavior::Bind { prop, to } = b {
+            match *prop {
+                SIZE_W_PLACEHOLDER => {
+                    size[0] = to.eval(Ctx { props: &ps, facts: &fs, seen: None });
+                    found = true;
+                }
+                SIZE_H_PLACEHOLDER => {
+                    size[1] = to.eval(Ctx { props: &ps, facts: &fs, seen: None });
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    found.then_some(size)
+}
+
+/// Measures the rows shown: the first frame (`cover`) covers what the list shows whatever the time
+/// it takes (from the end while it is stuck there), nearest first. What is in sight is waited for
+/// (its size must be exact in the paint); the rest is measured with the last size known and its
+/// text asked for in the background, never waited for. Returns whether a size changed, whether a
+/// text of what is in sight is still being shaped, and whether rows are left for another frame.
 pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, facts: &[f32], texts: &[String],
-                      letters: &mut crate::text::Texts, readers: &mut Readers) -> (bool, bool) {
+                      letters: &mut crate::text::Texts, readers: &mut Readers) -> (bool, bool, bool) {
+    let c = Ctx { props, facts, seen: None };
+    let mut order: Vec<(f32, usize)> = Vec::new();
+    for (i, slot) in scene.lazy.slots.iter().enumerate() {
+        if !slot.row || rt.slots[i].block.is_some() { continue; }
+        if slot.present.as_ref().is_some_and(|e| !e.is_true(c)) { continue; }
+        order.push((slot.row_at.as_ref().map_or(i as f32, |e| e.eval(c)), i));
+    }
+    if order.is_empty() {
+        return (false, false, false);
+    }
+    // Which lists are stuck at their end now: their rows are measured from the end, which is
+    // what the first frame shows; the rest, nearest to the scroll first.
+    let mut stuck = std::collections::HashSet::new();
+    for b in &scene.behaviors {
+        if let Behavior::Stick { scroll, pinned, .. } = b
+            && facts.get(pinned.0 as usize).is_some_and(|v| *v > 0.5)
+        {
+            stuck.insert(scroll.0);
+        }
+    }
+    for (key, i) in &mut order {
+        *key = match scene.lazy.slots[*i].row_scroll {
+            Some(s) if stuck.contains(&s.0) => -*key,
+            Some(s) => (*key - props[s.0 as usize].x).abs(),
+            None => *key,
+        };
+    }
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total = order.len();
     let mut scratch = None;
     let mut previous = None;
-    let (mut changed, mut waiting) = (false, false);
-    for (i, slot) in scene.lazy.slots.iter().enumerate() {
-        if !slot.row || rt.slots[i].block.is_some() || slot.present.as_ref().is_some_and(|e| !e.is_true(Ctx { props, facts, seen: None })) { continue; }
+    let (mut changed, mut waiting, mut done) = (false, false, 0);
+    for (n, &(_, i)) in order.iter().enumerate() {
+        let slot = &scene.lazy.slots[i];
         let p = &scene.lazy.protos[slot.proto as usize];
         let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
         let plan = rt.plans.entry(slot.proto).or_insert_with(|| Plan::new(p, sites));
-        let state = &mut rt.slots[i];
+        let scope = &mut rt.slots[i];
         let key = plan.key(slot, props, facts, texts) ^ u64::from(letters.scale().to_bits());
-        if state.measured == Some(key) { continue; }
+        if scope.measured == Some(key) { done = n + 1; continue; }
         if previous != Some(slot.proto) {
             previous = Some(slot.proto);
             scratch = Some((props.get(..p.src_props).unwrap().to_vec(), facts[..p.src_facts].to_vec(), texts.to_vec()));
@@ -135,6 +209,25 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         for &(a, b) in &slot.row_props { ps[a as usize] = props[b as usize].clone(); }
         for &(a, b) in &slot.row_facts { fs[a as usize] = facts[b as usize]; }
         for &(a, b) in &slot.row_texts { ts[a as usize].clone_from(&texts[b as usize]); }
+        // A piece this row shows, but whose row is far: its size as last measured (or the one its
+        // own `size:` gives), so the row's height is the one it will have without stamping a piece
+        // only to learn it.
+        for site in sites {
+            let c = Ctx { props: ps, facts: fs, seen: None };
+            let choices = scene.lazy.choices(site);
+            let on = site.when.is_true(c) && (choices.is_empty() || picked_choice(site, choices, c, ts).is_some());
+            let known = on.then(|| {
+                rt.last_sizes.get(&site.proto).copied().or_else(|| {
+                    scene.lazy.protos.get(site.proto as usize).and_then(|q| proto_size_hint(q, site, &ps[..p.src_props.min(ps.len())], fs))
+                })
+            }).flatten();
+            let size = known.unwrap_or([0.0; 2]);
+            for (id, v) in [(site.size_w, size[0]), (site.size_h, size[1])] {
+                if let Some(a) = ps.get_mut(id.0 as usize) {
+                    *a = Animated::at(v, Spring::INSTANT);
+                }
+            }
+        }
         let mut size = plan.settle(p, ps, fs);
         let before = size;
         let mut pending = false;
@@ -155,13 +248,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
             if !again { break; }
             size = plan.settle(p, ps, fs);
         }
-        let c = Ctx { props: ps, facts: fs, seen: None };
-        let has_piece = sites.iter().any(|s| {
-            let choices = scene.lazy.choices(s);
-            s.when.is_true(c) && (choices.is_empty() || picked_choice(s, choices, c, ts).is_some())
-        });
-        changed |= state.has_piece != has_piece;
-        state.has_piece = has_piece;
+        done = n + 1;
         if pending { waiting = true; continue; }
         for (id, v) in [slot.size_w, slot.size_h].into_iter().zip(size) {
             if props[id.0 as usize].x != v {
@@ -170,22 +257,22 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
                 changed = true;
             }
         }
-        state.text_sizes.clear();
+        scope.text_sizes.clear();
         for &j in &plan.texts {
             if let Instr::Text { measure: Some((w, h)), .. } = &p.instrs[j] {
                 for &id in [w, h] {
                     if let Some(k) = (id.0 as usize).checked_sub(p.src_props) {
-                        state.text_sizes.push((k, ps[id.0 as usize].x));
+                        scope.text_sizes.push((k, ps[id.0 as usize].x));
                     }
                 }
             }
         }
-        if !state.seen_record && size != before {
+        if !scope.seen_record && size != before {
             rt.first_sizes.push((i, before, size));
         }
-        state.seen_record = true;
-        state.measured = Some(key);
+        scope.seen_record = true;
+        scope.measured = Some(key);
         rt.total_measures += 1;
     }
-    (changed, waiting)
+    (changed, waiting, done < total)
 }

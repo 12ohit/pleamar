@@ -9298,12 +9298,14 @@ impl<'a> Compiler<'a> {
             if !row_places.is_empty() {
                 let s = prop.e().max(Expr::K(0.0)).min(until.clone());
                 for (slot, at, len) in std::mem::take(&mut row_places) {
-                    let near = (at.clone() + len).gt(s.clone() - seen.clone()) * (s.clone() + seen.clone() * 2.0).gt(at);
+                    let near = (at.clone() + len.clone()).gt(s.clone() - seen.clone()) * (s.clone() + seen.clone() * 2.0).gt(at.clone());
                     let sl = &mut self.e.lazy.slots[slot];
                     let present = sl.when.clone();
                     sl.when = present.clone() * near;
                     sl.present = Some(present);
                     sl.row = true;
+                    sl.row_scroll = Some(*prop);
+                    sl.row_at = Some(at.clone());
                 }
             }
             let shift = Expr::K(0.0) - prop.e().max(Expr::K(0.0)).min(until);

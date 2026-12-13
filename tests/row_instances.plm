@@ -5,7 +5,7 @@ language 0.14
 // whose height depends on its record. With the switch, the row is compiled once and attached only
 // near what the list shows; frames must be the same as with every row made.
 scene RowInstances {
-    surface { size: 400, 480 }
+    surface { size: 440, 480 }
     model said max 400 {
         id: number
         n: number
@@ -13,10 +13,11 @@ scene RowInstances {
     }
     event add_rows ->
     event grow_one ->
+    event jump ->
 
-    box { from: 0, 0; size: 400, 480; color: #11161b }
+    box { from: 0, 0; size: 440, 480; color: #11161b }
 
-    column chat { at: 10, 10; view: 380, 460; gap: 4; padding: 4
+    column chat { at: 10, 10; view: 380, 460; step: 400; gap: 4; padding: 4
         for m in said key m.id {
             group { size: 372, 22 + mod(m.n, 4) * 9
                 zone box hit { from: 0, 0; size: 372, 22 + mod(m.n, 4) * 9; corner: 6 }
@@ -25,4 +26,10 @@ scene RowInstances {
             }
         }
     }
+    // A track to drag: from the top to the bottom of the list in one move, and back.
+    zone box track { from: 404, 10; size: 10, 460; corner: 5; cursor: pointer }
+    box { from: 404, 10 + chat.scroll / max(chat.content - chat.height, 1) * 440; size: 10, 20; corner: 5; color: #6f8fb0 }
+    on drag track { chat.scroll: clamp((pointer.y - 10) / 460, 0, 1) * (chat.content - chat.height) ~calm }
+    // The end, at once.
+    on jump { chat.scroll: chat.content - chat.height ~calm }
 }
