@@ -34,6 +34,8 @@ const IDLE_LAYER_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 const IDLE_OWN_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a surface keeps its canvas (`Sheet::kept`) after the last time it was used.
 const IDLE_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long an atlas or a store has to hold little before it is made smaller.
+const LOW_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 /// The strip added to the surface for the frame graph.
 pub const HUD_HEIGHT: f32 = 84.0;
 /// How much room to start with. If a scene asks for more, the stores grow to double.
@@ -5065,10 +5067,16 @@ pub struct Sheet {
     /// Where its blurred groups are blurred (see `soften`).
     soft: crate::soften::Levels,
     layer_group: wgpu::BindGroup,
-    /// How many layers it has of the surface's size (0: only the dummy one),
+    /// How many layers it has (0: only the dummy one),
     /// and when it last used any.
     layers: u32,
     layers_used: std::time::Instant,
+    /// How big they are, and where they start on the surface this frame (real pixels): they hold
+    /// what the groups paint, not the whole surface. The uniforms their passes are painted with
+    /// are the surface's, but for that.
+    layer_px: (u32, u32),
+    layer_at: (u32, u32),
+    layer_uniforms: (wgpu::Buffer, wgpu::BindGroup),
     /// The last thing the compositor was asked to blur, in its coordinates.
     pub blur_rects: Vec<[i32; 4]>,
     /// If it shows glass and what is behind can be seen: its canvas and its background.
@@ -5245,6 +5253,8 @@ pub struct Gpu {
     limit_warned: bool,
     /// Which stores (shapes, elements, points, stops) were just made, with nothing in them yet.
     store_new: [bool; 4],
+    /// Whether the two atlases and the four stores have been far bigger than what they hold, and since when.
+    low: [Low; 6],
     scene_group: wgpu::BindGroup,
     no_layers_group: wgpu::BindGroup,
     no_picture_view: wgpu::TextureView,
@@ -5335,6 +5345,29 @@ fn can_paint(adapter: &wgpu::Adapter) -> Result<(), String> {
         return Err(format!("it binds {} stores per shader, and pleamar needs 4", adapter.limits().max_storage_buffers_per_shader_stage));
     }
     Ok(())
+}
+
+/// Something on the card that has grown for a peak: since when it has been holding a quarter of what
+/// fits in it, or less. It is made smaller once that lasts: a panel that opens and closes does not make it
+/// again each time.
+#[derive(Default)]
+struct Low(Option<std::time::Instant>);
+
+impl Low {
+    /// Whether it has lasted: `needs` is what would do, `has` what there is, `least` what it is never under.
+    /// (Once it has, it starts again.)
+    fn lasts(&mut self, needs: usize, has: usize, least: usize) -> bool {
+        if has <= least || needs.max(least) * 4 > has {
+            self.0 = None;
+            return false;
+        }
+        let since = *self.0.get_or_insert_with(crate::clock::now);
+        let lasts = crate::clock::since(since) >= LOW_FOR;
+        if lasts {
+            self.0 = None;
+        }
+        lasts
+    }
 }
 
 /// Pipelines few scenes draw with on their first frame —the particles, the screen and
@@ -5968,7 +6001,7 @@ impl Gpu {
         }).create_view(&Default::default());
         let no_backdrop_group = Self::build_backdrop_group(&device, &pipeline, &nothing, &nothing, &sampler);
         #[allow(unused_mut)]
-        let mut g = Gpu { _gl_instance: gl_instance, effects_off, lens, blur, blur_sampler, blur_values: crate::blur::DEFAULT_VALUES, no_backdrop_group, can_copy, own_frames: Default::default(), adapter, device, queue, format, alpha, non_blocking, pipeline, late, veil: [veil_cut, veil_add], erase, soften, pipeline_layout, user_code: wants.code.clone(), lens_image: Default::default(), built_for_image: wants.picture, built_for_glass: wants.glass, lens_epoch: 0, shapes_buffer, elements_buffer, points_buffer, stops_buffer, atlas, atlas_view, glyphs, glyphs_view, windows, windows_view, windows_dims: (1, 1, 1), #[cfg(target_os = "linux")] dmabufs: Default::default(), #[cfg(target_os = "linux")] copies: Default::default(), #[cfg(target_os = "linux")] yuv: None, #[cfg(target_os = "linux")] thumbs: Default::default(), #[cfg(target_os = "linux")] fit: None, #[cfg(target_os = "linux")] hash: None, #[cfg(target_os = "linux")] summer: None, last_submission: Default::default(), render_modifiers: Vec::new(), sampler, backdrop_sampler, capacity: (INITIAL_SHAPES * PER_SHAPE, INITIAL_ELEMENTS * PER_ELEMENT, INITIAL_POINTS, INITIAL_STOPS), limit, limit_warned: false, store_new: [true; 4], scene_group, no_layers_group, no_picture_view, pictures: Default::default(), stream_planes: Default::default(), stream_yuv: None };
+        let mut g = Gpu { _gl_instance: gl_instance, effects_off, lens, blur, blur_sampler, blur_values: crate::blur::DEFAULT_VALUES, no_backdrop_group, can_copy, own_frames: Default::default(), adapter, device, queue, format, alpha, non_blocking, pipeline, late, veil: [veil_cut, veil_add], erase, soften, pipeline_layout, user_code: wants.code.clone(), lens_image: Default::default(), built_for_image: wants.picture, built_for_glass: wants.glass, lens_epoch: 0, shapes_buffer, elements_buffer, points_buffer, stops_buffer, atlas, atlas_view, glyphs, glyphs_view, windows, windows_view, windows_dims: (1, 1, 1), #[cfg(target_os = "linux")] dmabufs: Default::default(), #[cfg(target_os = "linux")] copies: Default::default(), #[cfg(target_os = "linux")] yuv: None, #[cfg(target_os = "linux")] thumbs: Default::default(), #[cfg(target_os = "linux")] fit: None, #[cfg(target_os = "linux")] hash: None, #[cfg(target_os = "linux")] summer: None, last_submission: Default::default(), render_modifiers: Vec::new(), sampler, backdrop_sampler, capacity: (INITIAL_SHAPES * PER_SHAPE, INITIAL_ELEMENTS * PER_ELEMENT, INITIAL_POINTS, INITIAL_STOPS), limit, limit_warned: false, store_new: [true; 4], low: Default::default(), scene_group, no_layers_group, no_picture_view, pictures: Default::default(), stream_planes: Default::default(), stream_yuv: None };
         #[cfg(target_os = "linux")]
         if first.is_none() {
             g.render_modifiers = g.bgra_modifiers(ash::vk::FormatFeatureFlags::COLOR_ATTACHMENT);
@@ -6313,18 +6346,27 @@ impl Gpu {
     /// the pieces keep their place, and their `uv` is in pixels.
     pub fn fit_atlas(&mut self, rows: u32) {
         let have = self.atlas.height();
-        let height = Self::atlas_rows(rows, self.atlas_most());
-        if height <= have {
-            return;
-        }
+        let Some(height) = Self::refit(have, rows, self.atlas_most(), &mut self.low[0]) else { return };
         let (atlas, view) = Self::atlas_texture(&self.device, height);
         let mut enc = self.device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_texture(self.atlas.as_image_copy(), atlas.as_image_copy(), wgpu::Extent3d { width: ATLAS_SIZE, height: have, depth_or_array_layers: 1 });
+        enc.copy_texture_to_texture(self.atlas.as_image_copy(), atlas.as_image_copy(), wgpu::Extent3d { width: ATLAS_SIZE, height: have.min(height), depth_or_array_layers: 1 });
         self.queue.submit([enc.finish()]);
         self.atlas = atlas;
         self.atlas_view = view;
         self.rebind();
         println!("render · the atlas is now {ATLAS_SIZE}×{height}");
+    }
+
+    /// How tall an atlas of `have` rows is to be made, if it is: taller as soon as it does not hold
+    /// what is used; shorter —twice what is used, so that it does not come and go— once made again
+    /// with far less in it (`Low`).
+    fn refit(have: u32, rows: u32, most: u32, low: &mut Low) -> Option<u32> {
+        let height = Self::atlas_rows(rows, most);
+        if height > have {
+            *low = Low::default();
+            return Some(height);
+        }
+        low.lasts(height as usize, have as usize, ATLAS_MIN_ROWS as usize).then_some(height * 2)
     }
 
     /// How tall a texture of the atlases is to be to hold that many rows: a power of two, so it
@@ -6336,13 +6378,10 @@ impl Gpu {
     /// The letters' atlas as tall as the workshop has filled it, with what it already had.
     pub fn fit_glyphs(&mut self, rows: u32) {
         let have = self.glyphs.height();
-        let height = Self::atlas_rows(rows, self.atlas_most());
-        if height <= have {
-            return;
-        }
+        let Some(height) = Self::refit(have, rows, self.atlas_most(), &mut self.low[1]) else { return };
         let (glyphs, view) = Self::glyph_texture(&self.device, height);
         let mut enc = self.device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_texture(self.glyphs.as_image_copy(), glyphs.as_image_copy(), wgpu::Extent3d { width: ATLAS_SIZE, height: have, depth_or_array_layers: 1 });
+        enc.copy_texture_to_texture(self.glyphs.as_image_copy(), glyphs.as_image_copy(), wgpu::Extent3d { width: ATLAS_SIZE, height: have.min(height), depth_or_array_layers: 1 });
         self.queue.submit([enc.finish()]);
         self.glyphs = glyphs;
         self.glyphs_view = view;
@@ -6407,21 +6446,25 @@ impl Gpu {
     }
 
     pub fn sheet(&self, n: NewSheet, size: (f32, f32)) -> Sheet {
-        let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("uniforms"),
-            size: (N_UNIFORMS * 4) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let uniform_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.pipeline.get_bind_group_layout(2),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
-        });
+        let uniforms_for = |label| {
+            let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (N_UNIFORMS * 4) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.pipeline.get_bind_group_layout(2),
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+            });
+            (uniforms, group)
+        };
+        let (uniforms, uniform_group) = uniforms_for("uniforms");
         let (layer_views, layer_group) = Self::make_layers(&self.device, &self.pipeline, self.format, 1, 1, 1);
         let mut l = Sheet {
             id: n.id, frame_no: 0, painted_as: Vec::new(), damage_log: Default::default(), known_as: (0, (0, 0)), kept: None, kept_used: crate::clock::now(), name: n.name, mhz: n.mhz, scale: n.scale, own_scale: n.scale, own_size: n.view.size, zoom: 1.0, drives_pace: true, open: true, unseen: false, missed: 0, cleared: false, view: n.view,
-            target: n.target, spare: None, window: n.window, px: (0, 0), uniforms, uniform_group, layer_views, layer_group, soft: Default::default(), layers: 0, layers_used: crate::clock::now(), blur_rects: Vec::new(), lens: None, own: None, own_used: crate::clock::now(), wants_lens: false, capture: BackdropCapture::Idle, glass_box: None, glass_rects: Vec::new(), glass_src: Vec::new(), asked_box: [0; 4], capture_asked: std::time::Instant::now(), rate_last: None, capture_taken: long_ago(), capture_owed: false, capture_forced: false, captures_lost: 0, glass_grew: false, watch_replaced: false, owed_damage: Vec::new(), painted_now: false, painted: None, input_region: vec![[-1, -1, -1, -1]], presented: false, keyboard_mode: None,
+            target: n.target, spare: None, window: n.window, px: (0, 0), uniforms, uniform_group, layer_views, layer_group, soft: Default::default(), layers: 0, layers_used: crate::clock::now(), layer_px: (1, 1), layer_at: (0, 0), layer_uniforms: uniforms_for("uniforms of the layers"), blur_rects: Vec::new(), lens: None, own: None, own_used: crate::clock::now(), wants_lens: false, capture: BackdropCapture::Idle, glass_box: None, glass_rects: Vec::new(), glass_src: Vec::new(), asked_box: [0; 4], capture_asked: std::time::Instant::now(), rate_last: None, capture_taken: long_ago(), capture_owed: false, capture_forced: false, captures_lost: 0, glass_grew: false, watch_replaced: false, owed_damage: Vec::new(), painted_now: false, painted: None, input_region: vec![[-1, -1, -1, -1]], presented: false, keyboard_mode: None,
         };
         // Frames of our own where the platform makes them, so the compositor
         // is told which piece of each changed: a swapchain's are handed over
@@ -6475,6 +6518,7 @@ impl Gpu {
     fn release_layers(&self, l: &mut Sheet) {
         (l.layer_views, l.layer_group) = Self::make_layers(&self.device, &self.pipeline, self.format, 1, 1, 1);
         l.layers = 0;
+        l.layer_px = (1, 1);
         l.layers_used = crate::clock::now();
     }
 
@@ -6517,13 +6561,29 @@ impl Gpu {
         .min()
     }
 
-    /// That there are at least `n` layers of the surface's size; and if it has
+    /// That there are at least `n` layers where `need` fits —the box of the surface, in real pixels,
+    /// that the groups paint and are read from (`layers_box`)—; and if it has
     /// gone a while without needing any, give them back. A group that fades
     /// when a panel opens asks for them for a moment, not forever.
-    fn ensure_layers(&self, l: &mut Sheet, n: u32) {
-        if n > l.layers {
-            (l.layer_views, l.layer_group) = Self::make_layers(&self.device, &self.pipeline, self.format, l.px.0, l.px.1, n);
-            l.layers = n;
+    fn ensure_layers(&self, l: &mut Sheet, n: u32, need: [u32; 4]) {
+        if n > 0 {
+            // In steps, so one that grows or moves a little makes nothing again. It starts at a
+            // multiple of the biggest halving of a blur (`soften`), which then halves the same pixels.
+            const STEP: u32 = 64;
+            l.layer_at = (need[0] / STEP * STEP, need[1] / STEP * STEP);
+            let need = (need[2].saturating_sub(l.layer_at.0), need[3].saturating_sub(l.layer_at.1));
+            let want = crate::lens::own_size(need, l.px);
+            let area = |px: (u32, u32)| px.0 as u64 * px.1 as u64;
+            let wasteful = area(l.layer_px) > 4 * area(want);
+            let short = l.layer_px.0 < want.0 || l.layer_px.1 < want.1;
+            if n > l.layers || short || wasteful {
+                // Grown once, it may be on its way to more: a quarter more than asked.
+                let more = if short && l.layers > 0 { crate::lens::own_size((need.0 + need.0 / 4, need.1 + need.1 / 4), l.px) } else { want };
+                let n = n.max(l.layers);
+                let px = if wasteful { more } else { (more.0.max(l.layer_px.0), more.1.max(l.layer_px.1)) };
+                (l.layer_views, l.layer_group) = Self::make_layers(&self.device, &self.pipeline, self.format, px.0, px.1, n);
+                (l.layers, l.layer_px) = (n, px);
+            }
         }
         if n == 0 && l.layers > 0 {
             if crate::clock::since(l.layers_used) > IDLE_LAYER_FOR {
@@ -7271,15 +7331,27 @@ impl Gpu {
     }
 
     /// What is going to be painted, to the card. If it does not fit, the
-    /// stores grow to double —as many times as needed— and never shrink again.
+    /// stores grow to double —as many times as needed—, and come back after a peak (`Low`).
     /// Only what `c` (`PreviousFrame::differences`) says is not what the card has is
     /// written, and a store just made whole. Whether anything was.
     pub fn upload(&mut self, d: &DrawList, c: &Changes) -> bool {
         let wants = (d.shapes.len(), d.elements.len(), d.points.len(), d.stops.len());
-        if wants.0 > self.capacity.0 || wants.1 > self.capacity.1 || wants.2 > self.capacity.2 || wants.3 > self.capacity.3 {
-            let grow = |fits: usize, wants: usize| if wants > fits { wants.next_power_of_two() } else { fits }.min(self.limit);
-            let new = (grow(self.capacity.0, wants.0) / PER_SHAPE * PER_SHAPE, grow(self.capacity.1, wants.1) / PER_ELEMENT * PER_ELEMENT, grow(self.capacity.2, wants.2) / 2 * 2, grow(self.capacity.3, wants.3) / 4 * 4);
+        let grow = |fits: usize, wants: usize| if wants > fits { wants.next_power_of_two() } else { fits }.min(self.limit);
+        // One that has held far less for a while goes down to twice what it holds.
+        let lows = &mut self.low;
+        let mut fitted = |k: usize, fits: usize, wants: usize, least: usize| {
+            let low = lows[2 + k].lasts(wants.next_power_of_two(), fits, least);
+            if low { (wants.next_power_of_two() * 2).max(least) } else { grow(fits, wants) }
+        };
+        let new = (
+            fitted(0, self.capacity.0, wants.0, INITIAL_SHAPES * PER_SHAPE) / PER_SHAPE * PER_SHAPE,
+            fitted(1, self.capacity.1, wants.1, INITIAL_ELEMENTS * PER_ELEMENT) / PER_ELEMENT * PER_ELEMENT,
+            fitted(2, self.capacity.2, wants.2, INITIAL_POINTS) / 2 * 2,
+            fitted(3, self.capacity.3, wants.3, INITIAL_STOPS) / 4 * 4,
+        );
+        if new != self.capacity || wants.0 > self.capacity.0 || wants.1 > self.capacity.1 {
             if new != self.capacity {
+                let grown = new.0 > self.capacity.0 || new.1 > self.capacity.1 || new.2 > self.capacity.2 || new.3 > self.capacity.3;
                 let store = |label, floats: usize| self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: (floats * 4) as u64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
                 if new.0 != self.capacity.0 { (self.shapes_buffer, self.store_new[0]) = (store("shapes", new.0), true) }
                 if new.1 != self.capacity.1 { (self.elements_buffer, self.store_new[1]) = (store("elements", new.1), true) }
@@ -7287,7 +7359,7 @@ impl Gpu {
                 if new.3 != self.capacity.3 { (self.stops_buffer, self.store_new[3]) = (store("stops", new.3), true) }
                 self.rebind();
                 self.capacity = new;
-                println!("render · the scene has grown: now {} shapes and {} elements fit", new.0 / PER_SHAPE, new.1 / PER_ELEMENT);
+                println!("render · the scene has {}: now {} shapes and {} elements fit", if grown { "grown" } else { "shrunk" }, new.0 / PER_SHAPE, new.1 / PER_ELEMENT);
             }
             if (wants.0 > self.capacity.0 || wants.1 > self.capacity.1) && !std::mem::replace(&mut self.limit_warned, true) {
                 eprintln!("render · this card cannot take more than {} shapes and {} elements: the rest is not painted", self.capacity.0 / PER_SHAPE, self.capacity.1 / PER_ELEMENT);
@@ -7367,9 +7439,12 @@ impl Gpu {
         // that does not touch the view, the layer is not read.
         let v = l.view.bounds();
         let needed = d.offscreen_groups.iter().filter(|(t, _)| d.touches_view(t, v)).map(|(_, c)| *c as u32 + 1).max().unwrap_or(0);
-        self.ensure_layers(l, needed);
+        let full_repaint = std::env::var_os("PLEAMAR_FULL_REPAINT").is_some();
+        // (`PLEAMAR_FULL_REPAINT=1`: as big as the surface, to compare.)
+        let box_of_layers = if full_repaint { [0, 0, l.px.0, l.px.1] } else { layers_box(d, v, l.scale, l.px) };
+        self.ensure_layers(l, needed, box_of_layers);
         self.soften.new_frame();
-        crate::soften::Soften::fit(&mut l.soft, l.px);
+        crate::soften::Soften::fit(&mut l.soft, l.layer_px);
         // The lens, if it shows glass and the screen lets a canvas be copied onto it.
         // A monitor of pleamar-wm's own has nothing behind it to capture: what
         // is behind its glass is what it painted itself before it.
@@ -7423,7 +7498,6 @@ impl Gpu {
         // happened to be there already —it is only made for partial repaints—, so the
         // same glass was frosted over its own in some frames and not in others (issue 152).
         let glass_over_own = glass && own_box.is_some() && !whole_screen && d.glass_over_own(v);
-        let full_repaint = std::env::var_os("PLEAMAR_FULL_REPAINT").is_some();
         let keeps_canvas = (matches!(l.target, Target::Surface(_)) || !whole_screen) && l.lens.is_none();
         let mut kept_fresh = false;
         if keeps_canvas && self.can_copy && l.open && ((damage.is_some() && !full_repaint) || glass_over_own) {
@@ -7487,7 +7561,15 @@ impl Gpu {
         };
         let (v, o) = (l.view.size, l.view.origin);
         (u[0], u[1], u[4], u[7]) = (v.0, v.1, o.0, o.1);
+        // Where the layers start on the surface.
+        let layer_at = [l.layer_at.0 as f32, l.layer_at.1 as f32];
+        u[140..142].copy_from_slice(&layer_at);
         self.queue.write_buffer(&l.uniforms, 0, bytemuck::cast_slice(&u));
+        if l.layers > 0 {
+            // Painting on one of them, that is where what is painted starts.
+            u[142..144].copy_from_slice(&layer_at);
+            self.queue.write_buffer(&l.layer_uniforms.0, 0, bytemuck::cast_slice(&u));
+        }
         // With `PLEAMAR_TIMING=1`, how much goes into asking for the screen's
         // slot and how much into sending the work to the card. It is the
         // figure that says whether a frame costs because of what it draws or
@@ -7662,7 +7744,7 @@ impl Gpu {
         // (`PLEAMAR_FULL_REPAINT=1`: all with the glass's pipeline, and all of the list, to compare.)
         let plain = self.late.plain.get().filter(|_| !full_repaint);
         let in_view = l.view.bounds();
-        let pass_to = |encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, layers: &wgpu::BindGroup, spans: &[Range<u32>], keep: bool, scissor: Option<[u32; 4]>, erase: bool| {
+        let pass_to = |encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, on_layer: bool, spans: &[Range<u32>], keep: bool, scissor: Option<[u32; 4]>, erase: bool| {
             // Never beyond what was uploaded (only happens if the card could not take it all).
             let uploaded = (self.capacity.1 / PER_ELEMENT) as u32;
             let region = match scissor {
@@ -7686,7 +7768,16 @@ impl Gpu {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if let Some([x, y, w, h]) = scissor {
+            if on_layer {
+                // As it would be painted on the surface, to the same pixels: the layer holds a piece of it.
+                let (at, px) = (l.layer_at, l.layer_px);
+                pass.set_viewport(-(at.0 as f32), -(at.1 as f32), l.px.0 as f32, l.px.1 as f32, 0.0, 1.0);
+                if let Some([x, y, w, h]) = scissor {
+                    let (x0, y0) = (x.saturating_sub(at.0).min(px.0 - 1), y.saturating_sub(at.1).min(px.1 - 1));
+                    let (x1, y1) = ((x + w).saturating_sub(at.0).min(px.0), (y + h).saturating_sub(at.1).min(px.1));
+                    pass.set_scissor_rect(x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1));
+                }
+            } else if let Some([x, y, w, h]) = scissor {
                 pass.set_scissor_rect(x, y, w.max(1), h.max(1));
             }
             // The piece painted again starts empty, as a whole frame does:
@@ -7697,8 +7788,8 @@ impl Gpu {
                 pass.draw(0..3, 0..1);
             }
             pass.set_bind_group(0, &self.scene_group, &[]);
-            pass.set_bind_group(1, layers, &[]);
-            pass.set_bind_group(2, &l.uniform_group, &[]);
+            pass.set_bind_group(1, if on_layer { &self.no_layers_group } else { &l.layer_group }, &[]);
+            pass.set_bind_group(2, if on_layer { &l.layer_uniforms.1 } else { &l.uniform_group }, &[]);
             pass.set_bind_group(3, backdrop_group, &[]);
             // Which of the two that paint elements is set, not to set it again.
             let mut set = None;
@@ -7831,7 +7922,7 @@ impl Gpu {
                     // the last frame's —the glass already on it— and frosted that into a
                     // flat grey card (issue 152). A whole frame was cleared by its first pass.
                     if !batch.is_empty() || !*keep || *erase {
-                        pass_to(encoder, target, &l.layer_group, batch, *keep, scissor, *erase);
+                        pass_to(encoder, target, false, batch, *keep, scissor, *erase);
                         *dirty |= !batch.is_empty();
                         (*keep, *erase) = (true, false);
                         batch.clear();
@@ -7906,7 +7997,7 @@ impl Gpu {
                                 let (x1, y1) = ((x + w + m).min(l.px.0), (y + h + m).min(l.px.1));
                                 Some([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)])
                             });
-                            pass_to(&mut encoder, view, &self.no_layers_group, &spans, false, cut, false);
+                            pass_to(&mut encoder, view, true, &spans, false, cut, false);
                             // Those blurred, blurred in place before they are blended.
                             for span in &spans {
                                 let at = span.end as usize * PER_ELEMENT;
@@ -7923,6 +8014,9 @@ impl Gpu {
                                 if let Some([x, y, w, h]) = cut {
                                     area = [area[0].max(x as i32), area[1].max(y as i32), area[2].min((x + w) as i32), area[3].min((y + h) as i32)];
                                 }
+                                // In the layer's pixels, and never past the surface's edge.
+                                let (ax, ay) = (l.layer_at.0 as i32, l.layer_at.1 as i32);
+                                area = [area[0].max(0) - ax, area[1].max(0) - ay, area[2].min(l.px.0 as i32) - ax, area[3].min(l.px.1 as i32) - ay];
                                 if !self.effects_off {
                                     self.soften.run(&self.device, &self.queue, &mut encoder, &l.soft, view, area, e[20] * l.scale * 0.5);
                                 }
@@ -8117,6 +8211,30 @@ const MOST_CUTS: usize = 4;
 /// of the frame. A glass painted again whole, with all it reads, reads only
 /// this frame's. (Growing a piece only by the glasses drawn over the first one
 /// around it was tried, and still flickered.)
+/// The box (real pixels of a surface of `px`: x0, y0, x1, y1) the layers of its groups have to hold:
+/// what each paints, as far as its blur spills, and where its layer is blended from, with a couple of
+/// pixels round it. All of the surface with one that is read between its pixels —a glow, a shader of the
+/// scene's: where they fall is a fraction of the layer's size, and another size rounds it a hair away—,
+/// and with particles inside, which fly out of any box.
+fn layers_box(d: &DrawList, view: [f32; 4], scale: f32, px: (u32, u32)) -> [u32; 4] {
+    let mut all: Option<[f32; 4]> = None;
+    for (span, _) in d.offscreen_groups.iter().filter(|(span, _)| d.blends(span) && d.touches_view(&(span.start..span.end + 1), view)) {
+        let e = &d.elements[span.end as usize * PER_ELEMENT..(span.end as usize + 1) * PER_ELEMENT];
+        if e[21] > 0.0 || e[40] > 0.0 || d.particle_marks.iter().any(|(at, _)| span.contains(at)) {
+            return [0, 0, px.0, px.1];
+        }
+        all = Some(union(all, [e[4], e[5], e[6], e[7]]));
+        if let Some(b) = d.painted_by(span) {
+            let spill = blur_spill(e[20]);
+            all = Some(union(all, [b[0] - spill, b[1] - spill, b[2] + spill, b[3] + spill]));
+        }
+    }
+    let Some(b) = all else { return [0; 4] };
+    let down = |v: f32, o: f32| (((v - o) * scale).floor() - 2.0).max(0.0) as u32;
+    let up = |v: f32, o: f32| (((v - o) * scale).ceil() + 2.0).max(0.0) as u32;
+    [down(b[0], view[0]).min(px.0), down(b[1], view[1]).min(px.1), up(b[2], view[0]).min(px.0), up(b[3], view[1]).min(px.1)]
+}
+
 /// The box (real pixels: x0, y0, x1, y1) that holds every glass of the
 /// drawing with the margin its frosting reads, on a surface of `px`.
 fn glass_reach_box(d: &DrawList, view: [f32; 4], scale: f32, px: (u32, u32)) -> Option<[u32; 4]> {
@@ -8372,7 +8490,7 @@ impl Sheet {
 }
 
 /// Header, frame history and, at the end, the lens: whether there is a background to show.
-pub const N_UNIFORMS: usize = 8 + 120 + 4 + 4 + 4;
+pub const N_UNIFORMS: usize = 8 + 120 + 4 + 4 + 4 + 4;
 
 /// The rect each instruction is clipped to —the intersection of the clips open
 /// where it starts— or `None` where nothing clips. What falls outside is not drawn, so a
@@ -9221,5 +9339,42 @@ mod changes_tests {
         assert!(holds(&clip(20.0, 1.0, 0.0), [60.0, 70.0, 140.0, 130.0]));
         assert!(holds(&clip(0.0, 2.0, 0.0), [102.0, 122.0, 298.0, 278.0]) && !holds(&clip(0.0, 2.0, 0.0), [101.0, 122.0, 298.0, 278.0]), "twice as big with its group");
         assert!(!holds(&clip(0.0, 1.0, 0.1), [90.0, 90.0, 110.0, 110.0]), "turned, the shader says");
+    }
+
+    #[test]
+    fn the_layers_hold_what_their_groups_paint_and_no_more() {
+        let mut d = DrawList::default();
+        let mut e = |kind: f32, b: [f32; 4], blur: f32| {
+            let mut e = vec![0.0f32; PER_ELEMENT];
+            (e[0], e[20]) = (kind, blur);
+            e[4..8].copy_from_slice(&b);
+            d.elements.extend(e);
+        };
+        // A group of two, blended in less than what they paint; one blurred; and one off this surface.
+        e(0.0, [100.0, 100.0, 200.0, 150.0], 0.0);
+        e(0.0, [150.0, 100.0, 300.0, 180.0], 0.0);
+        e(2.0, [100.0, 100.0, 250.0, 180.0], 0.0);
+        e(0.0, [400.0, 120.0, 420.0, 140.0], 0.0);
+        e(2.0, [400.0, 120.0, 420.0, 140.0], 20.0);
+        e(0.0, [2000.0, 0.0, 2100.0, 900.0], 0.0);
+        e(2.0, [2000.0, 0.0, 2100.0, 900.0], 0.0);
+        d.offscreen_groups = vec![(0..2, 0), (3..4, 0), (5..6, 0)];
+        let view = [0.0, 0.0, 1000.0, 500.0];
+        assert_eq!(layers_box(&d, view, 2.0, (2000, 1000)), [198, 178, 902, 362], "as far as the blur spills, and two pixels round it");
+        d.particle_marks = vec![(3, 10)];
+        assert_eq!(layers_box(&d, view, 2.0, (2000, 1000)), [0, 0, 2000, 1000], "particles fly anywhere");
+    }
+
+    #[test]
+    fn what_holds_little_is_made_smaller_only_if_it_lasts() {
+        let mut low = Low::default();
+        assert!(!low.lasts(64, 512, 64) && low.0.is_some(), "it has only just begun");
+        assert!(!low.lasts(256, 512, 64) && low.0.is_none(), "full enough");
+        assert!(!low.lasts(64, 128, 128) && low.0.is_none(), "as small as it gets");
+        low.0 = Some(crate::clock::now() - LOW_FOR);
+        assert!(low.lasts(64, 512, 64) && low.0.is_none());
+        let mut low = Low(Some(crate::clock::now() - LOW_FOR));
+        assert_eq!(Gpu::refit(2048, 100, 8192, &mut low), Some(256), "twice what is used");
+        assert_eq!(Gpu::refit(256, 300, 8192, &mut low), Some(512));
     }
 }

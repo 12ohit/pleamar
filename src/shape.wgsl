@@ -18,6 +18,7 @@ struct U {
     backdrop: vec4<f32>, // x: there is an unmixed background to read (the lens) · yz: where it was pressed · w: how much light it lets through
     ripple: vec4<f32>,   // where it was last pressed (x, y), seconds since, and whether it still runs
     behind: vec4<f32>,   // where what is behind the glass is held, in real pixels: x, y, width, height (see `behind_at`)
+    layered: vec4<f32>,  // where the groups' layers start on the surface, in real pixels · where what is being painted does (zero, but on a layer)
 };
 
 // Where a point of the surface (real pixels) is in what is behind the glass: a
@@ -561,7 +562,14 @@ fn instruments(p: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fs(e: VertexOut) -> @location(0) vec4<f32> {
-    return shade(e);
+    return shade(on_surface(e));
+}
+
+// Painting on a layer, which holds only a piece of the surface: where on the surface the pixel is.
+fn on_surface(e: VertexOut) -> VertexOut {
+    var s = e;
+    s.pos = vec4<f32>(e.pos.xy + u.layered.zw, e.pos.zw);
+    return s;
 }
 
 // ── a veil over what the scene painted under a glass ──────────────
@@ -616,11 +624,12 @@ fn veil_coverage(e: VertexOut) -> f32 {
 
 @fragment
 fn fs_veil_cut(e: VertexOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0, 0.0, 0.0, veil_coverage(e));
+    return vec4<f32>(0.0, 0.0, 0.0, veil_coverage(on_surface(e)));
 }
 
 @fragment
-fn fs_veil_add(e: VertexOut) -> @location(0) vec4<f32> {
+fn fs_veil_add(in: VertexOut) -> @location(0) vec4<f32> {
+    let e = on_surface(in);
     let cov = veil_coverage(e);
     return textureSampleLevel(backdrop_blurred, backdrop_sampler, behind_at(e.pos.xy), 0.0) * cov;
 }
@@ -662,7 +671,7 @@ fn shade(e: VertexOut) -> vec4<f32> {
     var c = vec4<f32>(0.0);
     if (kind == LAYER) {
         // A plain opacity group: its layer as is. With effects, `layer_with_effects`.
-        if (el.border.y < 0.5) { return textureLoad(layers, vec2<i32>(e.pos.xy), i32(el.header.y), 0) * alpha; }
+        if (el.border.y < 0.5) { return textureLoad(layers, vec2<i32>(e.pos.xy - u.layered.xy), i32(el.header.y), 0) * alpha; }
         return layer_with_effects(el, e.pos.xy, p, alpha);
     }
     if (kind == SHADER) {
@@ -1097,6 +1106,7 @@ fn shade(e: VertexOut) -> vec4<f32> {
 // Its layer, blurred over a disc of `radius` real pixels: 32 samples on a
 // golden-angle spiral, weighted like a gaussian. Bilinear reads between them
 // fill what 32 points leave; what is outside what was painted is transparent.
+// (The layer is then as big as the surface: see `layers_box` in gpu.rs.)
 fn layer_blurred(layer: i32, at: vec2<f32>, radius: f32) -> vec4<f32> {
     let dims = vec2<f32>(textureDimensions(layers));
     var sum = vec4<f32>(0.0);
@@ -1124,7 +1134,7 @@ fn hue_rotate(c: vec3<f32>, a: f32) -> vec3<f32> {
 fn layer_with_effects(el: Element, at: vec2<f32>, p: vec2<f32>, alpha: f32) -> vec4<f32> {
     let layer = i32(el.header.y);
     let scale = u.header.w;
-    var c = textureLoad(layers, vec2<i32>(at), layer, 0);
+    var c = textureLoad(layers, vec2<i32>(at - u.layered.xy), layer, 0);
     // A shader of the scene's: what it holds, as that shader sees it.
     if (el.uv.x > 0.5) { c = user_layer_shader(el, p, layer); }
     // Its `blur` is already in the layer: blurred in place before this (see soften.rs).

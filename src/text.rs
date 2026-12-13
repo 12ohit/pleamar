@@ -1852,6 +1852,7 @@ impl Texts {
         self.exhausted = false;
         self.rebuilding = false;
         self.too_large = None;
+        (self.used, self.mask_used) = (1, 1);
         // Before anything is laid out with them.
         if !fonts.is_empty() {
             let _ = self.to_workshop_send(Job::Fonts(fonts.to_vec()));
@@ -1927,8 +1928,6 @@ impl Texts {
     pub fn receive(&mut self, p: Parcel) {
         // Even from an old generation: the workshop's atlas is that tall now.
         self.height = self.height.max(p.height);
-        self.used = self.used.max(p.used);
-        self.mask_used = self.mask_used.max(p.mask_used);
         let generation = match &p.delivery {
             Delivery::Layout { generation, .. } | Delivery::Images { generation, .. } | Delivery::Live { generation, .. } | Delivery::Rebuilt { generation, .. } => *generation,
         };
@@ -1936,7 +1935,10 @@ impl Texts {
             return; // from an atlas that no longer exists
         }
         self.exhausted |= p.exhausted;
+        (self.used, self.mask_used) = (self.used.max(p.used), self.mask_used.max(p.mask_used));
         if matches!(&p.delivery, Delivery::Rebuilt { .. }) {
+            // Made again: it holds what came with it, and nothing of before.
+            (self.used, self.mask_used) = (p.used, p.mask_used);
             // Old UVs and new atlas pixels become visible together. Until
             // this parcel arrived, the previous frame remained usable.
             self.pending_upload.clear();
