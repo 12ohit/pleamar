@@ -941,6 +941,9 @@ pub fn run(
     let mut prof_sheets: Vec<u32> = Vec::new();
     let mut prof_moving: Option<usize> = None;
     let mut prof_alive_by: Vec<String> = Vec::new();
+    let mut wakes = Wakes::default();
+    // Whether the last rest ended because something was said, and not at its appointment.
+    let mut woken_by_word = false;
     // (`PLEAMAR_TIMING`) the most that moved on its own in a round with nobody to see it.
     let mut prof_unseen = 0usize;
     // This round's sections, and how long it waited for its turn to paint: a
@@ -1021,6 +1024,9 @@ pub fn run(
             // The compositor's notice that a frame was shown does not wake it:
             // resting, there is nothing to paint after it. It woke it once per
             // frame of a window in the scene —a round for nothing, every time—.
+            // Nor does one that came while the last round waited for its turn to paint and was
+            // put aside: those are heard here as if they came now.
+            let mut aside = std::mem::take(&mut incoming).into_iter();
             while incoming.is_empty() {
                 // What a sheet holds for a while (layers, glass, canvas) is given back when
                 // it has gone unused long enough, though the scene paints nothing (#147).
@@ -1048,7 +1054,7 @@ pub fn run(
                 let wake = idle_at.filter(|at| *at > crate::clock::now()).map_or(until, |at| at.min(until));
                 let wait = wake.saturating_duration_since(crate::clock::now());
                 let wait = if nest_lent.is_empty() { wait } else { wait.min(Duration::from_millis(2)) };
-                match rx.recv_timeout(wait) {
+                match aside.next().map_or_else(|| rx.recv_timeout(wait), Ok) {
                     // A sheet that skipped a round for it paints now: it wakes the render.
                     Ok(ToRender::Frame(id)) if owed.contains(&id) => incoming.push(ToRender::Frame(id)),
                     // Only news: it does not wake the render.
@@ -1078,6 +1084,8 @@ pub fn run(
             resting = false;
             last = crate::clock::now() - Duration::from_secs_f32(period_ms / 1000.0);
             woke = true;
+            woken_by_word = !incoming.is_empty();
+            incoming.extend(aside);
         }
         // The same on the rounds that do paint: a sheet that is not painted (a closed surface)
         // would otherwise hold what it had for ever.
@@ -1183,8 +1191,12 @@ pub fn run(
                         ToRender::Fact(n, _) | ToRender::ExternalFact(n, _) | ToRender::ExternalFactTold(n, _) | ToRender::Text(n, _) => n,
                         ToRender::Describe(..) => "describe",
                         ToRender::Query(..) => "query",
-                        ToRender::Signal(n) => n,
+                        ToRender::Signal(n) | ToRender::ExternalSignal(n, _) | ToRender::ExternalSignalTold(n, _) => n,
                         ToRender::Frame(_) | ToRender::Shown(..) => "frame",
+                        ToRender::Cursor(..) => "the mouse elsewhere",
+                        ToRender::Pointer(_) | ToRender::PointerOn(..) => "the mouse",
+                        ToRender::Backdrop(_) => "a picture of what is behind",
+                        ToRender::Nest(_) => "a window",
                         ToRender::Wake => "wake",
                         _ => "other",
                     });
@@ -1193,6 +1205,7 @@ pub fn run(
                     *prof_named.entry(name).or_insert(0) += 1;
                 }
             }
+            wakes.begin(std::mem::take(&mut woken_by_word), round_in.first().copied());
         }
         for m in incoming {
             if pressed && matches!(m, ToRender::Pointer(_) | ToRender::PointerOn(..) | ToRender::Button(..) | ToRender::AgentButton(..)) {
@@ -3682,6 +3695,8 @@ pub fn run(
         if let Some(t) = walking.deadline() {
             appointments.push(t);
         }
+        wakes.marks.clear();
+        wakes.mark(&appointments, "the lists, the keyboard's walk");
 
         lap!(12);
         // The copies of a `screens: each` surface for monitors that are not
@@ -5328,7 +5343,9 @@ pub fn run(
                 true
             }
         });
+        wakes.mark(&appointments, "a rule (`every`, `still`, `hold`…)");
         appointments.extend(pending.iter().map(|p| p.0));
+        wakes.mark(&appointments, "a change after its delay");
 
         lap!(4);
         // Layers: the first claim that holds wins.
@@ -6151,6 +6168,7 @@ pub fn run(
         if let Some((_, _, _, when)) = &repeat {
             appointments.push(*when);
         }
+        wakes.mark(&appointments, "a layer, the text cursor, a key held");
         let to_paint: &[Instr] = if warning.is_some() { &with_warning } else { &scene.instrs };
         draw.set_attached_edges(scene.surface().anchor.attached_edges());
         let reading = crate::clock::now();
@@ -6796,6 +6814,7 @@ pub fn run(
                 f.tell(&scene, &facts, &texts, now)
             });
         }
+        wakes.mark(&appointments, "an order from outside");
         // Particles carry themselves: while one is alive, the scene does not rest.
         alive |= draw.particles_alive;
         lap!(20);
@@ -6858,6 +6877,7 @@ pub fn run(
         if timing && unseen_moving > 0 {
             prof_unseen = prof_unseen.max(unseen_moving);
         }
+        wakes.mark(&appointments, "the clock");
         for (p, at) in blink_wakes.drain(..) {
             if onlookers.seen(p.0, &compose_seen) {
                 appointments.push(at);
@@ -6875,10 +6895,12 @@ pub fn run(
         if timing && draw.particles_alive {
             alive_by.push("particles".to_owned());
         }
+        wakes.mark(&appointments, "a blink");
         // An image that moves: wake up when it changes frame.
         if let Some(t) = draw.wake_at {
             appointments.push(start + Duration::from_secs_f32(t.max(t_total + 0.001)));
         }
+        wakes.mark(&appointments, "an image that moves");
         cycle.compose_ms += crate::clock::since(reading).as_secs_f32() * 1000.0;
         // The monitors, from a text (`screens: on_screen`, its value `"DP-1"`
         // or `"DP-1, HDMI-A-1"`): the surface goes there and the scene stays as
@@ -8041,6 +8063,7 @@ pub fn run(
             prof_c = c;
         }
         prof_painted += painted;
+        wakes.painted = painted > 0;
         if let (true, Some(g)) = (std::mem::take(&mut nest_copied.1), &gpu) {
             // The copies went with the painting; if nothing was painted, on their own.
             g.flush_copies();
@@ -8283,6 +8306,19 @@ pub fn run(
             if let Some(k) = moving {
                 prof_moving = Some(k);
             }
+            // (Why the next one begins, unless this one rests.)
+            let going = if something_happened {
+                "something happened".to_owned()
+            } else if let Some(w) = alive_by.iter().find(|w| !w.starts_with("(not for)")).filter(|_| alive) {
+                w.clone()
+            } else if let Some(k) = moving {
+                format!("{} moving", scene.props[k].0)
+            } else if alive {
+                "something alive".to_owned()
+            } else {
+                "a light, a region, a measure, the keyboard".to_owned()
+            };
+            wakes.end(going);
             for w in alive_by.drain(..) {
                 if prof_alive_by.len() < 8 && !prof_alive_by.contains(&w) {
                     prof_alive_by.push(w);
@@ -8303,6 +8339,7 @@ pub fn run(
                     println!("timing · moving on its own with nobody to see it (it does not keep the scene awake): up to {} in a round", std::mem::take(&mut prof_unseen));
                 }
                 prof_awake = [0; 8];
+                println!("timing · what began each of 300 rounds (and of those, how many gave a frame to the compositor): {}", wakes.said());
                 println!(
                     "timing · {:.0} rounds, {:.0} windows' frames and {:.0} paintings a second · per round: input {:.2} · rules and springs {:.2} · windows' frames to the card {:.2} · compose {:.2} · regions {:.2} · paint {:.2} · rest {:.2} ms",
                     f / crate::clock::since(prof_since).as_secs_f64(), prof_window_frames as f64 / crate::clock::since(prof_since).as_secs_f64(), prof_painted as f64 / crate::clock::since(prof_since).as_secs_f64(), prof[0] / f, (prof[1] + prof[2]) / f, prof[7] / f, prof[3] / f, prof[4] / f, prof[5] / f, prof[6] / f
@@ -8488,6 +8525,9 @@ pub fn run(
                 next_appointment = Some(next_appointment.map_or(reader_next, |a| a.min(reader_next)));
             }
             resting = true;
+            if timing {
+                wakes.rest(&appointments, next_appointment);
+            }
             if let Some(p) = &mut probe {
                 p.rest();
             }
@@ -8660,6 +8700,48 @@ fn blink_due(behavior: &Behavior, (next, since): &(Instant, Option<Instant>)) ->
         Some(d) => *d + Duration::try_from_secs_f32(*duration).unwrap_or_default(),
         None => *next,
     })
+}
+
+/// (`PLEAMAR_TIMING`) What began each round: the message or the appointment that woke it, or what
+/// the round before left going; and whether it gave the compositor a frame.
+#[derive(Default)]
+struct Wakes {
+    /// What began this round, and what will begin the next.
+    began: String,
+    next: String,
+    painted: bool,
+    /// Whose each appointment of the round is: up to how many there were, the name of those.
+    marks: Vec<(usize, &'static str)>,
+    by: std::collections::HashMap<String, (u32, u32)>,
+}
+
+impl Wakes {
+    fn begin(&mut self, woken: bool, message: Option<&str>) {
+        self.began = match message {
+            Some(m) if woken => format!("told {m}"),
+            _ => std::mem::take(&mut self.next),
+        };
+        self.painted = false;
+    }
+    fn mark(&mut self, appointments: &[Instant], who: &'static str) {
+        self.marks.push((appointments.len(), who));
+    }
+    fn end(&mut self, going: String) {
+        let n = self.by.entry(std::mem::take(&mut self.began)).or_default();
+        *n = (n.0 + 1, n.1 + self.painted as u32);
+        self.next = going;
+    }
+    fn rest(&mut self, appointments: &[Instant], next: Option<Instant>) {
+        let at = appointments.iter().position(|a| Some(*a) == next);
+        let who = at.and_then(|k| self.marks.iter().find(|m| k < m.0)).map_or("the screen or a capture", |m| m.1);
+        self.next = format!("woken for {who}");
+    }
+    fn said(&mut self) -> String {
+        let mut all: Vec<_> = self.by.drain().collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        all.truncate(10);
+        all.iter().map(|(w, (n, p))| format!("{} {n} ({p})", if w.is_empty() { "the start" } else { w })).collect::<Vec<_>>().join(" · ")
+    }
 }
 
 /// What is made from the scene's `time`: the `let`s it goes into, directly or through others, and
