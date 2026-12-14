@@ -235,6 +235,7 @@ impl<'a> Compiler<'a> {
             choices: Vec::new(),
             choice_set: None,
             deferred: None,
+            part: false,
             row: false,
             present: None,
             row_scroll: None,
@@ -762,6 +763,7 @@ impl<'a> Compiler<'a> {
             ext_texts,
             ext_props,
             ext_images,
+            ..Default::default()
         };
         let idx = self.e.lazy.protos.len() as u32;
         if self.e.signals.len() > at_signals {

@@ -226,7 +226,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         if !rest && !near {
             continue;
         }
-        let p = &scene.lazy.protos[slot.proto as usize];
+        let p = scene.lazy.whole(slot.proto);
         let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
         let key = rt.plans.entry(slot.proto).or_insert_with(|| Plan::new(p, sites)).key(slot, props, facts, texts) ^ u64::from(scale);
         if rt.slots[i].measured == Some(key) {
@@ -255,7 +255,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
     }
     // The pieces stamped now say how tall their kind is.
     for (slot, st) in scene.lazy.slots.iter().zip(&rt.slots) {
-        if let (Some(_), Some(_), Some(proto)) = (st.parent, &st.block, st.proto) {
+        if let (Some(_), Some(_), Some(proto), false) = (st.parent, &st.block, st.proto, slot.part) {
             rt.last_sizes.insert(proto, [props[slot.size_w.0 as usize].x, props[slot.size_h.0 as usize].x]);
         }
     }
@@ -300,7 +300,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
             if !rt.slots[r.slot].sized { guessed.push(r.slot); }
             continue;
         }
-        let p = &scene.lazy.protos[slot.proto as usize];
+        let p = scene.lazy.whole(slot.proto);
         let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
         let plan = &rt.plans[&slot.proto];
         if scratch.as_ref().is_none_or(|s| s.0 != slot.proto) {
@@ -409,7 +409,7 @@ fn rows_read(scene: &Scene, plans: &mut std::collections::HashMap<u32, Plan>) ->
     };
     for slot in scene.lazy.slots.iter().filter(|s| s.row) {
         let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
-        let plan = plans.entry(slot.proto).or_insert_with(|| Plan::new(&scene.lazy.protos[slot.proto as usize], sites));
+        let plan = plans.entry(slot.proto).or_insert_with(|| Plan::new(scene.lazy.whole(slot.proto), sites));
         let mut there = IdCollector::default();
         there.opt(&slot.present);
         for i in plan.props.iter().map(|&i| mapped(&slot.row_props, i)).chain(there.props.iter().map(|&i| i as usize)) {
@@ -459,6 +459,6 @@ fn site_size(scene: &Scene, rt: &LazyRuntime, row: usize, site: &LazySlot, ordin
     };
     rt.slots[row].site_sizes.iter().find(|s| (s.0, s.1) == (ordinal, proto)).map(|s| s.2)
         .or_else(|| rt.last_sizes.get(&proto).copied())
-        .or_else(|| scene.lazy.protos.get(proto as usize).and_then(|p| proto_size_hint(p, row_props, row_facts, ps, fs)).filter(|s| s[1] >= 0.5))
+        .or_else(|| scene.lazy.protos.get(proto as usize).and_then(|p| proto_size_hint(p.whole.as_deref().unwrap_or(p), row_props, row_facts, ps, fs)).filter(|s| s[1] >= 0.5))
         .unwrap_or([0.0, UNKNOWN_PIECE])
 }

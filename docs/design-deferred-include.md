@@ -379,3 +379,21 @@ Checked: `tests/row_holds.rs`, filmed on and off, every frame identical — `tes
 Not covered yet:
 - **A row never attached measures without its piece** (its height is its piece's, measured as it draws): the first frame of a list stuck to its end can differ there until builder A's first measurement of rows lands. Rows that were attached keep their last height; a change in a far piece's height shows when it comes near.
 - **`--say` and the screen reader** see attached rows only. Their words by name (`--say text said.3.body`) still answer, since a model's texts are the scene's; a zone, field or label of a detached row is not in the tree and cannot be pressed or read. Smallest fix: while a reader listens (or a `--say` asks for a zone), attach every row of the lists with instances — they are clipped, not drawn, and the price is paid only then.
+
+### 14.9 What is not shown is not made (2026-12-14, `r2-parts`)
+
+A row or a unit compiled whole carries every card, menu and panel it might show: a chat message of ola is 4 461 instructions of which some 50 are seen. So the compiled prototype is **cut where it hides** (`src/lazy_cut.rs`); the language, the compiler and what is kept on the disk know nothing of it.
+
+**Where it is cut.** A group drawn under an opacity that is exactly nothing while a condition does not hold (`show:`, `group { show }`, a presence on its spring: it counts as there until the spring has come to rest at nothing) and that has ten instructions or more. Groups inside groups are cut in their turn: a tree. A group stays with what holds it when it has a mount, particles, a window or a terminal inside (its inner groups are looked at), when a zone of it would be alive while it hides, or when a rule of a zone outside names one inside.
+
+**What goes and what stays.** A part has its instructions, zones, `z:` blocks, the rules of its zones, and the `Bind`s only it needs. What acts by itself stays in the row and goes on while the group hides, as always: a spring's `follow`, a keyed list's places, a spin, `on change`, `every`. A `Bind` whose property is read outside *only multiplied by the group's presence* (a card's height in its column's sum) goes with the part and writes the row's property: while the part is away that property is stale, and multiplied by nothing.
+
+**Nothing is written again.** A part names things by their number in the whole prototype; `LazyProto::own` says which are its own, and the rest are in its slot's `row_props`/`row_facts`, given by the instance it was cut from. The group's two instructions stay in the row and the part's are drawn between them; its `Bind`s and rules run in the whole's order among the row's (`LazyRuntime::splice`). The order of drawing, the layout and the names are the whole's.
+
+**Coming in.** Each attached instance keeps the conditions of its parts, and a part gets a slot only while its condition holds, so the looks over the slots are not dearer. The conditions are asked (`ask_parts`, only when something they read was written) at the start of the round, after the rules, and after the springs: a part is there, settled, in the same frame it starts to show, and one that comes with its row comes in the same pass. It is let go as a branch is, `PLEAMAR_LET_GO_BRANCH_SECS` after it stops, and not while a hand is on it. Its state goes to what holds it (`Kept`, now a tree). What a `Bind` works out again is no longer kept.
+
+**Memory.** A row gone keeps only what cannot be worked out again, and the blocks of its parts are used again by others (not given back to the system). The name of a property with its row's mark no longer carries the number of its block, so a name is made once per row and not once per block it ever had.
+
+**Heights.** `LazyProto::whole` is the prototype as compiled (`LazyBranches::whole`): a row not stamped is measured with it, as before.
+
+**The checker.** `PLEAMAR_LAZY_PARTS=0` stamps everything whole; `tests/row_parts.rs` films both and wants the same frames.

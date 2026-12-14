@@ -235,6 +235,7 @@ impl UnitCache {
             }
         };
         let key = unit.key;
+        unit.cut();
         let mut mem = self.mem.lock().unwrap_or_else(PoisonError::into_inner);
         mem.by_files.insert(base, key);
         mem.note_latest(who, key);

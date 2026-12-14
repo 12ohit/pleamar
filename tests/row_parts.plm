@@ -1,0 +1,101 @@
+// expect: ok
+language 0.14
+// What a row does not show is not made (tests/row_parts.rs, docs/design-deferred-include.md §14.9):
+// a card its record brings, a menu a press opens with another inside, one on its way in and out with
+// a spring, a property a rule moves, and what is there when a text is long.
+// Filmed with PLEAMAR_LAZY_PARTS=1 and 0: the frames must be the same.
+scene RowParts {
+    surface { size: 380, 460 }
+    model said max 161 { id: number; body: text; card: number; title: text; big: number }
+    fact picked = 0
+    event bring ->
+    event take ->
+    event above ->
+    component Card(title: text, body: text, n: number, more) {
+        column { gap: 3; padding: 6; fill: #20303c
+            row { gap: 6; align: center
+                box { size: 14, 14; corner: 7; color: #6aa0d0 }
+                text title { size: 13; color: #ffffff; lines: 1 }
+            }
+            text body { width: 280; size: 11; lines: 0; color: #b8c4d0 }
+            row { gap: 4
+                repeat k in 0..4 {
+                    group { size: 40, 16
+                        box { from: 0, 0; size: 40, 16; corner: 4; color: mix(#2e4a63, #c07a4a, n / 10) }
+                        text "{n + k, 0}" { at: 20, 8; anchor: center; size: 9; color: #f0f4f8; lines: 1 }
+                    }
+                }
+            }
+            group { size: 90, 18
+                zone box morez { from: 0, 0; size: 90, 18; corner: 5; label: "more" }
+                box { from: 0, 0; size: 90, 18; corner: 5; color: if(more > 0, #8a5a3c, #3a4a5c) }
+                text if(more > 0, "less", "more") { at: 8, 9; anchor: left center; size: 10; color: #f0f4f8; lines: 1 }
+            }
+            on press morez { toggle more }
+            column { show: more > 0; gap: 2; padding: 4; fill: #182028
+                repeat k in 0..5 {
+                    row { gap: 4; align: center
+                        box { size: 8, 8; corner: 2; color: #d0a050 }
+                        text "detail {k} of {n, 0}" { size: 10; color: #d8e0e8; lines: 1 }
+                    }
+                }
+            }
+        }
+    }
+    box { from: 0, 0; size: 380, 460; color: #14171b }
+    column chat { at: 8, 8; view: 360, 420; gap: 5; stick: end; keep: visible; step: 120
+        for m in said key m.id {
+            column { gap: 3; padding: 5; fill: #242831
+                fact menu = 0
+                fact more = 0
+                prop glow = 0 ~200ms
+                prop whir = 0
+                spin whir by if(menu > 0 and whir < 300, 400, 0)
+                column words { text m.body { width: 320; size: 12; lines: 0; markdown: true; color: #e8eef4 } }
+                // There by the size of a text: known when it is measured, in the same frame.
+                row { show: words.height > 40; gap: 3
+                    repeat k in 0..6 {
+                        group { size: 30, 12
+                            box { from: 0, 0; size: 30, 12; corner: 3; color: #5a4a2e }
+                            text "long" { at: 15, 6; anchor: center; size: 8; color: #ffe0a0; lines: 1 }
+                        }
+                    }
+                }
+                group { size: 120, 20
+                    zone box menuz { from: 0, 0; size: 120, 20; corner: 5; label: "menu" }
+                    box { from: 0, 0; size: 120, 20; corner: 5; color: mix(#2e4a63, #6aa0d0, glow) }
+                    text "menu {m.id, 0}" { at: 8, 10; anchor: left center; size: 10; color: #f0f4f8; lines: 1 }
+                }
+                on press menuz { toggle menu; picked = m.id; glow: 1 - glow }
+                // Comes in and goes with a spring.
+                column ~180ms {
+                    column { show: menu > 0; gap: 3; padding: 5; fill: #30283c
+                        repeat k in 0..6 {
+                            row { gap: 4; align: center
+                                box { size: 10, 10; corner: 3 + 2 * sin(whir / 50); color: #a07ad0 }
+                                text "choice {k}" { size: 10; color: #eee6f8; lines: 1 }
+                            }
+                        }
+                    }
+                }
+                // The record's own card, with a part of its own inside.
+                column { show: m.card > 0
+                    Card(title: m.title, body: m.body, n: m.card, more: more)
+                }
+                // Seen while a rule's property is on its way.
+                group { size: 200, 14; opacity: glow
+                    repeat k in 0..8 {
+                        box { from: 12 + k * 22, 2; size: 16, 10; corner: 3; color: mix(#335544, #88ddaa, glow) }
+                        text "{k}" { at: 20 + k * 22, 7; anchor: center; size: 8; color: #ffffff; lines: 1 }
+                    }
+                }
+                column { show: m.big > 0; gap: 2
+                    repeat k in 0..12 {
+                        row { gap: 3; box { size: 100 + k * 8, 6; corner: 3; color: #4a6a8a } box { size: 20, 6; corner: 3; color: #8a6a4a } }
+                    }
+                }
+            }
+        }
+    }
+    text "picked {picked, 0}" { at: 10, 444; size: 11; color: #cccccc }
+}

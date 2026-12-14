@@ -235,6 +235,10 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
     let new_idx = scene.lazy.protos.len();
     let mut made: Vec<(usize, LazySlot)> = Vec::new();
     for (k, slot) in scene.lazy.slots.iter().enumerate() {
+        // (What the instance hides goes with it.)
+        if slot.part {
+            continue;
+        }
         let plain = slot.instance.as_ref().is_some_and(|i| i.unit == old.key);
         let value = slot.choices.iter().any(|c| c.unit == old.key);
         if !plain && !value {
@@ -270,14 +274,10 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
         made.push((k, s));
     }
     // Nothing missing: put in place.
-    let proto = if shader_map.is_empty() {
-        new.proto.clone()
-    } else {
-        std::sync::Arc::new(crate::lazy::renumbered(&new.proto, &crate::lazy::Renumber { props_at: new.proto.src_props, facts_at: new.proto.src_facts, shaders: shader_map, ..Default::default() }))
-    };
     let l = &mut scene.lazy;
-    l.protos.push(proto);
-    rt.free_lists.push(Vec::new());
+    let proto = new.numbered(shader_map, l.cut);
+    l.push_proto(proto);
+    rt.free_lists.resize_with(l.protos.len(), Vec::new);
     for u in l.units.iter_mut().filter(|(k, _)| *k == old.key) {
         *u = (new.key, new_idx as u32);
     }

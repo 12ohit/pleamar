@@ -1090,7 +1090,7 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     }
     iface.imports.sort();
     iface.imports.dedup();
-    Ok(UnitProto { key: UnitKey([0, 0]), iface, proto: std::sync::Arc::new(proto), ext_signals, own_texts, own_images, shaders: own_shaders, fonts, assets: scene.attachments.iter().map(|f| (f.clone(), 0)).collect(), files_key: None })
+    Ok(UnitProto { key: UnitKey([0, 0]), iface, proto: std::sync::Arc::new(proto), ext_signals, own_texts, own_images, shaders: own_shaders, fonts, assets: scene.attachments.iter().map(|f| (f.clone(), 0)).collect(), files_key: None, cut: Default::default() })
 }
 
 /// Shifts the zones a trigger names by `base` (an inner unit's zones, appended after the outer's).

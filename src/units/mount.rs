@@ -376,14 +376,8 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
     let proto = match l.unit_proto(unit.key) {
         Some(k) => k,
         None => {
-            let k = l.protos.len() as u32;
-            // The unit's own, shared; a copy only to number its shaders as the scene has them.
-            let proto = if shader_map.is_empty() {
-                unit.proto.clone()
-            } else {
-                std::sync::Arc::new(crate::lazy::renumbered(&unit.proto, &crate::lazy::Renumber { props_at: unit.proto.src_props, facts_at: unit.proto.src_facts, shaders: shader_map, ..Default::default() }))
-            };
-            l.protos.push(proto);
+            let proto = unit.numbered(shader_map, l.cut);
+            let k = l.push_proto(proto);
             l.units.push((unit.key, k));
             k
         }
@@ -441,6 +435,7 @@ pub fn add_instance(scene: &mut Scene, unit: &UnitProto, site: Site) -> Result<u
         choices: Vec::new(),
         choice_set: None,
         deferred: None,
+        part: false,
     };
     l.slots.push(slot);
     Ok(l.slots.len() - 1)
@@ -504,6 +499,7 @@ pub fn add_value_instance(
         choices: made,
         choice_set: None,
         deferred: None,
+        part: false,
     };
     scene.lazy.slots[slot_idx] = slot;
     Ok(())
