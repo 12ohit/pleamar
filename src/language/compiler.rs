@@ -1889,6 +1889,16 @@ fn pass_of(e: &Entry) -> u8 {
     }
 }
 
+/// Whether a quoted text given to a component has to be kept as it was read: with holes, in the
+/// original or in some language. One with none stays a plain string, which `upper` can take.
+fn with_holes(k: &Content) -> bool {
+    match k {
+        Content::Template(_) => true,
+        Content::Translated { versions, .. } => versions.iter().any(with_holes),
+        _ => false,
+    }
+}
+
 impl<'a> Compiler<'a> {
     // ── names ───────────────────────────────────────────────────
 
@@ -2535,7 +2545,7 @@ impl<'a> Compiler<'a> {
                 c.i += 1;
                 if let Some(s) = self.scopes.iter().rev().find_map(|e| e.strings.get(&name)) {
                     (Some(interned(s)).filter(|s| !s.is_empty()), None)
-                } else if let Some(k) = self.scopes.iter().rev().find_map(|e| e.contents.get(&name)) {
+                } else if let Some(k) = self.kept_text(&name) {
                     match k {
                         Content::Literal(s) => (Some(interned(s)).filter(|s| !s.is_empty()), None),
                         Content::Live(t) => (None, Some(*t)),
@@ -5519,7 +5529,7 @@ impl<'a> Compiler<'a> {
             Some(TokenKind::Id(name)) => {
                 let name = name.clone();
                 c.i += 1;
-                if let Some(k) = self.scopes.iter().rev().find_map(|e| e.contents.get(&name)) {
+                if let Some(k) = self.kept_text(&name) {
                     k.clone()
                 } else if let Some(t) = self.scopes.iter().rev().find_map(|e| e.strings.get(&name)).cloned() {
                     match (self.e.locale, self.versions_of(&t)) {
@@ -5536,6 +5546,12 @@ impl<'a> Compiler<'a> {
         };
         c.expect_end()?;
         Ok(k)
+    }
+
+    /// What was kept of the text parameter called `name`: the nearest one, so that a whole text
+    /// given to a component inside another is not taken for the other's, which has holes.
+    fn kept_text(&self, name: &str) -> Option<&Content> {
+        self.scopes.iter().rev().find(|e| e.strings.contains_key(name) || e.contents.contains_key(name))?.contents.get(name)
     }
 
     fn content_of_one(&self, s: &str, token: &Token) -> R<Content> {
@@ -5677,7 +5693,12 @@ impl<'a> Compiler<'a> {
         if let (Some(TokenKind::Id(n)), 1) = (c.peek(), tokens.len()) {
             // A text parameter of the component where this string is: what was passed to it.
             if let Some(e) = self.scopes.iter().rev().find(|e| e.strings.contains_key(n)) {
-                return Ok(match e.contents.get(n) {
+                // Inside another text a translated one goes as it was written, with holes or without.
+                let kept = match e.contents.get(n) {
+                    Some(Content::Translated { versions, .. }) => versions.first(),
+                    k => k,
+                };
+                return Ok(match kept {
                     Some(Content::Template(pieces)) => Piece::Span(pieces.clone()),
                     _ if e.strings[n].is_empty() => Piece::Empty,
                     _ => Piece::Literal(e.strings[n].clone()),
@@ -5762,7 +5783,7 @@ impl<'a> Compiler<'a> {
                 Some(TokenKind::Id(name)) => {
                     let name = name.clone();
                     c.i += 1;
-                    if let Some(k) = self.scopes.iter().rev().find_map(|e| e.contents.get(&name)) {
+                    if let Some(k) = self.kept_text(&name) {
                         k.clone()
                     } else if let Some(t) = self.scopes.iter().rev().find_map(|e| e.strings.get(&name)).cloned() {
                         match (self.e.locale, self.versions_of(&t)) {
@@ -5813,9 +5834,7 @@ impl<'a> Compiler<'a> {
             // `text win[i].title`: the live text at that place.
             Some(TokenKind::Id(_)) if matches!(c.tokens.get(c.i + 1).map(|x| &x.kind), Some(TokenKind::Sym("["))) => self.text_content_at(&mut c)?,
             // A component parameter that is worth a quoted text.
-            Some(TokenKind::Id(name)) if self.scopes.iter().any(|e| e.contents.contains_key(name)) => {
-                self.scopes.iter().rev().find_map(|e| e.contents.get(name)).unwrap().clone()
-            }
+            Some(TokenKind::Id(name)) if self.kept_text(name).is_some() => self.kept_text(name).unwrap().clone(),
             Some(TokenKind::Id(name)) if self.scopes.iter().any(|e| e.strings.contains_key(name)) => {
                 let s = self.scopes.iter().rev().find_map(|e| e.strings.get(name)).unwrap().clone();
                 match (self.e.locale, self.versions_of(&s)) {
@@ -6153,7 +6172,7 @@ impl<'a> Compiler<'a> {
                     let name = name.clone();
                     c.i += 1;
                     c.expect_end()?;
-                    if let Some(k) = self.scopes.iter().rev().find_map(|e| e.contents.get(&name)) {
+                    if let Some(k) = self.kept_text(&name) {
                         k.clone()
                     } else if let Some(s) = self.scopes.iter().rev().find_map(|e| e.strings.get(&name)) {
                         Content::Literal(s.clone())
@@ -7627,8 +7646,9 @@ impl<'a> Compiler<'a> {
             }
             Some("text") => match c.peek() {
                 Some(TokenKind::Str(t)) => {
-                    if let template @ Content::Template(_) = self.content_of(t, &c.tokens[c.i])? {
-                        env.contents.insert(name.clone(), template);
+                    let k = self.content_of(t, &c.tokens[c.i])?;
+                    if with_holes(&k) {
+                        env.contents.insert(name.clone(), k);
                     }
                     env.strings.insert(name.clone(), t.clone());
                     c.i += 1;
@@ -7694,8 +7714,9 @@ impl<'a> Compiler<'a> {
         match c.peek() {
             Some(TokenKind::Str(t)) => {
                 // The holes talk about the names from here, not those from inside the component.
-                if let template @ Content::Template(_) = self.content_of(t, &c.tokens[c.i])? {
-                    env.contents.insert(p.clone(), template);
+                let k = self.content_of(t, &c.tokens[c.i])?;
+                if with_holes(&k) {
+                    env.contents.insert(p.clone(), k);
                 }
                 env.strings.insert(p.clone(), t.clone());
                 c.i += 1;
@@ -7739,7 +7760,11 @@ impl<'a> Compiler<'a> {
                 c.i += 1;
             }
             Some(TokenKind::Id(x)) if alone && self.scopes.iter().any(|e| e.strings.contains_key(x)) => {
-                env.strings.insert(p.clone(), self.scopes.iter().rev().find_map(|e| e.strings.get(x)).unwrap().clone());
+                let from_outside = self.scopes.iter().rev().find(|e| e.strings.contains_key(x)).unwrap();
+                env.strings.insert(p.clone(), from_outside.strings[x].clone());
+                if let Some(k) = from_outside.contents.get(x) {
+                    env.contents.insert(p.clone(), k.clone());
+                }
                 c.i += 1;
             }
             _ => {
