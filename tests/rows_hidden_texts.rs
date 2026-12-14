@@ -38,7 +38,7 @@ fn hidden_texts_are_not_asked_for() {
     }
     c.env("HOME", &home).env("XDG_CACHE_HOME", home.join(".cache")).env("XDG_RUNTIME_DIR", home.join("run")).env("PLEAMAR_SOCKETS", home.join("run"));
     c.env("PLEAMAR_NO_SKILL_REFRESH", "1").env("PLEAMAR_SCENE_CACHE", "off").env("PLEAMAR_LIVE_VALUES", "1").env("PLEAMAR_LET_GO", "rows");
-    c.env("PLEAMAR_LAZY_ROWS", "1").env("PLEAMAR_LAZY_ROWS_LOG", "1").env("PLEAMAR_LAZY_ROWS_SECS", "0.3").env("PLEAMAR_CHECK_SHORTCUTS", "1");
+    c.env("PLEAMAR_LAZY_ROWS", "1").env("PLEAMAR_LAZY_ROWS_LOG", "1").env("PLEAMAR_LAZY_ROWS_SECS", "0.3");
     let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/rows-hidden-texts.plm");
     c.arg("--scene").arg(scene).arg("--film").arg(&frames).args(["--no-hud", "--seconds", "2.5", "--fps", "20", "--mouse", &script]);
     let done = c.output().expect("pleamar film runs");
@@ -48,4 +48,6 @@ fn hidden_texts_are_not_asked_for() {
     let asked: Vec<u64> = out.lines().filter(|l| l.contains("rows   · frame")).filter_map(|l| l.rsplit(", ").next()?.split(' ').next()?.parse().ok()).collect();
     assert!(asked.len() > 40, "a line a frame: {asked:?}");
     assert_eq!(asked[asked.len() - 8], asked[asked.len() - 1], "still, nothing more is asked for: {asked:?}");
+    // (A body a record and the few words of one in five, and no more.)
+    assert!(*asked.last().unwrap() < 2 * 120, "only what shows is asked for, once: {asked:?}");
 }
