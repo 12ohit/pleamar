@@ -185,6 +185,9 @@ pub(crate) struct Scratch {
     /// The rows that wait for a text, what their records said and the texts: until those come there
     /// is nothing to work out again.
     waits: std::collections::HashMap<usize, (u64, Vec<crate::text::LayoutKey>)>,
+    /// The texts each row measured shows, and whether they were asked for since it came within
+    /// `AHEAD_SCREENS` (`ask_ahead`).
+    words: std::collections::HashMap<usize, (bool, Vec<crate::text::LayoutKey>)>,
 }
 
 /// Works out the size of one row from its two lengths back: a property is worked out when something
@@ -205,6 +208,7 @@ struct Pull<'a> {
     unsure: bool,
     /// The texts asked for that are not here, and the measures of those that are (by place in the prototype's own).
     missing: Vec<crate::text::LayoutKey>,
+    here: Vec<crate::text::LayoutKey>,
     sizes: Vec<(usize, f32)>,
     depth: u32,
     looped: bool,
@@ -320,7 +324,7 @@ impl Pull<'_> {
         if !self.unsure {
             let key = crate::gpu::measured_key(instr, Ctx { props: &self.at.props, facts: &self.at.facts, seen: None }, self.texts);
             here = self.letters.measure(key.clone(), self.needed);
-            if here.is_none() { self.missing.push(key); }
+            if here.is_none() { self.missing.push(key); } else { self.here.push(key); }
         }
         let how = if here.is_some() { KNOWN } else { UNSURE };
         self.unsure |= here.is_none();
@@ -739,11 +743,11 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         let plan = &rt.plans[&slot.proto];
         // Its record's words, where the prototype reads the first one's; put back below.
         for &(a, b) in &slot.row_texts { texts.swap(a as usize, b as usize); }
-        let mut pull = Pull { p, plan, slot, host: props, host_facts: facts, texts, letters, at: &mut scratch, needed: now, unsure: false, missing: Vec::new(), sizes: Vec::new(), depth: 0, looped: plan.looped };
+        let mut pull = Pull { p, plan, slot, host: props, host_facts: facts, texts, letters, at: &mut scratch, needed: now, unsure: false, missing: Vec::new(), here: Vec::new(), sizes: Vec::new(), depth: 0, looped: plan.looped };
         pull.begin();
         pull.sites(scene, rt, r.slot, sites);
         let mut size = if plan.looped { [0.0; 2] } else { pull.size() };
-        let Pull { mut missing, mut sizes, looped, .. } = pull;
+        let Pull { mut missing, mut sizes, here, looped, .. } = pull;
         if looped {
             missing.clear();
             (size, sizes) = whole_way(p, plan, slot, &scratch, sites, props, facts, texts, letters, now, &mut missing);
@@ -783,6 +787,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         }
         let st = &mut rt.slots[r.slot];
         st.text_sizes = sizes;
+        scratch.words.insert(r.slot, (false, here));
         st.sized = true;
         st.measured = Some(r.key);
     }
@@ -798,6 +803,22 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         rt.slots[i].sized = true;
     }
     out
+}
+
+/// The rows the wheel is coming to were measured long ago, and their texts may have been let go
+/// since: asked for again while they are still a few screens away, so nobody waits for them.
+pub(super) fn ask_ahead(scene: &Scene, rt: &mut LazyRuntime, props: &Props, facts: &Facts, letters: &mut crate::text::Texts) {
+    let c = Ctx { props, facts, seen: None };
+    for (&i, (asked, keys)) in &mut rt.scratch.words {
+        let slot = &scene.lazy.slots[i];
+        let (Some(at), Some(scroll), Some(seen)) = (&slot.row_at, slot.row_scroll, &slot.row_seen) else { continue };
+        let near = rt.slots[i].block.is_none() && slot.present.as_ref().is_none_or(|e| e.is_true(c))
+            && (at.eval(c) - props[scroll.0 as usize].x).abs() < AHEAD_SCREENS * seen.eval(c);
+        if near && !*asked {
+            for key in keys.iter() { letters.ask_ahead(key); }
+        }
+        *asked = near;
+    }
 }
 
 /// What the sizes of the rows read (`Plan::key`), and whether each is there: see `LazyRuntime::rows_read`.

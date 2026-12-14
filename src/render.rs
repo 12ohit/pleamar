@@ -2739,6 +2739,8 @@ pub fn run(
                 }
             };
         }
+        // What this round may wait for letters, all its looks together.
+        let mut letters_left = if first_frame { 3 * LETTERS_PATIENCE } else { LETTERS_PATIENCE };
         // The heights of the rows that are not stamped, when something they read moved (`row_size`).
         // Waits for the letters of what is in sight. Whether a height changed.
         macro_rules! measure_rows {
@@ -2760,10 +2762,13 @@ pub fn run(
                     if !done.waiting {
                         break;
                     }
-                    if !wait_for_letters(&mut letters, &rx, &mut held_back, filming, Duration::from_millis(24)) {
+                    if !wait_for_letters(&mut letters, &rx, &mut held_back, filming, &mut letters_left) {
                         break;
                     }
                     draw.forget_kept_for(letters.take_arrived());
+                }
+                if $rest && turning {
+                    row_size::ask_ahead(&scene, &mut lazy_rt, &props, &facts, &mut letters);
                 }
                 resized
             }};
@@ -5967,7 +5972,7 @@ pub fn run(
                 // Their texts were never shaped: done before this paint, or the first frame a row is
                 // seen would be its boxes with no words.
                 shape_texts_of_new_rows(
-                    &scene, &mut lazy_rt, &came, &props, &facts, &texts, &mut letters, &mut draw, &rx, &mut held_back, filming,
+                    &scene, &mut lazy_rt, &came, &props, &facts, &texts, &mut letters, &mut draw, &rx, &mut held_back, filming, &mut letters_left,
                 );
             }
             if came_in || !came.is_empty() {
@@ -6454,7 +6459,7 @@ pub fn run(
             // under a millisecond—, so the row does not come out squashed and empty first.
             let mut workshop_came = false;
             if draw.measure_waiting {
-                workshop_came = wait_for_letters(&mut letters, &rx, &mut held_back, filming, MEASURE_PATIENCE);
+                workshop_came = wait_for_letters(&mut letters, &rx, &mut held_back, filming, &mut MEASURE_PATIENCE.min(letters_left));
                 letters.take_delivered();
                 if workshop_came {
                     draw.forget_kept_for(letters.take_arrived());
@@ -14109,14 +14114,23 @@ fn settle_lists(
     true
 }
 
-/// Waits (up to `most`) for the texts that are needed (`Texts::wait_needed`); a film, for all that
-/// was asked, so that each frame has the same. Whether anything arrived.
-fn wait_for_letters(letters: &mut crate::text::Texts, rx: &Receiver<ToRender>, held_back: &mut Vec<ToRender>, filming: bool, most: Duration) -> bool {
+/// What a round may wait for the letters of the rows in sight, however many times it looks. They are
+/// asked for long before (`row_size::ask_ahead`, `measure_ahead`), so it is hardly ever any of it;
+/// past it the frame is painted with what came, and the rest is drawn as it comes.
+const LETTERS_PATIENCE: Duration = Duration::from_millis(120);
+
+/// Waits (for what is `left`, which it takes from) for the texts that are needed
+/// (`Texts::wait_needed`); a film, for all that was asked, so that each frame has the same. Whether
+/// anything arrived.
+fn wait_for_letters(letters: &mut crate::text::Texts, rx: &Receiver<ToRender>, held_back: &mut Vec<ToRender>, filming: bool, left: &mut Duration) -> bool {
     if filming {
         crate::text::workshop_idle(Duration::from_secs(10));
     }
     let _lap = crate::laps::lap(crate::laps::LETTERS);
-    letters.wait_needed(rx, held_back, if filming { Duration::ZERO } else { most })
+    let from = Instant::now();
+    let arrived = letters.wait_needed(rx, held_back, if filming { Duration::ZERO } else { *left });
+    *left = left.saturating_sub(from.elapsed());
+    arrived
 }
 
 /// A text of a prototype, by its place among the instructions, or a group that may hide some:
@@ -14212,6 +14226,7 @@ fn shape_texts_of_new_rows(
     rx: &Receiver<ToRender>,
     held_back: &mut Vec<ToRender>,
     filming: bool,
+    letters_left: &mut Duration,
 ) {
     let _lap = crate::laps::lap(crate::laps::SHAPE);
     let c = Ctx { props, facts, seen: None };
@@ -14241,7 +14256,7 @@ fn shape_texts_of_new_rows(
             }
             !missing.is_empty()
         });
-        if !waiting || !wait_for_letters(letters, rx, held_back, filming, Duration::from_millis(24)) {
+        if !waiting || !wait_for_letters(letters, rx, held_back, filming, letters_left) {
             break;
         }
         draw.forget_kept_for(letters.take_arrived());

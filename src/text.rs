@@ -1389,7 +1389,7 @@ impl Typesetter {
                 self.masks.most = self.shelves.most;
                 return None;
             }
-            Job::Layout(key, generation) => {
+            Job::Layout(key, generation) | Job::Ahead(key, generation) | Job::Sooner(key, generation) => {
                 let layout = Arc::new(self.lay_out(&key));
                 Delivery::Layout { key, layout, generation }
             }
@@ -1503,6 +1503,10 @@ fn sheet_of(name: &str) -> Option<(u32, u32, bool, &str)> {
 
 enum Job {
     Layout(LayoutKey, u32),
+    /// The same for something not in sight yet: once nothing else is waiting.
+    Ahead(LayoutKey, u32),
+    /// One asked for `Ahead` is needed now: it goes with the rest, if it is not done.
+    Sooner(LayoutKey, u32),
     Images(Vec<(ImageSource, (u32, u32))>, u32),
     /// A live picture, and how many real pixels the live pictures seen now take with it: whether
     /// a full atlas grows for them (`Typesetter::reserve_live`).
@@ -1516,6 +1520,55 @@ enum Job {
     Rebuild(WorkingSet, Vec<(ImageSource, (u32, u32))>, u32),
     /// Fonts a scene brings with it: read once, and kept for the next scenes.
     Fonts(Vec<std::path::PathBuf>),
+}
+
+/// The workshop's jobs, in the order they are done: what is in sight as it was asked for, and what
+/// is further on (`Job::Ahead`) after it.
+#[derive(Default)]
+struct Queue {
+    now: std::collections::VecDeque<Job>,
+    later: std::collections::VecDeque<(LayoutKey, u32)>,
+}
+
+impl Queue {
+    fn put(&mut self, job: Job) {
+        // (A job that is let go counts as done, see `workshop_idle`.)
+        let mut let_go = 0;
+        match job {
+            Job::Ahead(key, generation) => self.later.push_back((key, generation)),
+            Job::Sooner(key, generation) => {
+                let_go = 1;
+                if let Some(k) = self.later.iter().position(|l| l.1 == generation && l.0 == key) {
+                    self.later.remove(k);
+                    self.now.push_back(Job::Layout(key, generation));
+                }
+            }
+            // Another atlas: what was asked for the one before is asked for again.
+            Job::Clear(_) | Job::Rebuild(..) => {
+                let_go = self.later.len() as u64;
+                self.later.clear();
+                self.now.push_back(job);
+            }
+            job => self.now.push_back(job),
+        }
+        JOBS_DONE.fetch_add(let_go, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The next one to do; `None`, the render is gone.
+    fn next(&mut self, jobs: &Receiver<Job>) -> Option<Job> {
+        loop {
+            while let Ok(job) = jobs.try_recv() {
+                self.put(job);
+            }
+            if let Some(job) = self.now.pop_front() {
+                return Some(job);
+            }
+            if let Some((key, generation)) = self.later.pop_front() {
+                return Some(Job::Ahead(key, generation));
+            }
+            self.put(jobs.recv().ok()?);
+        }
+    }
 }
 
 /// What the workshop hands back, with whatever it painted along the way.
@@ -1580,7 +1633,8 @@ pub struct Texts {
     came: u64,
     came_before: u64,
     layouts_full: usize,
-    requested: HashSet<LayoutKey>,
+    /// Asked for and not here yet: whether only for something further on (`Job::Ahead`).
+    requested: HashMap<LayoutKey, bool>,
     /// How many were ever asked of the workshop.
     asked: u64,
     /// The last layout shown at each place in the scene: it is what is
@@ -1805,7 +1859,8 @@ impl Texts {
             .name("workshop".into())
             .spawn(move || {
                 let mut t = Typesetter::new();
-                for job in jobs {
+                let mut queue = Queue::default();
+                while let Some(job) = queue.next(&jobs) {
                     let parcel = t.work(job);
                     // Through the usual channel, which also wakes the render up if it was asleep.
                     if let Some(parcel) = parcel
@@ -1821,7 +1876,7 @@ impl Texts {
     }
 
     fn new(to_workshop: Sender<Job>) -> Self {
-        Texts { to_workshop, layouts: HashMap::new(), came: 0, came_before: 0, layouts_full: LAYOUTS_KEPT, requested: HashSet::new(), asked: 0, last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: InUse::default(), recording: None, layouts_made: 0, unrecorded: Vec::new(), exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), needed: HashSet::new(), ahead: HashSet::new(), delivered: false, over: false }
+        Texts { to_workshop, layouts: HashMap::new(), came: 0, came_before: 0, layouts_full: LAYOUTS_KEPT, requested: HashMap::new(), asked: 0, last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: InUse::default(), recording: None, layouts_made: 0, unrecorded: Vec::new(), exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), needed: HashSet::new(), ahead: HashSet::new(), delivered: false, over: false }
     }
 
     pub fn scale(&self) -> f32 {
@@ -1883,7 +1938,7 @@ impl Texts {
     pub fn let_go_layouts(&mut self) {
         self.layouts = HashMap::new();
         self.last = HashMap::new();
-        self.requested = HashSet::new();
+        self.requested = HashMap::new();
         self.last_live = HashMap::new();
         self.live = HashMap::new();
     }
@@ -2196,15 +2251,39 @@ impl Texts {
     /// now is noted for `wait_needed`; any other is only asked for, ahead of time.
     pub(crate) fn measure(&mut self, key: LayoutKey, needed: bool) -> Option<(f32, f32)> {
         if let Some((m, _)) = self.layouts.get(&key) { return Some(m.size); }
-        if !self.rebuilding && self.requested.insert(key.clone()) {
-            self.asked += 1;
-            let _ = self.to_workshop_send(Job::Layout(key.clone(), self.generation));
-        }
+        self.ask(&key, !needed);
         if needed {
             self.ahead.remove(&key);
             self.needed.insert(key);
         }
         None
+    }
+
+    /// Orders a layout, once; and again if it was asked for `ahead` and is wanted now.
+    fn ask(&mut self, key: &LayoutKey, ahead: bool) {
+        if self.rebuilding {
+            return;
+        }
+        let job = match self.requested.get_mut(key) {
+            Some(was) if *was && !ahead => {
+                *was = false;
+                Job::Sooner(key.clone(), self.generation)
+            }
+            Some(_) => return,
+            None => {
+                self.asked += 1;
+                self.requested.insert(key.clone(), ahead);
+                if ahead { Job::Ahead(key.clone(), self.generation) } else { Job::Layout(key.clone(), self.generation) }
+            }
+        };
+        let _ = self.to_workshop_send(job);
+    }
+
+    /// Asks ahead for a layout known by its key, if it is not here.
+    pub(crate) fn ask_ahead(&mut self, key: &LayoutKey) {
+        if !self.layouts.contains_key(key) {
+            self.ask(key, true);
+        }
     }
 
     /// `measure` for a row attached out of sight: whether its text is here. If not, the drawing
@@ -2219,7 +2298,7 @@ impl Texts {
 
     /// Whether a layout asked for has not come yet.
     pub(crate) fn on_its_way(&self, key: &LayoutKey) -> bool {
-        self.requested.contains(key)
+        self.requested.contains_key(key)
     }
 
     /// How many layouts were ever asked of the workshop (`PLEAMAR_LAZY_ROWS_LOG`).
@@ -2296,10 +2375,7 @@ impl Texts {
             self.last.insert(place, m.clone());
             return (Some(m.clone()), shared, true);
         }
-        if !self.rebuilding && self.requested.insert(key.clone()) {
-            self.asked += 1;
-            let _ = self.to_workshop_send(Job::Layout(key.clone(), self.generation));
-        }
+        self.ask(&key, self.ahead.contains(&key));
         let last = self.last.get(&place).cloned();
         // With nothing to show in its place, whoever waits for the drawing's texts waits for it.
         if last.is_none() && !self.ahead.contains(&key) {
@@ -3552,6 +3628,31 @@ mod tests {
         assert!(before.elapsed() < std::time::Duration::from_secs(30), "what is out of sight is not waited for");
         assert!(matches!(held_back[..], [ToRender::SheetGone(7)]));
         assert!(texts.measure(says("in sight"), true).is_some() && !texts.measure_ahead(says("further down")));
+    }
+
+    #[test]
+    fn what_is_in_sight_goes_before_what_was_asked_ahead() {
+        let says = |text: &str| LayoutKey { text: text.into(), ..spanish() };
+        let (send, jobs) = channel();
+        let mut texts = Texts::new(send);
+        for (text, needed) in [("far", false), ("near", false), ("seen", true)] {
+            assert!(texts.measure(says(text), needed).is_none());
+        }
+        // It came into sight before it was done: it is asked for once more, and only once.
+        for _ in 0..2 {
+            assert!(texts.measure(says("near"), true).is_none());
+        }
+        let mut queue = Queue::default();
+        let order: Vec<String> = (0..3).map(|_| match queue.next(&jobs) {
+            Some(Job::Layout(key, _) | Job::Ahead(key, _)) => key.text.to_string(),
+            _ => panic!("a layout"),
+        }).collect();
+        assert_eq!(order, ["seen", "near", "far"]);
+        assert!(jobs.try_recv().is_err() && queue.now.is_empty() && queue.later.is_empty());
+        // Another atlas: nothing of the one before is done for it.
+        texts.measure(says("further"), false);
+        texts.reset(2.0, &[], &[]);
+        assert!(matches!(queue.next(&jobs), Some(Job::Clear(_))) && queue.later.is_empty());
     }
 
     #[test]
