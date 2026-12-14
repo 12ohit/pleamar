@@ -805,6 +805,44 @@ scene S {
         }
     }
 
+    /// Only what has holes is kept apart from its string: a translated text with none can still go
+    /// through `upper`, and what a component hands to another inside it is the one it was given,
+    /// not the outer one's of the same name.
+    #[test]
+    fn a_text_given_to_a_component_is_the_nearest_and_whole_if_it_has_no_holes() {
+        use crate::scene::{Content, Instr, Piece};
+        let path = std::env::temp_dir().join(format!("pleamar-nearest-text-{}.plm", std::process::id()));
+        std::fs::write(&path, r#"language 0.15
+scene S {
+    surface { size: 200, 160; kind: window }
+    text folder = "~/Pictures"
+    component Head(s: text) { text "{upper(s)}" { at: 4, 10; size: 12; color: #ffffff } }
+    component Glyph(s: text) { text s { at: 4, 30; size: 12; color: #ffffff } }
+    component Whole(s: text) { Glyph("7") }
+    component Holes(s: text) { Glyph("8") }
+    component Inside(s: text) { text "- {s}" { at: 4, 50; size: 12; color: #ffffff } }
+    component Draws(a) { text a { at: 4, 70; size: 12; color: #ffffff } }
+    component HandsOn(b) { Draws(b) }
+    Head("Sound")
+    Whole("Sound")
+    Holes("Add pictures to {folder}")
+    Inside("Add pictures to {folder}")
+    HandsOn("Add pictures to {folder}")
+    translations es { "Sound" = "Sonido"; "Add pictures to {folder}" = "Añade imágenes a {folder}" }
+}
+"#).unwrap();
+        let read = super::read_file(path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        let (scene, _) = read.unwrap();
+        let texts: Vec<&Content> = scene.instrs.iter().filter_map(|i| if let Instr::Text { content, .. } = i { Some(content) } else { None }).collect();
+        let literal = |c: &Content, s: &str| matches!(c, Content::Literal(t) if t == s);
+        assert!(literal(texts[0], "SOUND"), "{:?}", texts[0]);
+        assert!(literal(texts[1], "7"), "{:?}", texts[1]);
+        assert!(literal(texts[2], "8"), "{:?}", texts[2]);
+        assert!(matches!(texts[3], Content::Template(p) if matches!(p.as_slice(), [Piece::Literal(_), Piece::Span(_)])), "{:?}", texts[3]);
+        assert!(matches!(texts[4], Content::Translated { versions, .. } if versions.iter().all(|v| matches!(v, Content::Template(_)))), "{:?}", texts[4]);
+    }
+
     /// Language 0.15: `image cam = stream "cam"` is a live text that says `stream:cam` and the
     /// facts the render sets for it; `hosts:` in `permissions` is read one or several to a string.
     /// A name that cannot be read as `stream.NAME.live`, or a host that is not one, is refused.
