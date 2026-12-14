@@ -2,6 +2,25 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
+- **0.9 (experimental): pleamar makes, measures and paints only what shows.**
+  - *Rows.* The rows of a long `for` in a list that scrolls are instances of one
+    row compiled once, and only those near the view are made. What a row hides
+    (`show:`, an `if`) is not made until it shows. Rows gone far are kept a
+    while, so going back does not make them again (`PLEAMAR_LAZY_ROWS_SECS`).
+  - *Moving.* What only moves, a list that scrolls or a piece that slides, is
+    placed again instead of put together again, and only what the damage touches
+    is drawn. The frost behind a glass is kept while nothing under it changed.
+  - *Resting.* The clock of a scene wakes it when something made from it
+    changes, not at every frame. What nobody sees (a wave, a blink, a bind in a
+    closed panel) sleeps.
+  - *Pieces compiled alone.* `mount "piece.plm" Piece(…) while open as p` puts in
+    a library's component that was compiled by itself and kept by its content: a
+    save of that file compiles only that file. `share` gives the pieces the
+    names of the host's colours and sizes. Reference, 5.2.
+  - To tell where a difference comes from: `PLEAMAR_LAZY_ROWS=0` makes every row,
+    and `PLEAMAR_CHECK_DIRTY=1`, `PLEAMAR_CHECK_SHORTCUTS=1` and
+    `PLEAMAR_LAZY_CHECK=1` compare each shortcut with the whole work.
+
 - **A reload gives its memory back.** Every scene is now read, worked out and
   let go on one thread, each in a heap of its own: a save, a list that grows or
   a page that opens no longer leaves the window holding what the scene before it
