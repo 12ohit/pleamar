@@ -2100,11 +2100,11 @@ pub struct LazyRuntime {
     pub last_sizes: HashMap<u32, [f32; 2]>,
     /// Whether the lists with rows as instances were placed once, after the first rows were measured (§14).
     pub(crate) plans: HashMap<u32, crate::render::row_size::Plan>,
-    /// The texts of each prototype, by their place among its instructions (`shape_texts_of_new_rows`).
-    pub(crate) proto_texts: HashMap<u32, Vec<u32>>,
-    /// Rows attached out of sight whose texts were asked for and have not all come: the round one
+    /// The texts of each prototype and the groups that may hide them (`render::TextStep`).
+    pub(crate) proto_texts: HashMap<u32, Vec<crate::render::TextStep>>,
+    /// Rows attached whose texts were asked for and have not all come, with those: the round one
     /// of them is seen waits for what it lacks.
-    pub(crate) unshaped: Vec<usize>,
+    pub(crate) unshaped: Vec<(usize, Vec<crate::text::LayoutKey>)>,
     /// What an instance of each prototype reads (`Reads`), the first time one is stamped.
     pub reads_of: HashMap<u32, std::sync::Arc<Reads>>,
     /// Added by track H: slots of a unit swapped for a new compile of it (`crate::units::reload::swap_in`),

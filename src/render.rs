@@ -8174,7 +8174,7 @@ pub fn run(
 
         if let Some(start) = row_time {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
-            println!("rows   · frame {t_total:.3} {ms:.3} ms, {} attached, {} measured", lazy_rt.total_attaches - lazy_rt.total_detaches, lazy_rt.total_measures);
+            println!("rows   · frame {t_total:.3} {ms:.3} ms, {} attached, {} measured, {} texts asked", lazy_rt.total_attaches - lazy_rt.total_detaches, lazy_rt.total_measures, letters.asked());
             let mut said = std::collections::HashSet::new();
             for s in scene.lazy.slots.iter().filter(|s| s.row).filter_map(|s| s.row_scroll) {
                 if said.insert(s.0) && let Some(p) = scene.props.get(s.0 as usize) {
@@ -14119,11 +14119,86 @@ fn wait_for_letters(letters: &mut crate::text::Texts, rx: &Receiver<ToRender>, h
     letters.wait_needed(rx, held_back, if filming { Duration::ZERO } else { most })
 }
 
+/// A text of a prototype, by its place among the instructions, or a group that may hide some:
+/// where it closes, and which step comes after it.
+pub(crate) struct TextStep {
+    at: u32,
+    group: Option<(u32, u32)>,
+}
+
+fn text_steps(instrs: &[Instr], sites: bool) -> Vec<TextStep> {
+    let mut steps = Vec::new();
+    let mut open = Vec::new();
+    for (k, i) in instrs.iter().enumerate() {
+        match i {
+            Instr::Text { .. } => steps.push(TextStep { at: k as u32, group: None }),
+            Instr::Opacity(Some(_)) | Instr::Effect(_) | Instr::Fade(_) => {
+                open.push(steps.len());
+                steps.push(TextStep { at: k as u32, group: Some((instrs.len() as u32, 0)) });
+            }
+            Instr::Opacity(None) => {
+                let Some(from) = open.pop() else { continue };
+                if steps.len() == from + 1 && !sites {
+                    steps.pop(); // (Nothing in it to jump over.)
+                } else {
+                    steps[from].group = Some((k as u32, steps.len() as u32));
+                }
+            }
+            _ => {}
+        }
+    }
+    for from in open {
+        steps[from].group = Some((instrs.len() as u32, steps.len() as u32));
+    }
+    steps
+}
+
+/// Asks for the texts of a row and of its pieces that show: those the drawing would ask for. A
+/// group that is hidden is jumped over, as it does (`DrawList::compose`), with the pieces in it.
+/// What is missing is left in `missing`.
+#[allow(clippy::too_many_arguments)]
+fn ask_texts_of_row(scene: &Scene, rt: &mut crate::lazy::LazyRuntime, root: usize, c: Ctx, texts: &[String], letters: &mut crate::text::Texts, needed: bool, missing: &mut Vec<crate::text::LayoutKey>) {
+    let mut border = vec![root];
+    let mut hidden: Vec<std::ops::Range<usize>> = Vec::new();
+    while let Some(i) = border.pop() {
+        let (Some(block), Some(proto)) = (&rt.slots[i].block, rt.slots[i].proto) else { continue };
+        let steps = rt.proto_texts.entry(proto).or_insert_with(|| text_steps(&scene.lazy.protos[proto as usize].instrs, scene.lazy.nested.contains_key(&proto)));
+        let start = block.instrs.start;
+        let mut k = 0;
+        while let Some(step) = steps.get(k) {
+            k += 1;
+            let instr = &scene.instrs[start + step.at as usize];
+            let shown = match instr {
+                Instr::Opacity(Some(e)) | Instr::Fade(e) => e.eval(c),
+                Instr::Effect(fx) => fx.alpha.eval(c),
+                Instr::Text { alpha, .. } => {
+                    let key = crate::gpu::measured_key(instr, c, texts);
+                    // (Not shown on its own, it takes its room all the same: asked for, and not waited for.)
+                    if alpha.eval(c) <= 0.001 {
+                        letters.measure_ahead(key);
+                    } else if needed {
+                        if letters.measure(key.clone(), true).is_none() { missing.push(key); }
+                    } else if !letters.measure_ahead(key.clone()) {
+                        missing.push(key);
+                    }
+                    continue;
+                }
+                _ => 1.0,
+            };
+            if shown <= 0.001 && let Some((close, past)) = step.group {
+                hidden.push(start + step.at as usize..start + close as usize + 1);
+                k = past as usize;
+            }
+        }
+        border.extend(rt.slots[i].children.iter().copied().filter(|&k| !hidden.iter().any(|h| h.contains(&scene.lazy.slots[k].at_instr))));
+    }
+}
+
 /// Rows attached by the round that follows a scroll were never drawn, so their texts were never
 /// shaped. Those of the rows in sight are shaped now and waited for, or their first frame would show
 /// the boxes and no words: a row must be complete in the frame it is first seen, at any wheel speed
-/// (`§14`). Those of the rows around it are asked for, and looked at again (`unshaped`) until they
-/// are here: one that comes into sight before its texts is waited for in that round.
+/// (`§14`). Those of the rows around it are asked for, once, and looked at again (`unshaped`) until
+/// they have come: one that comes into sight before its texts is waited for in that round.
 #[allow(clippy::too_many_arguments)]
 fn shape_texts_of_new_rows(
     scene: &Scene,
@@ -14141,38 +14216,38 @@ fn shape_texts_of_new_rows(
     let _lap = crate::laps::lap(crate::laps::SHAPE);
     let c = Ctx { props, facts, seen: None };
     let mut rows = std::mem::take(&mut rt.unshaped);
-    rows.extend_from_slice(roots);
-    rows.sort_unstable();
-    rows.dedup();
+    rows.retain(|r| rt.slots[r.0].block.is_some() && !roots.contains(&r.0));
+    let in_sight = |row: usize| filming || scene.lazy.slots[row].row_in_view.as_ref().is_none_or(|e| e.is_true(c));
     letters.ahead_anew();
+    for &row in roots {
+        let mut missing = Vec::new();
+        if !in_sight(row) {
+            ask_texts_of_row(scene, rt, row, c, texts, letters, false, &mut missing);
+            if missing.is_empty() { continue; }
+        }
+        rows.push((row, missing));
+    }
     for _ in 0..5 {
         letters.need_anew();
-        let mut missing = false;
-        rows.retain(|&root| {
-            let seen = filming || scene.lazy.slots[root].row_in_view.as_ref().is_none_or(|e| e.is_true(c));
-            let mut whole = true;
-            let mut border = vec![root];
-            while let Some(i) = border.pop() {
-                border.extend(rt.slots[i].children.iter().copied());
-                let (Some(block), Some(proto)) = (&rt.slots[i].block, rt.slots[i].proto) else { continue };
-                let its_texts = rt.proto_texts.entry(proto).or_insert_with(|| {
-                    let all = scene.lazy.protos[proto as usize].instrs.iter().enumerate();
-                    all.filter(|(_, x)| matches!(x, Instr::Text { .. })).map(|(k, _)| k as u32).collect()
-                });
-                for &k in its_texts.iter() {
-                    let instr = &scene.instrs[block.instrs.start + k as usize];
-                    let key = crate::gpu::measured_key(instr, c, texts);
-                    whole &= if seen { letters.measure(key, true).is_some() } else { letters.measure_ahead(key) };
-                }
+        let mut waiting = false;
+        rows.retain_mut(|(row, missing)| {
+            if in_sight(*row) {
+                missing.clear();
+                ask_texts_of_row(scene, rt, *row, c, texts, letters, true, missing);
+                waiting |= !missing.is_empty();
+            } else {
+                // (What came is not asked for again if it was let go since: the row would never be whole.)
+                missing.retain(|key| letters.on_its_way(key) && !letters.measure_ahead(key.clone()));
             }
-            missing |= seen && !whole;
-            !whole
+            !missing.is_empty()
         });
-        if !missing || !wait_for_letters(letters, rx, held_back, filming, Duration::from_millis(24)) {
+        if !waiting || !wait_for_letters(letters, rx, held_back, filming, Duration::from_millis(24)) {
             break;
         }
         draw.forget_kept_for(letters.take_arrived());
     }
+    // (One in sight that was waited for is the drawing's now: it asks for what it shows.)
+    rows.retain(|r| !in_sight(r.0));
     rt.unshaped = rows;
 }
 

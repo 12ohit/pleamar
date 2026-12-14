@@ -1573,8 +1573,16 @@ pub struct Parcel {
 /// The render's side: it asks, does not wait, and meanwhile shows what it had.
 pub struct Texts {
     to_workshop: Sender<Job>,
-    layouts: HashMap<LayoutKey, Arc<Layout>>,
+    /// With the order they came in (`came`).
+    layouts: HashMap<LayoutKey, (Arc<Layout>, u64)>,
+    /// How many layouts have come, how many had by the end of the last frame, and how many have
+    /// to be held for the next look at which can go (`sweep_layouts`).
+    came: u64,
+    came_before: u64,
+    layouts_full: usize,
     requested: HashSet<LayoutKey>,
+    /// How many were ever asked of the workshop.
+    asked: u64,
     /// The last layout shown at each place in the scene: it is what is
     /// seen while the new one arrives, instead of a gap.
     last: HashMap<usize, Arc<Layout>>,
@@ -1813,7 +1821,7 @@ impl Texts {
     }
 
     fn new(to_workshop: Sender<Job>) -> Self {
-        Texts { to_workshop, layouts: HashMap::new(), requested: HashSet::new(), last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: InUse::default(), recording: None, layouts_made: 0, unrecorded: Vec::new(), exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), needed: HashSet::new(), ahead: HashSet::new(), delivered: false, over: false }
+        Texts { to_workshop, layouts: HashMap::new(), came: 0, came_before: 0, layouts_full: LAYOUTS_KEPT, requested: HashSet::new(), asked: 0, last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: InUse::default(), recording: None, layouts_made: 0, unrecorded: Vec::new(), exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), needed: HashSet::new(), ahead: HashSet::new(), delivered: false, over: false }
     }
 
     pub fn scale(&self) -> f32 {
@@ -1903,6 +1911,7 @@ impl Texts {
         self.generation += 1;
         self.scale = scale;
         self.layouts.clear();
+        self.layouts_full = LAYOUTS_KEPT;
         self.layouts_made += 1;
         self.requested.clear();
         self.needed.clear();
@@ -2044,15 +2053,9 @@ impl Texts {
                 if p.exhausted {
                     return; // keep the previous complete layout until the rebuild
                 }
-                // Kept to what is drawn now. Emptied whole past 512, a window with more texts
-                // than that in sight (ola's diff page of 64 rows over its chat) lost the ones it
-                // was drawing as the others came in, asked for them again, and so on forever: the
-                // rows came out blank, or with the words they had before.
-                let seen = &self.working.layouts;
-                if self.layouts.len() >= LAYOUTS_KEPT && self.layouts.len() >= 2 * seen.iter().filter(|k| Arc::strong_count(k) > 1).count() {
-                    self.layouts.retain(|k, _| seen.get(k).is_some_and(|k| Arc::strong_count(k) > 1));
-                }
-                self.layouts.insert(key, layout);
+                self.sweep_layouts();
+                self.came += 1;
+                self.layouts.insert(key, (layout, self.came));
             }
             Delivery::Images { slots, animations, .. } => (self.images, self.animations) = (slots, animations),
             Delivery::Live { name, size, slot, .. } => {
@@ -2060,7 +2063,8 @@ impl Texts {
                 self.live.insert((name, size), slot);
             }
             Delivery::Rebuilt { snapshot, working, .. } => {
-                self.layouts = snapshot.layouts;
+                self.layouts = snapshot.layouts.into_iter().map(|(k, l)| (k, (l, self.came))).collect();
+                self.layouts_full = LAYOUTS_KEPT.max(2 * self.layouts.len());
                 self.layouts_made += 1;
                 self.images = snapshot.images;
                 self.animations = snapshot.animations;
@@ -2089,6 +2093,22 @@ impl Texts {
             }
         }
         self.sweep_pictures();
+    }
+
+    /// Kept to what is drawn now. Emptied whole past 512, a window with more texts
+    /// than that in sight (ola's diff page of 64 rows over its chat) lost the ones it
+    /// was drawing as the others came in, asked for them again, and so on forever: the
+    /// rows came out blank, or with the words they had before. And to what came last: the texts
+    /// of the rows about to come into view are asked for ahead, and nobody draws them yet.
+    fn sweep_layouts(&mut self) {
+        // (Looked at now and then besides, for a window that showed thousands and no longer does.)
+        if self.layouts.len() < if self.came.is_multiple_of(64) { LAYOUTS_KEPT } else { self.layouts_full } {
+            return;
+        }
+        let seen = &self.working.layouts;
+        let new = self.came_before.min(self.came.saturating_sub(LAYOUTS_NEW));
+        self.layouts.retain(|k, l| l.1 > new || seen.get(k).is_some_and(|k| Arc::strong_count(k) > 1));
+        self.layouts_full = LAYOUTS_KEPT.max(2 * self.layouts.len());
     }
 
     /// The pictures of their own nothing shows any more, nor will while it is
@@ -2133,6 +2153,7 @@ impl Texts {
     }
 
     pub fn end_frame(&mut self) {
+        self.came_before = self.came;
         // A live picture of its own not seen for a while (the wallpaper that
         // faded out) is forgotten, and asked for again if it comes back.
         let any = self.live.values().flatten().any(|s| s.page > 0);
@@ -2174,8 +2195,9 @@ impl Texts {
     /// drawing place: it never answers with another record's last layout. One that is `needed`
     /// now is noted for `wait_needed`; any other is only asked for, ahead of time.
     pub(crate) fn measure(&mut self, key: LayoutKey, needed: bool) -> Option<(f32, f32)> {
-        if let Some(m) = self.layouts.get(&key) { return Some(m.size); }
+        if let Some((m, _)) = self.layouts.get(&key) { return Some(m.size); }
         if !self.rebuilding && self.requested.insert(key.clone()) {
+            self.asked += 1;
             let _ = self.to_workshop_send(Job::Layout(key.clone(), self.generation));
         }
         if needed {
@@ -2193,6 +2215,16 @@ impl Texts {
             self.ahead.insert(key);
         }
         here
+    }
+
+    /// Whether a layout asked for has not come yet.
+    pub(crate) fn on_its_way(&self, key: &LayoutKey) -> bool {
+        self.requested.contains(key)
+    }
+
+    /// How many layouts were ever asked of the workshop (`PLEAMAR_LAZY_ROWS_LOG`).
+    pub(crate) fn asked(&self) -> u64 {
+        self.asked
     }
 
     /// From here on what is missing is noted anew (see `wait_needed`).
@@ -2260,11 +2292,12 @@ impl Texts {
     /// and not the last one seen at that place.
     pub fn layout_and_key(&mut self, place: usize, key: LayoutKey) -> (Option<Arc<Layout>>, Arc<LayoutKey>, bool) {
         let shared = self.in_use(&key);
-        if let Some(m) = self.layouts.get(&key) {
+        if let Some((m, _)) = self.layouts.get(&key) {
             self.last.insert(place, m.clone());
             return (Some(m.clone()), shared, true);
         }
         if !self.rebuilding && self.requested.insert(key.clone()) {
+            self.asked += 1;
             let _ = self.to_workshop_send(Job::Layout(key.clone(), self.generation));
         }
         let last = self.last.get(&place).cloned();
@@ -2400,6 +2433,8 @@ const UNSEEN_FRAMES: u32 = 120;
 /// Layouts kept by the drawing's side besides those in sight: past this many (or twice what is in
 /// sight), only those in sight stay.
 const LAYOUTS_KEPT: usize = 512;
+/// The last ones that came are kept however many there are: a few screens of rows not drawn yet.
+const LAYOUTS_NEW: u64 = 192;
 
 /// A GIF, an animated PNG or an animated WebP, frame by frame, fitted like
 /// `rasterize_image` and premultiplied, each with how long it lasts. `None`

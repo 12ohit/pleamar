@@ -1,0 +1,62 @@
+// expect: ok
+language 0.14
+// Rows that hold far more texts than they show (`tests/rows_hidden_texts.rs`): between those in
+// sight and around, thousands of hidden ones. Only what shows is asked of the workshop, once.
+scene RowsHiddenTexts {
+    surface { size: 420, 480 }
+    model said max 160 { id: number; body: text; card: number; faint: number }
+    event open ->
+    box { from: 0, 0; size: 420, 480; color: #14171b }
+    column chat { at: 10, 10; view: 400, 460; gap: 6; padding: 4; stick: end; keep: visible; step: 120
+        for m in said key m.id {
+            column { gap: 2; padding: 3; fill: #242831
+                text m.body { width: 360; size: 12; lines: 0; markdown: true; color: #e8eef4 }
+                group { size: 300, 14; opacity: m.faint
+                    text "faint {m.id, 0}" { at: 0, 0; size: 11; color: #a0b0c0 }
+                }
+                column { show: m.card > 0; gap: 2
+                    text "card {m.id, 0} line 1" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 2" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 3" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 4" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 5" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 6" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 7" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 8" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 9" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 10" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 11" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 12" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 13" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 14" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 15" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 16" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 17" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 18" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 19" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 20" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 21" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 22" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 23" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 24" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 25" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 26" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 27" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 28" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 29" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 30" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 31" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 32" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 33" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 34" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 35" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 36" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 37" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 38" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 39" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                    text "card {m.id, 0} line 40" { width: 300; size: 11; lines: 0; markdown: true; color: #c0d0e0 }
+                }
+            }
+        }
+    }
+}
