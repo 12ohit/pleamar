@@ -1,0 +1,31 @@
+// expect: ok
+language 0.14
+// A small face that goes by the scene's `time` and stands still most of it: a blink every four
+// seconds, a hop every three, a picture that changes cell, a look to a side, and a timer in
+// whole seconds. The scene wakes when one of them changes and rests between (render.rs,
+// `ClockFed`; tests/clock_rests.rs counts the rounds and films it against every frame made).
+scene ClockRests {
+    surface { size: 240, 120; kind: window; title: "clock rests" }
+    fact awake = true
+    // Read in several places, and through one another: worked out in properties of their own.
+    let phase = mod(time + 0.5, 4)
+    let shut = if(awake, if(phase < 0.18, 1, if(phase > 2 and phase < 2.12, 1, 0)), 1)
+    let hop = smooth(0, 0.12, mod(time, 3)) * (1 - smooth(0.12, 0.3, mod(time, 3)))
+    let side = pick(floor(mod(time, 6) / 2), -3, 0, 3) * (1 - shut) + clamp(time - 100, 0, 1) * 4
+    prop lean = 0
+    follow lean = if(mod(time, 6) > 5, 8, 0)
+    zone box z { from: 0, 0; size: 240, 120 }
+    on press z { toggle awake }
+    group { move: lean, -10 * hop
+        ellipse { at: 60, 60; radius: 24 + hop * 2; color: #7fd1b9 }
+        box { from: 48 + side, 52; size: 6, 12 * (1 - shut) + 1; color: #10302a }
+        box { from: 66 + side, 52; size: 6, 12 * (1 - shut) + 1; color: #10302a }
+    }
+    box { from: 110 + mod(floor(time * 2), 5) * 12, 30; size: 10, 10; color: #cc8844 }
+    // Moving all the time, and not shown.
+    group { show: awake == false
+        box { from: 110 + sin(time * 90) * 6, 50; size: 10, 10; color: #8844cc }
+    }
+    text "{time}" { at: 120, 80; size: 14; color: #ffffff }
+    text "{time, time}" { at: 170, 80; size: 14; color: #ffffff }
+}

@@ -697,6 +697,8 @@ pub fn run(
     // Who would see what a blink, a wave or a spin moves (see `Onlookers`).
     let mut onlookers = Onlookers::default();
     let mut sleepers = Sleepers::default();
+    // What is made from the scene's `time` (see `ClockFed`).
+    let mut clock_fed = ClockFed::default();
     let mut pending_queries: Vec<(&'static str, std::sync::mpsc::Sender<String>)> = Vec::new();
     let mut pending: Vec<(Instant, Transition)> = Vec::new();
     let mut layers: Vec<LayerState> = Vec::new();
@@ -789,6 +791,9 @@ pub fn run(
     // till its next step: from when (the `seen` of the round that rested). The next round
     // moves it on by all that went by, not by a refresh as anything else that turns.
     let mut clock_owed: Option<Instant> = None;
+    // (`PLEAMAR_CHECK_SHORTCUTS`, filmed: a film makes every frame.) Where the scene would have
+    // rested, until when: up to there nothing drawn may change.
+    let mut rests_until: Option<Instant> = None;
     let mut period_ms = 16.7f32;
     let mut last_presented = crate::clock::now();
     // When the compositor last showed a frame of the sheet that sets the
@@ -6403,6 +6408,7 @@ pub fn run(
                 eprintln!("check dirty · whether the drawing's properties hold: by what was written {}, by all of them {full}", !full);
             }
         }
+        clock_fed.update(&scene, &readers, lazy_rt.generation);
         // (Both taken: what arrived is in the drawing put together now.)
         let delivered = letters.take_delivered();
         let same_scene = !delivered
@@ -6435,7 +6441,7 @@ pub fn run(
             if reader_on && !draw.collect_texts {
                 reader_dirty = true;
             }
-            compose_seen.watch_clock(scene.clock.map(|p| p.0));
+            compose_seen.watch_clock(scene.clock.map(|p| p.0), &clock_fed.lets);
             compose_seen.reset(facts.len(), props.len());
             let covers = |v: &crate::gpu::View| covers_its_monitor(&scene, v);
             draw.screen_edges = sheets.iter().any(|s| s.open) && sheets.iter().filter(|s| s.open).all(|s| covers(&s.view));
@@ -6470,7 +6476,7 @@ pub fn run(
                     measured_in_frame = true;
                     rebind(&scene.behaviors, &awake, &mut binds_walk, &mut readers, &mut follows, &mut props, &mut facts, &absent_behaviors, &sleepers);
                 }
-                compose_seen.watch_clock(scene.clock.map(|p| p.0));
+                compose_seen.watch_clock(scene.clock.map(|p| p.0), &clock_fed.lets);
                 compose_seen.reset(facts.len(), props.len());
                 props.take_written(LOOK_DRAW, &mut draw_take);
                 draw.written.extend_from_slice(&draw_take);
@@ -6523,7 +6529,7 @@ pub fn run(
                         }
                     }
                     rebind(&scene.behaviors, &awake, &mut binds_walk, &mut readers, &mut follows, &mut props, &mut facts, &absent_behaviors, &sleepers);
-                    compose_seen.watch_clock(scene.clock.map(|p| p.0));
+                    compose_seen.watch_clock(scene.clock.map(|p| p.0), &clock_fed.lets);
                     compose_seen.reset(facts.len(), props.len());
                     props.take_written(LOOK_DRAW, &mut draw_take);
                     draw.written.extend_from_slice(&draw_take);
@@ -6560,7 +6566,7 @@ pub fn run(
             }
             // With stretches copied: put together whole again, and compared.
             if check_shortcuts && draw.copied.0 > 0 {
-                compose_seen.watch_clock(scene.clock.map(|p| p.0));
+                compose_seen.watch_clock(scene.clock.map(|p| p.0), &clock_fed.lets);
                 compose_seen.reset(facts.len(), props.len());
                 if let Some(diff) = draw.check_copy(|d| d.compose(to_paint, Ctx { seen: Some(&compose_seen), ..c }, &texts, &mut letters, view.clone(), size, op.hud)) {
                     eprintln!("check  · stretches copied from the frame before are not what putting it together gives: {diff}");
@@ -6797,26 +6803,45 @@ pub fn run(
         // together read it, something outside the drawing names it, or it feeds one of those.
         onlookers.begin(&scene);
         let mut unseen_moving = 0;
-        let (clock_steady, clock_next) = compose_seen.clock_reads();
         // (While `probe` measures: the names of what moved where something sees it.)
         let mut probe_moving: Vec<(&'static str, usize)> = Vec::new();
         for (p, what) in moved_by.drain(..) {
             if alive && !timing && probe.is_none() {
                 break;
             }
-            // The scene's `time`, read by the drawing only in steps (a sticker's `cell:
-            // floor(time * 12)`) and by nothing else: no round until the next step, which is
-            // an appointment. Twelve rounds a second for it, not the monitor's 165.
-            if scene.clock == Some(p) && !clock_steady && clock_speed > 0.0 && compose_seen.read_prop(p.0 as usize) == Some(true) && !onlookers.seen_besides_drawing(p.0, &compose_seen) {
-                clock_stepped = true;
-                if clock_next.is_finite() {
-                    let left = ((clock_next - props[p.0 as usize].x) / clock_speed).clamp(0.0, 3600.0);
-                    appointments.push(seen + Duration::from_secs_f32(left));
-                    if timing && !alive_by.iter().any(|w| w.starts_with("(not for)")) {
-                        alive_by.push("(not for) time, read only in steps: woken at each".to_owned());
+            // A `let` made from the scene's `time` moves with it: what it is worth to go round for
+            // is the clock's to say. (What else goes into it says its own.)
+            if clock_speed > 0.0 && scene.clock != Some(p) && clock_fed.lets.has(p.0) {
+                continue;
+            }
+            // The scene's `time`, where all that is seen of it stands still for a while (a
+            // sticker's `cell: floor(time * 12)`, a blink `mod(time, 4) < 0.2`): no round until
+            // some of it changes, which is an appointment. Two rounds every four seconds for that
+            // blink, not the monitor's 165 each second.
+            if scene.clock == Some(p) && clock_speed > 0.0 && onlookers.seen(p.0, &compose_seen) {
+                match clock_fed.next(&scene, &mut onlookers, &compose_seen, &sleepers, lazy_rt.slot_props(&scene), Ctx { props: &props, facts: &facts, seen: None }) {
+                    Ok(next) => {
+                        clock_stepped = true;
+                        if next.is_finite() {
+                            let left = ((next - props[p.0 as usize].x) / clock_speed).clamp(0.0, 3600.0);
+                            appointments.push(seen + Duration::from_secs_f32(left));
+                        }
+                        if timing {
+                            alive_by.push("(not for) time, that only wakes it when something made from it changes".to_owned());
+                        }
+                        continue;
+                    }
+                    Err(who) => {
+                        if timing {
+                            alive_by.push(format!("{what} {} ({who})", scene.props[p.0 as usize].0));
+                        }
+                        alive = true;
+                        if probe.is_some() && probe_moving.len() < 32 {
+                            probe_moving.push((what, p.0 as usize));
+                        }
+                        continue;
                     }
                 }
-                continue;
             }
             if onlookers.seen(p.0, &compose_seen) {
                 alive = true;
@@ -6982,6 +7007,13 @@ pub fn run(
             }
             known
         };
+        if let Some(until) = rests_until.take()
+            && seen + Duration::from_millis(1) < until
+            && sec_messages == 0
+            && !changed.is_empty()
+        {
+            eprintln!("check  · the scene would have rested {:.0} ms more, and {} pieces changed at {t_total:.3} s", (until - seen).as_secs_f64() * 1000.0, changed.len());
+        }
         // A press's light and its ripple are seen only on the glass that catches
         // them: those boxes change, not the whole of every open sheet (issue
         // 109). With none, there is nothing to light and nothing to wait for.
@@ -8426,8 +8458,8 @@ pub fn run(
             cycle.close();
         }
         // A spring nobody sees does not keep it going either: it is put where it was going.
-        if !op.no_vsync
-            && !(alive || film_only)
+        let still = !op.no_vsync
+            && !alive
             && !something_happened
             && finger_light == 0.0
             && ripple.is_none()
@@ -8435,8 +8467,11 @@ pub fn run(
             && !region_changes
             && !measure_changed
             && !keyboard_changed
-            && props.maybe_moving().iter().all(|&k| props[k as usize].at_rest() || !onlookers.seen(k, &compose_seen))
-        {
+            && props.maybe_moving().iter().all(|&k| props[k as usize].at_rest() || !onlookers.seen(k, &compose_seen));
+        if still && film_only && check_shortcuts {
+            rests_until = Some(appointments.iter().min().copied().unwrap_or(now + Duration::from_secs(3600)));
+        }
+        if still && !film_only {
             props.settle_all();
             if clock_stepped {
                 clock_owed = Some(seen);
@@ -8624,6 +8659,97 @@ fn blink_due(behavior: &Behavior, (next, since): &(Instant, Option<Instant>)) ->
         Some(d) => *d + Duration::try_from_secs_f32(*duration).unwrap_or_default(),
         None => *next,
     })
+}
+
+/// What is made from the scene's `time`: the `let`s it goes into, directly or through others, and
+/// the `follow`s, sorts and keyed lists that read it or one of them. With it, how long what
+/// anyone sees of the clock stands still is asked of each expression (`Expr::still_until`): the
+/// soonest of them all to change is when the clock has to wake the scene, and no round before.
+#[derive(Default)]
+struct ClockFed {
+    /// The behaviors it was worked out for, and the parts that had come and gone by then.
+    of: (usize, u64, Option<PropId>),
+    lets: std::sync::Arc<crate::scene::ClockLets>,
+    others: Vec<u32>,
+    /// All that those write.
+    written: std::collections::HashSet<u32, ByNumber>,
+}
+
+impl ClockFed {
+    fn update(&mut self, scene: &Scene, readers: &Readers, generation: u64) {
+        let of = (readers.of, generation, scene.clock);
+        if self.of == of {
+            return;
+        }
+        self.of = of;
+        self.others.clear();
+        self.written.clear();
+        let mut lets = crate::scene::ClockLets::default();
+        let mut gone = std::collections::HashSet::<u32, ByNumber>::default();
+        let mut reads: Vec<u32> = scene.clock.iter().map(|p| p.0).collect();
+        while let Some(p) = reads.pop() {
+            for &k in readers.props.get(p as usize).map_or(&[][..], Vec::as_slice) {
+                let Some(b) = scene.behaviors.get(k as usize).filter(|_| gone.insert(k)) else { continue };
+                if let Behavior::Bind { prop, to } = b {
+                    lets.put(prop.0, to);
+                    reads.push(prop.0);
+                } else {
+                    self.others.push(k);
+                }
+                for_each_written(b, |w| {
+                    self.written.insert(w.0);
+                });
+            }
+        }
+        self.lets = std::sync::Arc::new(lets);
+    }
+
+    /// The value of the clock at which something seen of what it goes into may change; or who
+    /// goes with it all the time.
+    fn next(&self, scene: &Scene, onlookers: &mut Onlookers, drawn: &crate::scene::Seen, sleepers: &Sleepers, conditions: &[u32], c: Ctx) -> Result<f32, &'static str> {
+        let Some(clock) = scene.clock.map(|p| p.0) else { return Ok(f32::INFINITY) };
+        let (moving, mut next) = drawn.clock_reads();
+        if moving {
+            return Err("the drawing");
+        }
+        let mut still = |e: &Expr, who: &'static str| match e.still_until(c, clock, &self.lets) {
+            Some((_, until)) => {
+                next = next.min(until);
+                Ok(())
+            }
+            None => Err(who),
+        };
+        for p in std::iter::once(clock).chain(self.lets.props()) {
+            // Named by a zone, a rule, a surface; or by the condition of a branch.
+            if onlookers.outside.get(p as usize).copied().unwrap_or(true) || conditions.binary_search(&p).is_ok() {
+                still(&Expr::P(PropId(p)), "a zone, a rule, a surface or a branch")?;
+            }
+            // By a behavior that is none of these: a wave as tall as it says, a spin as fast.
+            for q in onlookers.fed_by(p) {
+                if !self.written.contains(&q) && onlookers.seen(q, drawn) {
+                    still(&Expr::P(PropId(p)), "a wave, a spin or a gaze")?;
+                }
+            }
+        }
+        for &k in &self.others {
+            if sleepers.asleep(k as usize) {
+                continue;
+            }
+            let mut seen = false;
+            for_each_written(&scene.behaviors[k as usize], |q| seen |= onlookers.seen(q.0, drawn));
+            if !seen {
+                continue;
+            }
+            const WHO: &str = "a follow or a list";
+            match &scene.behaviors[k as usize] {
+                Behavior::Follow { to, .. } => still(to, WHO)?,
+                Behavior::Sort { keys, .. } => keys.iter().flatten().try_for_each(|e| still(e, WHO))?,
+                Behavior::Places { places, lengths, start, .. } => places.iter().chain(lengths).chain([&**start]).try_for_each(|e| still(e, WHO))?,
+                _ => return Err(WHO),
+            }
+        }
+        Ok(next)
+    }
 }
 
 /// The soonest it is found again which of those awake nobody sees (`Sleepers::look`).
@@ -11989,11 +12115,14 @@ impl Onlookers {
         self.seen_by(prop, drawn, true)
     }
 
-    /// Whether something but the drawing's own reads of it sees that property: something
-    /// outside the drawing names it, or it feeds something seen. The scene's `time` read by
-    /// the drawing only in steps (`floor(time * 12)`) is seen only when a step comes.
-    fn seen_besides_drawing(&mut self, prop: u32, drawn: &crate::scene::Seen) -> bool {
-        self.seen_by(prop, drawn, false)
+    /// What the behaviors that read that property write.
+    fn fed_by(&self, prop: u32) -> Vec<u32> {
+        let p = prop as usize;
+        let fixed = match (self.starts.get(p), self.starts.get(p + 1)) {
+            (Some(a), Some(b)) => &self.feeds[*a as usize..*b as usize],
+            _ => &[],
+        };
+        fixed.iter().chain(self.extra_feeds.get(&prop).into_iter().flatten()).copied().collect()
     }
 
     fn seen_by(&mut self, prop: u32, drawn: &crate::scene::Seen, own_drawn: bool) -> bool {

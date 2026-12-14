@@ -354,11 +354,47 @@ pub struct Seen {
     logging: std::cell::Cell<bool>,
     log: std::cell::RefCell<Vec<u32>>,
     /// The scene's `time` (its property), when whoever keeps this wants its reads told apart
-    /// (`watch_clock`): read as it is (`clock_steady`), or only through a `floor(time * k)`, which
-    /// changes in steps (`clock_next`, the soonest value of `time` at which one of them changes).
+    /// (`watch_clock`): in something that changes with it (`clock_steady`), or only in what stays
+    /// as it is for a while (`clock_next`, the soonest value of `time` at which some of it may
+    /// change, see `Expr::still_until`).
     clock: Option<u32>,
     clock_steady: std::cell::Cell<bool>,
     clock_next: std::cell::Cell<f32>,
+    /// The `let`s worked out from it.
+    clock_lets: std::sync::Arc<ClockLets>,
+    /// An expression is being worked out, and whether it read the clock: what that is worth is
+    /// said of the whole of it, not of each read (`Expr::eval_watched`).
+    clock_asking: std::cell::Cell<bool>,
+    clock_touched: std::cell::Cell<bool>,
+}
+
+/// The `let`s computed in a property of their own (`Behavior::Bind`) that the scene's `time` goes
+/// into, directly or through others: read, they are read as what they are made of.
+#[derive(Default, Debug)]
+pub struct ClockLets {
+    bits: Vec<u64>,
+    of: std::collections::HashMap<u32, Expr, std::hash::BuildHasherDefault<KeyHasher>>,
+}
+
+impl ClockLets {
+    pub fn put(&mut self, prop: u32, to: &Expr) {
+        let w = prop as usize >> 6;
+        if self.bits.len() <= w {
+            self.bits.resize(w + 1, 0);
+        }
+        self.bits[w] |= 1 << (prop & 63);
+        self.of.insert(prop, to.clone());
+    }
+    #[inline]
+    pub fn has(&self, prop: u32) -> bool {
+        self.bits.get(prop as usize >> 6).is_some_and(|w| w >> (prop & 63) & 1 == 1)
+    }
+    fn get(&self, prop: u32) -> Option<&Expr> {
+        if self.has(prop) { self.of.get(&prop) } else { None }
+    }
+    pub fn props(&self) -> impl Iterator<Item = u32> + '_ {
+        self.of.keys().copied()
+    }
 }
 
 /// In `Seen`'s log, what is a fact and not a property.
@@ -399,10 +435,12 @@ impl Seen {
         self.clock_steady.set(false);
         self.clock_next.set(f32::INFINITY);
     }
-    /// Its reads of that property (the scene's `time`) told apart from here on: as it is, or
-    /// only in steps (see `Expr::eval`'s `Floor`). `None`: like any other.
-    pub fn watch_clock(&mut self, clock: Option<u32>) {
+    /// Its reads of that property (the scene's `time`) told apart from here on, and those of the
+    /// `let`s made from it: in what changes with it, or in what stays as it is for a while (see
+    /// `Expr::still_until`). `None`: like any other.
+    pub fn watch_clock(&mut self, clock: Option<u32>, lets: &std::sync::Arc<ClockLets>) {
         self.clock = clock;
+        self.clock_lets = lets.clone();
         self.clock_steady.set(false);
         self.clock_next.set(f32::INFINITY);
     }
@@ -411,9 +449,14 @@ impl Seen {
     pub fn clock(&self) -> Option<u32> {
         self.clock
     }
-    /// How the clock was read since the last `reset`: whether as it is, anywhere (then it
-    /// is seen moving all the time), and the soonest value of it at which something read
-    /// only in steps changes (infinite if nothing was).
+    /// Whether that property is the clock or a `let` made from it.
+    #[inline]
+    pub fn clock_made(&self, k: u32) -> bool {
+        self.clock == Some(k) || (self.clock.is_some() && self.clock_lets.has(k))
+    }
+    /// How the clock was read since the last `reset`: whether anywhere in what changes with it
+    /// (then it is seen moving all the time), and the soonest value of it at which something
+    /// that stood still may change (infinite if nothing does).
     pub fn clock_reads(&self) -> (bool, f32) {
         (self.clock_steady.get(), self.clock_next.get())
     }
@@ -430,10 +473,9 @@ impl Seen {
     pub fn set_clock_steady(&self, v: bool) {
         self.clock_steady.set(v);
     }
-    /// The clock read through a `floor`: it is read, as any property, and what was read
-    /// changes when the clock gets to `next`.
+    /// The clock read in what stays as it is until it gets to `next`: it is read, as any property.
     #[inline]
-    pub fn clock_step(&self, k: usize, next: f32) {
+    fn clock_step(&self, k: usize, next: f32) {
         Self::set_bit(&self.props, &self.props_on, k);
         if self.logging.get() {
             self.log.borrow_mut().push(k as u32);
@@ -455,8 +497,9 @@ impl Seen {
     #[inline]
     pub fn prop(&self, k: usize) {
         Self::set_bit(&self.props, &self.props_on, k);
-        if self.clock == Some(k as u32) {
-            self.clock_steady.set(true);
+        if self.clock_made(k as u32) {
+            // (Read by itself, out of any expression: as it is.)
+            if self.clock_asking.get() { self.clock_touched.set(true) } else { self.clock_steady.set(true) }
         }
         if self.logging.get() {
             self.log.borrow_mut().push(k as u32);
@@ -954,6 +997,10 @@ impl Kid {
 
     pub fn eval(&self, c: Ctx) -> f32 {
         self.get().eval(c)
+    }
+    #[inline]
+    fn raw(&self, c: Ctx) -> f32 {
+        self.get().raw(c)
     }
     pub fn is_true(&self, c: Ctx) -> bool {
         self.get().is_true(c)
@@ -1465,51 +1512,300 @@ impl Expr {
     }
 }
 
-/// `floor(time * k)`, `floor(k * time)`, `floor(time / k)` or `floor(time)` with the scene's
-/// clock (`Seen::watch_clock`): worked out as any `floor`, and the clock noted as read in steps,
-/// with the value of it at which this one changes (`Seen::clock_step`). A sticker's
-/// `cell: floor(time * 12)` changes twelve times a second, whatever the monitor gives: the
-/// render need not go round more often than that for it. `None` if it is not one of those:
-/// then it is worked out as usual (and the clock, if read in it, is read as it is).
-fn clock_floor(inside: &Kid, clock: u32, c: Ctx, s: &Seen) -> Option<f32> {
-    let is_clock = |k: &Kid| matches!(*k.get(), Expr::P(p) if p.0 == clock);
-    let t = c.props.get(clock as usize)?.x;
-    // What is floored, as `eval` gives it (the same operations in the same order), and how
-    // fast it goes with the clock.
-    let (value, per) = match &*inside.get() {
-        Expr::P(p) if p.0 == clock => (t, 1.0),
-        Expr::Mul(a, b) if is_clock(a) => {
-            let k = b.eval(c);
-            (t * k, k)
-        }
-        Expr::Mul(a, b) if is_clock(b) => {
-            let k = a.eval(c);
-            (k * t, k)
-        }
-        Expr::Div(a, b) if is_clock(a) => {
-            let d = b.eval(c);
-            (t / d, 1.0 / d)
-        }
-        _ => return None,
-    };
-    let floor = value.floor();
-    // The clock goes forwards: going up, the next whole number; going down, below this one.
-    // A little after it, so that the round that wakes for it finds it already changed.
-    let next = if per > 0.0 && per.is_finite() {
-        (floor + 1.0) / per
-    } else if per < 0.0 && per.is_finite() {
-        floor / per
-    } else if per == 0.0 {
-        f32::INFINITY
-    } else {
-        f32::NAN
-    };
-    s.clock_step(clock as usize, next + 1e-4 + next.abs() * 1e-6);
-    Some(floor)
+/// From what to what something may go while the clock goes from where it is to somewhere ahead.
+type Span2 = (f32, f32);
+/// Nothing is known of it.
+const ANY: Span2 = (f32::NEG_INFINITY, f32::INFINITY);
+
+/// The clock going from `from` (where it is, or a little ahead) to `to`, and the `let`s made from it already looked at for that
+/// stretch of it.
+struct Ahead<'a> {
+    clock: u32,
+    from: f32,
+    to: f32,
+    lets: &'a ClockLets,
+    known: std::cell::RefCell<std::collections::HashMap<u32, Span2, std::hash::BuildHasherDefault<KeyHasher>>>,
+}
+
+/// A range from two ends in any order; anything if one is not a number.
+fn span_of(ends: &[f32]) -> Span2 {
+    if ends.iter().any(|v| v.is_nan()) {
+        return ANY;
+    }
+    ends.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |r, &v| (r.0.min(v), r.1.max(v)))
+}
+
+/// A condition: sure, sure not, or either.
+fn yes_no(yes: bool, no: bool) -> Span2 {
+    if yes { (1.0, 1.0) } else if no { (0.0, 0.0) } else { (0.0, 1.0) }
+}
+
+/// The sine, in degrees, over a range of them.
+fn sin_span(a: Span2) -> Span2 {
+    if !(a.1 - a.0 < 360.0) {
+        return (-1.0, 1.0);
+    }
+    let mut r = span_of(&[a.0.to_radians().sin(), a.1.to_radians().sin()]);
+    // (A hair wider: near its tops the sine of a float is not exactly in order.)
+    (r.0, r.1) = (r.0 - 1e-6, r.1 + 1e-6);
+    let passes = |top: f32| ((a.0 - top) / 360.0).ceil() <= ((a.1 - top) / 360.0).floor();
+    (if passes(-90.0) { -1.0 } else { r.0 }, if passes(90.0) { 1.0 } else { r.1 })
 }
 
 impl Expr {
     pub fn eval(&self, c: Ctx) -> f32 {
+        match c.seen {
+            Some(s) if s.clock.is_some() => self.eval_watched(c, s, None),
+            _ => self.raw(c),
+        }
+    }
+    /// Worth the same, and how it read the clock noted (`Seen::watch_clock`): if it stays as it
+    /// is for a while —a `floor(time * 12)`, a blink `mod(time, 4) < 0.2`, an ease that has
+    /// ended—, until when; if not, that it goes with it.
+    fn eval_watched(&self, c: Ctx, s: &Seen, shown: Option<&dyn Fn(Kid) -> Expr>) -> f32 {
+        s.clock_asking.set(true);
+        s.clock_touched.set(false);
+        let v = self.raw(c);
+        s.clock_asking.set(false);
+        if s.clock_touched.get() {
+            let clock = s.clock.expect("watched");
+            let of = shown.map(|f| f(Kid::new(self.clone())));
+            let e = of.as_ref().unwrap_or(self);
+            // (Once seen moving, the rest does not matter: only that it was read.)
+            let next = if s.clock_steady.get() { None } else { e.still_until(Ctx { seen: None, ..c }, clock, &s.clock_lets) };
+            s.clock_step(clock as usize, next.map_or(f32::NAN, |(_, next)| next));
+            // What it needs to stay so is read too, though it was not reached now.
+            if let Some((sure, _)) = next {
+                s.clock_asking.set(true);
+                e.span(c, &Ahead { clock, from: c.props[clock as usize].x, to: sure, lets: &s.clock_lets, known: Default::default() });
+                s.clock_asking.set(false);
+            }
+        }
+        v
+    }
+    /// Worth the same, for a text that writes it with so many decimals: until it would say other
+    /// than it says, it stands still (a timer's `{time - start}`, once a second).
+    pub fn eval_written(&self, c: Ctx, decimals: u8) -> f32 {
+        let Some(s) = c.seen.filter(|s| s.clock.is_some()) else { return self.raw(c) };
+        // (And which side of nothing it is on: `-0` is written so.)
+        self.eval_watched(c, s, Some(&|x| {
+            let side = Expr::Mul(Kid::new(Expr::K(0.25)), Kid::new(Expr::Un(self::Un::Sign, x.clone())));
+            let whole = Expr::Un(self::Un::Round, Kid::new(Expr::Mul(x, Kid::new(Expr::K(10f32.powi(decimals as i32))))));
+            Expr::Add(Kid::new(whole), Kid::new(side))
+        }))
+    }
+    /// Worth the same, for a text that writes it as a clock does, in whole seconds.
+    pub fn eval_seconds(&self, c: Ctx) -> f32 {
+        let Some(s) = c.seen.filter(|s| s.clock.is_some()) else { return self.raw(c) };
+        self.eval_watched(c, s, Some(&|x| Expr::Floor(Kid::new(Expr::Max(x, Kid::new(Expr::K(0.0)))))))
+    }
+    /// How far the clock can go with this worth what it is worth now, all else as it is: until
+    /// where that is sure, and the value of it at which to look again (a little after it changes,
+    /// so that the round that wakes for it finds it changed). `None` if it goes with the clock.
+    pub fn still_until(&self, c: Ctx, clock: u32, lets: &ClockLets) -> Option<(f32, f32)> {
+        /// Less than a refresh of any screen.
+        const SOON: f32 = 1.0 / 256.0;
+        let now = c.props.get(clock as usize)?.x;
+        // (Between two floats there is nothing: late in the day they are further apart.)
+        let least = SOON.max(now.abs() * 1e-6);
+        let still = |from: f32, to: f32| {
+            let span = self.span(c, &Ahead { clock, from, to, lets, known: Default::default() });
+            span.0 == span.1 && span.0.is_finite()
+        };
+        let look_again = |at: f32| at + 1e-4 + at.abs() * 1e-6;
+        let mut not = now + least;
+        if !still(now, not) {
+            // About to change. And after that? If it stands still again, it was a step.
+            return still(now + least, now + 2.0 * least).then(|| (now, look_again(now + least)));
+        }
+        let mut sure;
+        loop {
+            sure = not;
+            if sure - now > 4096.0 {
+                let ever = 1e30;
+                return Some(if still(now, ever) { (ever, f32::INFINITY) } else { (sure, sure) });
+            }
+            not = now + (sure - now) * 2.0;
+            if !still(now, not) {
+                break;
+            }
+        }
+        while not - sure > 4e-5 {
+            let middle = sure + (not - sure) / 2.0;
+            if middle <= sure || middle >= not {
+                break;
+            }
+            if still(now, middle) { sure = middle } else { not = middle }
+        }
+        Some((sure, look_again(not)))
+    }
+    /// Everything it may be worth while the clock goes from `a.from` to `a.to`: never less
+    /// than that, maybe more. If both ends are the same, it stands still all the way.
+    fn span(&self, c: Ctx, a: &Ahead) -> Span2 {
+        use Expr::*;
+        let one = |r: Span2| r.0 == r.1;
+        // What goes up (or down) with what is inside: its ends are the ends.
+        let ends = |x: &Kid, f: &dyn Fn(f32) -> f32| {
+            let r = x.get().span(c, a);
+            if one(r) { let v = f(r.0); span_of(&[v]) } else { span_of(&[f(r.0), f(r.1)]) }
+        };
+        let two = |x: &Kid, y: &Kid| (x.get().span(c, a), y.get().span(c, a));
+        match self {
+            K(_) | H(_) | Vel(_) | Letter(_) | Payload => span_of(&[self.raw(c)]),
+            P(p) if p.0 == a.clock => {
+                self.raw(c);
+                (a.from, a.to)
+            }
+            P(p) => match a.lets.get(p.0) {
+                None => span_of(&[self.raw(c)]),
+                Some(e) => {
+                    if let Some(r) = a.known.borrow().get(&p.0) {
+                        return *r;
+                    }
+                    // (A `let` that names itself, through others: nothing is known.)
+                    a.known.borrow_mut().insert(p.0, ANY);
+                    let r = e.span(c, a);
+                    a.known.borrow_mut().insert(p.0, r);
+                    self.raw(c);
+                    r
+                }
+            },
+            Add(x, y) => {
+                let (x, y) = two(x, y);
+                span_of(&[x.0 + y.0, x.1 + y.1])
+            }
+            Sub(x, y) => {
+                let (x, y) = two(x, y);
+                span_of(&[x.0 - y.1, x.1 - y.0])
+            }
+            Mul(x, y) => {
+                let (x, y) = two(x, y);
+                // (By nothing it is nothing, however far the other goes.)
+                if x == (0.0, 0.0) && y != ANY || y == (0.0, 0.0) && x != ANY {
+                    return (0.0, 0.0);
+                }
+                span_of(&[x.0 * y.0, x.0 * y.1, x.1 * y.0, x.1 * y.1])
+            }
+            Div(x, y) => {
+                let (x, y) = two(x, y);
+                if !one(y) && y.0 <= 0.0 && y.1 >= 0.0 {
+                    return ANY;
+                }
+                span_of(&[x.0 / y.0, x.0 / y.1, x.1 / y.0, x.1 / y.1])
+            }
+            Min(x, y) => {
+                let (x, y) = two(x, y);
+                (x.0.min(y.0), x.1.min(y.1))
+            }
+            Max(x, y) => {
+                let (x, y) = two(x, y);
+                (x.0.max(y.0), x.1.max(y.1))
+            }
+            Abs(x) => {
+                let r = x.get().span(c, a);
+                if r.0 < 0.0 && r.1 > 0.0 { (0.0, r.1.max(-r.0)) } else { span_of(&[r.0.abs(), r.1.abs()]) }
+            }
+            Floor(x) => ends(x, &f32::floor),
+            Ceil(x) => ends(x, &f32::ceil),
+            Sin(x) | Cos(x) => {
+                let r = x.get().span(c, a);
+                let cos = matches!(self, Cos(_));
+                if one(r) {
+                    let v = r.0.to_radians();
+                    span_of(&[if cos { v.cos() } else { v.sin() }])
+                } else {
+                    let turn = if cos { 90.0 } else { 0.0 };
+                    sin_span((r.0 + turn, r.1 + turn))
+                }
+            }
+            Smoothstep(p, q, x) => ends(x, &|x| {
+                let t = ((x - p) / (q - p)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            }),
+            Mix(x, y, t) => {
+                let t = t.get().span(c, a);
+                if t == (0.0, 0.0) {
+                    return x.get().span(c, a);
+                }
+                if t == (1.0, 1.0) {
+                    return y.get().span(c, a);
+                }
+                let (x, y) = two(x, y);
+                if x == y && one(x) {
+                    return x;
+                }
+                // Each end of the way, and what is past them if `t` goes there.
+                let at = |t: f32| [x.0 + (y.0 - x.0) * t, x.0 + (y.1 - x.0) * t, x.1 + (y.0 - x.1) * t, x.1 + (y.1 - x.1) * t];
+                let (p, q) = (span_of(&at(t.0)), span_of(&at(t.1)));
+                (p.0.min(q.0), p.1.max(q.1))
+            }
+            Gt(x, y) => {
+                let (x, y) = two(x, y);
+                yes_no(x.0 > y.1, x.1 <= y.0)
+            }
+            And(x, y) => {
+                let x = x.get().span(c, a);
+                if x.1 <= 0.5 {
+                    return (0.0, 0.0);
+                }
+                let y = y.get().span(c, a);
+                yes_no(x.0 > 0.5 && y.0 > 0.5, y.1 <= 0.5)
+            }
+            Or(x, y) => {
+                let x = x.get().span(c, a);
+                if x.0 > 0.5 {
+                    return (1.0, 1.0);
+                }
+                let y = y.get().span(c, a);
+                yes_no(y.0 > 0.5, x.1 <= 0.5 && y.1 <= 0.5)
+            }
+            Not(x) => {
+                let x = x.get().span(c, a);
+                yes_no(x.1 <= 0.5, x.0 > 0.5)
+            }
+            Un(f, x) => {
+                let r = x.get().span(c, a);
+                if one(r) {
+                    return span_of(&[f.apply(r.0)]);
+                }
+                let same_whole = r.0.floor() == r.1.floor();
+                match f {
+                    self::Un::Sqrt | self::Un::Sign | self::Un::Round | self::Un::Exp | self::Un::Ln => span_of(&[f.apply(r.0), f.apply(r.1)]),
+                    self::Un::Fract | self::Un::Random if same_whole => span_of(&[f.apply(r.0), f.apply(r.1)]),
+                    self::Un::Fract | self::Un::Random => (0.0, 1.0),
+                    self::Un::Tan | self::Un::Noise => ANY,
+                }
+            }
+            Bin(f, x, y) => {
+                let (x, y) = two(x, y);
+                if one(x) && one(y) {
+                    return span_of(&[f.apply(x.0, y.0)]);
+                }
+                match f {
+                    self::Bin::Mod if one(y) && y.0 != 0.0 => {
+                        let turn = y.0.abs();
+                        let (p, q) = (f.apply(x.0, y.0), f.apply(x.1, y.0));
+                        if x.1 - x.0 < turn && p <= q && (x.0 / turn).floor() == (x.1 / turn).floor() { (p, q) } else { (0.0, turn) }
+                    }
+                    self::Bin::Pow if one(y) && (x.0 > 0.0 || x.0 == 0.0 && y.0 >= 0.0) && x.1.powf(y.0).is_finite() => span_of(&[f.apply(x.0, y.0), f.apply(x.1, y.0)]),
+                    self::Bin::Length => {
+                        let near = |r: Span2| if r.0 <= 0.0 && r.1 >= 0.0 { 0.0 } else { r.0.abs().min(r.1.abs()) };
+                        let far = |r: Span2| r.0.abs().max(r.1.abs());
+                        span_of(&[near(x).hypot(near(y)), far(x).hypot(far(y))])
+                    }
+                    _ => ANY,
+                }
+            }
+            Pick(i, options) => {
+                let i = i.get().span(c, a);
+                // (Nothing known of which: any of them.)
+                let (from, to) = if i == ANY { (0, options.len().saturating_sub(1)) } else { (pick_index(i.0, options.len()), pick_index(i.1, options.len())) };
+                options.get(from..=to).unwrap_or(&[]).iter().map(|e| e.span(c, a)).reduce(|p, q| (p.0.min(q.0), p.1.max(q.1))).unwrap_or((0.0, 0.0))
+            }
+        }
+    }
+    /// What `eval` gives, reads noted one by one.
+    fn raw(&self, c: Ctx) -> f32 {
         use Expr::*;
         match self {
             K(v) => *v,
@@ -1531,40 +1827,37 @@ impl Expr {
                 }
                 c.props[p.0 as usize].v
             }
-            Add(a, b) => a.eval(c) + b.eval(c),
-            Sub(a, b) => a.eval(c) - b.eval(c),
-            Mul(a, b) => a.eval(c) * b.eval(c),
-            Div(a, b) => a.eval(c) / b.eval(c),
-            Min(a, b) => a.eval(c).min(b.eval(c)),
-            Max(a, b) => a.eval(c).max(b.eval(c)),
-            Abs(a) => a.eval(c).abs(),
-            Floor(a) => match c.seen.and_then(|s| Some((s, s.clock()?))) {
-                Some((s, clock)) => clock_floor(a, clock, c, s).unwrap_or_else(|| a.eval(c).floor()),
-                None => a.eval(c).floor(),
-            },
-            Sin(a) => a.eval(c).to_radians().sin(),
-            Cos(a) => a.eval(c).to_radians().cos(),
-            Ceil(a) => a.eval(c).ceil(),
+            Add(a, b) => a.raw(c) + b.raw(c),
+            Sub(a, b) => a.raw(c) - b.raw(c),
+            Mul(a, b) => a.raw(c) * b.raw(c),
+            Div(a, b) => a.raw(c) / b.raw(c),
+            Min(a, b) => a.raw(c).min(b.raw(c)),
+            Max(a, b) => a.raw(c).max(b.raw(c)),
+            Abs(a) => a.raw(c).abs(),
+            Floor(a) => a.raw(c).floor(),
+            Sin(a) => a.raw(c).to_radians().sin(),
+            Cos(a) => a.raw(c).to_radians().cos(),
+            Ceil(a) => a.raw(c).ceil(),
             Smoothstep(a, b, x) => {
-                let t = ((x.eval(c) - a) / (b - a)).clamp(0.0, 1.0);
+                let t = ((x.raw(c) - a) / (b - a)).clamp(0.0, 1.0);
                 t * t * (3.0 - 2.0 * t)
             }
-            Mix(a, b, t) => match t.eval(c) {
-                0.0 => a.eval(c),
-                1.0 => b.eval(c),
+            Mix(a, b, t) => match t.raw(c) {
+                0.0 => a.raw(c),
+                1.0 => b.raw(c),
                 t => {
-                    let a = a.eval(c);
-                    a + (b.eval(c) - a) * t
+                    let a = a.raw(c);
+                    a + (b.raw(c) - a) * t
                 }
             },
-            Gt(a, b) => (a.eval(c) > b.eval(c)) as u8 as f32,
-            And(a, b) => (a.eval(c) > 0.5 && b.eval(c) > 0.5) as u8 as f32,
-            Or(a, b) => (a.eval(c) > 0.5 || b.eval(c) > 0.5) as u8 as f32,
-            Not(a) => (a.eval(c) <= 0.5) as u8 as f32,
-            Un(f, a) => f.apply(a.eval(c)),
-            Bin(f, a, b) => f.apply(a.eval(c), b.eval(c)),
+            Gt(a, b) => (a.raw(c) > b.raw(c)) as u8 as f32,
+            And(a, b) => (a.raw(c) > 0.5 && b.raw(c) > 0.5) as u8 as f32,
+            Or(a, b) => (a.raw(c) > 0.5 || b.raw(c) > 0.5) as u8 as f32,
+            Not(a) => (a.raw(c) <= 0.5) as u8 as f32,
+            Un(f, a) => f.apply(a.raw(c)),
+            Bin(f, a, b) => f.apply(a.raw(c), b.raw(c)),
             Letter(k) => LETTER.with(|l| if *k == 0 { l.get().0 } else { l.get().1 }),
-            Pick(i, options) => options.get(pick_index(i.eval(c), options.len())).map_or(0.0, |e| e.eval(c)),
+            Pick(i, options) => options.get(pick_index(i.raw(c), options.len())).map_or(0.0, |e| e.raw(c)),
             Payload => 0.0,
         }
     }
@@ -2266,10 +2559,10 @@ impl Piece {
                     }
                 }
                 Piece::Number(e, decimals) => {
-                    let _ = write!(out, "{:.*}", *decimals as usize, e.eval(c));
+                    let _ = write!(out, "{:.*}", *decimals as usize, e.eval_written(c, *decimals));
                 }
                 Piece::TimeSpan(e) => {
-                    let t = e.eval(c).max(0.0) as u64;
+                    let t = e.eval_seconds(c).max(0.0) as u64;
                     let _ = if t >= 3600 {
                         write!(out, "{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
                     } else {
@@ -4985,7 +5278,7 @@ mod tests {
         let props = animated(&[1.23, 10.0]);
         let still = animated(&[1.23, 0.0]);
         let mut seen = Seen::default();
-        seen.watch_clock(Some(0));
+        seen.watch_clock(Some(0), &Default::default());
         seen.reset(1, 2);
         {
             let c = Ctx { props: &props, facts: &[0.0], seen: Some(&seen) };
@@ -5009,11 +5302,11 @@ mod tests {
         seen.reset(1, 2);
         Expr::Floor(k(Expr::Mul(k(time()), k(Expr::P(PropId(1)))))).eval(Ctx { props: &still, facts: &[0.0], seen: Some(&seen) });
         assert_eq!(seen.clock_reads(), (false, f32::INFINITY));
-        // `sin(time)` anywhere, or `floor(time * time)`: read as it is.
+        // `sin(time)` anywhere, or `time * time`: it goes with the clock.
         Expr::Sin(k(time())).eval(Ctx { props: &props, facts: &[0.0], seen: Some(&seen) });
         assert!(seen.clock_reads().0);
         seen.reset(1, 2);
-        Expr::Floor(k(Expr::Mul(k(time()), k(time())))).eval(Ctx { props: &props, facts: &[0.0], seen: Some(&seen) });
+        Expr::Mul(k(time()), k(time())).eval(Ctx { props: &props, facts: &[0.0], seen: Some(&seen) });
         assert!(seen.clock_reads().0);
         // Not watched (any other `Seen`): a `floor` like any other, the clock read as it is.
         let mut plain = Seen::default();
@@ -5022,6 +5315,103 @@ mod tests {
         assert_eq!(Expr::Floor(k(Expr::Mul(k(time()), k(Expr::K(10.0))))).eval(c), 12.0);
         assert_eq!(plain.clock_reads(), (false, f32::INFINITY));
         assert_eq!(plain.read_prop(0), Some(true));
+    }
+
+    /// What stands still for a while says until when, through `let`s too; and it does: worked out
+    /// again a step at a time up to there, it is worth the same.
+    #[test]
+    fn what_the_clock_goes_into_says_how_long_it_stands_still() {
+        use Expr::*;
+        let k = |e: Expr| Kid::new(e);
+        let n = |v: f32| k(K(v));
+        let time = || k(P(PropId(0)));
+        let turn = |every: f32| k(Bin(super::Bin::Mod, time(), n(every)));
+        let below = |a: Kid, b: f32| k(Gt(n(b), a));
+        // prop 1: `let shut = if(mod(time, 4) < 0.2, 1, 0)`; prop 2: `let look = 3 * shut + fact 0`.
+        let shut = Mix(n(0.0), n(1.0), below(turn(4.0), 0.2));
+        let look = Add(k(Mul(n(3.0), k(P(PropId(1))))), k(H(FactId(0))));
+        let mut lets = ClockLets::default();
+        lets.put(1, &shut);
+        lets.put(2, &look);
+        let lets = std::sync::Arc::new(lets);
+        let clamp = |x: Expr, a: f32, b: f32| k(Min(k(Max(k(x), n(a))), n(b)));
+        let p = |q: u32| P(PropId(q));
+        // (what, the clock, until when: `None`, it goes with it)
+        let cases: Vec<(&str, Expr, f32, Option<f32>)> = vec![
+            ("a blink, open", shut.clone(), 1.0, Some(4.0)),
+            ("a blink, shut", shut.clone(), 4.1, Some(4.2)),
+            ("read through its let", p(1), 1.0, Some(4.0)),
+            ("and through another", p(2), 4.1, Some(4.2)),
+            ("a picture of a strip", Bin(super::Bin::Mod, k(Floor(k(Mul(time(), n(8.0))))), n(6.0)), 1.01, Some(1.125)),
+            ("an ease not begun", Smoothstep(5.0, 6.0, time()), 2.0, Some(5.0)),
+            ("an ease on its way", Smoothstep(5.0, 6.0, time()), 5.5, None),
+            ("an ease that ended", Smoothstep(5.0, 6.0, time()), 7.0, Some(f32::INFINITY)),
+            ("a hop every three seconds", Mul(n(6.0), clamp(Sub(turn(3.0), n(2.5)), 0.0, 0.5)), 3.5, Some(5.5)),
+            ("a bob", Sin(k(Mul(time(), n(90.0)))), 1.0, None),
+            ("a bob by nothing", Mul(k(H(FactId(0))), k(Sin(time()))), 1.0, Some(f32::INFINITY)),
+            ("a bob that only counts up high", Gt(k(Sin(k(Mul(time(), n(90.0))))), n(0.5)), 0.1, Some(1.0 / 3.0)),
+            ("a bob behind a condition", Mix(n(1.0), k(Sin(time())), below(turn(4.0), 0.2)), 1.0, Some(4.0)),
+            ("one of a list", Pick(k(Mul(turn(2.0), n(1.0))), vec![K(5.0), K(5.0), K(9.0)]), 0.1, Some(1.5)),
+            ("a root, a power", Un(super::Un::Sqrt, k(Bin(super::Bin::Pow, clamp(p(0), 0.0, 2.0), n(1.6)))), 3.0, Some(f32::INFINITY)),
+            ("noise", Un(super::Un::Noise, time()), 1.3, None),
+        ];
+        for (what, e, now, until) in cases {
+            let mut props = animated(&[now, 0.0, 0.0]);
+            let put = |props: &mut Vec<Animated>, t: f32| {
+                props[0].x = t;
+                for (q, e) in [(1, &shut), (2, &look)] {
+                    props[q].x = e.eval(Ctx { props: &*props, facts: &[0.0], seen: None });
+                }
+            };
+            put(&mut props, now);
+            let mut seen = Seen::default();
+            seen.watch_clock(Some(0), &lets);
+            seen.reset(1, 3);
+            let was = e.eval(Ctx { props: &props, facts: &[0.0], seen: Some(&seen) });
+            assert_eq!(seen.read_prop(0), Some(true), "{what}: the clock was read");
+            let (steady, next) = seen.clock_reads();
+            let Some(until) = until else {
+                assert!(steady, "{what}: goes with the clock, not until {next}");
+                continue;
+            };
+            assert!(!steady && (next == until || (next - until).abs() < 1e-3), "{what}: until {next}, not {until}");
+            let last = (next - 2e-4).min(now + 20.0);
+            for step in 0..=500 {
+                put(&mut props, now + (last - now) * step as f32 / 500.0);
+                assert_eq!(e.eval(Ctx { props: &props, facts: &[0.0], seen: None }), was, "{what}: still, at {}", props[0].x);
+            }
+            if next.is_finite() {
+                put(&mut props, next);
+                assert_ne!(e.eval(Ctx { props: &props, facts: &[0.0], seen: None }), was, "{what}: changed by then");
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_of_the_clock_stands_still_while_it_says_the_same() {
+        let left = Expr::Sub(Kid::new(Expr::K(5.0)), Kid::new(Expr::P(PropId(0))));
+        let says = |pieces: &[Piece], t: f32, seen: &mut Seen| {
+            seen.reset(0, 1);
+            let mut out = String::new();
+            Piece::write_into(pieces, Ctx { props: &animated(&[t]), facts: &[], seen: Some(&*seen) }, &[], &mut out);
+            (out, seen.clock_reads())
+        };
+        let mut seen = Seen::default();
+        seen.watch_clock(Some(0), &Default::default());
+        for pieces in [vec![Piece::Number(left.clone(), 0)], vec![Piece::Number(left.clone(), 1)], vec![Piece::TimeSpan(Expr::P(PropId(0)))]] {
+            let (mut t, mut rounds) = (3.03f32, 0);
+            while t < 6.2 {
+                let (was, (steady, next)) = says(&pieces, t, &mut seen);
+                assert!(!steady && next > t, "{was}");
+                for step in 0..100 {
+                    let at = t + (next - 2e-4 - t) * step as f32 / 100.0;
+                    assert_eq!(says(&pieces, at, &mut seen).0, was, "at {at}");
+                }
+                t = next;
+                rounds += 1;
+            }
+            assert!(rounds <= 34, "{rounds}");
+        }
     }
 
     #[test]

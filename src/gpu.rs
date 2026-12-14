@@ -1471,7 +1471,7 @@ pub fn content_text<'t>(content: &'t Content, c: Ctx, texts: &'t [String]) -> st
     match content {
         Content::Literal(t) => Cow::Borrowed(t.as_str()),
         Content::Live(id) => Cow::Borrowed(texts.get(id.0 as usize).map_or("", String::as_str)),
-        Content::Number(e, decimals, after) => Cow::Owned(format!("{:.*}{after}", *decimals as usize, e.eval(c))),
+        Content::Number(e, decimals, after) => Cow::Owned(format!("{:.*}{after}", *decimals as usize, e.eval_written(c, *decimals))),
         Content::Template(pieces) => {
             let mut assembled = String::new();
             Piece::write_into(pieces, c, texts, &mut assembled);
@@ -2413,15 +2413,16 @@ impl DrawList {
         if k.stale || !k.still || !k.closed || k.wake.is_some_and(|t| self.clock >= t) {
             return false;
         }
-        let clock = c.seen.and_then(Seen::clock);
+        // The clock stands between where it was and where something of this may change: what is
+        // made from it alone says the same. (`clock_next` is a little past it, so that who wakes
+        // for it finds it changed. Whatever else goes into a `let` of it was read too.)
+        let clock_holds = c.seen.and_then(Seen::clock).and_then(|p| c.props.get(p as usize)).is_some_and(|t| !k.clock.0 && t.x < k.clock.1 - 2e-4 - k.clock.1.abs() * 2e-6);
         let facts_same = || k.facts.iter().zip(&k.fact_values).all(|(f, v)| c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()));
         let props_same = || {
             k.props.iter().zip(&k.prop_values).all(|(p, v)| {
                 c.props.get(*p as usize).is_some_and(|x| {
                     (x.x.to_bits() == v.0.to_bits() && x.v.to_bits() == v.1.to_bits())
-                        // The clock read only in steps: the same until the next one. (`clock_next` is
-                        // a little past it, so that who wakes for it finds it changed.)
-                        || (clock == Some(*p) && !k.clock.0 && x.x >= v.0 && x.x < k.clock.1 - 2e-4 - k.clock.1.abs() * 2e-6)
+                        || (clock_holds && c.seen.is_some_and(|s| s.clock_made(*p) && (s.clock() != Some(*p) || x.x >= v.0)))
                 })
             })
         };
