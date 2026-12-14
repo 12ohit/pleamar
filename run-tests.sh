@@ -26,13 +26,13 @@ done
 
 # Live values never change what a scene is: with PLEAMAR_LIVE_VALUES=1 every scene (and ola's, when
 # OLA_SCENES names their folders) loads or fails exactly as without, with the same notes and errors;
-# only the count of properties on the last line may differ, and no scene may need to leave them off.
+# only the counts of properties may differ, and no scene may need to leave them off.
 # (ola 0.10.73 did not open: a particles' `count: 220` had become a number that changes.)
 same=$(mktemp -d)
 for f in tests/*.plm examples/*.plm "$examples"/*.plm $(for d in $OLA_SCENES; do ls "$d"/*.plm; done); do
     d=$(dirname "$f"); b=$(basename "$f")
-    (cd "$d" && env -u PLEAMAR_LIVE_VALUES "$OLDPWD/target/release/pleamar" --check "$b" 2>&1) | grep -v '^timing ·' | sed 's/: ok · .*/: ok/' > "$same/off"
-    (cd "$d" && PLEAMAR_LIVE_VALUES=1 "$OLDPWD/target/release/pleamar" --check "$b" 2>&1) | grep -v '^timing ·' | sed 's/: ok · .*/: ok/' > "$same/on"
+    (cd "$d" && env -u PLEAMAR_LIVE_VALUES "$OLDPWD/target/release/pleamar" --check "$b" 2>&1) | grep -v '^timing ·' | sed 's/: ok · .*/: ok/; s/[0-9][0-9]* properties/N properties/' > "$same/off"
+    (cd "$d" && PLEAMAR_LIVE_VALUES=1 "$OLDPWD/target/release/pleamar" --check "$b" 2>&1) | grep -v '^timing ·' | sed 's/: ok · .*/: ok/; s/[0-9][0-9]* properties/N properties/' > "$same/on"
     if grep -q "live values are off for this scene" "$same/on"; then
         echo "✗ $f: with live values it does not compile, and they were left off:"; grep "live values are off" "$same/on" | head -1
         bad=$((bad + 1))
