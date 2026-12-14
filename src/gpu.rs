@@ -536,6 +536,9 @@ pub struct Changes {
     /// it there too, for the card); and the box of all they painted before and paint now. A list
     /// scrolled is a few of these, not two boxes for each of its letters.
     pub moved: Vec<Moved>,
+    /// Some piece has more elements than it had, or fewer: the pieces made again, where in the list each
+    /// was and is, in elements. Everything outside them and `moved` is what it was, further on.
+    pub remade: Option<Vec<(Range<usize>, Range<usize>)>>,
 }
 
 /// See `Changes::moved`: its elements and its shapes, which no other element uses, in floats.
@@ -613,6 +616,13 @@ impl Changes {
 
     /// With what had changed before and nobody had taken yet.
     fn after(mut self, was: Changes) -> Changes {
+        // (Pieces made again are told from one list to the next, not over two of them.)
+        let nothing = |c: &Changes| !c.whole && c.moved.is_empty() && [&c.shapes, &c.elements, &c.points, &c.stops].iter().all(|r| r.is_empty());
+        if nothing(&self) {
+            self.remade = was.remade;
+        } else if !nothing(&was) {
+            self.remade = None;
+        }
         self.whole |= was.whole;
         self.moved.extend(was.moved);
         for (mine, theirs) in [(&mut self.shapes, was.shapes), (&mut self.elements, was.elements), (&mut self.points, was.points), (&mut self.stops, was.stops)] {
@@ -679,7 +689,8 @@ impl PreviousFrame {
             };
             Changes {
                 whole: false,
-                moved: moved.clone(),
+                moved: if said.remade.is_some() { said.moved.clone() } else { moved.clone() },
+                remade: said.remade.clone(),
                 shapes: and(differing(&self.shapes, &d.shapes, with(&said.shapes, |m| &m.shapes).as_deref(), PER_SHAPE), |m| &m.shapes),
                 elements: and(differing(&self.elements, &d.elements, with(&said.elements, |m| &m.elements).as_deref(), PER_ELEMENT), |m| &m.elements),
                 points: differing(&self.points, &d.points, places(&said.points).as_deref(), 1),
@@ -715,7 +726,12 @@ impl PreviousFrame {
         // body's first shape): neither says anything the shapes do not.
         let tiles_from = d.tiles_from.min(d.points.len());
         let same_points = self.tiles_from == tiles_from && c.points.first().is_none_or(|r| r.start >= tiles_from);
-        let known = self.valid
+        // (With pieces of another size than before, it goes by the pieces, also when the sum is the
+        // same. The same layers, whatever elements are on each now.)
+        let layers = |g: &[(Range<u32>, usize)]| g.iter().map(|g| g.1).collect::<Vec<_>>();
+        let spliced = self.valid && c.remade.is_some() && layers(&self.offscreen_groups) == layers(&d.offscreen_groups);
+        let known = !spliced
+            && self.valid
             && self.shapes.len() == d.shapes.len()
             && self.tiles_from == tiles_from
             && self.stops.len() == d.stops.len()
@@ -738,6 +754,7 @@ impl PreviousFrame {
                     self.changed_of.push((m.elements.start / PER_ELEMENT) as u32);
                 }
             }
+            let pieces = rects.len();
             for k in c.shapes.iter().flat_map(|r| r.start / PER_SHAPE..r.end / PER_SHAPE) {
                 let (a, b) = (&self.shapes[k * PER_SHAPE..(k + 1) * PER_SHAPE], &d.shapes[k * PER_SHAPE..(k + 1) * PER_SHAPE]);
                 let differs = !shape_changed[k] && (bits(&a[..3]) != bits(&b[..3]) || bits(&a[4..]) != bits(&b[4..]));
@@ -794,6 +811,10 @@ impl PreviousFrame {
             } else {
                 own.for_each(|k| look(k, true));
             }
+            join_near(rects, &mut self.changed_of, pieces);
+        }
+        if spliced {
+            self.spliced_rects(d, c, rects);
         }
         // Only what differs is copied: the rest is the same already.
         fn take(old: &mut Vec<f32>, new: &[f32], runs: &[Range<usize>]) {
@@ -819,7 +840,49 @@ impl PreviousFrame {
         self.tiles_from = tiles_from;
         self.offscreen_groups.clone_from(&d.offscreen_groups);
         self.valid = true;
-        known
+        known || spliced
+    }
+
+    /// What `changed_rects` says when there are more elements, or fewer, and the drawing knows which
+    /// pieces were made again (`Changes::remade`): where what is not the same in each was and is, and
+    /// the boxes of what moved.
+    fn spliced_rects(&mut self, d: &DrawList, c: &Changes, rects: &mut Vec<[f32; 4]>) {
+        // Past these, what differs in a piece is one box before and one now.
+        const FEW: usize = 8;
+        let mut push = |b: [f32; 4]| {
+            if b[2] > b[0] && b[3] > b[1] {
+                rects.push(b);
+            }
+        };
+        c.moved.iter().for_each(|m| push(m.bounds));
+        let (shapes, elements) = (&self.shapes, &self.elements);
+        let was = |k: usize| &elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT];
+        let is = |k: usize| &d.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT];
+        let bounds = |e: &[f32]| [e[4], e[5], e[6], e[7]];
+        for (before, now) in c.remade.iter().flatten() {
+            let (mut a, mut b) = (before.start..before.end.min(elements.len() / PER_ELEMENT), now.clone());
+            while !a.is_empty() && !b.is_empty() && same_element(was(a.start), is(b.start), shapes, &d.shapes) {
+                (a.start, b.start) = (a.start + 1, b.start + 1);
+            }
+            while !a.is_empty() && !b.is_empty() && same_element(was(a.end - 1), is(b.end - 1), shapes, &d.shapes) {
+                (a.end, b.end) = (a.end - 1, b.end - 1);
+            }
+            if a.len() == b.len() {
+                let differ: Vec<(usize, usize)> = a.clone().zip(b.clone()).filter(|(i, j)| !same_element(was(*i), is(*j), shapes, &d.shapes)).collect();
+                if differ.len() <= FEW {
+                    for (i, j) in differ {
+                        push(bounds(was(i)));
+                        push(bounds(is(j)));
+                    }
+                    continue;
+                }
+            }
+            let all = |of: &mut dyn Iterator<Item = [f32; 4]>| of.filter(|b| b[2] > b[0] && b[3] > b[1]).fold(None, |r, b| Some(union(r, b)));
+            all(&mut a.map(|k| bounds(was(k)))).into_iter().for_each(&mut push);
+            all(&mut b.map(|k| bounds(is(k)))).into_iter().for_each(&mut push);
+        }
+        // (Under which glass each is, nobody says: what came before it in the list may be gone.)
+        self.changed_of.resize(rects.len(), 0);
     }
 
     /// The list was not composed again this round, so it is the one compared last
@@ -837,6 +900,52 @@ impl PreviousFrame {
     pub fn forget(&mut self) {
         self.valid = false;
     }
+}
+
+/// Many boxes of what follows one another in the list, a text's letters, as those of its lines: joined
+/// while the box of them all is not much more than they are. `of`, the first element of each; those before
+/// `from` are left as they are.
+fn join_near(rects: &mut Vec<[f32; 4]>, of: &mut Vec<u32>, from: usize) {
+    const MANY: usize = 64;
+    if rects.len() <= from + MANY || of.len() != rects.len() {
+        return;
+    }
+    let area = |r: &[f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    // (Against what they add up to, not against the box so far: that one would let itself grow.)
+    let (mut last, mut sum) = (from, area(&rects[from]));
+    for k in from + 1..rects.len() {
+        let (both, own) = (union(Some(rects[last]), rects[k]), area(&rects[k]));
+        if area(&both) <= 1.25 * (sum + own) {
+            (rects[last], of[last]) = (both, of[last].min(of[k]));
+            sum += own;
+        } else {
+            last += 1;
+            (rects[last], of[last]) = (rects[k], of[k]);
+            sum = own;
+        }
+    }
+    rects.truncate(last + 1);
+    of.truncate(last + 1);
+}
+
+/// Whether an element of one drawing paints what another of the next one does, each with the shapes of
+/// its own: the same numbers, but for where in their lists its shapes and its clips are. (One with a
+/// gradient or a path is taken as another: what it is made of is in more lists.)
+fn same_element(a: &[f32], b: &[f32], shapes_a: &[f32], shapes_b: &[f32]) -> bool {
+    let bits = |a: &[f32], b: &[f32]| bytemuck::cast_slice::<f32, u32>(a) == bytemuck::cast_slice::<f32, u32>(b);
+    let shape = |a: f32, b: f32| {
+        let of = |list: &[f32], k: f32| list.get(k as usize * PER_SHAPE..(k as usize + 1) * PER_SHAPE).map(|s| [&s[..3], &s[4..]].concat());
+        matches!((of(shapes_a, a), of(shapes_b, b)), (Some(a), Some(b)) if a[0] != 4.0 && bits(&a, &b))
+    };
+    let body = a[0] == 0.0;
+    a[0] == b[0]
+        && a[2].to_bits() == b[2].to_bits()
+        && (body || a[1].to_bits() == b[1].to_bits())
+        && a[15] < 1.0
+        && bits(&a[3..32], &b[3..32])
+        && bits(&a[36..], &b[36..])
+        && a[32..36].iter().zip(&b[32..36]).all(|(a, b)| (*a < 0.0 && *b < 0.0) || (*a >= 0.0 && *b >= 0.0 && shape(*a, *b)))
+        && (!body || (0..a[2] as usize).all(|k| shape(a[1] + k as f32, b[1] + k as f32)))
 }
 
 /// The field being typed into, as seen by whoever paints.
@@ -2940,6 +3049,7 @@ impl DrawList {
         seen.take_clock();
         self.asides = Asides::default();
         let mut changes = Changes::default();
+        let before = std::mem::take(&mut self.changes);
         let groups_were = self.offscreen_groups.clone();
         // What the next piece comes in under, when the one before it was made again.
         let mut carry: Option<Under> = None;
@@ -2948,6 +3058,8 @@ impl DrawList {
         let (mut reads_changed, mut hidden_changed) = (false, false);
         let mut bodies: Vec<usize> = Vec::new();
         let (mut made, mut spliced, mut moved) = (0u32, 0usize, 0u32);
+        // The pieces made again, where they were and are, and how many elements more there are by now.
+        let (mut remade, mut more) = (Vec::new(), 0isize);
         let mut whole = true;
         for n in 0..self.track.len() {
             let which = self.track[n] as usize;
@@ -3024,6 +3136,9 @@ impl DrawList {
                 break;
             }
             made += 1;
+            let (from, to, to_now) = (k.starts.elements / PER_ELEMENT, k.ends.elements / PER_ELEMENT, ends.elements / PER_ELEMENT);
+            remade.push((from.wrapping_add_signed(-more)..to.wrapping_add_signed(-more), from..to_now));
+            more += to_now as isize - to as isize;
             self.moved_along(base, base, k.starts, None);
             // And what it leaves open, where it goes.
             let (shape, group) = (base.shapes / PER_SHAPE, base.offscreen_groups);
@@ -3068,7 +3183,7 @@ impl DrawList {
             carry = Some(under);
         }
         if !whole {
-            self.changes = changes.after(std::mem::take(&mut self.changes));
+            self.changes = changes.after(std::mem::take(&mut self.changes)).after(before);
             return false;
         }
         if hidden_changed {
@@ -3094,13 +3209,17 @@ impl DrawList {
             self.share_layers();
             changes.whole |= groups_were != self.offscreen_groups;
             if spliced > 0 {
+                changes.remade = Some(remade);
                 self.tile_bodies(&mut changes);
                 self.pad();
             } else if !bodies.is_empty() {
                 self.tile_again(&bodies, &mut changes);
             }
         }
-        self.changes = changes.after(std::mem::take(&mut self.changes));
+        // (What was noted on the way, the pieces that only moved among it, is of this same composing.)
+        let remade = changes.remade.take();
+        let all = Changes { remade, ..changes.after(std::mem::take(&mut self.changes)) };
+        self.changes = all.after(before);
         (self.copied, self.moved) = ((self.track.len() as u32 - made, made), moved);
         true
     }
@@ -11006,6 +11125,69 @@ mod changes_tests {
             assert_eq!((&rects, rects.len()), (&other, boxes), "case {n}");
             assert!(a.elements == d.elements && a.shapes == d.shapes && a.points == d.points && a.stops == d.stops, "case {n}: what was compared is kept");
         }
+    }
+
+    #[test]
+    fn what_only_moved_is_one_box_and_is_written_without_looking() {
+        let (mut p, mut d, mut rects) = (PreviousFrame::default(), list(), Vec::new());
+        let c = p.differences(&d, &Changes { whole: true, ..Default::default() }, false);
+        p.changed_rects(&d, &c, &mut rects);
+        // The fifth and the sixth bodies go down by three, with their shapes; the eighth fades.
+        for k in 4..6 {
+            d.elements[k * PER_ELEMENT + 5] += 3.0;
+            d.elements[k * PER_ELEMENT + 7] += 3.0;
+        }
+        (8..12).for_each(|k| d.shapes[k * PER_SHAPE + 5] += 3.0);
+        d.elements[7 * PER_ELEMENT + 3] = 0.5;
+        let (elements, shapes) = (4 * PER_ELEMENT..6 * PER_ELEMENT, 8 * PER_SHAPE..12 * PER_SHAPE);
+        let moved = Moved { elements: elements.clone(), shapes: shapes.clone(), bounds: [80.0, 0.0, 118.0, 11.0] };
+        let said = Changes { elements: vec![7 * PER_ELEMENT..8 * PER_ELEMENT], moved: vec![moved], ..Default::default() };
+        let c = p.differences(&d, &said, false);
+        assert_eq!((&c.elements, &c.shapes), (&vec![elements, 7 * PER_ELEMENT..8 * PER_ELEMENT], &vec![shapes]));
+        assert!(p.changed_rects(&d, &c, &mut rects));
+        assert_eq!(rects, vec![[80.0, 0.0, 118.0, 11.0], [140.0, 0.0, 158.0, 8.0], [140.0, 0.0, 158.0, 8.0]]);
+        assert_eq!(p.changed_of, vec![4, 7, 7]);
+        assert!(p.elements == d.elements && p.shapes == d.shapes);
+        // Made again after it moved and before anybody took it: looked at as anything else.
+        let again = said.after(Changes { elements: vec![5 * PER_ELEMENT..6 * PER_ELEMENT], ..Default::default() });
+        assert!(p.differences(&d, &again, false).elements.is_empty());
+    }
+
+    #[test]
+    fn with_a_piece_more_only_what_was_made_again_is_painted() {
+        let (mut p, mut d, mut rects) = (PreviousFrame::default(), list(), Vec::new());
+        let whole = || Changes { whole: true, ..Default::default() };
+        let c = p.differences(&d, &whole(), false);
+        p.changed_rects(&d, &c, &mut rects);
+        // The second and third from the end are made again and are three: the first of them is the same, the next is elsewhere and there is one more.
+        let k = 5 * PER_ELEMENT;
+        let mut new = d.elements[k + PER_ELEMENT..k + 2 * PER_ELEMENT].to_vec();
+        (new[5], new[7]) = (20.0, 28.0);
+        d.elements[k + PER_ELEMENT + 7] = 9.0;
+        d.elements.splice(k + 2 * PER_ELEMENT..k + 2 * PER_ELEMENT, new);
+        let said = || Changes { remade: Some(vec![(5..7, 5..8)]), ..whole() };
+        let c = p.differences(&d, &said(), false);
+        assert!(p.changed_rects(&d, &c, &mut rects));
+        assert_eq!(rects, vec![[120.0, 0.0, 138.0, 8.0], [120.0, 0.0, 138.0, 28.0]]);
+        assert_eq!(p.changed_of, vec![0, 0]);
+        assert!(p.elements == d.elements);
+        // Not said, or over two composings, it is not known.
+        d.elements.truncate(8 * PER_ELEMENT);
+        assert!(said().after(said()).remade.is_none() && said().after(Changes::default()).remade.is_some() && Changes::default().after(said()).remade.is_some());
+        let c = p.differences(&d, &whole(), false);
+        assert!(!p.changed_rects(&d, &c, &mut rects));
+    }
+
+    #[test]
+    fn the_letters_of_a_text_are_a_few_boxes_and_what_is_apart_stays_apart() {
+        let letter = |k: usize| [(k % 50) as f32 * 8.0, (k / 50) as f32 * 12.0, (k % 50) as f32 * 8.0 + 7.0, (k / 50) as f32 * 12.0 + 12.0];
+        let mut rects: Vec<[f32; 4]> = (0..200).map(letter).chain([[4000.0, 4000.0, 4010.0, 4010.0]]).collect();
+        let mut of: Vec<u32> = (10..211).collect();
+        join_near(&mut rects, &mut of, 1);
+        let line = |k: usize| [0.0, k as f32 * 12.0, 399.0, k as f32 * 12.0 + 12.0];
+        // (The first was to be left as it is.)
+        let expected = vec![[0.0, 0.0, 7.0, 12.0], [8.0, 0.0, 399.0, 12.0], line(1), line(2), line(3), [4000.0, 4000.0, 4010.0, 4010.0]];
+        assert_eq!((rects, of), (expected, vec![10, 11, 60, 110, 160, 210]));
     }
 
     #[test]
