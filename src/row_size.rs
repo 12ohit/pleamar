@@ -12,6 +12,28 @@ pub(crate) struct Plan {
     props: Vec<u32>,
     facts: Vec<u32>,
     words: Vec<u32>,
+    /// What sets each property of the prototype the size may come from (`Pull`).
+    by: std::collections::HashMap<u32, From>,
+    /// Those that a text's measure may change: the dear ones, read last.
+    dear: std::collections::HashSet<u32>,
+    /// Two of its lengths read each other: worked out the whole way (`settle`).
+    looped: bool,
+}
+
+/// Where a property of a row being measured comes from.
+#[derive(Clone, Copy)]
+enum From {
+    /// That behavior.
+    Rule(usize),
+    /// The measure of that text (an instruction of the prototype).
+    Text(usize),
+}
+
+/// The prototype a row is measured by, and the sites in it: all that is read of it here comes from
+/// this, and what is stamped for the row is without what it hides (`lazy_cut`, `SlotState::text_sizes`
+/// is by this one's numbering).
+fn measured_proto(scene: &Scene, proto: u32) -> (&LazyProto, &[LazySlot]) {
+    (scene.lazy.whole(proto), scene.lazy.nested.get(&proto).map_or(&[][..], Vec::as_slice))
 }
 
 impl Plan {
@@ -58,6 +80,37 @@ impl Plan {
             if before == ids.props.len() { break; }
         }
         plan.binds.reverse();
+        for &i in &plan.texts {
+            if let Instr::Text { measure: Some((w, h)), .. } = &p.instrs[i] {
+                plan.by.extend([(w.0, From::Text(i)), (h.0, From::Text(i))]);
+            }
+        }
+        for &i in &plan.binds {
+            match &p.behaviors[i] {
+                Behavior::Bind { prop, .. } | Behavior::Follow { prop, .. } => { plan.by.insert(prop.0, From::Rule(i)); }
+                Behavior::Places { at, .. } => plan.by.extend(at.iter().map(|a| (a.0, From::Rule(i)))),
+                _ => {}
+            }
+        }
+        plan.dear.extend(plan.by.iter().filter(|b| matches!(b.1, From::Text(_))).map(|b| *b.0));
+        let reads: Vec<(Vec<u32>, std::collections::HashSet<u32>)> = plan.binds.iter().map(|&i| {
+            let mut read = IdCollector::default();
+            read.behavior(&p.behaviors[i]);
+            let sets: Vec<u32> = match &p.behaviors[i] {
+                Behavior::Bind { prop, .. } | Behavior::Follow { prop, .. } => vec![prop.0],
+                Behavior::Places { at, .. } => at.iter().map(|p| p.0).collect(),
+                _ => Vec::new(),
+            };
+            for s in &sets { read.props.remove(s); }
+            (sets, read.props)
+        }).collect();
+        loop {
+            let before = plan.dear.len();
+            for (sets, read) in &reads {
+                if read.iter().any(|r| plan.dear.contains(r)) { plan.dear.extend(sets); }
+            }
+            if plan.dear.len() == before { break; }
+        }
         plan.props = ids.props.into_iter().filter(|&i| (i as usize) < p.src_props).collect();
         plan.facts = ids.facts.into_iter().filter(|&i| (i as usize) < p.src_facts).collect();
         plan.words = ids.texts.into_iter().collect();
@@ -107,43 +160,412 @@ impl Plan {
     }
 }
 
-/// The size a unit's prototype gives by its own `size:` at its written values, with the site's
-/// arguments, before any instance is stamped: for a content-driven height it is 0 (nothing laid out).
-fn proto_size_hint(p: &LazyProto, row_props: &[(u32, u32)], row_facts: &[(u32, u32)], props: &[Animated], facts: &[f32]) -> Option<[f32; 2]> {
-    // Its own come after those it was read with: the row's, for a branch of it.
-    let mut ps: Vec<Animated> = props.iter().take(p.src_props).cloned().collect();
-    ps.resize_with(p.src_props, || Animated::at(0.0, Spring::INSTANT));
-    ps.extend(p.props.iter().map(|&(_, v, s)| Animated::at(v, s)));
-    for &(a, b) in row_props {
-        if let (Some(x), Some(v)) = (ps.get_mut(a as usize), props.get(b as usize)) {
-            *x = v.clone();
+/// What a property of the row being measured is: not looked at, being worked out, known, or worked
+/// out with a text that has not come.
+const UNKNOWN: u8 = 0;
+const WORKING: u8 = 1;
+const KNOWN: u8 = 2;
+const UNSURE: u8 = 3;
+/// How many expressions one inside another a row is worked out with (the render's stack is 2 MB);
+/// one that goes deeper is worked out the whole way.
+const DEEP: u32 = 600;
+
+/// Room to measure a row in, the same for all of them: its properties and facts in the prototype's
+/// numbering, each put there the first time it is read. (Copied whole for each kind of row, the
+/// host's 37 000 properties were a good part of measuring.)
+#[derive(Default)]
+pub(crate) struct Scratch {
+    props: Vec<Animated>,
+    facts: Vec<f32>,
+    /// For which row each is there, and how it stands (`UNKNOWN`…).
+    prop_for: Vec<(u32, u8)>,
+    fact_for: Vec<u32>,
+    row: u32,
+    /// By a unit's prototype (`proto_size_hint`).
+    hints: std::collections::HashMap<u32, Hint>,
+    hint_room: (Vec<Animated>, Vec<f32>),
+    /// The rows that wait for a text, what their records said and the texts: until those come there
+    /// is nothing to work out again.
+    waits: std::collections::HashMap<usize, (u64, Vec<crate::text::LayoutKey>)>,
+    /// The texts each row measured shows, and whether they were asked for since it came within
+    /// `AHEAD_SCREENS` (`ask_ahead`).
+    words: std::collections::HashMap<usize, (bool, Vec<crate::text::LayoutKey>)>,
+}
+
+/// Works out the size of one row from its two lengths back: a property is worked out when something
+/// reads it. What is multiplied by a 0 —a `show:` that does not hold— is not read, nor is the side a
+/// condition does not take: a row's hidden groups, hundreds of texts of them, cost nothing.
+struct Pull<'a> {
+    p: &'a LazyProto,
+    plan: &'a Plan,
+    slot: &'a LazySlot,
+    host: &'a [Animated],
+    host_facts: &'a [f32],
+    texts: &'a [String],
+    letters: &'a mut crate::text::Texts,
+    at: &'a mut Scratch,
+    /// The texts are needed for this frame.
+    needed: bool,
+    /// What was just read depends on a text that is not here.
+    unsure: bool,
+    /// The texts asked for that are not here, and the measures of those that are (by place in the prototype's own).
+    missing: Vec<crate::text::LayoutKey>,
+    here: Vec<crate::text::LayoutKey>,
+    sizes: Vec<(usize, f32)>,
+    depth: u32,
+    looped: bool,
+}
+
+impl Pull<'_> {
+    fn begin(&mut self) {
+        let n = self.p.src_props + self.p.props.len();
+        if self.at.props.len() < n {
+            self.at.props.resize_with(n, || Animated::at(0.0, Spring::INSTANT));
+            self.at.prop_for.resize(n, (0, UNKNOWN));
+        }
+        let n = self.p.src_facts + self.p.facts.len();
+        if self.at.facts.len() < n {
+            self.at.facts.resize(n, 0.0);
+            self.at.fact_for.resize(n, 0);
+        }
+        self.at.row = self.at.row.wrapping_add(1);
+        if self.at.row == 0 {
+            self.at.prop_for.fill((0, UNKNOWN));
+            self.at.fact_for.fill(0);
+            self.at.row = 1;
         }
     }
-    let mut fs: Vec<f32> = facts.iter().take(p.src_facts).copied().collect();
-    fs.resize(p.src_facts, 0.0);
-    fs.extend(p.facts.iter().map(|&(_, v)| v));
-    for &(a, b) in row_facts {
-        if let (Some(x), Some(v)) = (fs.get_mut(a as usize), facts.get(b as usize)) {
-            *x = *v;
+
+    /// A property of the row as it starts: the record's, or the prototype's own.
+    fn starts(&self, i: u32) -> Animated {
+        let k = i as usize;
+        if self.at.prop_for.get(k) == Some(&(self.at.row, KNOWN)) { return self.at.props[k].clone(); }
+        match k.checked_sub(self.p.src_props) {
+            Some(own) => Animated::at(self.p.props.get(own).map_or(0.0, |p| p.1), Spring::INSTANT),
+            None => self.host[mapped(&self.slot.row_props, i)].clone(),
         }
     }
-    let mut size = [0.0f32; 2];
-    let mut found = false;
-    for b in &p.behaviors {
-        if let Behavior::Bind { prop, to } = b {
-            match *prop {
-                SIZE_W_PLACEHOLDER => {
-                    size[0] = to.eval(Ctx { props: &ps, facts: &fs, seen: None });
-                    found = true;
+
+    fn put(&mut self, i: u32, v: f32, how: u8) {
+        self.at.props[i as usize].set(v);
+        self.at.prop_for[i as usize] = (self.at.row, how);
+    }
+
+    fn fact(&mut self, i: u32) -> f32 {
+        let k = i as usize;
+        if self.at.fact_for[k] != self.at.row {
+            self.at.fact_for[k] = self.at.row;
+            self.at.facts[k] = match k.checked_sub(self.p.src_facts) {
+                Some(own) => self.p.facts[own].1,
+                None => self.host_facts[mapped(&self.slot.row_facts, i)],
+            };
+        }
+        self.at.facts[k]
+    }
+
+    fn prop(&mut self, i: u32) -> f32 {
+        let k = i as usize;
+        match self.at.prop_for[k] {
+            (row, KNOWN) if row == self.at.row => return self.at.props[k].x,
+            (row, UNSURE) if row == self.at.row => {
+                self.unsure = true;
+                return self.at.props[k].x;
+            }
+            (row, WORKING) if row == self.at.row => {
+                self.looped = true;
+                return self.at.props[k].x;
+            }
+            _ => {}
+        }
+        self.at.props[k] = self.starts(i);
+        let Some(&from) = self.plan.by.get(&i) else {
+            self.at.prop_for[k] = (self.at.row, KNOWN);
+            return self.at.props[k].x;
+        };
+        if self.looped || self.depth > DEEP {
+            self.looped = true;
+            return self.at.props[k].x;
+        }
+        self.at.prop_for[k] = (self.at.row, WORKING);
+        self.depth += 1;
+        let before = std::mem::take(&mut self.unsure);
+        let p = self.p;
+        match from {
+            From::Text(j) => self.text(j),
+            From::Rule(b) => match &p.behaviors[b] {
+                Behavior::Places { places, lengths, start, at } => {
+                    for a in at { self.at.prop_for[a.0 as usize] = (self.at.row, WORKING); }
+                    for e in places.iter().chain(lengths.iter()).chain([&**start]) { self.value(e); }
+                    crate::scene::run_places(places, lengths, start, at, &mut self.at.props, &self.at.facts, |_| {});
+                    let how = if self.unsure { UNSURE } else { KNOWN };
+                    for a in at { self.at.prop_for[a.0 as usize] = (self.at.row, how); }
                 }
-                SIZE_H_PLACEHOLDER => {
-                    size[1] = to.eval(Ctx { props: &ps, facts: &fs, seen: None });
-                    found = true;
+                Behavior::Bind { to, .. } | Behavior::Follow { to, .. } => {
+                    let v = self.value(to);
+                    self.put(i, v, if self.unsure { UNSURE } else { KNOWN });
                 }
                 _ => {}
+            },
+        }
+        self.depth -= 1;
+        self.unsure |= before;
+        self.at.props[k].x
+    }
+
+    /// A text's two lengths.
+    fn text(&mut self, j: usize) {
+        let p = self.p;
+        let instr = &p.instrs[j];
+        let Instr::Text { content, style, width, measure: Some((w, h)), .. } = instr else { return };
+        self.content(content);
+        if let Some(e) = width { self.kid(e); }
+        for e in [&style.size, &style.lines_of, &style.weight_of].into_iter().flatten() { self.value(e); }
+        for m in &style.marks { self.value(&m.from); self.value(&m.to); }
+        // (As wide as another that has not come: it would be asked for at a width it will not have.)
+        let mut here = None;
+        if !self.unsure {
+            let key = crate::gpu::measured_key(instr, Ctx { props: &self.at.props, facts: &self.at.facts, seen: None }, self.texts);
+            here = self.letters.measure(key.clone(), self.needed);
+            if here.is_none() { self.missing.push(key); } else { self.here.push(key); }
+        }
+        let how = if here.is_some() { KNOWN } else { UNSURE };
+        self.unsure |= here.is_none();
+        for (id, v) in [(*w, here.map(|s| s.0)), (*h, here.map(|s| s.1))] {
+            let own = (id.0 as usize).checked_sub(p.src_props);
+            let v = v.unwrap_or_else(|| own.map_or(0.0, |k| p.props[k].1));
+            self.put(id.0, v, how);
+            if let Some(k) = own.filter(|_| here.is_some()) { self.sizes.push((k, v)); }
+        }
+    }
+
+    fn content(&mut self, c: &crate::scene::Content) {
+        use crate::scene::Content::*;
+        match c {
+            Literal(_) | Live(_) => {}
+            other => {
+                let mut ids = IdCollector::default();
+                ids.content(other);
+                for i in ids.props { self.prop(i); }
+                for i in ids.facts { self.fact(i); }
             }
         }
     }
+
+    fn kid(&mut self, k: &crate::scene::Kid) -> f32 {
+        match k.get() {
+            crate::scene::KidRef::Leaf(e) => self.value(&e),
+            crate::scene::KidRef::Tree(e) => {
+                self.depth += 1;
+                let v = self.value(e);
+                self.depth -= 1;
+                v
+            }
+        }
+    }
+
+    /// Whether working it out surely asks for no text.
+    fn cheap(&self, k: &crate::scene::Kid, deep: u32) -> bool {
+        use crate::scene::Expr::*;
+        let of = |e: &Expr| match e {
+            K(_) | H(_) => true,
+            P(p) | Vel(p) => !self.plan.dear.contains(&p.0),
+            _ if deep == 0 => false,
+            Abs(a) | Floor(a) | Ceil(a) | Not(a) | Smoothstep(_, _, a) => self.cheap(a, deep - 1),
+            Add(a, b) | Sub(a, b) | Mul(a, b) | Div(a, b) | Min(a, b) | Max(a, b) | Gt(a, b) | And(a, b) | Or(a, b) => self.cheap(a, deep - 1) && self.cheap(b, deep - 1),
+            _ => false,
+        };
+        match k.get() {
+            crate::scene::KidRef::Leaf(e) => of(&e),
+            crate::scene::KidRef::Tree(e) => of(e),
+        }
+    }
+
+    /// `Expr::eval`, reading as little as it can.
+    fn value(&mut self, e: &Expr) -> f32 {
+        use crate::scene::Expr::*;
+        match e {
+            K(v) => *v,
+            P(p) => self.prop(p.0),
+            Vel(p) => { self.prop(p.0); self.at.props[p.0 as usize].v }
+            H(h) => self.fact(h.0),
+            Add(a, b) => self.kid(a) + self.kid(b),
+            Sub(a, b) => self.kid(a) - self.kid(b),
+            Div(a, b) => self.kid(a) / self.kid(b),
+            Min(a, b) => self.kid(a).min(self.kid(b)),
+            Max(a, b) => self.kid(a).max(self.kid(b)),
+            Gt(a, b) => (self.kid(a) > self.kid(b)) as u8 as f32,
+            And(a, b) => (self.kid(a) > 0.5 && self.kid(b) > 0.5) as u8 as f32,
+            Or(a, b) => (self.kid(a) > 0.5 || self.kid(b) > 0.5) as u8 as f32,
+            Not(a) => (self.kid(a) <= 0.5) as u8 as f32,
+            Abs(a) => self.kid(a).abs(),
+            Mul(a, b) => {
+                // Whether it is there is written on either side: the one that asks for no text first.
+                let (first, then) = if !self.cheap(a, 4) && self.cheap(b, 4) { (b, a) } else { (a, b) };
+                let v = self.kid(first);
+                if v == 0.0 { 0.0 } else { v * self.kid(then) }
+            }
+            Mix(a, b, t) => match self.kid(t) {
+                0.0 => self.kid(a),
+                1.0 => self.kid(b),
+                t => {
+                    let a = self.kid(a);
+                    a + (self.kid(b) - a) * t
+                }
+            },
+            Pick(i, options) => {
+                let i = self.kid(i);
+                options.get(crate::scene::pick_index(i, options.len())).map_or(0.0, |e| self.value(e))
+            }
+            other => {
+                let (mut props, mut facts) = (Vec::new(), Vec::new());
+                other.inputs(&mut props, &mut facts);
+                for i in props { self.prop(i); }
+                for i in facts { self.fact(i); }
+                other.eval(Ctx { props: &self.at.props, facts: &self.at.facts, seen: None })
+            }
+        }
+    }
+
+    /// The size of the row, by the last of its rules that says each length.
+    fn size(&mut self) -> [f32; 2] {
+        [self.length(SIZE_W_PLACEHOLDER), self.length(SIZE_H_PLACEHOLDER)]
+    }
+
+    fn length(&mut self, id: PropId) -> f32 {
+        let Some(&From::Rule(b)) = self.plan.by.get(&id.0) else { return 0.0 };
+        let p = self.p;
+        match &p.behaviors[b] {
+            Behavior::Bind { to, .. } | Behavior::Follow { to, .. } => self.value(to),
+            _ => 0.0,
+        }
+    }
+
+    /// Puts what `e` reads as it starts, for something worked out before any rule of the row ran.
+    fn as_it_starts(&mut self, e: &Expr) {
+        let (mut props, mut facts) = (Vec::new(), Vec::new());
+        e.inputs(&mut props, &mut facts);
+        for i in facts { self.fact(i); }
+        for i in props {
+            let k = i as usize;
+            if self.at.prop_for[k] == (self.at.row, KNOWN) { continue; }
+            self.at.props[k] = self.starts(i);
+        }
+    }
+
+    /// The sizes of the row's pieces, before anything else reads them.
+    fn sites(&mut self, scene: &Scene, rt: &LazyRuntime, row: usize, sites: &[LazySlot]) {
+        for (ordinal, site) in sites.iter().enumerate() {
+            self.as_it_starts(&site.when);
+            if let Some(e) = &site.selector { self.as_it_starts(e); }
+            let size = site_size(scene, rt, row, site, ordinal as u32, self);
+            for (id, v) in [(site.size_w, size[0]), (site.size_h, size[1])] {
+                if (id.0 as usize) < self.at.props.len() && !self.plan.by.contains_key(&id.0) {
+                    self.at.props[id.0 as usize] = Animated::at(v, Spring::INSTANT);
+                    self.at.prop_for[id.0 as usize] = (self.at.row, KNOWN);
+                }
+            }
+        }
+    }
+}
+
+/// The size a row has and the measures of its texts, worked out as it always was: every rule and
+/// every text of the prototype, shown or not, until nothing changes. For a row whose lengths read
+/// each other, and to check `Pull` (`PLEAMAR_CHECK_SHORTCUTS`). What is missing goes in `missing`.
+#[allow(clippy::too_many_arguments)]
+fn whole_way(p: &LazyProto, plan: &Plan, slot: &LazySlot, at: &Scratch, sites: &[LazySlot], host: &[Animated], host_facts: &[f32], texts: &[String],
+             letters: &mut crate::text::Texts, needed: bool, missing: &mut Vec<crate::text::LayoutKey>) -> ([f32; 2], Vec<(usize, f32)>) {
+    let mut ps = host[..p.src_props].to_vec();
+    ps.extend(p.props.iter().map(|&(_, v, s)| Animated::at(v, s)));
+    let mut fs = host_facts[..p.src_facts].to_vec();
+    fs.extend(p.facts.iter().map(|&(_, v)| v));
+    for &(a, b) in &slot.row_props { ps[a as usize] = host[b as usize].clone(); }
+    for &(a, b) in &slot.row_facts { fs[a as usize] = host_facts[b as usize]; }
+    for id in sites.iter().flat_map(|s| [s.size_w, s.size_h]) {
+        if let (Some(a), Some(b)) = (ps.get_mut(id.0 as usize), at.props.get(id.0 as usize)) { *a = b.clone(); }
+    }
+    let mut size = plan.settle(p, &mut ps, &fs);
+    for _ in 0..4 {
+        let mut again = false;
+        missing.clear();
+        for &j in &plan.texts {
+            let instr = &p.instrs[j];
+            let Instr::Text { measure: Some((w, h)), .. } = instr else { continue };
+            let k = crate::gpu::measured_key(instr, Ctx { props: &ps, facts: &fs, seen: None }, texts);
+            if let Some((x, y)) = letters.measure(k.clone(), needed) {
+                for (id, v) in [(*w, x), (*h, y)] {
+                    let a = &mut ps[id.0 as usize];
+                    again |= a.x != v;
+                    a.set(v);
+                }
+            } else {
+                missing.push(k);
+            }
+        }
+        if !again { break; }
+        size = plan.settle(p, &mut ps, &fs);
+    }
+    let ids = plan.texts.iter().filter_map(|&j| if let Instr::Text { measure: Some((w, h)), .. } = &p.instrs[j] { Some([*w, *h]) } else { None });
+    let sizes = ids.flatten().filter_map(|id| Some(((id.0 as usize).checked_sub(p.src_props)?, ps[id.0 as usize].x))).collect();
+    (size, sizes)
+}
+
+/// What a unit's own `size:` reads, kept: the last rule that says each length, their inputs, and
+/// room for them in the unit's numbering.
+#[derive(Default)]
+struct Hint {
+    rules: [Option<usize>; 2],
+    props: Vec<u32>,
+    facts: Vec<u32>,
+}
+
+/// The size a unit's prototype gives by its own `size:` at its written values, with the site's
+/// arguments, before any instance is stamped: for a content-driven height it is 0 (nothing laid out).
+/// `ps` and `fs`: the row's, as they start.
+fn proto_size_hint(p: &LazyProto, proto: u32, row_props: &[(u32, u32)], row_facts: &[(u32, u32)], row: &mut Pull) -> Option<[f32; 2]> {
+    let hint = row.at.hints.remove(&proto).unwrap_or_else(|| {
+        let mut h = Hint::default();
+        for (k, b) in p.behaviors.iter().enumerate() {
+            match b {
+                Behavior::Bind { prop: SIZE_W_PLACEHOLDER, .. } => h.rules[0] = Some(k),
+                Behavior::Bind { prop: SIZE_H_PLACEHOLDER, .. } => h.rules[1] = Some(k),
+                _ => {}
+            }
+        }
+        for k in h.rules.into_iter().flatten() {
+            if let Behavior::Bind { to, .. } = &p.behaviors[k] { to.inputs(&mut h.props, &mut h.facts); }
+        }
+        h
+    });
+    let (mut ps, mut fs) = std::mem::take(&mut row.at.hint_room);
+    // Its own come after those it was read with: the row's, for a branch of it.
+    for &i in &hint.props {
+        let k = i as usize;
+        if ps.len() <= k { ps.resize_with(k + 1, || Animated::at(0.0, Spring::INSTANT)); }
+        // (What maps to its own too: the site's argument over the value written.)
+        let given = row_props.binary_search_by_key(&i, |a| a.0).ok().map(|n| row_props[n].1);
+        ps[k] = match k.checked_sub(p.src_props) {
+            Some(own) if given.is_none() => p.props.get(own).map_or(Animated::at(0.0, Spring::INSTANT), |&(_, v, s)| Animated::at(v, s)),
+            _ => row.starts(given.unwrap_or(i)),
+        };
+    }
+    for &i in &hint.facts {
+        let k = i as usize;
+        if fs.len() <= k { fs.resize(k + 1, 0.0); }
+        let given = row_facts.binary_search_by_key(&i, |a| a.0).ok().map(|n| row_facts[n].1);
+        fs[k] = match k.checked_sub(p.src_facts) {
+            Some(own) if given.is_none() => p.facts.get(own).map_or(0.0, |f| f.1),
+            _ => { let i = given.unwrap_or(i); if (i as usize) < row.p.src_facts + row.p.facts.len() { row.fact(i) } else { 0.0 } }
+        };
+    }
+    let mut size = [0.0f32; 2];
+    for (v, k) in size.iter_mut().zip(hint.rules) {
+        if let Some(Behavior::Bind { to, .. }) = k.map(|k| &p.behaviors[k]) {
+            *v = to.eval(Ctx { props: &ps, facts: &fs, seen: None });
+        }
+    }
+    let found = hint.rules.iter().any(Option::is_some);
+    row.at.hint_room = (ps, fs);
+    row.at.hints.insert(proto, hint);
     found.then_some(size)
 }
 
@@ -194,7 +616,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
     // Every one had its size and nothing their sizes read was written since: there it ends, without
     // reading the words of a hundred and fifty records, which standing still was 40 % of ola's CPU.
     let as_now = (rt.generation, texts.said, scale);
-    if rest {
+    {
         let LazyRuntime { rows_read, rows_written, .. } = rt;
         let mut moved = false;
         for k in 0..2 {
@@ -226,8 +648,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         if !rest && !near {
             continue;
         }
-        let p = scene.lazy.whole(slot.proto);
-        let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
+        let (p, sites) = measured_proto(scene, slot.proto);
         let key = rt.plans.entry(slot.proto).or_insert_with(|| Plan::new(p, sites)).key(slot, props, facts, texts) ^ u64::from(scale);
         if rt.slots[i].measured == Some(key) {
             continue;
@@ -283,7 +704,9 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
     // (A round that brought rows, or that measures those in sight, has enough with that.)
     let mut calm = !rest || std::mem::replace(&mut rt.rows_calm, rt.generation) == rt.generation;
     let started = std::time::Instant::now();
-    let mut scratch: Option<(u32, Vec<Animated>, Vec<f32>)> = None;
+    let mut scratch = std::mem::take(&mut rt.scratch);
+    static CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("PLEAMAR_CHECK_SHORTCUTS").is_some());
+    let check = *CHECK;
     let mut shaping = 0;
     let mut guessed = Vec::new();
     for r in &rows {
@@ -300,52 +723,44 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
             if !rt.slots[r.slot].sized { guessed.push(r.slot); }
             continue;
         }
-        let p = scene.lazy.whole(slot.proto);
-        let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
-        let plan = &rt.plans[&slot.proto];
-        if scratch.as_ref().is_none_or(|s| s.0 != slot.proto) {
-            scratch = Some((slot.proto, props.get(..p.src_props).unwrap().to_vec(), facts[..p.src_facts].to_vec()));
+        // The texts it waited for: while they are on their way there is nothing to work out again.
+        if let Some((key, missing)) = scratch.waits.get(&r.slot) && *key == r.key && !ahead {
+            let mut waits = false;
+            for k in missing {
+                if letters.on_its_way(k) {
+                    letters.measure(k.clone(), now);
+                    waits = true;
+                }
+            }
+            if waits {
+                if now { out.waiting = true; } else { out.left = true; shaping += 1; }
+                if !rt.slots[r.slot].sized { guessed.push(r.slot); }
+                if let Some(f) = r.list.and_then(|l| fill.get_mut(&l)) { *f -= 40.0; }
+                continue;
+            }
         }
-        let (_, ps, fs) = scratch.as_mut().unwrap();
-        ps.truncate(p.src_props);
-        ps.extend(p.props.iter().map(|&(_, v, s)| Animated::at(v, s)));
-        fs.truncate(p.src_facts);
-        fs.extend(p.facts.iter().map(|&(_, v)| v));
-        for &(a, b) in &slot.row_props { ps[a as usize] = props[b as usize].clone(); }
-        for &(a, b) in &slot.row_facts { fs[a as usize] = facts[b as usize]; }
+        let (p, sites) = measured_proto(scene, slot.proto);
+        let plan = &rt.plans[&slot.proto];
         // Its record's words, where the prototype reads the first one's; put back below.
         for &(a, b) in &slot.row_texts { texts.swap(a as usize, b as usize); }
-        for (ordinal, site) in sites.iter().enumerate() {
-            let size = site_size(scene, rt, r.slot, site, ordinal as u32, ps, fs, texts);
-            for (id, v) in [(site.size_w, size[0]), (site.size_h, size[1])] {
-                if let Some(a) = ps.get_mut(id.0 as usize) {
-                    *a = Animated::at(v, Spring::INSTANT);
-                }
+        let mut pull = Pull { p, plan, slot, host: props, host_facts: facts, texts, letters, at: &mut scratch, needed: now, unsure: false, missing: Vec::new(), here: Vec::new(), sizes: Vec::new(), depth: 0, looped: plan.looped };
+        pull.begin();
+        pull.sites(scene, rt, r.slot, sites);
+        let mut size = if plan.looped { [0.0; 2] } else { pull.size() };
+        let Pull { mut missing, mut sizes, here, looped, .. } = pull;
+        if looped {
+            missing.clear();
+            (size, sizes) = whole_way(p, plan, slot, &scratch, sites, props, facts, texts, letters, now, &mut missing);
+        } else if check && missing.is_empty() {
+            let (old, _) = whole_way(p, plan, slot, &scratch, sites, props, facts, texts, letters, now, &mut missing);
+            if missing.is_empty() && old != size {
+                eprintln!("rows   · CHECK slot {}: {size:?} measured, {old:?} the whole way", r.slot);
             }
-        }
-        let mut size = plan.settle(p, ps, fs);
-        let mut pending = false;
-        for _ in 0..4 {
-            let mut again = false;
-            pending = false;
-            for &j in &plan.texts {
-                let instr = &p.instrs[j];
-                let Instr::Text { measure: Some((w, h)), .. } = instr else { continue };
-                let k = crate::gpu::measured_key(instr, Ctx { props: ps, facts: fs, seen: None }, texts);
-                if let Some((x, y)) = letters.measure(k, now) {
-                    for (id, v) in [(*w, x), (*h, y)] {
-                        let a = &mut ps[id.0 as usize];
-                        again |= a.x != v;
-                        a.set(v);
-                    }
-                } else {
-                    pending = true;
-                }
-            }
-            if !again { break; }
-            size = plan.settle(p, ps, fs);
         }
         for &(a, b) in slot.row_texts.iter().rev() { texts.swap(a as usize, b as usize); }
+        let pending = !missing.is_empty();
+        if pending { scratch.waits.insert(r.slot, (r.key, missing)); } else { scratch.waits.remove(&r.slot); }
+        if looped { rt.plans.get_mut(&slot.proto).unwrap().looped = true; }
         rt.total_measures += 1;
         if ahead {
             rt.slots[r.slot].asked = Some(r.key);
@@ -371,19 +786,12 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
             out.rest_resized |= !now;
         }
         let st = &mut rt.slots[r.slot];
-        st.text_sizes.clear();
-        for &j in &plan.texts {
-            if let Instr::Text { measure: Some((w, h)), .. } = &p.instrs[j] {
-                for &id in [w, h] {
-                    if let Some(t) = (id.0 as usize).checked_sub(p.src_props) {
-                        st.text_sizes.push((t, ps[id.0 as usize].x));
-                    }
-                }
-            }
-        }
+        st.text_sizes = sizes;
+        scratch.words.insert(r.slot, (false, here));
         st.sized = true;
         st.measured = Some(r.key);
     }
+    rt.scratch = scratch;
     if out.waiting {
         return out;
     }
@@ -397,6 +805,22 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
     out
 }
 
+/// The rows the wheel is coming to were measured long ago, and their texts may have been let go
+/// since: asked for again while they are still a few screens away, so nobody waits for them.
+pub(super) fn ask_ahead(scene: &Scene, rt: &mut LazyRuntime, props: &Props, facts: &Facts, letters: &mut crate::text::Texts) {
+    let c = Ctx { props, facts, seen: None };
+    for (&i, (asked, keys)) in &mut rt.scratch.words {
+        let slot = &scene.lazy.slots[i];
+        let (Some(at), Some(scroll), Some(seen)) = (&slot.row_at, slot.row_scroll, &slot.row_seen) else { continue };
+        let near = rt.slots[i].block.is_none() && slot.present.as_ref().is_none_or(|e| e.is_true(c))
+            && (at.eval(c) - props[scroll.0 as usize].x).abs() < AHEAD_SCREENS * seen.eval(c);
+        if near && !*asked {
+            for key in keys.iter() { letters.ask_ahead(key); }
+        }
+        *asked = near;
+    }
+}
+
 /// What the sizes of the rows read (`Plan::key`), and whether each is there: see `LazyRuntime::rows_read`.
 fn rows_read(scene: &Scene, plans: &mut std::collections::HashMap<u32, Plan>) -> (Vec<u64>, Vec<u64>) {
     let mut bits = (Vec::new(), Vec::new());
@@ -408,8 +832,7 @@ fn rows_read(scene: &Scene, plans: &mut std::collections::HashMap<u32, Plan>) ->
         b[i >> 6] |= 1 << (i & 63);
     };
     for slot in scene.lazy.slots.iter().filter(|s| s.row) {
-        let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
-        let plan = plans.entry(slot.proto).or_insert_with(|| Plan::new(scene.lazy.whole(slot.proto), sites));
+        let plan = plans.entry(slot.proto).or_insert_with(|| { let (p, sites) = measured_proto(scene, slot.proto); Plan::new(p, sites) });
         let mut there = IdCollector::default();
         there.opt(&slot.present);
         for i in plan.props.iter().map(|&i| mapped(&slot.row_props, i)).chain(there.props.iter().map(|&i| i as usize)) {
@@ -445,11 +868,10 @@ const UNKNOWN_PIECE: f32 = 160.0;
 
 /// The size of a piece inside a row that is not stamped: what it had the last time this row was,
 /// or else the last one any instance of that piece had, or what its own `size:` gives.
-#[allow(clippy::too_many_arguments)]
-fn site_size(scene: &Scene, rt: &LazyRuntime, row: usize, site: &LazySlot, ordinal: u32, ps: &[Animated], fs: &[f32], texts: &[String]) -> [f32; 2] {
-    let c = Ctx { props: ps, facts: fs, seen: None };
+fn site_size(scene: &Scene, rt: &LazyRuntime, row: usize, site: &LazySlot, ordinal: u32, at: &mut Pull) -> [f32; 2] {
+    let c = Ctx { props: &at.at.props, facts: &at.at.facts, seen: None };
     let choices = scene.lazy.choices(site);
-    let choice = if choices.is_empty() { None } else { picked_choice(site, choices, c, texts) };
+    let choice = if choices.is_empty() { None } else { picked_choice(site, choices, c, at.texts) };
     if !site.when.is_true(c) || (choice.is_none() && !choices.is_empty()) {
         return [0.0; 2];
     }
@@ -459,6 +881,6 @@ fn site_size(scene: &Scene, rt: &LazyRuntime, row: usize, site: &LazySlot, ordin
     };
     rt.slots[row].site_sizes.iter().find(|s| (s.0, s.1) == (ordinal, proto)).map(|s| s.2)
         .or_else(|| rt.last_sizes.get(&proto).copied())
-        .or_else(|| scene.lazy.protos.get(proto as usize).and_then(|p| proto_size_hint(p.whole.as_deref().unwrap_or(p), row_props, row_facts, ps, fs)).filter(|s| s[1] >= 0.5))
+        .or_else(|| scene.lazy.protos.get(proto as usize).and_then(|p| proto_size_hint(p.whole.as_deref().unwrap_or(p), proto, row_props, row_facts, at)).filter(|s| s[1] >= 0.5))
         .unwrap_or([0.0, UNKNOWN_PIECE])
 }
