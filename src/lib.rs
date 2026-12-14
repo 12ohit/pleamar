@@ -62,6 +62,7 @@ mod picture;
 mod stream;
 mod microphone;
 mod platform;
+mod laps;
 mod probe;
 mod report;
 mod render;

@@ -2745,6 +2745,7 @@ pub fn run(
             ($rest:expr) => {{
                 let mut resized = false;
                 // (Turning the wheel, the round is for what comes into view.)
+                let _lap = crate::laps::lap(crate::laps::MEASURE);
                 let turning = wheel_latch.is_some_and(|l| crate::clock::now().saturating_duration_since(l.at) < WHEEL_LATCH);
                 for _ in 0..5 {
                     let done = row_size::measure(&scene, &mut lazy_rt, &mut props, &mut facts, &mut texts, &mut letters, &mut readers, $rest, turning, filming && !*row_size::SLOWLY);
@@ -2796,7 +2797,7 @@ pub fn run(
                 attached_before.extend(lazy_rt.slots.iter().map(|s| s.block.is_some()));
             }
             let order_was = lazy_rt.generation;
-            let (changed, wake) = sync_slots!(&mut start_plugins, quiet, false, reader, &forced_rows);
+            let first_look = crate::laps::lap(crate::laps::SYNC_FIRST); let (changed, wake) = sync_slots!(&mut start_plugins, quiet, false, reader, &forced_rows); drop(first_look);
             take_new!(resources, start_plugins, changed);
             lazy_wake = match (lazy_wake, wake) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
             if changed {
@@ -5928,6 +5929,7 @@ pub fn run(
         // the rows now in sight are measured and stamped before this same paint, whole. Where their
         // true height moves the list, what is seen is looked at again (a round or two).
         if scene.lazy.slots.iter().any(|s| s.row) {
+            let _lap1 = crate::laps::lap(crate::laps::SECOND_LOOK);
             let mut came_in = false;
             let order_was = lazy_rt.generation;
             for _ in 0..8 {
@@ -5936,6 +5938,7 @@ pub fn run(
                 if !missing {
                     break;
                 }
+                crate::laps::add(crate::laps::PASSES, 0.0);
                 let resized = measure_rows!(false);
                 if resized {
                     settle_lists(&scene, &lazy_rt, &[], &mut props, &facts, &mut readers, &keeps, &mut kept, &sticks, &stuck, &stuck_resting);
@@ -5943,7 +5946,7 @@ pub fn run(
                 let before: Vec<bool> = lazy_rt.slots.iter().map(|s| s.block.is_some()).collect();
                 let resources = resources!();
                 let mut start_plugins = Vec::new();
-                let (changed, _) = sync_slots!(&mut start_plugins, false, true, false, &[]);
+                let late_look = crate::laps::lap(crate::laps::SYNC_LATE); let (changed, _) = sync_slots!(&mut start_plugins, false, true, false, &[]); drop(late_look);
                 take_new!(resources, start_plugins, changed);
                 came_in |= resized || changed;
                 let came: Vec<usize> = (0..lazy_rt.slots.len()).filter(|&i| scene.lazy.slots[i].row && lazy_rt.slots[i].block.is_some() && !before.get(i).copied().unwrap_or(false)).collect();
@@ -8331,7 +8334,7 @@ pub fn run(
         {
             static BENCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *BENCH.get_or_init(|| std::env::var_os("PLEAMAR_BENCH_ROUNDS").is_some()) && !first_frame {
-                println!("bench · round {:.3} ms", (ms - waited_ms).max(0.0));
+                println!("bench · round {:.3} ms · sections {} · before {} · laps {}", (ms - waited_ms).max(0.0), sec.map(|x| format!("{x:.1}")).join("/"), sec_before.map(|x| format!("{x:.1}")).join("/"), crate::laps::take());
             }
         }
         // A permanent telltale: any frame that goes over two periods, with its time.
@@ -14046,6 +14049,7 @@ fn settle_lists(
     stuck: &std::collections::HashMap<usize, (f32, bool, Option<Instant>)>,
     stuck_resting: &std::collections::HashSet<usize>,
 ) -> bool {
+    let _lap = crate::laps::lap(crate::laps::SETTLE);
     let sizes = |props: &Props| -> Vec<f32> {
         rows.iter().flat_map(|&i| [scene.lazy.slots[i].size_w, scene.lazy.slots[i].size_h]).map(|p| props[p.0 as usize].x).collect()
     };
@@ -14111,6 +14115,7 @@ fn wait_for_letters(letters: &mut crate::text::Texts, rx: &Receiver<ToRender>, h
     if filming {
         crate::text::workshop_idle(Duration::from_secs(10));
     }
+    let _lap = crate::laps::lap(crate::laps::LETTERS);
     letters.wait_needed(rx, held_back, if filming { Duration::ZERO } else { most })
 }
 
@@ -14133,6 +14138,7 @@ fn shape_texts_of_new_rows(
     held_back: &mut Vec<ToRender>,
     filming: bool,
 ) {
+    let _lap = crate::laps::lap(crate::laps::SHAPE);
     let c = Ctx { props, facts, seen: None };
     let mut rows = std::mem::take(&mut rt.unshaped);
     rows.extend_from_slice(roots);
@@ -14302,19 +14308,26 @@ fn sync_lazy_branches(
         }
         if holds && !attached {
             let t0 = std::time::Instant::now();
+            let lap_resolve = crate::laps::lap(crate::laps::RESOLVE);
             let Some(use_slot) = loader.resolve(scene, rt, slot_idx, choice, to_self, start_plugins) else { continue };
+            drop(lap_resolve);
+            let lap_stamp = crate::laps::lap(crate::laps::STAMP);
             // Incremental attach creates the runtime's parallel vectors and read indices.
             readers.ensure_base(&scene.behaviors, facts.len(), props.len());
             onlookers.begin(scene);
             let proto_idx = use_slot.proto as usize;
             let (block, reused) = rt.alloc_block(scene, proto_idx);
             let stamped = crate::lazy::stamp_instance(&scene.lazy.protos[proto_idx], &use_slot, &block);
+            drop(lap_stamp);
+            let lap_reads = crate::laps::lap(crate::laps::READS);
             let reads = rt.reads_of.entry(proto_idx as u32).or_insert_with(|| std::sync::Arc::new(work_out_reads(&scene.lazy.protos[proto_idx]))).clone();
             let reads = crate::lazy::reads_of_instance(&reads, &scene.lazy.protos[proto_idx], &use_slot, &block);
             if lazy_check() {
                 check_reads(&reads, &stamped, scene.clock.map(|p| p.0));
             }
 
+            drop(lap_reads);
+            let lap_vectors = crate::laps::lap(crate::laps::VECTORS);
             // Extend or reset runtime parallel vectors before mutating `scene`.
             props.attach_range(block.props.clone(), &stamped.props, reused);
             for &(p, spring) in &stamped.springs {
@@ -14346,7 +14359,11 @@ fn sync_lazy_branches(
                 inside.grow(block.zones.end);
                 was_live.resize(block.zones.end, false);
             }
+            drop(lap_vectors);
+            let lap_write = crate::laps::lap(crate::laps::WRITE);
             crate::lazy::LazyRuntime::write_into_scene(scene, &block, reused, stamped);
+            drop(lap_write);
+            let lap_indexes = crate::laps::lap(crate::laps::INDEXES);
             // Swapped for a new compile of its unit: what it had, by name, where the new one has it.
             if let Some(c) = rt.carry.remove(&slot_idx) {
                 for k in block.props.clone() {
@@ -14390,6 +14407,8 @@ fn sync_lazy_branches(
             zone_memo.clear_range(block.zones.clone());
             zs.attach(scene, block.zone_springs.clone());
 
+            drop(lap_indexes);
+            let lap_state = crate::laps::lap(crate::laps::STATE);
             // A block that comes back gets what it had of its own: a step opened, a spin's rest,
             // or a piece's counter. A site takes its share of its row's kept state.
             if let Some(parent) = rt.slots[slot_idx].parent {
@@ -14414,7 +14433,11 @@ fn sync_lazy_branches(
                     }
                 }
             }
+            drop(lap_state);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if crate::laps::kinds() { crate::laps::row_kinds(scene, &block, Ctx { props, facts, seen: None }, slot_idx); }
+            let _lap13 = crate::laps::lap(crate::laps::AFTER);
+            crate::laps::add(crate::laps::ATTACHES, elapsed_ms);
             let what = use_slot.what();
             println!(
                 "lazy   · attach slot {slot_idx} ({what}, {}) in {elapsed_ms:.3} ms ({} instrs, {} props)",
@@ -14494,7 +14517,9 @@ fn sync_lazy_branches(
 
     if changed {
         // (Let go as it was read: `lazy::back_to_base`.)
+        let lap_orders = crate::laps::lap(crate::laps::ORDERS);
         rt.rebuild_orders(scene);
+        drop(lap_orders);
         if lazy_check() {
             match rt.check(scene) {
                 Ok((attached, free)) => println!("lazy   · consistent: {attached} attached, {free} free"),
