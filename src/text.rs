@@ -235,6 +235,13 @@ pub struct LayoutKey {
 }
 
 impl LayoutKey {
+    /// For the checkers: what it is, without what it says.
+    pub fn in_short(&self) -> String {
+        format!("{} letters at {}", self.text.chars().count(), self.px)
+    }
+}
+
+impl LayoutKey {
     pub fn new(text: &str, e: &Style, width: Option<f32>) -> LayoutKey {
         LayoutKey {
             text: text.to_owned(), family: e.family, px: e.px.to_bits(), weight: e.weight, line_height: e.line_height.to_bits(),

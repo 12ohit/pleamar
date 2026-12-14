@@ -444,6 +444,13 @@ impl Seen {
         self.clock_steady.set(false);
         self.clock_next.set(f32::INFINITY);
     }
+    /// The clock and its `let`s told apart as `other` does; with none, like any other property.
+    pub fn watch_clock_as(&mut self, other: Option<&Seen>) {
+        match other {
+            Some(o) => self.watch_clock(o.clock, &o.clock_lets),
+            None => self.watch_clock(None, &Default::default()),
+        }
+    }
     /// The property it tells apart, if any.
     #[inline]
     pub fn clock(&self) -> Option<u32> {

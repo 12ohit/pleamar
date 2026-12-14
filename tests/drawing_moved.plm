@@ -1,0 +1,105 @@
+// expect: ok
+// What is kept and only goes somewhere else (gpu.rs, `DrawList::place_again`): a list that goes up
+// and down by whole pixels and by parts of one, with one of each thing the drawing makes in its rows, a
+// panel that slides in, and a glass over the list (tests/drawing_moved.rs films it).
+scene Moved {
+    surface { size: 700, 420; kind: window; title: "moved"; zoom: 1 }
+    shader glow = file "shaders/glow.wgsl"
+    image spin = file "../examples/pieces/spin.gif", 100, 100
+    prop sway = 0
+    wave sway = 1 at 0.3
+    text typed = "a field"
+    let whole = floor(sway * 260)
+    let parts = sway * 160.37
+    box { from: 0, 0; size: 700, 420; color: #101418 }
+    group {
+        clip box { from: 10, 10; size: 440, 380; corner: 14 }
+        // (A list for each kind, so that each is a piece of its own, small enough to go whole from edge to edge.)
+        repeat k in 0..14 {
+            group { move: mod(k, 2) * 220 + parts * 0.1 * mod(k, 2), if(mod(k, 2) == 0, whole, parts) - 1560 + floor(k / 2) * 470
+                box { from: 20, 20; size: 190, 60; corner: 9; color: #22303c }
+                box { from: 20.5, 90.25; size: 190, 40; corner: 9; color: #22303c; stroke: 1 }
+                line { from: 20, 140; to: 200, 140; width: 1; color: #ffffff }
+                text "letters, centred by {k}" { at: 115.3, 50.7; anchor: center; size: 13; color: #ffffff }
+            }
+        }
+        repeat k in 0..14 {
+            group { move: mod(k, 2) * 220 + parts * 0.1 * mod(k, 2), if(mod(k, 2) == 0, whole, parts) - 1560 + floor(k / 2) * 470
+                text "**A list** of words, `code` and ~~struck~~, long enough to go over more than one line and be cut by the list's edge." { at: 24, 150; width: 170; size: 12; lines: 0; markdown: true; selectable: true; selection: #4466aa; color: #e8edf2 }
+            }
+        }
+        repeat k in 0..14 {
+            group { move: mod(k, 2) * 220 + parts * 0.1 * mod(k, 2), if(mod(k, 2) == 0, whole, parts) - 1560 + floor(k / 2) * 470
+                text "```\nlet a = 1\n```\nA [link](https://example.com) and @someone.\n\n| a | b |\n|---|---|\n| 1 | 2 |" { at: 24, 250; width: 170; size: 12; lines: 0; markdown: true; code_block: #112233; color: #e8edf2 }
+            }
+        }
+        repeat k in 0..14 {
+            group { move: mod(k, 2) * 220 + parts * 0.1 * mod(k, 2), if(mod(k, 2) == 0, whole, parts) - 1560 + floor(k / 2) * 470
+                body { gradient: 20, 400, 200, 460, #224466, #664422; shadow: 0, 4, 12, 30%
+                    box { from: 20, 400; size: 180, 50; corner: 10 }
+                    ellipse { at: 40, 450; radius: 12; blend: 12 }
+                    ellipse { at: 70, 450; radius: 12; blend: 12 }
+                    ellipse { at: 100, 450; radius: 12; blend: 12 }
+                    ellipse { at: 130, 450; radius: 12; blend: 12 }
+                    ellipse { at: 160, 450; radius: 12; blend: 12 }
+                    ellipse { at: 190, 450; radius: 12; blend: 12 }
+                }
+            }
+        }
+        repeat k in 0..14 {
+            group { move: mod(k, 2) * 220 + parts * 0.1 * mod(k, 2), if(mod(k, 2) == 0, whole, parts) - 1560 + floor(k / 2) * 470
+                group { opacity: 0.5
+                    box { from: 30, 480; size: 80, 40; corner: 6; color: #cc4488 }
+                    text "faded" { at: 40, 490; size: 12; color: #ffffff }
+                }
+                group { blur: 3; glow: 6, 0.5
+                    box { from: 120, 480; size: 60, 40; corner: 6; color: #44cc88 }
+                }
+            }
+        }
+        repeat k in 0..14 {
+            group { move: mod(k, 2) * 220 + parts * 0.1 * mod(k, 2), if(mod(k, 2) == 0, whole, parts) - 1560 + floor(k / 2) * 470
+                group { rotate: 12deg; pivot: 60, 560
+                    box { from: 30, 540; size: 60, 40; color: #88cc44; stroke: 2 }
+                    text "turned" { at: 40, 555; size: 12; color: #ffffff }
+                    clip ellipse { at: 60, 560; radius: 16 }
+                    box { from: 40, 540; size: 40, 24; color: #3344ff }
+                }
+            }
+        }
+        repeat k in 0..14 {
+            group { move: mod(k, 2) * 220 + parts * 0.1 * mod(k, 2), if(mod(k, 2) == 0, whole, parts) - 1560 + floor(k / 2) * 470
+                group { scale: 1.3; pivot: 130, 560
+                    image spin { at: 120, 540; size: 30, 30 }
+                    text "bigger" { at: 100, 575; size: 10; color: #ffffff }
+                }
+            }
+        }
+        repeat k in 0..14 {
+            group { move: mod(k, 2) * 220 + parts * 0.1 * mod(k, 2), if(mod(k, 2) == 0, whole, parts) - 1560 + floor(k / 2) * 470
+                shader glow { at: 30, 600; size: 60, 40; corner: 8; opacity: 90%; values: 1, 2; colors: #9ed6bd, #ffffff }
+            }
+        }
+        repeat k in 0..14 {
+            group { move: mod(k, 2) * 220 + parts * 0.1 * mod(k, 2), if(mod(k, 2) == 0, whole, parts) - 1560 + floor(k / 2) * 470
+                text "dressed" { at: 110, 610; size: 18; color: #ffffff; outline: 1, #000000; shadow: 1, 2, 3, 70%, #000000 }
+                path { at: 30, 660; stroke: 3; color: #ffffff
+                    move 0, 0
+                    line 50, 12
+                    line 100, 0
+                }
+            }
+        }
+    }
+    // A panel that slides in from the right, over the window's edge.
+    group { move: 120 + sway * 130, 0
+        box { from: 470, 20; size: 210, 120; corner: 12; color: #2a3a4a }
+        box { from: 470, 20; size: 210, 120; corner: 12; color: #ffffff; stroke: 1 }
+        repeat k in 0..5 {
+            text "line {k} of the panel" { at: 484, 34 + k * 20; size: 12; color: #ffffff }
+        }
+        input typed { at: 484, 150; width: 120; size: 13; color: #ffffff }
+    }
+    // And glass over the list, still: what is under it moves.
+    box { from: 60, 180; size: 300, 60; corner: 20; color: #4a5057; glass: 80% }
+}
