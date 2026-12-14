@@ -105,8 +105,10 @@ fn instances_come_and_go_in_any_order() {
     let script = "emit:step@300 emit:step@900 emit:step@1700 emit:step@2300 emit:step@2900 emit:step@3500";
     let (said, on) = film("units_runtime.plm", "on", script, "4.5");
     let (_, off) = film("units_runtime_inline.plm", "off", script, "4.5");
-    let attached = lines(&said, "lazy   · attach");
-    let detached = lines(&said, "lazy   · detach");
+    // (What each hides comes and goes on its own, §14.9.)
+    let whole = |has: &str| lines(&said, has).into_iter().filter(|l| !l.contains("(part of")).collect::<Vec<_>>();
+    let attached = whole("lazy   · attach");
+    let detached = whole("lazy   · detach");
     // Steps 1, 3 and 4 show 3 + 3 + 1 (one of them the row's branch of the second kind); every one
     // is let go by the end.
     assert_eq!(attached.iter().filter(|l| l.contains("instance ua in row")).count(), 6, "attached as instances: {attached:?}");

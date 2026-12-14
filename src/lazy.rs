@@ -379,16 +379,17 @@ pub struct InstanceOf {
 }
 
 impl LazySlot {
-    /// What the run time logs say of it: `row 3` or `instance p7`.
+    /// What the run time logs say of it: `row 3`, `instance p7` or `part of row 3`.
     pub fn what(&self) -> String {
-        match &self.instance {
+        let of = match &self.instance {
             None if !self.choices.is_empty() => format!("row {} (chosen by a value)", self.row_k),
             None => format!("row {}", self.row_k),
             Some(i) => match i.row {
                 Some(r) => format!("instance {} in row {r}", i.name),
                 None => format!("instance {}", i.name),
             },
-        }
+        };
+        if self.part { format!("part of {of}") } else { of }
     }
 
     pub fn at_choice(&self) -> Self {
