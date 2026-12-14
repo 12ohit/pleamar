@@ -1249,7 +1249,10 @@ pub fn run(
                     let swapping = crate::clock::now();
                     let swapping_real = std::time::Instant::now();
                     crate::platform::release_memory();
-                    crate::platform::CURSOR_WANTED.store(fresh.wants_cursor, std::sync::atomic::Ordering::Relaxed);
+                    //  A `hints` wants it too: which copy to walk is the one under the pointer, and
+                    //  that is only known if the desktop is asked (Hyprland, pleamar-wm).
+                    //  With a single one there is nothing to choose, and each move would wake the render.
+                    crate::platform::CURSOR_WANTED.store(fresh.wants_cursor || fresh.hints.len() > 1, std::sync::atomic::Ordering::Relaxed);
                     // The properties with the same name survive the change. Found by name in
                     // a table: looked for along the old list, a scene of 57 000 properties
                     // compared names three billion times, and its window stood still ten
@@ -2032,9 +2035,10 @@ pub fn run(
                     None => eprintln!("render · I don't know the gesture '{name}'"),
                 },
                 // The mouse moving anywhere is someone there: for `idle`, it counts
-                // as much as moving it over the scene.
+                // as much as moving it over the scene. Only where the scene names
+                // `cursor`: asked for a `hints` to choose its copy, it is no touch.
                 ToRender::Cursor(at, monitors) => {
-                    if cursor.as_ref().is_some_and(|c| c.0 != at) {
+                    if scene.wants_cursor && cursor.as_ref().is_some_and(|c| c.0 != at) {
                         last_activity = crate::clock::now();
                     }
                     cursor = Some((at, monitors));
@@ -3198,16 +3202,17 @@ pub fn run(
                 let (live, bounds) = ZoneMemo::fresh(&scene, c, &draw.hidden, &absent);
                 let shown: Vec<[f32; 4]> = sheets.iter().filter(|s| s.open).map(|s| s.view.bounds()).collect();
                 let limit_of = |h: usize| scene.hints[h].model.as_ref().map_or(16, |m| m.rows.len());
-                //  Which copy to walk: the one with the most zones —the panel that is open, and not
-                //  another monitor's bar, which has a few. It needs no notion of focus or of the
-                //  compositor: the panel that is drawn is the one with zones. Between two that offer
-                //  as much, the one whose surface has the keyboard.
+                //  Which copy to walk: the one the pointer is over —the monitor someone is working
+                //  on, whose bar's few zones are the ones they meant— and else the one with the most
+                //  zones, so a panel that is open wins over another monitor's bar when the pointer
+                //  was not moved to it. Between two that offer as much, the one whose surface has
+                //  the keyboard (`hint::prefer_walked`).
                 let surface_of = |h: usize| {
                     let at = scene.hints[h].instrs.start;
                     scene.spans.iter().find(|t| t.instrs.contains(&at)).map(|t| t.surface)
                 };
-                // (n, the copy, whether it has the keyboard)
-                let mut best: Option<(usize, usize, bool)> = None;
+                // (the zones it offers, the copy, whether it has the keyboard, whether the pointer is over it)
+                let mut best: Option<(usize, usize, bool, bool)> = None;
                 let cut = crate::gpu::clip_rects(&scene, Ctx { props: &props, facts: &facts, seen: None });
                 for h in 0..scene.hints.len() {
                     if scene.hints[h].signal != sig {
@@ -3217,17 +3222,40 @@ pub fn run(
                     if n == 0 {
                         continue;
                     }
-                    let mine = key_surface.is_some_and(|s| surface_of(h) == Some(s));
-                    let better = match best {
-                        None => true,
-                        Some((bn, _, bmine)) => n > bn || (n == bn && mine && !bmine),
-                    };
-                    if better {
-                        best = Some((n, h, mine));
-                    }
+                    let surf = surface_of(h);
+                    let mine = key_surface.is_some_and(|s| surf == Some(s));
+                    //  The sheet of that copy with the pointer in it: the bounds the compositor
+                    //  put the surface at, so no notion of focus or of a monitor number is needed.
+                    //  The monitor the pointer is on: the compositor tells it on every move
+                    //  (`Cursor`, with each monitor's place), so it is known even while the pointer
+                    //  is over a window and not over this scene. A desktop that cannot say where
+                    //  the pointer is says which monitor is focused instead, which on a session
+                    //  whose focus follows the pointer is the same answer (Umbriel). Each copy
+                    //  says which monitor it is by name (`screen.<instance>.name`), which is how
+                    //  the two are told apart.
+                    let under: Option<String> = cursor
+                        .as_ref()
+                        .and_then(|(p, ms)| {
+                            ms.iter().find(|(_, r)| p.0 >= r[0] as f32 && p.0 < (r[0] + r[2]) as f32 && p.1 >= r[1] as f32 && p.1 < (r[1] + r[3]) as f32).map(|(n, _)| n.clone())
+                        })
+                        .or_else(crate::platform::pointer_monitor);
+                    let here = under.as_deref().is_some_and(|name| {
+                        surf.is_some_and(|s| {
+                            let inst = scene.surfaces[s].instance;
+                            scene.texts.iter().position(|t| t.0 == format!("screen.{inst}.name")).and_then(|i| texts.get(i)).is_some_and(|its| its == name)
+                        })
+                    }) || pointer.is_some_and(|(x, y)| {
+                        surf.is_some_and(|s| {
+                            sheets.iter().filter(|l| l.view.surface == s && l.view.popup.is_none()).any(|l| {
+                                let v = l.view.bounds();
+                                x >= v[0] && x < v[2] && y >= v[1] && y < v[3]
+                            })
+                        })
+                    });
+                    best = crate::hint::prefer_walked(best, n, h, mine, here);
                 }
                 match best {
-                    Some((n, h, _)) => {
+                    Some((n, h, _, _)) => {
                         // Started once more for the copy that won: the loop above
                         // left the last one it tried as the walking's own.
                         walking.start(&scene, h, &live, &bounds, &cut, &shown, limit_of(h));
