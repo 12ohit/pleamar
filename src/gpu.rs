@@ -3042,6 +3042,16 @@ impl DrawList {
         }
     }
 
+    /// The instructions of the pieces that change by themselves —they read the `time`, they have a
+    /// shader that does, particles, an image's frames—, as they were last put together; in order.
+    pub fn moving(&self) -> Vec<u32> {
+        let moves = |k: &Kept| k.timed || k.particles || k.wake.is_some() || k.clock.0 || k.clock.1.is_finite();
+        let pieces = self.track.iter().filter_map(|w| self.kept.get(*w as usize)?.as_deref()).filter(|k| moves(k));
+        let mut all: Vec<u32> = pieces.filter_map(|k| self.plan.sequence.get(k.from..k.to)).flatten().copied().collect();
+        all.sort_unstable();
+        all
+    }
+
     /// What every frame ends with, whole or in place.
     fn end_frame(&mut self, tip: &mut Texts) {
         for message in [self.shadow.end_frame(true), self.clipping.end_frame(false)].into_iter().flatten() {

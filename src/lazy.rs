@@ -71,6 +71,10 @@ pub fn row_keep_secs() -> f32 {
     *SECS
 }
 
+/// And one that moves by itself, with the scene's `time` or an image of several frames: kept, it has the
+/// whole window going round for what nobody sees.
+pub const MOVING_ROW_KEEP: f32 = 5.0;
+
 /// What all those rows may weigh together (`PLEAMAR_LAZY_ROWS_KEPT`): past it the ones away the longest
 /// go before their time. In instructions, properties and behaviors; some 120 rows of a chat.
 pub fn rows_kept() -> usize {
@@ -2061,6 +2065,12 @@ pub struct SlotState {
     pub proto: Option<u32>,
     pub choice: Option<usize>,
     pub hidden_since: Option<Instant>,
+    /// The scene's `time` and what its behaviors make from it; and whether a zone, a rule or a behavior
+    /// of its own that is no plain sum goes with them.
+    pub clock: Vec<u32>,
+    pub by_clock: bool,
+    /// Far away, when it was last looked at whether it moves by itself (`LazyRuntime::moves`), and if so.
+    pub moves: Option<(Instant, bool)>,
     pub attached_at: Option<Instant>,
     /// Facts and properties whose `Readers` lists we appended this slot's behaviors to (for O(part) detach).
     pub reader_facts: Vec<u32>,
@@ -2684,6 +2694,22 @@ impl LazyRuntime {
             out.push(k);
         }
         out
+    }
+
+    /// Whether that row, or something inside it, moves by itself: `moving`, what does in the drawing.
+    pub(crate) fn moves(&self, scene: &Scene, row: usize, moving: &[u32]) -> bool {
+        let all: Vec<usize> = self.all_inside(row).into_iter().chain([row]).collect();
+        let clock: Vec<u32> = all.iter().flat_map(|&i| &self.slots[i].clock).copied().collect();
+        let (mut props, mut facts) = (Vec::new(), Vec::new());
+        all.iter().any(|&i| {
+            let st = &self.slots[i];
+            let drawn = |b: &SlotBlock| moving.get(moving.partition_point(|k| (*k as usize) < b.instrs.start)).is_some_and(|k| b.instrs.contains(&(*k as usize)));
+            props.clear();
+            facts.clear();
+            // (What is there by the `time`: it comes and goes.)
+            st.parts.iter().map(|p| &p.when).chain([&scene.lazy.slots[i].when]).for_each(|e| e.inputs(&mut props, &mut facts));
+            st.by_clock || st.block.as_ref().is_some_and(drawn) || props.iter().any(|p| clock.contains(p))
+        })
     }
 
     /// The instance a part was cut from, through the parts between.

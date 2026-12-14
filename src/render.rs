@@ -11829,6 +11829,8 @@ struct Onlookers {
     of: (usize, usize),
     /// A bit for each property named anywhere but in the drawing and the behaviors.
     outside: Vec<bool>,
+    /// Of those, the ones named only by what came in with a row or a mount, and not its own: by which slots.
+    named_by: std::collections::HashMap<u32, Vec<usize>, ByNumber>,
     /// For each property, the properties written by the behaviors that read it:
     /// `feeds[starts[p]..starts[p + 1]]`.
     starts: Vec<u32>,
@@ -12221,13 +12223,14 @@ impl Onlookers {
                 None => Self::work_out(scene),
             };
             self.extra_feeds.clear();
+            self.named_by.clear();
             self.of = id;
         }
         self.answers.clear();
     }
 
     /// Incrementally updates `Onlookers` for an attached lazy branch block (O(part), no full scan).
-    fn attach_block(&mut self, scene: &Scene, reads: &crate::lazy::Reads) -> Vec<(u32, u32)> {
+    fn attach_block(&mut self, scene: &Scene, slot: usize, block: &crate::lazy::SlotBlock, reads: &crate::lazy::Reads) -> Vec<(u32, u32)> {
         let n = scene.props.len();
         if self.outside.len() < n {
             self.outside.resize(n, false);
@@ -12240,6 +12243,9 @@ impl Onlookers {
         let clock = scene.clock.map(|p| p.0);
         for &p in reads.named.iter().chain(reads.named_firing.iter().filter(|p| Some(**p) != clock)) {
             if let Some(o) = self.outside.get_mut(p as usize) {
+                if !block.props.contains(&(p as usize)) && (!*o || self.named_by.contains_key(&p)) {
+                    self.named_by.entry(p).or_default().push(slot);
+                }
                 *o = true;
             }
         }
@@ -12251,12 +12257,23 @@ impl Onlookers {
         reads.feeds.clone()
     }
 
-    fn detach_block(&mut self, scene: &Scene, block: &crate::lazy::SlotBlock, edges: &[(u32, u32)]) {
+    fn detach_block(&mut self, scene: &Scene, slot: usize, block: &crate::lazy::SlotBlock, edges: &[(u32, u32)]) {
         for k in block.props.clone() {
             if let Some(o) = self.outside.get_mut(k) {
                 *o = false;
             }
+            self.named_by.remove(&(k as u32));
         }
+        // What nothing else names of what is not its own: the scene's `time`, named by a zone of a row
+        // long gone, had the window going round for good.
+        let outside = &mut self.outside;
+        self.named_by.retain(|&p, by| {
+            by.retain(|s| *s != slot);
+            if by.is_empty() && let Some(o) = outside.get_mut(p as usize) {
+                *o = false;
+            }
+            !by.is_empty()
+        });
         for &(r, w) in edges {
             if let Some(v) = self.extra_feeds.get_mut(&r) {
                 if let Some(pos) = v.iter().position(|&x| x == w) {
@@ -14145,7 +14162,7 @@ fn detach_slot(
     }
     follows.sync_lazy(&scene.behaviors, block.behaviors.clone(), false);
     readers.detach_range(&scene.behaviors, block.behaviors.clone(), &rf, &rp);
-    onlookers.detach_block(scene, &block, &oe);
+    onlookers.detach_block(scene, slot_idx, &block, &oe);
     draw.invalidate_range(block.instrs.clone(), &scene.instrs);
     letters.forget_places_in(block.instrs.clone());
     zone_memo.clear_range(block.zones.clone());
@@ -14728,6 +14745,7 @@ fn sync_lazy_branches(
     // The rows far away that stay, since when; and what those let go have taken of the round.
     let mut away: Vec<(Instant, usize)> = Vec::new();
     let mut letting_go = Duration::ZERO;
+    let mut moving: Option<Vec<u32>> = None;
     // The last one that came in and what it took, with what it hides that came in after it.
     let mut taking: Option<(u32, Duration)> = None;
     loop {
@@ -14890,7 +14908,7 @@ fn sync_lazy_branches(
             // Incremental updates (O(part)): Follows, Readers, Onlookers, DrawList, Texts, ZoneMemo.
             follows.sync_lazy(&scene.behaviors, block.behaviors.clone(), true);
             let (reader_facts, reader_props) = readers.attach_range(&scene.behaviors, block.behaviors.clone(), &reads, facts.len(), props.len());
-            let onlooker_edges = onlookers.attach_block(scene, &reads);
+            let onlooker_edges = onlookers.attach_block(scene, slot_idx, &block, &reads);
             draw.invalidate_range(block.instrs.clone(), &scene.instrs);
             letters.forget_places_in(block.instrs.clone());
             zone_memo.clear_range(block.zones.clone());
@@ -14939,6 +14957,7 @@ fn sync_lazy_branches(
             let mut outer: Vec<u32> = reads.behaviors.iter().flat_map(|b| &b.2).chain(&reads.named).chain(&reads.named_firing).copied().collect();
             outer.retain(|p| !block.props.contains(&(*p as usize)));
             rt.changes.note(block.clone(), outer);
+            let first_behavior = block.behaviors.start;
             let st = &mut rt.slots[slot_idx];
             st.proto = Some(proto_idx as u32);
             st.choice = choice;
@@ -14948,6 +14967,18 @@ fn sync_lazy_branches(
             st.reader_facts = reader_facts;
             st.reader_props = reader_props;
             st.onlooker_edges = onlooker_edges;
+            st.clock.clear();
+            st.by_clock = false;
+            if let Some(clock) = scene.clock.map(|p| p.0) {
+                st.clock.push(clock);
+                // (In the order they are worked out: one made from another comes after it.)
+                for &(read, made) in &reads.feeds {
+                    if st.clock.contains(&read) && !st.clock.contains(&made) { st.clock.push(made); }
+                }
+                let of_it = |p: &u32| st.clock.contains(p);
+                st.by_clock = reads.named.iter().any(of_it)
+                    || reads.behaviors.iter().any(|(k, _, props)| !matches!(scene.behaviors.get(first_behavior + *k as usize), Some(Behavior::Bind { .. })) && props.iter().any(of_it));
+            }
             rt.slot_came(scene, slot_idx);
             if use_slot.row {
                 rt.make_sites(scene, slot_idx);
@@ -14978,11 +15009,18 @@ fn sync_lazy_branches(
                 rt.slots[slot_idx].children.iter().any(|&i| rt.slots[i].block.is_some())
                     || row_holds(scene, rt, slot_idx, inside, selected, editing, dragged, pending)
             };
+            let since = *rt.slots[slot_idx].hidden_since.get_or_insert(now);
+            // (Looked at now and then. One that moves keeps the rounds coming: no need to wake for it.)
+            let a_while = Duration::from_secs_f32(crate::lazy::MOVING_ROW_KEEP);
+            if is_row && now - since >= a_while && rt.slots[slot_idx].moves.is_none_or(|(at, moves)| at < since || !moves && now - at >= a_while) {
+                let moves = rt.moves(scene, slot_idx, moving.get_or_insert_with(|| draw.moving()));
+                rt.slots[slot_idx].moves = Some((now, moves));
+            }
             let st = &mut rt.slots[slot_idx];
-            let since = *st.hidden_since.get_or_insert(now);
+            let moves = st.moves.is_some_and(|(at, moves)| moves && at >= since);
             let (grace, min_live) = if is_row { let g = Duration::from_secs_f32(crate::lazy::row_keep_secs()); (g, g.min(Duration::from_secs(1))) } else { (grace, min_live) };
             let live_until = st.attached_at.unwrap_or(now) + min_live;
-            let due = if is_row && rt.too_many.contains(&slot_idx) { now } else { (since + grace).max(live_until) };
+            let due = if is_row && (moves || rt.too_many.contains(&slot_idx)) { now } else { (since + grace).max(live_until) };
             // (Many at once, over several rounds.)
             let later = is_row && letting_go >= ROWS_LET_GO && !rt.ahead.all();
             if now >= due && quiet && !held && !later {
@@ -15123,14 +15161,15 @@ impl Ahead {
 
     /// Whether one more may come in this round: what one in sight took is gone from it. (None at all
     /// in a round that had to bring one in sight left light rows coming in late one after another:
-    /// each was the next one in sight.) One that takes more than any round has goes alone, with a
+    /// each was the next one in sight.) One that takes more than any round has left goes alone, with a
     /// round between two of them: kept for when it is in sight, it would come in late and with others.
+    /// (Also one that takes just under a round's share: at rest it was tried, and left, every round.)
     fn fits(&self, proto: u32) -> bool {
         if self.all() { return true; }
         match self.cost.get(&proto) {
             None => !self.came,
-            Some(cost) if *cost > self.share => !self.came && !self.came_before,
-            Some(cost) => self.until.is_some_and(|until| Instant::now() + *cost <= until),
+            Some(_) if !self.came && !self.came_before => true,
+            Some(cost) => *cost <= self.share && self.until.is_some_and(|until| Instant::now() + *cost <= until),
         }
     }
 
