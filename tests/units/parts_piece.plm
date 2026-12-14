@@ -1,0 +1,52 @@
+// A piece that shows one of three pages and, on a press, a panel with another inside: most of it is
+// hidden at any time, and what hides is not made (`tests/units_parts.plm`, tests/row_parts.rs).
+library PartsPiece {
+    text title = "piece"
+    fact page = 0
+    fact panel = 0
+    event tell ->
+    component Piece(room: number = 300) {
+        prop lift = 0 ~160ms
+        follow lift = panel
+        column { gap: 3; padding: 4; fill: #1c2a30
+            row { gap: 4
+                repeat k in 0..3 {
+                    group { size: 60, 18
+                        box tab { from: 0, 0; size: 60, 18; corner: 4; color: if(page == k, #6a8a4a, #33474f); cursor: pointer }
+                        text "page {k}" { at: 30, 9; anchor: center; size: 9; color: #ffffff; lines: 1 }
+                        on press tab { page = k; emit tell }
+                    }
+                }
+                group { size: 60, 18
+                    box open { from: 0, 0; size: 60, 18; corner: 4; color: mix(#4f3347, #a05a8a, lift); cursor: pointer }
+                    text title { at: 30, 9; anchor: center; size: 9; color: #ffffff; lines: 1 }
+                    on press open { toggle panel }
+                }
+            }
+            repeat p in 0..3 {
+                column { show: page == p; gap: 2
+                    text "this is page {p}, {title}, wide enough to wrap over two lines when there is little room" { width: room - 20; size: 10; lines: 0; color: #d0dde2 }
+                    repeat k in 0..4 + p {
+                        row { gap: 3; align: center
+                            box { size: 8, 8; corner: 2 + p; color: #a0c060 }
+                            text "{p}.{k}" { size: 9; color: #c0d0d8; lines: 1 }
+                            box { size: 40 + 12 * k, 5; corner: 2; color: #40606a }
+                        }
+                    }
+                }
+            }
+            column ~150ms {
+                column { show: panel > 0; gap: 2; padding: 3; fill: #3a2433
+                    repeat k in 0..5 {
+                        text "panel line {k}" { size: 9; color: #f0d8e8; lines: 1 }
+                    }
+                    column { show: page > 0
+                        repeat k in 0..4 {
+                            row { gap: 3; box { size: 6, 6; corner: 3; color: #e0a0c8 } text "more {k} of {page, 0}" { size: 9; color: #f0d8e8; lines: 1 } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

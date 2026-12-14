@@ -1,0 +1,30 @@
+// expect: ok
+language 0.14
+// Pieces that hide most of what they have, one on its own and one in each row of a list
+// (tests/row_parts.rs): filmed with the prototypes cut and whole, the frames must be the same.
+scene UnitsParts {
+    surface { size: 420, 460 }
+    model said max 40 { id: number; body: text; piece: number }
+    fact told = 0
+    box { from: 0, 0; size: 420, 460; color: #14171b }
+    column { at: 8, 8
+        mount "units/parts_piece.plm" Piece(room: 380) as alone
+    }
+    on alone.tell { told = told + 1 }
+    column chat { at: 8, 200; view: 400, 230; gap: 5; stick: end; keep: visible; step: 120
+        for m in said key m.id {
+            column { gap: 3; padding: 4; fill: #242831
+                text m.body { width: 340; size: 11; lines: 1; color: #e8eef4 }
+                // A fixed room: a far row measures the same with its piece away.
+                group { show: m.piece > 0; size: 340, 130
+                    mount m.piece of {
+                        1: "units/parts_piece.plm" Piece(room: 320) as one
+                        2: "units/value_room.plm" Piece(room: 200) as two
+                    }
+                }
+                on one.tell { told = told + 10 }
+            }
+        }
+    }
+    text "told {told, 0}" { at: 10, 446; size: 11; color: #cccccc }
+}
