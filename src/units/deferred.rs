@@ -138,8 +138,9 @@ impl Loader {
             Ok(unit) => State::Ready(unit),
             Err(error) => State::Failed(unit_error(scene, rt, index, &error)),
         };
+        // (The slots waiting for it are looked at again as it is, `LazyRuntime::look_again`; and this may
+        // be in the middle of a look, which goes on to the rest.)
         self.states[index as usize] = state;
-        rt.recheck();
     }
 
     /// The slot with the selected drawing and its name maps. None means the worker

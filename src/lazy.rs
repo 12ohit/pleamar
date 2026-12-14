@@ -2295,7 +2295,7 @@ impl LazyRuntime {
     }
 
     pub(crate) fn is_to_look(&self, i: usize) -> bool {
-        self.to_look.as_ref().is_none_or(|l| l.pending.contains(&(i as u32)))
+        self.to_look.as_ref().is_some_and(|l| l.pending.contains(&(i as u32)))
     }
 
     /// A slot attached, or a site just made: looked at in the next look.
