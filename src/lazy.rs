@@ -2101,6 +2101,7 @@ pub struct LazyRuntime {
     /// Whether the lists with rows as instances were placed once, after the first rows were measured (§14).
     pub(crate) plans: HashMap<u32, crate::render::row_size::Plan>,
     pub(crate) scratch: crate::render::row_size::Scratch,
+    pub(crate) ahead: crate::render::Ahead,
     /// The texts of each prototype and the groups that may hide them (`render::TextStep`).
     pub(crate) proto_texts: HashMap<u32, Vec<crate::render::TextStep>>,
     /// Rows attached whose texts were asked for and have not all come, with those: the round one
@@ -2175,6 +2176,7 @@ impl LazyRuntime {
         self.rows_read = None;
         self.plans.clear();
         self.scratch = Default::default();
+        self.ahead = Default::default();
         self.proto_texts.clear();
         self.unshaped.clear();
         self.reads_of.clear();

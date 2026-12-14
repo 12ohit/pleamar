@@ -2739,6 +2739,7 @@ pub fn run(
                 }
             };
         }
+        lazy_rt.ahead.begin(Duration::from_secs_f32(period_ms / 1000.0));
         // What this round may wait for letters, all its looks together.
         let mut letters_left = if first_frame { 3 * LETTERS_PATIENCE } else { LETTERS_PATIENCE };
         // The heights of the rows that are not stamped, when something they read moved (`row_size`).
@@ -5939,8 +5940,7 @@ pub fn run(
             let order_was = lazy_rt.generation;
             for _ in 0..8 {
                 let c = Ctx { props: &props, facts: &facts, seen: None };
-                let missing = scene.lazy.slots.iter().zip(&lazy_rt.slots).any(|(s, st)| s.row && st.block.is_none() && s.when.is_true(c));
-                if !missing {
+                if !(0..lazy_rt.slots.len()).any(|i| row_lacks(&scene, &lazy_rt, i, c, &texts)) {
                     break;
                 }
                 crate::laps::add(crate::laps::PASSES, 0.0);
@@ -5951,10 +5951,12 @@ pub fn run(
                 let before: Vec<bool> = lazy_rt.slots.iter().map(|s| s.block.is_some()).collect();
                 let resources = resources!();
                 let mut start_plugins = Vec::new();
-                let late_look = crate::laps::lap(crate::laps::SYNC_LATE); let (changed, _) = sync_slots!(&mut start_plugins, false, true, false, &[]); drop(late_look);
+                let late_look = crate::laps::lap(crate::laps::SYNC_LATE); let (changed, wake) = sync_slots!(&mut start_plugins, false, true, false, &[]); drop(late_look);
+                // (Some are left for the next rounds.)
+                alive |= wake.is_some();
                 take_new!(resources, start_plugins, changed);
                 came_in |= resized || changed;
-                let came: Vec<usize> = (0..lazy_rt.slots.len()).filter(|&i| scene.lazy.slots[i].row && lazy_rt.slots[i].block.is_some() && !before.get(i).copied().unwrap_or(false)).collect();
+                let came = rows_with_new(&scene, &lazy_rt, &before);
                 if came.is_empty() {
                     break;
                 }
@@ -5965,9 +5967,7 @@ pub fn run(
                     break;
                 }
             }
-            let came: Vec<usize> = (0..scene.lazy.slots.len())
-                .filter(|&i| scene.lazy.slots[i].row && lazy_rt.slots[i].block.is_some() && !attached_before.get(i).copied().unwrap_or(false))
-                .collect();
+            let came = rows_with_new(&scene, &lazy_rt, &attached_before);
             if !came.is_empty() || !lazy_rt.unshaped.is_empty() {
                 // Their texts were never shaped: done before this paint, or the first frame a row is
                 // seen would be its boxes with no words.
@@ -14346,20 +14346,22 @@ fn sync_lazy_branches(
 
     // Newly attached rows append their sites. Visit those in this pass too.
     let mut next_site = 0;
-    // What is near but not in sight comes in ahead a little a frame (a heavy piece would stall the
-    // scroll otherwise); what is in sight comes in at once, whatever it takes.
-    let mut ahead = Duration::ZERO;
+    // What is near but not in sight comes in ahead if it fits in the round (a heavy piece would stall
+    // the scroll otherwise, see `Ahead`); what is in sight comes in at once, whatever it takes.
     let mut left_ahead = false;
-    // The rows this pass attached: after a scroll, their sites come in with them.
-    let mut came: std::collections::HashSet<usize> = Default::default();
-    while next_site < scene.lazy.slots.len() {
-        let slot_idx = next_site;
-        next_site += 1;
+    // After a scroll, only the rows to come in, the nearest first, and the sites of each with it.
+    let mut coming = if after_scroll { rows_coming(scene, rt, props, facts, live_texts) } else { Default::default() };
+    loop {
+        let slot_idx = if after_scroll {
+            let Some(i) = coming.pop_front() else { break };
+            i
+        } else {
+            if next_site >= scene.lazy.slots.len() { break; }
+            next_site += 1;
+            next_site - 1
+        };
         let is_row = scene.lazy.slots[slot_idx].row;
         let attached_already = rt.slots[slot_idx].block.is_some();
-        if after_scroll && (attached_already || !(is_row || rt.slots[slot_idx].parent.is_some_and(|p| came.contains(&p)))) {
-            continue;
-        }
         // A row comes in once the round has put its list where this frame shows it, wheel, `stick:`
         // and `keep:` included. (Here, only one an order needs; those that went far are let go.)
         if !after_scroll && is_row && !attached_already && !force.contains(&slot_idx) {
@@ -14392,7 +14394,8 @@ fn sync_lazy_branches(
             let slot = &scene.lazy.slots[root];
             slot.row && !force.contains(&root) && !slot.row_in_view.as_ref().is_some_and(|e| e.is_true(Ctx { props, facts, seen: None }))
         };
-        if is_ahead && ahead >= ROWS_AHEAD {
+        let kind = scene.lazy.choices(&scene.lazy.slots[slot_idx]).get(choice.unwrap_or(usize::MAX)).map_or(scene.lazy.slots[slot_idx].proto, |c| c.proto);
+        if is_ahead && !rt.ahead.fits(kind) {
             left_ahead = true;
             continue;
         }
@@ -14528,6 +14531,7 @@ fn sync_lazy_branches(
             if crate::laps::kinds() { crate::laps::row_kinds(scene, &block, Ctx { props, facts, seen: None }, slot_idx); }
             let _lap13 = crate::laps::lap(crate::laps::AFTER);
             crate::laps::add(crate::laps::ATTACHES, elapsed_ms);
+            if !is_ahead { crate::laps::add(crate::laps::IN_SIGHT, elapsed_ms); }
             let what = use_slot.what();
             println!(
                 "lazy   · attach slot {slot_idx} ({what}, {}) in {elapsed_ms:.3} ms ({} instrs, {} props)",
@@ -14550,9 +14554,9 @@ fn sync_lazy_branches(
             st.onlooker_edges = onlooker_edges;
             if use_slot.row {
                 rt.make_sites(scene, slot_idx);
-                came.insert(slot_idx);
+                for &site in rt.slots[slot_idx].children.iter().rev() { coming.push_front(site); }
             }
-            if is_ahead { ahead += t0.elapsed(); }
+            rt.ahead.took(kind, t0.elapsed());
             rt.total_attaches += 1;
             *unit_measured |= use_slot.deferred.is_some();
             changed = true;
@@ -14630,7 +14634,8 @@ fn sync_lazy_branches(
     }
     if left_ahead {
         wake = Some(now);
-        changed = true;
+        // (After a scroll nothing else of this round has to be done again for it.)
+        changed |= !after_scroll;
     }
     // (The look after the scroll is not the whole one: it says nothing about those to let go.)
     if !after_scroll || changed {
@@ -14639,8 +14644,150 @@ fn sync_lazy_branches(
     (changed, wake)
 }
 
-/// What the rows near the view but not in sight may take of one frame to come in.
-const ROWS_AHEAD: Duration = Duration::from_millis(2);
+/// What comes in before it is in sight (the rows near the view, and their pieces), so that it does
+/// not have to once it is: only what fits in the round, by what others of its kind took.
+#[derive(Default)]
+pub(crate) struct Ahead {
+    /// What a round may take of it, and when this one's ends.
+    share: Duration,
+    until: Option<Instant>,
+    /// Whether anything came in this round, in sight or not, and in the one before.
+    came: bool,
+    came_before: bool,
+    /// What an instance of each prototype takes to come in, the last ones weighing more.
+    cost: std::collections::HashMap<u32, Duration>,
+    /// Where each list was and which way it last went, by its scroll.
+    heading: std::collections::HashMap<u32, (f32, f32)>,
+}
+
+impl Ahead {
+    /// A round starts: half of it at most is for what is ahead, the rest is for drawing.
+    fn begin(&mut self, period: Duration) {
+        self.share = period / 2;
+        self.until = Some(Instant::now() + self.share);
+        (self.came_before, self.came) = (self.came, false);
+    }
+
+    /// Whether one more may come in this round: what one in sight took is gone from it. (None at all
+    /// in a round that had to bring one in sight left light rows coming in late one after another:
+    /// each was the next one in sight.) One that takes more than any round has goes alone, with a
+    /// round between two of them: kept for when it is in sight, it would come in late and with others.
+    fn fits(&self, proto: u32) -> bool {
+        match self.cost.get(&proto) {
+            None => !self.came,
+            Some(cost) if *cost > self.share => !self.came && !self.came_before,
+            Some(cost) => self.until.is_some_and(|until| Instant::now() + *cost <= until),
+        }
+    }
+
+    fn took(&mut self, proto: u32, time: Duration) {
+        self.cost.entry(proto).and_modify(|c| *c = (*c * 3 + time) / 4).or_insert(time);
+        self.came = true;
+    }
+
+    /// Which way a list goes: to where its scroll is going, or where it last went.
+    fn heads(&mut self, scroll: u32, at: f32, target: f32) -> f32 {
+        let h = self.heading.entry(scroll).or_insert((at, 0.0));
+        if (target - at).abs() > 0.5 {
+            h.1 = (target - at).signum();
+        } else if (at - h.0).abs() > 0.5 {
+            h.1 = (at - h.0).signum();
+        }
+        h.0 = at;
+        h.1
+    }
+}
+
+/// How far from what a list shows (from `scroll`, `seen` long) a row that starts at `at` is, for
+/// the order they come in: what the list is going away from counts twice as far.
+fn row_distance(at: f32, scroll: f32, seen: f32, heads: f32) -> f32 {
+    let (off, side) = if at < scroll { (scroll - at, -1.0) } else { ((at - scroll - seen).max(0.0), 1.0) };
+    if heads * side < 0.0 { off * 2.0 } else { off }
+}
+
+/// Whether slot `i` is a row that is to be attached and is not, or a piece of one that is: one that
+/// did not fit in the round its row came in ahead, and may be in sight since the list moved.
+fn row_lacks(scene: &Scene, rt: &crate::lazy::LazyRuntime, i: usize, c: Ctx, texts: &[String]) -> bool {
+    let (slot, st) = (&scene.lazy.slots[i], &rt.slots[i]);
+    if st.block.is_some() || !(slot.row || st.parent.is_some_and(|p| scene.lazy.slots[p].row && rt.slots[p].block.is_some())) || !slot.when.is_true(c) {
+        return false;
+    }
+    let choices = scene.lazy.choices(slot);
+    choices.is_empty() || picked_choice(slot, choices, c, texts).is_some()
+}
+
+/// The rows attached since `before` (which slots were), and those a piece came to.
+fn rows_with_new(scene: &Scene, rt: &crate::lazy::LazyRuntime, before: &[bool]) -> Vec<usize> {
+    let new = (0..rt.slots.len()).filter(|&i| rt.slots[i].block.is_some() && !before.get(i).copied().unwrap_or(false));
+    let mut rows: Vec<usize> = new.map(|i| row_root(rt, i)).filter(|&i| scene.lazy.slots[i].row).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows
+}
+
+/// The rows near the view and not attached, and the pieces those attached lack, in the order they
+/// come in: those in sight, then the nearest to it. (By their place in the list, going up, the
+/// farthest came first and the next one to be seen last.)
+fn rows_coming(scene: &Scene, rt: &mut crate::lazy::LazyRuntime, props: &Props, facts: &Facts, texts: &[String]) -> std::collections::VecDeque<usize> {
+    let c = Ctx { props, facts, seen: None };
+    let mut heads: std::collections::HashMap<u32, f32> = Default::default();
+    let mut rows: Vec<(bool, f32, usize)> = Vec::new();
+    for i in 0..rt.slots.len() {
+        if !row_lacks(scene, rt, i, c, texts) {
+            continue;
+        }
+        let slot = &scene.lazy.slots[row_root(rt, i)];
+        let seen = slot.row_in_view.as_ref().is_some_and(|e| e.is_true(c));
+        let far = match (&slot.row_at, slot.row_scroll, &slot.row_seen) {
+            (Some(at), Some(s), Some(view)) => {
+                let p = &props[s.0 as usize];
+                let heads = *heads.entry(s.0).or_insert_with(|| rt.ahead.heads(s.0, p.x, p.target));
+                row_distance(at.eval(c), p.x, view.eval(c), heads)
+            }
+            _ => 0.0,
+        };
+        rows.push((!seen, far, i));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    rows.into_iter().map(|r| r.2).collect()
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::{row_distance, Ahead};
+    use std::time::Duration;
+
+    #[test]
+    fn the_next_row_to_be_seen_comes_first() {
+        // Going up from 1000, 400 long: the one above before the one below, and those before the farther.
+        let up: Vec<f32> = [500.0, 900.0, 1450.0].iter().map(|at| row_distance(*at, 1000.0, 400.0, -1.0)).collect();
+        assert!(up[1] < up[0] && up[1] <= up[2], "{up:?}");
+        assert!(row_distance(1450.0, 1000.0, 400.0, 1.0) < row_distance(940.0, 1000.0, 400.0, 1.0), "going down");
+        let mut a = Ahead::default();
+        assert_eq!(a.heads(1, 1000.0, 700.0), -1.0);
+        assert_eq!(a.heads(1, 700.0, 700.0), -1.0, "at rest, the way it came");
+    }
+
+    #[test]
+    fn a_row_ahead_comes_in_only_if_it_fits() {
+        let mut a = Ahead::default();
+        let period = Duration::from_secs(60);
+        a.begin(period);
+        assert!(a.fits(1), "of a kind not seen yet, one");
+        a.took(1, Duration::from_secs(1));
+        assert!(a.fits(1) && !a.fits(2), "another that fits, none that is not known");
+        a.begin(Duration::ZERO);
+        assert!(!a.fits(1), "nothing is left of the round");
+        a.begin(period);
+        a.took(3, Duration::from_secs(40));
+        a.begin(period);
+        assert!(a.fits(1) && !a.fits(3), "a heavy one lets a round go by");
+        a.begin(period);
+        assert!(a.fits(3));
+        a.took(1, Duration::ZERO);
+        assert!(!a.fits(3), "and comes alone");
+    }
+}
 
 /// `PLEAMAR_LAZY_CHECK`: after each attach or detach, whether the stamped tail adds up (tests).
 fn lazy_check() -> bool {

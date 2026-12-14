@@ -29,9 +29,11 @@ enum From {
     Text(usize),
 }
 
-/// The prototype a row is measured by.
-pub(crate) fn measured_proto(scene: &Scene, proto: u32) -> &LazyProto {
-    &scene.lazy.protos[proto as usize]
+/// The prototype a row is measured by, and the sites in it: all that is read of it here comes from
+/// this, and what is stamped for the row may be something else (`SlotState::text_sizes` is by this
+/// one's numbering).
+fn measured_proto(scene: &Scene, proto: u32) -> (&LazyProto, &[LazySlot]) {
+    (&scene.lazy.protos[proto as usize], scene.lazy.nested.get(&proto).map_or(&[][..], Vec::as_slice))
 }
 
 impl Plan {
@@ -614,7 +616,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
     // Every one had its size and nothing their sizes read was written since: there it ends, without
     // reading the words of a hundred and fifty records, which standing still was 40 % of ola's CPU.
     let as_now = (rt.generation, texts.said, scale);
-    if rest {
+    {
         let LazyRuntime { rows_read, rows_written, .. } = rt;
         let mut moved = false;
         for k in 0..2 {
@@ -646,8 +648,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
         if !rest && !near {
             continue;
         }
-        let p = measured_proto(scene, slot.proto);
-        let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
+        let (p, sites) = measured_proto(scene, slot.proto);
         let key = rt.plans.entry(slot.proto).or_insert_with(|| Plan::new(p, sites)).key(slot, props, facts, texts) ^ u64::from(scale);
         if rt.slots[i].measured == Some(key) {
             continue;
@@ -738,8 +739,7 @@ pub(super) fn measure(scene: &Scene, rt: &mut LazyRuntime, props: &mut Props, fa
                 continue;
             }
         }
-        let p = measured_proto(scene, slot.proto);
-        let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
+        let (p, sites) = measured_proto(scene, slot.proto);
         let plan = &rt.plans[&slot.proto];
         // Its record's words, where the prototype reads the first one's; put back below.
         for &(a, b) in &slot.row_texts { texts.swap(a as usize, b as usize); }
@@ -832,8 +832,7 @@ fn rows_read(scene: &Scene, plans: &mut std::collections::HashMap<u32, Plan>) ->
         b[i >> 6] |= 1 << (i & 63);
     };
     for slot in scene.lazy.slots.iter().filter(|s| s.row) {
-        let sites = scene.lazy.nested.get(&slot.proto).map_or(&[][..], Vec::as_slice);
-        let plan = plans.entry(slot.proto).or_insert_with(|| Plan::new(measured_proto(scene, slot.proto), sites));
+        let plan = plans.entry(slot.proto).or_insert_with(|| { let (p, sites) = measured_proto(scene, slot.proto); Plan::new(p, sites) });
         let mut there = IdCollector::default();
         there.opt(&slot.present);
         for i in plan.props.iter().map(|&i| mapped(&slot.row_props, i)).chain(there.props.iter().map(|&i| i as usize)) {

@@ -24,8 +24,10 @@ pub(crate) const ORDERS: usize = 14;
 pub(crate) const SHAPE: usize = 15;
 pub(crate) const PASSES: usize = 16;
 pub(crate) const ATTACHES: usize = 17;
-const N: usize = 18;
-const NAMES: [&str; N] = ["letters-wait", "second-look", "measure-rows", "settle-lists", "sync-first", "sync-late", "a:resolve", "a:stamp", "a:reads", "a:vectors", "a:write-scene", "a:indexes", "a:state+binds", "a:rest", "rebuild-orders", "shape-texts", "passes", "attaches"];
+/// Those of them that were in sight already: the ones a frame had to wait for.
+pub(crate) const IN_SIGHT: usize = 18;
+const N: usize = 19;
+const NAMES: [&str; N] = ["letters-wait", "second-look", "measure-rows", "settle-lists", "sync-first", "sync-late", "a:resolve", "a:stamp", "a:reads", "a:vectors", "a:write-scene", "a:indexes", "a:state+binds", "a:rest", "rebuild-orders", "shape-texts", "passes", "attaches", "in-sight"];
 
 static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("PLEAMAR_BENCH_ROUNDS").is_some());
 static KINDS: LazyLock<bool> = LazyLock::new(|| std::env::var_os("PLEAMAR_ROW_KINDS").is_some());
