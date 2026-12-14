@@ -121,7 +121,12 @@ fn a_nested_mount_needs_a_name_and_no_parameters_or_cycles() {
 }
 
 #[test]
+#[ignore = "films with a graphics card; run with --ignored"]
 fn an_imported_librarys_logic_runs_when_the_unit_is_mounted() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
     let dir = scratch("imported-logic");
     let done = command(&dir).arg("--scene").arg(tests().join("units_imported_logic.plm")).arg("--film").arg(dir.join("frames")).args(["--no-hud", "--seconds", "1", "--fps", "4"]).output().expect("pleamar runs");
     let said = format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
