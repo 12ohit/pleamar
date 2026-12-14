@@ -7125,7 +7125,8 @@ pub fn run(
         let open = |k: usize| scene.surfaces.get(k).and_then(|s| s.open.as_ref()).is_none_or(|e| e.is_true(c));
         // Of those, the ones that yield (`yields:`): a window manager gives what is below them the press first.
         let yields: Vec<u32> = zone_memo.yielders.iter().copied().filter(|&k| scene.zones.get(k as usize).and_then(|z| z.yields.as_ref()).is_some_and(|e| e.is_true(c))).collect();
-        // Made again only when a zone came, went or moved, or one of these did: they are what they are made from.
+        // Made again only when a zone came, went or moved (not inside a list that scrolls), or one
+        // of these did: they are what they are made from.
         let of = (zone_memo.version, closed, yields);
         let again = std::mem::take(&mut regions_again);
         let held = !again && regions_of.as_ref() == Some(&of);
@@ -7134,7 +7135,7 @@ pub fn run(
         let padded = |b: [f32; 4]| [(b[0] - 3.0).floor() as i32, (b[1] - 3.0).floor() as i32, (b[2] + 3.0).ceil() as i32, (b[3] + 3.0).ceil() as i32];
         let (mut boxes, mut yielding): (Vec<[i32; 4]>, Vec<[i32; 4]>) = (Vec::new(), Vec::new());
         if !held || check_shortcuts {
-            boxes.extend(zone_memo.bounds.iter().flatten().copied().filter(in_sight).map(padded));
+            boxes.extend(zone_memo.for_regions(&scene).filter(in_sight).map(padded));
             yielding.extend(yields.iter().filter_map(|k| zone_memo.bounds[*k as usize]).filter(in_sight).map(padded));
             if held && (boxes != region || yielding != region_yielding) {
                 eprintln!("check  · the input regions were taken as unchanged and are not");
@@ -12256,7 +12257,10 @@ struct ZoneMemo {
     /// all of them with a new scene.
     turned: Vec<u32>,
     all_turned: bool,
-    /// Goes up when any comes to life, stops being, or has another box.
+    /// Those that some other scrolls inside (`Zone::within`).
+    lists: std::collections::HashSet<u32, ByNumber>,
+    /// Goes up when one that counts for a surface's regions comes to life, stops being, or has
+    /// another box: any but those inside a list that is there (`in_a_list`).
     version: u64,
     seen: crate::scene::Seen,
 }
@@ -12265,6 +12269,8 @@ struct ZoneMemo {
 struct OneZone {
     hidden: bool,
     absent: bool,
+    /// It was inside a list that was there when last worked out (`ZoneMemo::in_a_list`).
+    in_list: bool,
     reads: Vec<u32>,
     values: Vec<(f32, f32)>,
 }
@@ -12300,11 +12306,11 @@ impl ZoneMemo {
         }
         for k in range {
             self.left += self.each[k].reads.len();
+            let counts = self.bounds[k].is_some() && !self.each[k].in_list;
             self.each[k] = OneZone::default();
             self.live[k] = false;
-            if self.bounds[k].take().is_some() {
-                self.version += 1;
-            }
+            self.version += (counts || self.lists.contains(&(k as u32))) as u64;
+            self.bounds[k] = None;
             self.again.push(k as u32);
         }
     }
@@ -12315,6 +12321,18 @@ impl ZoneMemo {
         turned.sort_unstable();
         turned.dedup();
         (!std::mem::take(&mut self.all_turned)).then_some(turned)
+    }
+
+    /// Whether a zone scrolls inside a list whose own box is there: it takes the pointer only
+    /// where that shows it (`Scene::visible_part`), so the list's box is enough for a region, and
+    /// what moves in it as it scrolls changes none.
+    fn in_a_list(&self, scene: &Scene, k: usize) -> bool {
+        scene.zones[k].within.is_some_and(|l| self.bounds.get(l.0 as usize).is_some_and(Option::is_some))
+    }
+
+    /// The boxes a surface's input region is made of.
+    fn for_regions<'a>(&'a self, scene: &'a Scene) -> impl Iterator<Item = [f32; 4]> + 'a {
+        self.bounds.iter().enumerate().filter_map(|(k, b)| b.filter(|_| !self.in_a_list(scene, k)))
     }
 
     /// Each zone alive or not, and its box, as they are now.
@@ -12414,10 +12432,23 @@ impl ZoneMemo {
             }));
             if live != self.live[k] {
                 self.turned.push(k as u32);
-                self.version += 1;
+            }
+            if let Some(l) = z.within {
+                self.lists.insert(l.0);
             }
             if bounds != self.bounds[k] {
-                self.version += 1;
+                // (One that yields is in a region of its own, wherever it is. And a list that
+                // comes or goes changes what its zones count for.)
+                let counted = self.bounds[k].is_some() && !self.each[k].in_list;
+                self.each[k].in_list = self.in_a_list(scene, k) && z.yields.is_none();
+                let counts = bounds.is_some() && !self.each[k].in_list;
+                let list_turned = bounds.is_some() != self.bounds[k].is_some() && self.lists.contains(&(k as u32));
+                if list_turned {
+                    for (j, _) in scene.zones.iter().enumerate().filter(|(_, z)| z.within.is_some_and(|l| l.0 as usize == k)) {
+                        self.each[j].in_list = false;
+                    }
+                }
+                self.version += (counted || counts || list_turned) as u64;
             }
             (self.live[k], self.bounds[k]) = (live, bounds);
         }
@@ -13637,6 +13668,29 @@ mod onlookers_tests {
         // A drawing put together for another scene (never reset for this one): taken as seen.
         w.begin(&scene);
         assert!(w.seen(prop("lid"), &crate::scene::Seen::default()));
+    }
+
+    #[test]
+    fn what_scrolls_inside_a_list_changes_no_region() {
+        let (scene, _) = crate::language::read_file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/regions-in-a-list.plm")).unwrap();
+        let prop = |name: &str| scene.props.iter().position(|p| p.0 == name).unwrap_or_else(|| panic!("no {name}"));
+        let mut props = Props::new(scene.props.iter().map(|(_, x, s)| Animated::at(*x, *s)).collect());
+        let mut facts = Facts::new(scene.facts.iter().map(|f| f.1).collect());
+        let mut m = ZoneMemo::default();
+        m.update(&scene, &mut facts, &mut props, (&[], 0), &[], false);
+        let inside = scene.zones.iter().filter(|z| z.within.is_some()).count();
+        assert!(inside >= 10, "the rows' zones scroll with the list");
+        assert_eq!(m.for_regions(&scene).count(), scene.zones.len() - inside, "the list's box stands for them");
+        let (at, boxes) = (m.version, m.bounds.clone());
+        // It scrolls: the zones of its rows are elsewhere, and the region is the same.
+        props[prop("list.scroll")].set(25.0);
+        m.update(&scene, &mut facts, &mut props, (&[], 0), &[], false);
+        assert_ne!(m.bounds, boxes);
+        assert_eq!(m.version, at);
+        // One outside moves: the region is made again.
+        props[prop("slide")].set(5.0);
+        m.update(&scene, &mut facts, &mut props, (&[], 0), &[], false);
+        assert_ne!(m.version, at);
     }
 }
 

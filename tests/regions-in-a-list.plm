@@ -1,0 +1,20 @@
+// expect: ok
+language 0.14
+// Zones inside a list that scrolls and one outside it (`what_scrolls_inside_a_list_changes_no_region`
+// in `src/render.rs`).
+scene RegionsInAList {
+    surface { size: 200, 120 }
+    prop slide = 0
+    column list { at: 10, 10; view: 100, 100
+        repeat i in 0..10 {
+            group { size: 90, 30
+                zone box row { from: 0, 0; size: 90, 28 }
+                box { from: 0, 0; size: 90, 28; color: #335577 }
+            }
+        }
+    }
+    group { move: slide, 0
+        zone box knob { from: 130, 10; size: 40, 20 }
+        box { from: 130, 10; size: 40, 20; color: #775533 }
+    }
+}
