@@ -733,8 +733,10 @@ pub fn what_happened(scene: &Scene, b: &Before, c: Ctx, texts: &[String], open: 
     for (kind, name) in heard {
         let _ = writeln!(out, "  {kind:<6} {}", name.split("#screen").next().unwrap_or(name));
     }
-    let shown = |n: &str, v: f32| match scene.types.iter().find(|(t, _)| t == n) {
-        Some((_, t)) => t.to_text(v),
+    // (By name, as the hidden ones below: asked for each fact that changed.)
+    let types: std::collections::HashMap<&str, &crate::scene::FactType> = scene.types.iter().rev().map(|(n, t)| (n.as_str(), t)).collect();
+    let shown = |n: &str, v: f32| match types.get(n) {
+        Some(t) => t.to_text(v),
         None if v.fract() == 0.0 => format!("{}", v as i64),
         None => format!("{v:.3}"),
     };
@@ -746,7 +748,8 @@ pub fn what_happened(scene: &Scene, b: &Before, c: Ctx, texts: &[String], open: 
         }
     }
     let secrets = crate::scene::SECRETS.lock().map(|s| s.clone()).unwrap_or_default();
-    let kept: Vec<&str> = scene.zones.iter().filter(|z| z.reach != Reach::Any).map(|z| z.id).collect();
+    // (Looked for by name once for each text that changed: thousands of each in a long chat.)
+    let kept: std::collections::HashSet<&str> = scene.zones.iter().filter(|z| z.reach != Reach::Any).map(|z| z.id).collect();
     for (k, (n, _)) in scene.texts.iter().enumerate() {
         let (was, is) = (b.texts.get(k).map_or("", String::as_str), texts.get(k).map_or("", String::as_str));
         if was != is {

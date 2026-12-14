@@ -64,9 +64,18 @@ pub fn row_inner_max() -> usize {
     std::env::var("PLEAMAR_LAZY_ROWS_INNER").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4000)
 }
 
-/// How long a row instance far from the view is kept before it is detached (`PLEAMAR_LAZY_ROWS_SECS`, 0.1 s).
+/// How long a row instance far from the view is kept before it is detached (`PLEAMAR_LAZY_ROWS_SECS`,
+/// 60 s): whoever goes up a list comes back down, and making its rows again is what a scroll costs most.
 pub fn row_keep_secs() -> f32 {
-    std::env::var("PLEAMAR_LAZY_ROWS_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.1)
+    static SECS: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| std::env::var("PLEAMAR_LAZY_ROWS_SECS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(60.0));
+    *SECS
+}
+
+/// What all those rows may weigh together (`PLEAMAR_LAZY_ROWS_KEPT`): past it the ones away the longest
+/// go before their time. In instructions, properties and behaviors; some 120 rows of a chat.
+pub fn rows_kept() -> usize {
+    static MOST: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| std::env::var("PLEAMAR_LAZY_ROWS_KEPT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(240_000));
+    *MOST
 }
 
 /// All lazy branch prototypes and per-row slots attached to a compiled `Scene`.
@@ -436,6 +445,13 @@ pub struct SlotBlock {
     pub facts: Range<usize>,
     pub zparent_base: u32,
     pub copies_base: usize,
+}
+
+impl SlotBlock {
+    /// See `rows_kept`.
+    pub fn weight(&self) -> usize {
+        self.instrs.len() + self.props.len() + self.behaviors.len()
+    }
 }
 
 /// A freshly stamped (relocated) instance of a prototype, ready to write into a `SlotBlock`.
@@ -2270,6 +2286,8 @@ pub struct LazyRuntime {
     /// what they hide read, a bit for each property and fact: while nothing of it is written none has
     /// to be asked.
     with_parts: Vec<usize>,
+    /// Rows far away that are to go before their time (`rows_kept`).
+    pub(crate) too_many: HashSet<usize>,
     parts_read: (Vec<u64>, Vec<u64>),
     /// Parts given a slot whose block is still to be stamped, in order.
     asked: Vec<usize>,
@@ -2385,6 +2403,7 @@ impl LazyRuntime {
         self.carry.clear();
         self.recheck();
         self.with_parts.clear();
+        self.too_many.clear();
         self.parts_read = Default::default();
         self.asked.clear();
         self.worked_out.clear();

@@ -8886,8 +8886,13 @@ impl ClockFed {
     }
 }
 
-/// The soonest it is found again which of those awake nobody sees (`Sleepers::look`).
-const WORK_OUT_EVERY: Duration = Duration::from_millis(200);
+/// How long the drawing has to have been reading the same before it is found again which of those
+/// awake nobody sees (`Sleepers::look`): all of them are gone through, and in a long chat being
+/// scrolled that was a frame lost five times a second.
+const WORK_OUT_STILL: Duration = Duration::from_millis(200);
+
+/// And with a drawing that never stops reading something else, how often.
+const WORK_OUT_EVERY: Duration = Duration::from_secs(3);
 
 /// The blinks and waves nobody sees: what each moves is read by nothing drawn, named by nothing
 /// outside the drawing and feeds nothing that is seen. They are left asleep instead of moving
@@ -8920,6 +8925,8 @@ struct Sleepers {
     late: bool,
     /// When they were worked out.
     worked_at: Option<Instant>,
+    /// When a part last came or went, or the drawing last read something it had not since then.
+    moved_at: Option<Instant>,
     /// The appointments of the blinks asleep (when one starts or ends), soonest first; one that
     /// is no longer its blink's next is let go when it comes up.
     due: std::collections::BinaryHeap<std::cmp::Reverse<(Instant, u32)>>,
@@ -9100,13 +9107,14 @@ impl Sleepers {
 
     /// Whether it is time to find which of those awake nobody sees, put off while rows came.
     fn owed(&self, now: Instant) -> bool {
-        self.late && self.worked_at.is_none_or(|t| now.saturating_duration_since(t) >= WORK_OUT_EVERY)
+        let past = |t: Option<Instant>, long: Duration| t.is_none_or(|t| now.saturating_duration_since(t) >= long);
+        self.late && (past(self.moved_at, WORK_OUT_STILL) || past(self.worked_at, WORK_OUT_EVERY))
     }
 
     /// With the drawing that has just been put together, which reads other properties than the last
     /// one looked at: returns those that were asleep and are seen now. Who may fall asleep is the
     /// long part (every one of them, through all that reads it), and it changes nothing on screen:
-    /// while rows come and go, and at most every so often, only what came to be read is looked at.
+    /// until the drawing has read the same for a while, only what came to be read is looked at.
     #[allow(clippy::too_many_arguments)]
     fn look(
         &mut self,
@@ -9119,26 +9127,42 @@ impl Sleepers {
         rt: &mut crate::lazy::LazyRuntime,
     ) -> Vec<usize> {
         let came = std::mem::take(&mut self.came);
-        let soon = self.worked_at.is_some_and(|t| now.saturating_duration_since(t) < WORK_OUT_EVERY);
-        if !came && !(soon && self.seen_for.is_some()) {
-            self.late = false;
-            self.worked_at = Some(now);
-            onlookers.begin(scene);
-            return self.work_out(&scene.behaviors, &awake.always, onlookers, drawn, scene.clock, blinks, now, &awake.binds, rt.slot_props(scene));
-        }
-        self.late = true;
-        // (Not worked out yet: all awake.)
-        let Some(mut words) = self.seen_for.take() else { return Vec::new() };
+        // (With none worked out yet all are awake, and that does not wait.)
+        let all = !came && (self.seen_for.is_none() || self.owed(now));
+        let from = all.then(Instant::now);
+        self.late = !all;
+        let Some(mut words) = self.seen_for.take() else {
+            if all {
+                self.worked_at = Some(now);
+                onlookers.begin(scene);
+                return self.work_out(&scene.behaviors, &awake.always, onlookers, drawn, scene.clock, blinks, now, &awake.binds, rt.slot_props(scene));
+            }
+            return Vec::new();
+        };
         let mut reads = Vec::new();
         drawn.props_besides(&mut words, &mut reads);
         self.seen_for = Some(words);
+        if came || !reads.is_empty() {
+            self.moved_at = Some(now);
+        }
         if came {
             let conditions = rt.slot_props(scene);
             reads.extend(conditions.iter().filter(|p| self.held_for.binary_search(p).is_err()));
             self.held_for.clear();
             self.held_for.extend_from_slice(conditions);
         }
-        let woken = self.wake(&scene.behaviors, reads);
+        let mut woken = self.wake(&scene.behaviors, reads);
+        // What came to be seen is awake already, so those still asleep go on: only the awake ones
+        // are gone through (in a long chat, a few hundred of fifty thousand).
+        if all {
+            self.worked_at = Some(now);
+            onlookers.begin(scene);
+            woken.extend(self.work_out(&scene.behaviors, &awake.always, onlookers, drawn, scene.clock, blinks, now, &awake.binds, rt.slot_props(scene)));
+            woken.sort_unstable();
+            if let Some(t) = from.filter(|_| crate::gpu::timing_enabled()) {
+                println!("timing · who may fall asleep: worked out in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
         static CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("PLEAMAR_CHECK_SHORTCUTS").is_some());
         if *CHECK {
             onlookers.begin(scene);
@@ -9155,8 +9179,9 @@ impl Sleepers {
         woken
     }
 
-    /// Which of the blinks and waves (`always`, a bit for each) nobody sees, with the drawing
-    /// that has just been put together; returns those that were asleep and are seen now.
+    /// Which of the blinks, waves (`always`, a bit for each) and binds that are awake nobody sees,
+    /// with the drawing that has just been put together: they fall asleep. Returns those that fell
+    /// asleep once and are seen now (none, but for a clock's).
     #[allow(clippy::too_many_arguments)]
     fn work_out(
         &mut self,
@@ -9177,9 +9202,33 @@ impl Sleepers {
         // What the conditions of the lazy branches read stays awake, with all that makes it: a
         // branch that is not there has nothing drawn that would wake it.
         onlookers.hold(conditions);
+        // (Those asleep are known to be unseen: what feeds them is not followed through them.)
+        for (w, &word) in self.bits.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                let k = w * 64 + word.trailing_zeros() as usize;
+                word &= word - 1;
+                if let Some(Behavior::Bind { prop, .. } | Behavior::Blink { prop, .. } | Behavior::Wave { prop, .. }) = behaviors.get(k) {
+                    onlookers.answers.insert(prop.0, false);
+                }
+            }
+        }
         self.held_for.clear();
         self.held_for.extend_from_slice(conditions);
         self.worked_out += 1;
+        // The `let`s made of what changes (`bind`s) whose property nobody sees: worked out
+        // again, in their order, when something comes to see them. From the last one: each is read by
+        // later ones, whose answer is known by then, and nothing is followed more than a step.
+        self.binds_count = 0;
+        for &k in binds.iter().rev() {
+            let k = k as usize;
+            let Some(Behavior::Bind { prop, .. }) = behaviors.get(k) else { continue };
+            let (w, b) = (k >> 6, k & 63);
+            if self.bits[w] >> b & 1 == 1 || !onlookers.seen(prop.0, drawn) {
+                self.bits[w] |= 1 << b;
+                self.binds_count += 1;
+            }
+        }
         self.count = 0;
         for (w, &word) in always.iter().enumerate().take(self.bits.len()) {
             let mut word = word;
@@ -9188,8 +9237,8 @@ impl Sleepers {
                 word &= word - 1;
                 let k = w * 64 + b;
                 let Some(Behavior::Blink { prop, .. } | Behavior::Wave { prop, .. }) = behaviors.get(k) else { continue };
-                let unseen = clock != Some(*prop) && !onlookers.seen(prop.0, drawn);
                 let was = self.bits[w] >> b & 1 == 1;
+                let unseen = clock != Some(*prop) && (was || !onlookers.seen(prop.0, drawn));
                 if unseen {
                     self.bits[w] |= 1 << b;
                     self.count += 1;
@@ -9204,25 +9253,6 @@ impl Sleepers {
                     if was {
                         woken.push(k);
                     }
-                }
-            }
-        }
-        // And the `let`s made of what changes (`bind`s) whose property nobody sees: worked out
-        // again, in their order, when something comes to see them.
-        self.binds_count = 0;
-        for &k in binds {
-            let k = k as usize;
-            let Some(Behavior::Bind { prop, .. }) = behaviors.get(k) else { continue };
-            let (w, b) = (k >> 6, k & 63);
-            let unseen = !onlookers.seen(prop.0, drawn);
-            let was = self.bits[w] >> b & 1 == 1;
-            if unseen {
-                self.bits[w] |= 1 << b;
-                self.binds_count += 1;
-            } else {
-                self.bits[w] &= !(1 << b);
-                if was {
-                    woken.push(k);
                 }
             }
         }
@@ -14695,6 +14725,9 @@ fn sync_lazy_branches(
     let mut coming = if after_scroll { rows_coming(scene, rt, props, facts, live_texts) } else { Default::default() };
     // The instances that came in with something of what they hide.
     let mut came_with: Vec<usize> = Vec::new();
+    // The rows far away that stay, since when; and what those let go have taken of the round.
+    let mut away: Vec<(Instant, usize)> = Vec::new();
+    let mut letting_go = Duration::ZERO;
     // The last one that came in and what it took, with what it hides that came in after it.
     let mut taking: Option<(u32, Duration)> = None;
     loop {
@@ -14949,8 +14982,11 @@ fn sync_lazy_branches(
             let since = *st.hidden_since.get_or_insert(now);
             let (grace, min_live) = if is_row { let g = Duration::from_secs_f32(crate::lazy::row_keep_secs()); (g, g.min(Duration::from_secs(1))) } else { (grace, min_live) };
             let live_until = st.attached_at.unwrap_or(now) + min_live;
-            let due = (since + grace).max(live_until);
-            if now >= due && quiet && !held {
+            let due = if is_row && rt.too_many.contains(&slot_idx) { now } else { (since + grace).max(live_until) };
+            // (Many at once, over several rounds.)
+            let later = is_row && letting_go >= ROWS_LET_GO && !rt.ahead.all();
+            if now >= due && quiet && !held && !later {
+                let t0 = std::time::Instant::now();
                 // What a rule opened, or a spin left where it stopped, is the same when it comes back. What
                 // is inside is let go whole, drawn nowhere, and its state kept with it. (A piece that hides
                 // while its row stays: its state goes with the row.)
@@ -14964,10 +15000,12 @@ fn sync_lazy_branches(
                 let part = scene.lazy.slots[slot_idx].part;
                 let_go!(slot_idx, proto_idx);
                 if part { rt.drop_part(scene, slot_idx); }
+                letting_go += t0.elapsed();
                 changed = true;
             } else {
                 rt.look_again(slot_idx);
-                let at = if now >= due { now + Duration::from_secs(1) } else { due };
+                if is_row && !held { away.push((since, slot_idx)); }
+                let at = if now < due { due } else if quiet && !held { now } else { now + Duration::from_secs(1) };
                 wake = Some(wake.map_or(at, |w| w.min(at)));
             }
         } else if holds && attached {
@@ -14976,6 +15014,21 @@ fn sync_lazy_branches(
     }
 
     if let Some((kind, time)) = taking { rt.ahead.took(kind, time); }
+    // (Every row far away is in the first look of each round: `look_again`.)
+    if !after_scroll && !only_parts {
+        rt.too_many.clear();
+        let weight = |rt: &crate::lazy::LazyRuntime, i: usize| -> usize { rt.all_inside(i).into_iter().chain([i]).filter_map(|k| rt.slots[k].block.as_ref()).map(|b| b.weight()).sum() };
+        let mut all: usize = away.iter().map(|(_, i)| weight(rt, *i)).sum();
+        if all > crate::lazy::rows_kept() {
+            away.sort_unstable();
+            for (_, i) in away {
+                if all <= crate::lazy::rows_kept() { break; }
+                all -= weight(rt, i);
+                rt.too_many.insert(i);
+            }
+            if quiet { wake = Some(now); }
+        }
+    }
 
     // Its sums read what just came in inside it: all of it falls in place now.
     for i in came_with {
@@ -15041,6 +15094,9 @@ fn sync_lazy_branches(
     (changed, wake)
 }
 
+/// What letting go of rows far away may take of one round.
+const ROWS_LET_GO: Duration = Duration::from_millis(2);
+
 /// What comes in before it is in sight (the rows near the view, and their pieces), so that it does
 /// not have to once it is: only what fits in the round, by what others of its kind took.
 #[derive(Default)]
@@ -15070,12 +15126,17 @@ impl Ahead {
     /// each was the next one in sight.) One that takes more than any round has goes alone, with a
     /// round between two of them: kept for when it is in sight, it would come in late and with others.
     fn fits(&self, proto: u32) -> bool {
-        if self.until.is_none() { return true; }
+        if self.all() { return true; }
         match self.cost.get(&proto) {
             None => !self.came,
             Some(cost) if *cost > self.share => !self.came && !self.came_before,
             Some(cost) => self.until.is_some_and(|until| Instant::now() + *cost <= until),
         }
+    }
+
+    /// A film: whatever is near comes in, and whatever is to go goes, however long it takes.
+    fn all(&self) -> bool {
+        self.until.is_none()
     }
 
     fn took(&mut self, proto: u32, time: Duration) {
