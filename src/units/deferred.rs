@@ -276,10 +276,9 @@ fn unit_error(scene: &mut Scene, rt: &mut LazyRuntime, source: u32, message: &st
         ],
         ..Default::default()
     };
-    let index = scene.lazy.protos.len() as u32;
-    scene.lazy.protos.push(std::sync::Arc::new(proto));
+    let index = scene.lazy.push_proto(std::sync::Arc::new(proto));
     scene.lazy.deferred_touched = true;
-    rt.free_lists.push(Vec::new());
+    rt.free_lists.resize_with(scene.lazy.protos.len(), Vec::new);
     index
 }
 

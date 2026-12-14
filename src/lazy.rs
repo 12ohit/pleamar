@@ -19,6 +19,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "lazy_cut.rs"]
+pub mod cut;
+
 /// Placeholder `PropId`s written by a prototype's final two `Behavior::Bind`s; relocated to
 /// `slot.size_w` and `slot.size_h` when an instance is stamped.
 pub const SIZE_W_PLACEHOLDER: PropId = PropId(u32::MAX - 1);
@@ -119,6 +122,12 @@ pub struct LazyBranches {
     pub choice_sets: Vec<Vec<SlotChoice>>,
     #[serde(skip)]
     pub deferred_touched: bool,
+    /// Its prototypes were cut (`cut::cut_scene`), and where each one cut from another is in
+    /// `protos`, by its address.
+    #[serde(skip)]
+    pub cut: bool,
+    #[serde(skip)]
+    pub part_ids: HashMap<usize, u32>,
 }
 
 /// The first fact, text, property and signal of a scene with each name (`LazyBranches::names`).
@@ -235,6 +244,24 @@ pub struct LazyProto {
     pub ext_texts: Vec<(TextId, String)>,
     pub ext_props: Vec<(PropId, String)>,
     pub ext_images: Vec<(ImageId, String)>,
+    /// What it hides, cut from it (`cut`): then this is what is left, `whole` is as it was compiled
+    /// (`None`: nothing was cut) and `own` says which of the whole's lists are here. Worked out when
+    /// the scene is read, never kept on the disk.
+    #[serde(skip)]
+    pub whole: Option<Arc<LazyProto>>,
+    #[serde(skip)]
+    pub parts: Vec<cut::Part>,
+    #[serde(skip)]
+    pub own: Option<Box<cut::Own>>,
+    /// `counters` by the name each makes: one for the prototype and its parts.
+    #[serde(skip)]
+    pub counter_names: std::sync::OnceLock<Arc<HashMap<String, (String, usize)>>>,
+}
+
+impl LazyProto {
+    pub fn counter_names(&self) -> &Arc<HashMap<String, (String, usize)>> {
+        self.counter_names.get_or_init(|| Arc::new(self.counters.iter().map(|(p, n)| (format!("{p}{n}"), (p.clone(), *n))).collect()))
+    }
 }
 
 /// Per-row lightweight slot in the base scene for one lazy branch.
@@ -312,7 +339,9 @@ pub struct LazySlot {
     pub choice_set: Option<u32>,
     #[serde(default)]
     pub deferred: Option<crate::units::mount::DeferredMount>,
-
+    /// What a prototype hides (`cut::Part`), made while its condition holds.
+    #[serde(default)]
+    pub part: bool,
 }
 
 /// One candidate of a mount chosen by a value (`LazySlot::choices`): the value that picks it, its
@@ -371,7 +400,7 @@ impl LazySlot {
             visible: self.visible.clone(), within: self.within, zblock: self.zblock,
             row_facts: Vec::new(), row_texts: Vec::new(), row_props: Vec::new(), row_images: Vec::new(),
             row_signals: Vec::new(), instance: None, selector: None, text_selector: None,
-            choices: Vec::new(), choice_set: None, deferred: None,
+            choices: Vec::new(), choice_set: None, deferred: None, part: false,
         }
     }
 
@@ -429,7 +458,7 @@ struct ProtoReloc<'a> {
     slot: &'a LazySlot,
     block: &'a SlotBlock,
     marks: [String; 4],
-    counters: HashMap<String, (String, usize)>,
+    counters: Arc<HashMap<String, (String, usize)>>,
     kids: HashMap<usize, (Kid, bool), std::hash::BuildHasherDefault<crate::scene::KeyHasher>>,
     /// Whether what was just copied names something that has another number in the copy: an
     /// expression that does not is the prototype's own, shared by its instances.
@@ -454,7 +483,7 @@ impl<'a> ProtoReloc<'a> {
                 format!("{}.{}", proto.row_model, slot.row_k),
             ],
         };
-        let counters = proto.counters.iter().map(|(p, n)| (format!("{p}{n}"), (p.clone(), *n))).collect();
+        let counters = proto.counter_names().clone();
         ProtoReloc { proto, slot, block, marks, counters, kids: HashMap::default(), moved: Default::default(), named: HashMap::new(), shaders: Vec::new() }
     }
 
@@ -465,7 +494,14 @@ impl<'a> ProtoReloc<'a> {
         if let Some(n) = self.named.get(s) {
             return n.clone();
         }
-        let n = crate::language::carry_name(s, &self.marks, &self.counters, self.proto.src_copies, self.block.copies_base);
+        // A name with its row's mark (or its instance's) is its own already: its numbers stay, and the
+        // row has the same names whatever block it takes. (Names are never let go of: with the block's
+        // number in each, going up and down a chat made new ones for every row and block that met.)
+        let from = self.proto.src_copies;
+        let mut n = crate::language::carry_name(s, &self.marks, &self.counters, from, from);
+        if n == s {
+            n = crate::language::carry_name(s, &self.marks, &self.counters, from, self.block.copies_base);
+        }
         self.named.insert(s.to_owned(), n.clone());
         n
     }
@@ -490,8 +526,12 @@ impl<'a> ProtoReloc<'a> {
         }
         if self.slot.instance.is_none() && p.0 & HOST_ID != 0 { return PropId(p.0 & !HOST_ID); }
         let x = p.0 as usize;
-        if x >= self.proto.src_props && x < self.proto.src_props + self.proto.props.len() {
-            return PropId((x - self.proto.src_props + self.block.props.start) as u32);
+        let mine = x.checked_sub(self.proto.src_props).and_then(|k| match &self.proto.own {
+            Some(own) => own.prop(k),
+            None => (k < self.proto.props.len()).then_some(k),
+        });
+        if let Some(k) = mine {
+            return PropId((k + self.block.props.start) as u32);
         }
         if let Ok(i) = self.slot.row_props.binary_search_by_key(&p.0, |&(a, _)| a) {
             return PropId(self.slot.row_props[i].1);
@@ -508,8 +548,12 @@ impl<'a> ProtoReloc<'a> {
     fn fact_of(&self, f: FactId) -> FactId {
         if self.slot.instance.is_none() && f.0 & HOST_ID != 0 { return FactId(f.0 & !HOST_ID); }
         let x = f.0 as usize;
-        if x >= self.proto.src_facts && x < self.proto.src_facts + self.proto.facts.len() {
-            return FactId((x - self.proto.src_facts + self.block.facts.start) as u32);
+        let mine = x.checked_sub(self.proto.src_facts).and_then(|k| match &self.proto.own {
+            Some(own) => own.fact(k),
+            None => (k < self.proto.facts.len()).then_some(k),
+        });
+        if let Some(k) = mine {
+            return FactId((k + self.block.facts.start) as u32);
         }
         if let Ok(i) = self.slot.row_facts.binary_search_by_key(&f.0, |&(a, _)| a) {
             return FactId(self.slot.row_facts[i].1);
@@ -547,15 +591,34 @@ impl<'a> ProtoReloc<'a> {
 
     fn local_zone(&self, z: ZoneId) -> ZoneId {
         if self.slot.instance.is_none() && z.0 & HOST_ID != 0 { return ZoneId(z.0 & !HOST_ID); }
-        ZoneId(self.block.zones.start as u32 + z.0)
+        let k = match &self.proto.own {
+            Some(own) => own.zone(z.0).unwrap_or(u32::MAX >> 2),
+            None => z.0,
+        };
+        ZoneId(self.block.zones.start as u32 + k)
+    }
+
+    /// The list a zone or a site is in: its own, or the one its slot is in.
+    fn within(&self, z: Option<ZoneId>) -> Option<ZoneId> {
+        z.filter(|z| z.0 & HOST_ID != 0 || self.proto.own.as_ref().is_none_or(|o| o.zone(z.0).is_some())).map(|z| self.local_zone(z)).or(self.slot.within)
     }
 
     fn local_instr(&self, k: usize) -> usize {
-        self.block.instrs.start + k
+        self.block.instrs.start + self.proto.own.as_ref().map_or(k, |o| o.instr(k))
     }
 
-    fn local_zblock(&self, z: u32) -> u32 {
-        self.block.zblocks.start as u32 + z
+    fn local_instrs(&self, r: &Range<usize>) -> Range<usize> {
+        let start = self.local_instr(r.start);
+        start..if r.is_empty() { start } else { self.local_instr(r.end - 1) + 1 }
+    }
+
+    /// The `z:` block a zone or a site is in: its own, or its slot's.
+    fn zblock(&self, z: Option<u32>) -> Option<u32> {
+        let mine = match &self.proto.own {
+            Some(own) => z.and_then(|z| own.zblock(z)),
+            None => z,
+        };
+        mine.map(|z| self.block.zblocks.start as u32 + z).or(self.slot.zblock)
     }
 
     fn zparent(&self, z: u32) -> u32 {
@@ -960,12 +1023,12 @@ impl<'a> ProtoReloc<'a> {
             cursor: z.cursor,
             under: Arc::new(under),
             at: self.local_instr(z.at),
-            zblock: z.zblock.map(|b| self.local_zblock(b)).or(self.slot.zblock),
+            zblock: self.zblock(z.zblock),
             label: z.label.as_ref().map(|c| Box::new(self.content(c))),
             reach: z.reach,
             scrolls: z.scrolls.map(|p| self.prop(p)),
             sideways: z.sideways,
-            within: z.within.map(|w| self.local_zone(w)).or(self.slot.within),
+            within: self.within(z.within),
             line: z.line,
             rare: z.rare.as_ref().map(|r| {
                 Box::new(ZoneRare {
@@ -1080,10 +1143,30 @@ impl<'a> ProtoReloc<'a> {
             (Some(a), Some(b)) => Some(a * b),
             (a, b) => a.or(b),
         };
-        s.within = s.within.map(|z| self.local_zone(z)).or(self.slot.within);
-        s.zblock = s.zblock.map(|z| self.local_zblock(z)).or(self.slot.zblock);
+        s.within = self.within(s.within);
+        s.zblock = self.zblock(s.zblock);
         if let Some(i) = &mut s.instance { i.row = Some(s.row_k); }
         for c in &mut s.choices { c.row = Some(s.row_k); }
+        s
+    }
+
+    /// The slot of what this instance hides: everything it names of the instance is given to it by
+    /// its number in the whole prototype, so a part inside finds it there in its turn.
+    fn part(&mut self, part: &cut::Part, proto: u32, when: Expr) -> LazySlot {
+        let mut s = self.slot.at_choice();
+        s.part = true;
+        s.proto = proto;
+        s.when = when;
+        s.at_instr = self.block.instrs.start + part.at_instr;
+        s.within = self.within(part.within);
+        s.zblock = self.zblock(part.zblock);
+        let other = |v: &[u32], to: &dyn Fn(u32) -> u32| v.iter().map(|k| (*k, to(*k))).filter(|(a, b)| a != b).collect();
+        s.row_props = other(&part.up_props, &|k| self.prop(PropId(k)).0);
+        s.row_facts = other(&part.up_facts, &|k| self.fact(FactId(k)).0);
+        s.row_texts = other(&part.up_texts, &|k| self.text(TextId(k)).0);
+        s.row_images = other(&part.up_images, &|k| self.image(ImageId(k)).0);
+        s.row_signals = self.slot.row_signals.clone();
+        s.instance = self.slot.instance.clone();
         s
     }
 
@@ -1097,7 +1180,7 @@ impl<'a> ProtoReloc<'a> {
             .proto
             .zblocks
             .iter()
-            .map(|z| ZBlock { range: self.local_instr(z.range.start)..self.local_instr(z.range.end), z: self.expr(&z.z), parent: self.zparent(z.parent) })
+            .map(|z| ZBlock { range: self.local_instrs(&z.range), z: self.expr(&z.z), parent: self.zparent(z.parent) })
             .collect();
         let zone_springs = self.proto.zone_springs.iter().map(|(z, h, p)| (self.local_zone(*z), self.prop(*h), self.prop(*p))).collect();
         let facts = self.proto.facts.iter().map(|(n, v)| (self.sname(n), *v)).collect();
@@ -1171,6 +1254,8 @@ pub struct Renumber {
 /// `r.facts_at`, everything else by the maps): the same relocation as an instance's stamping, with
 /// nothing of a row or a site. Names, zones, instructions and `z:` parents keep theirs.
 pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
+    // (One that was cut is renumbered whole, and cut again by whoever asks.)
+    let proto = proto.whole.as_deref().unwrap_or(proto);
     let sorted = |v: &[(u32, u32)]| {
         let mut v = v.to_vec();
         v.sort_unstable();
@@ -1201,6 +1286,7 @@ pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
         choices: Vec::new(),
         choice_set: None,
         deferred: None,
+        part: false,
     };
     let block = SlotBlock {
         instrs: 0..proto.instrs.len(),
@@ -1948,7 +2034,10 @@ impl IdCollector {
 #[derive(Default)]
 pub struct SlotState {
     pub parent: Option<usize>,
+    /// The mount sites written in it, in their order.
     pub children: Vec<usize>,
+    /// What its prototype hides, in its order: when each is to be there, and its slot while it is.
+    pub parts: Vec<PartAt>,
     pub block: Option<SlotBlock>,
     /// The proto the block (when attached) was stamped from: a value mount's candidate is picked
     /// per instance and can change, so it is not always `LazySlot::proto` (`docs/design-units.md` 8).
@@ -1979,15 +2068,27 @@ pub struct SlotState {
     /// properties a rule or a spin left away from where they started, by their place in the
     /// prototype. Given back when the row comes back (§14 B, `docs/design-deferred-include.md`).
     pub kept: Option<Box<Kept>>,
-    /// The zone ids its last block had, by their place in that block: what an order naming one of
-    /// them is answered from while the row is away (`--say`, a screen reader).
-    pub zones: Vec<(String, u32)>,
+    /// The zone ids its last block had, and those of what it hides that was attached, by their place
+    /// in its whole prototype: what an order naming one of them is answered from while the row is
+    /// away (`--say`, a screen reader).
+    pub zones: Vec<(&'static str, u32)>,
     /// The same for the sites attached inside it, by their order among them and their prototype.
-    pub child_zones: Vec<(u32, u32, Vec<(String, u32)>)>,
+    pub child_zones: Vec<(u32, u32, Vec<(&'static str, u32)>)>,
     /// Until when it is kept attached: while an order that named something in it is being carried
     /// out (the scroll to it, the press), so the block it named is not let go mid-way.
     pub held_until: Option<Instant>,
 }
+
+/// Something a prototype hides, at one of its instances (`LazyRuntime::ask_parts`).
+pub struct PartAt {
+    pub when: Expr,
+    pub slot: Option<usize>,
+    /// It has come in since its instance did.
+    pub came: bool,
+}
+
+/// A part's place among what its instance keeps (`Kept::order`): after every site's.
+const PART: u32 = 1 << 31;
 
 /// A row's own state, kept while it is far: its facts and properties by their place in the
 /// prototype's own lists (a detached row's block may be reused by another row, so names would
@@ -2021,6 +2122,47 @@ pub struct Changes {
     /// The number of the first one kept. (From 1: whoever has seen none looks at everything.)
     from: u64,
     kept: std::collections::VecDeque<Change>,
+}
+
+/// Which of a prototype's properties are worked out from others by its `Bind`s alone, with nothing of
+/// theirs read again (two that read each other remember): those need no keeping.
+fn worked_out(p: &LazyProto) -> Vec<bool> {
+    let local = |q: PropId| {
+        let k = (q.0 as usize).checked_sub(p.src_props)?;
+        match &p.own {
+            Some(own) => own.prop(k),
+            None => (k < p.props.len()).then_some(k),
+        }
+    };
+    let mut binds: Vec<(usize, Vec<usize>)> = Vec::new();
+    for b in &p.behaviors {
+        if let Behavior::Bind { prop, to } = b
+            && let Some(k) = local(*prop)
+        {
+            let (mut props, mut facts) = (Vec::new(), Vec::new());
+            to.inputs(&mut props, &mut facts);
+            binds.push((k, props.iter().filter_map(|q| local(PropId(*q))).collect()));
+        }
+    }
+    let mut waits = vec![0u32; p.props.len()];
+    for (k, _) in &binds {
+        waits[*k] += 1;
+    }
+    let mut made = vec![false; p.props.len()];
+    loop {
+        let before = binds.len();
+        binds.retain(|(k, reads)| {
+            let known = reads.iter().all(|q| waits[*q] == 0);
+            if known {
+                waits[*k] -= 1;
+                made[*k] = waits[*k] == 0;
+            }
+            !known
+        });
+        if binds.len() == before {
+            return made;
+        }
+    }
 }
 
 /// How many are kept: whoever is further behind looks at everything.
@@ -2113,9 +2255,19 @@ pub struct LazyRuntime {
     pub swap_now: Vec<(usize, usize)>,
     /// What an instance swapped had, by name, for the one attached in its place to start from:
     /// its properties (`x`, `v`, `target`) and its own facts.
-    pub carry: HashMap<usize, Carried>,
+    /// Held while it is there: what it hides takes its own from it when it comes in.
+    pub carry: HashMap<usize, Arc<Carried>>,
     /// What every slot's condition reads, worked out again when the slots change.
     reads: Option<SlotReads>,
+    /// The attached instances that hide something (`SlotState::parts`), and what the conditions of
+    /// what they hide read, a bit for each property and fact: while nothing of it is written none has
+    /// to be asked.
+    with_parts: Vec<usize>,
+    parts_read: (Vec<u64>, Vec<u64>),
+    /// Parts given a slot whose block is still to be stamped, in order.
+    asked: Vec<usize>,
+    /// For each prototype, its properties that are worked out from the rest (`worked_out`).
+    worked_out: HashMap<u32, Arc<Vec<bool>>>,
     /// The last look at the slots that changed nothing: whether it was quiet, and when to look
     /// again. While what they read is the same, looking at every slot again would find the same.
     idle: Option<(bool, Option<Instant>)>,
@@ -2180,6 +2332,10 @@ impl LazyRuntime {
         self.carry.clear();
         self.reads = None;
         self.idle = None;
+        self.with_parts.clear();
+        self.parts_read = Default::default();
+        self.asked.clear();
+        self.worked_out.clear();
     }
 
     fn slot_reads(scene: &Scene) -> SlotReads {
@@ -2249,6 +2405,20 @@ impl LazyRuntime {
         self.reads = None;
     }
 
+    fn new_site(&mut self, scene: &mut Scene, parent: usize, ordinal: u32, site: LazySlot) -> usize {
+        let i = if let Some(i) = self.free_sites.pop() {
+            scene.lazy.slots[i] = site;
+            i
+        } else {
+            scene.lazy.slots.push(site);
+            self.slots.push(SlotState::default());
+            self.slots.len() - 1
+        };
+        self.slots[i].parent = Some(parent);
+        self.slots[i].site = ordinal;
+        i
+    }
+
     pub fn make_sites(&mut self, scene: &mut Scene, parent: usize) {
         let l = &mut scene.lazy;
         let row = &l.slots[parent];
@@ -2256,75 +2426,236 @@ impl LazyRuntime {
         let mut reloc = ProtoReloc::new(&l.protos[row.proto as usize], row, self.slots[parent].block.as_ref().unwrap());
         let made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize).map(|p| &**p))).collect();
         for (ordinal, site) in made.into_iter().enumerate() {
-            let i = if let Some(i) = self.free_sites.pop() {
-                l.slots[i] = site;
-                i
-            } else {
-                l.slots.push(site);
-                self.slots.push(SlotState::default());
-                self.slots.len() - 1
-            };
-            self.slots[i].parent = Some(parent);
-            self.slots[i].site = ordinal as u32;
+            let i = self.new_site(scene, parent, ordinal as u32, site);
             self.slots[parent].children.push(i);
         }
         self.reads = None;
     }
 
+    fn free_site(&mut self, scene: &mut Scene, i: usize) {
+        debug_assert!(self.slots[i].block.is_none());
+        self.slots[i] = SlotState::default();
+        let site = &mut scene.lazy.slots[i];
+        site.when = Expr::K(0.0);
+        site.selector = None;
+        site.text_selector = None;
+        site.choices.clear();
+        site.instance = None;
+        site.part = false;
+        for of in [&mut site.row_props, &mut site.row_facts, &mut site.row_texts, &mut site.row_images] {
+            *of = Vec::new();
+        }
+        self.free_sites.push(i);
+    }
+
+    /// The sites of an instance let go, and what it hid (their blocks gone already).
     pub fn drop_sites(&mut self, scene: &mut Scene, parent: usize) {
         for i in std::mem::take(&mut self.slots[parent].children) {
-            debug_assert!(self.slots[i].block.is_none());
-            self.slots[i] = SlotState::default();
-            let site = &mut scene.lazy.slots[i];
-            site.when = Expr::K(0.0);
-            site.selector = None;
-            site.text_selector = None;
-            site.choices.clear();
-            site.instance = None;
-            self.free_sites.push(i);
+            self.free_site(scene, i);
             self.reads = None;
         }
-    }
-
-    /// What a row had of its own when it is let go (§14 B): the facts a rule changed and the
-    /// properties left away from where they started, by their place in the prototype, and the
-    /// same for each site attached inside it. Called before its block is detached. A child
-    /// keeps its state in its parent's, which outlives the child's site.
-    pub(crate) fn keep_state(&mut self, scene: &Scene, i: usize, props: &crate::render::Props, facts: &[f32]) {
-        let Some(mut own) = self.snapshot(scene, i, props, facts) else { return };
-        if let Some(parent) = self.slots[i].parent {
-            own.order = self.slots[parent].children.iter().position(|&c| c == i).unwrap_or(usize::MAX) as u32;
-            let proto = self.slots[parent].proto.unwrap_or(0);
-            let kept = self.slots[parent].kept.get_or_insert_with(|| Box::new(Kept { proto, ..Default::default() }));
-            kept.children.retain(|c| c.order != own.order || c.proto != own.proto);
-            kept.children.push(own);
-            return;
-        }
-        // What was kept before stays for the sites that are not attached now (a piece that hid on
-        // its own and has not come back): the newest wins for the same place and prototype.
-        if let Some(mut before) = self.slots[i].kept.take() {
-            own.children.append(&mut before.children);
-        }
-        for (order, &c) in self.slots[i].children.clone().iter().enumerate() {
-            if let Some(mut child) = self.snapshot(scene, c, props, facts) {
-                child.order = order as u32;
-                own.children.retain(|k| k.order != child.order || k.proto != child.proto);
-                own.children.push(child);
+        for part in std::mem::take(&mut self.slots[parent].parts) {
+            if let Some(i) = part.slot {
+                self.free_site(scene, i);
             }
         }
-        let empty = own.props.is_empty() && own.facts.is_empty() && own.children.is_empty();
-        self.slots[i].kept = (!empty).then(|| Box::new(own));
+        self.with_parts.retain(|i| *i != parent);
     }
 
-    /// A slot's attached block, as what it has of its own: nothing, when it is all as it started.
-    fn snapshot(&self, scene: &Scene, i: usize, props: &crate::render::Props, facts: &[f32]) -> Option<Kept> {
+    /// The slot as its block was stamped from it: for a mount chosen by a value, its candidate's.
+    fn stamped_as(&self, scene: &Scene, i: usize) -> LazySlot {
+        let slot = &scene.lazy.slots[i];
+        let Some(c) = self.slots[i].choice.and_then(|k| scene.lazy.choices(slot).get(k)) else { return slot.clone() };
+        let mut s = slot.for_choice(c);
+        if slot.choice_set.is_some() {
+            s.instance.as_mut().unwrap().row = c.row.map(|_| slot.row_k);
+        }
+        s
+    }
+
+    /// What the instance just attached at `i` hides: when each part of it is to be there.
+    pub(crate) fn make_parts(&mut self, scene: &mut Scene, i: usize, slot: &LazySlot, c: Ctx) {
+        let proto = scene.lazy.protos[self.slots[i].proto.unwrap() as usize].clone();
+        if proto.parts.is_empty() {
+            return;
+        }
+        let block = self.slots[i].block.clone().unwrap();
+        let mut reloc = ProtoReloc::new(&proto, slot, &block);
+        let parts: Vec<PartAt> = proto.parts.iter().map(|p| PartAt { when: reloc.expr(&p.when), slot: None, came: false }).collect();
+        let (mut props, mut facts) = (Vec::new(), Vec::new());
+        for p in &parts {
+            p.when.inputs(&mut props, &mut facts);
+        }
+        for (ids, bits) in [(props, &mut self.parts_read.0), (facts, &mut self.parts_read.1)] {
+            for k in ids {
+                let w = k as usize >> 6;
+                if bits.len() <= w {
+                    bits.resize(w + 1, 0);
+                }
+                bits[w] |= 1 << (k & 63);
+            }
+        }
+        self.slots[i].parts = parts;
+        self.with_parts.push(i);
+        self.ask_parts_of(scene, i, c);
+    }
+
+    /// Gives a slot to each part of `i` that has something to show and none (`asked`).
+    fn ask_parts_of(&mut self, scene: &mut Scene, i: usize, c: Ctx) {
+        let wants: Vec<usize> = self.slots[i].parts.iter().enumerate().filter(|(_, p)| p.slot.is_none() && p.when.eval(c) != 0.0).map(|(k, _)| k).collect();
+        if wants.is_empty() {
+            return;
+        }
+        let slot = self.stamped_as(scene, i);
+        let proto = scene.lazy.protos[self.slots[i].proto.unwrap() as usize].clone();
+        let block = self.slots[i].block.clone().unwrap();
+        let mut reloc = ProtoReloc::new(&proto, &slot, &block);
+        for k in wants {
+            let part = &proto.parts[k];
+            let when = Expr::Gt(Expr::Abs(self.slots[i].parts[k].when.clone().into()).into(), 0.0.into());
+            let id = scene.lazy.part_ids[&(Arc::as_ptr(&part.proto) as usize)];
+            // (What its condition reads is looked at with the rest of the slots'.)
+            if let Some(reads) = &mut self.reads {
+                when.inputs(&mut reads.props, &mut reads.facts);
+                for v in [&mut reads.props, &mut reads.facts] {
+                    v.sort_unstable();
+                    v.dedup();
+                }
+            }
+            let site = reloc.part(part, id, when);
+            let s = self.new_site(scene, i, PART | k as u32, site);
+            self.slots[i].parts[k].slot = Some(s);
+            self.asked.push(s);
+        }
+        self.idle = None;
+    }
+
+    /// Looks at what the attached instances hide, when something their conditions read was written:
+    /// what is to be seen now is given a slot (`take_asked`). Whether any was.
+    pub(crate) fn ask_parts(&mut self, scene: &mut Scene, props: &mut crate::render::Props, facts: &mut crate::render::Facts) -> bool {
+        if self.with_parts.is_empty() {
+            return false;
+        }
+        let touched = |bits: &[u64], written: &[u32]| written.iter().any(|k| bits.get(*k as usize >> 6).is_some_and(|w| w >> (k & 63) & 1 != 0));
+        props.take_written(crate::render::LOOK_PARTS, &mut self.written);
+        let mut any = touched(&self.parts_read.0, &self.written);
+        facts.take_written(crate::render::FLOOK_PARTS, &mut self.written);
+        any |= touched(&self.parts_read.1, &self.written);
+        if any {
+            let c = Ctx { props, facts, seen: None };
+            for i in self.with_parts.clone() {
+                self.ask_parts_of(scene, i, c);
+            }
+        }
+        !self.asked.is_empty()
+    }
+
+    /// (Checking.) Whether a part has something to show and is not there.
+    pub(crate) fn hides_what_shows(&self, c: Ctx) -> bool {
+        self.with_parts.iter().flat_map(|i| &self.slots[*i].parts).any(|p| p.slot.is_none() && p.when.eval(c) != 0.0)
+    }
+
+    /// The parts given a slot since the last time, the first one last.
+    pub fn take_asked(&mut self) -> Vec<usize> {
+        let mut v = std::mem::take(&mut self.asked);
+        v.reverse();
+        v
+    }
+
+    /// A part hidden long enough: its slot is given back, its row keeps when it is to be there.
+    pub fn drop_part(&mut self, scene: &mut Scene, i: usize) {
+        let (Some(parent), ordinal) = (self.slots[i].parent, self.slots[i].site & !PART) else { return };
+        if let Some(p) = self.slots[parent].parts.get_mut(ordinal as usize) {
+            p.slot = None;
+        }
+        self.free_site(scene, i);
+    }
+
+    /// What an instance swapped for a new compile of its unit had (`carry`), for a part of it that
+    /// comes in for the first time since.
+    pub(crate) fn carried_part(&mut self, scene: &Scene, i: usize) -> Option<Arc<Carried>> {
+        let (parent, ordinal) = (self.slots[i].parent?, self.slots[i].site & !PART);
+        let first = !std::mem::replace(&mut self.slots[parent].parts.get_mut(ordinal as usize)?.came, true);
+        let of = self.cut_from(scene, i);
+        self.carry.get(&of).filter(|_| first).cloned()
+    }
+
+    /// The slots right inside `i`: its sites, and what it hides that is there.
+    pub fn inside(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        let st = &self.slots[i];
+        st.children.iter().copied().chain(st.parts.iter().filter_map(|p| p.slot))
+    }
+
+    /// Every slot inside `i`, each after those inside it.
+    pub fn all_inside(&self, i: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        for k in self.inside(i) {
+            out.extend(self.all_inside(k));
+            out.push(k);
+        }
+        out
+    }
+
+    /// The instance a part was cut from, through the parts between.
+    pub fn cut_from(&self, scene: &Scene, mut i: usize) -> usize {
+        while scene.lazy.slots[i].part
+            && let Some(p) = self.slots[i].parent
+        {
+            i = p;
+        }
+        i
+    }
+
+    /// The zone that is the `rel`th of the whole prototype of the instance at `i`, if it is there.
+    pub fn zone_of(&self, scene: &Scene, i: usize, rel: u32) -> Option<usize> {
+        let st = &self.slots[i];
+        let block = st.block.as_ref()?;
+        match &scene.lazy.protos[st.proto? as usize].own {
+            None => Some(block.zones.start + rel as usize).filter(|k| *k < block.zones.end),
+            Some(own) => match own.zone(rel) {
+                Some(k) => Some(block.zones.start + k as usize),
+                None => st.parts.iter().filter_map(|p| p.slot).find_map(|k| self.zone_of(scene, k, rel)),
+            },
+        }
+    }
+
+    /// Its place among what its parent keeps.
+    fn order_in(&self, parent: usize, i: usize) -> u32 {
+        match self.slots[i].site {
+            part if part & PART != 0 => part,
+            _ => self.slots[parent].children.iter().position(|&c| c == i).map_or(!PART, |k| k as u32),
+        }
+    }
+
+    /// What an instance had of its own when it is let go (§14 B): the facts a rule changed and the
+    /// properties left away from where they started, by their place in the prototype, and the same
+    /// for what is attached inside it. Called before its block is detached. What is inside another
+    /// keeps its state in its parent's, which outlives its slot.
+    pub(crate) fn keep_state(&mut self, scene: &Scene, i: usize, props: &crate::render::Props, facts: &[f32]) {
+        let own = self.snapshot(scene, i, props, facts);
+        let Some(parent) = self.slots[i].parent else {
+            self.slots[i].kept = own.map(Box::new);
+            return;
+        };
+        let Some(own) = own else { return };
+        let proto = self.slots[parent].proto.unwrap_or(0);
+        let kept = self.slots[parent].kept.get_or_insert_with(|| Box::new(Kept { proto, ..Default::default() }));
+        kept.children.retain(|c| c.order != own.order || c.proto != own.proto);
+        kept.children.push(own);
+    }
+
+    /// A slot's attached block and all inside it, as what it has of its own: nothing, when it is all
+    /// as it started.
+    fn snapshot(&mut self, scene: &Scene, i: usize, props: &crate::render::Props, facts: &[f32]) -> Option<Kept> {
         let block = self.slots[i].block.clone()?;
         let proto = self.slots[i].proto?;
-        let mut kept = Kept { proto, ..Default::default() };
+        let order = self.slots[i].parent.map_or(0, |p| self.order_in(p, i));
+        let mut kept = Kept { proto, order, ..Default::default() };
+        let made = self.worked_out.entry(proto).or_insert_with(|| Arc::new(worked_out(&scene.lazy.protos[proto as usize]))).clone();
         for (k, j) in block.props.clone().enumerate() {
             let a = &props[j];
             let base = scene.props[j].1;
-            if a.x.to_bits() != base.to_bits() || a.v != 0.0 || a.target.to_bits() != base.to_bits() {
+            if !made[k] && (a.x.to_bits() != base.to_bits() || a.v != 0.0 || a.target.to_bits() != base.to_bits()) {
                 kept.props.push((k as u32, a.x, a.v, a.target));
             }
         }
@@ -2333,52 +2664,63 @@ impl LazyRuntime {
                 kept.facts.push((k as u32, facts[j]));
             }
         }
-        Some(kept)
-    }
-
-    /// Records the zones of the block about to be let go, by their place in it: an order naming
-    /// one of them is answered from this while the row is away (`--say`). A site inside a row also
-    /// leaves its names with its row, by its place among the row's sites and its prototype.
-    pub fn remember_zones(&mut self, scene: &Scene, i: usize, block: &SlotBlock) {
-        let ids: Vec<(String, u32)> = scene.zones[block.zones.clone()].iter().enumerate().map(|(k, z)| (z.id.to_owned(), k as u32)).collect();
-        self.slots[i].zones = ids.clone();
-        if let Some(parent) = self.slots[i].parent {
-            let order = self.slots[parent].children.iter().position(|&c| c == i).unwrap_or(usize::MAX) as u32;
-            if let Some(proto) = self.slots[i].proto {
-                self.slots[parent].child_zones.retain(|c| c.0 != order);
-                self.slots[parent].child_zones.push((order, proto, ids));
+        // What was kept before stays for what is not attached now (a piece that hid on its own and
+        // has not come back): the newest wins for the same place and prototype.
+        if let Some(before) = self.slots[i].kept.take() {
+            kept.children = before.children;
+        }
+        for c in self.inside(i).collect::<Vec<_>>() {
+            if self.slots[c].block.is_none() {
+                continue;
             }
+            let (order, proto) = (self.order_in(i, c), self.slots[c].proto);
+            kept.children.retain(|k| k.order != order || Some(k.proto) != proto);
+            kept.children.extend(self.snapshot(scene, c, props, facts));
+        }
+        kept.props.shrink_to_fit();
+        kept.facts.shrink_to_fit();
+        kept.children.shrink_to_fit();
+        (!kept.props.is_empty() || !kept.facts.is_empty() || !kept.children.is_empty()).then_some(kept)
+    }
+
+    /// Records the zones of the block about to be let go, by their place in its whole prototype: an
+    /// order naming one of them is answered from this while the row is away (`--say`). A site inside
+    /// a row also leaves its names with its row, by its place among the row's sites and its prototype.
+    pub fn remember_zones(&mut self, scene: &Scene, i: usize, block: &SlotBlock) {
+        let Some(proto) = self.slots[i].proto else { return };
+        let own = &scene.lazy.protos[proto as usize].own;
+        let place = |k: usize| own.as_ref().map_or(k as u32, |o| o.zones[k]);
+        let mut ids: Vec<(&'static str, u32)> = scene.zones[block.zones.clone()].iter().enumerate().map(|(k, z)| (z.id, place(k))).collect();
+        let root = self.cut_from(scene, i);
+        if own.is_some() {
+            ids.extend(self.slots[root].zones.iter().filter(|z| own.as_ref().unwrap().zone(z.1).is_none()));
+            ids.shrink_to_fit();
+        }
+        self.slots[root].zones = ids;
+        if root == i && let Some(parent) = self.slots[i].parent {
+            let order = self.order_in(parent, i);
+            let ids = std::mem::take(&mut self.slots[i].zones);
+            self.slots[parent].child_zones.retain(|c| c.0 != order);
+            self.slots[parent].child_zones.push((order, proto, ids));
         }
     }
 
-    /// Records the zones of the sites attached inside a row, by their order and prototype, before
-    /// they are let go with it.
-    pub fn remember_child_zones(&mut self, scene: &Scene, i: usize) {
-        let attached: Vec<(u32, u32, Vec<(String, u32)>)> = self
-            .slots[i]
-            .children
-            .clone()
-            .iter()
-            .enumerate()
-            .filter_map(|(order, &c)| {
-                let (block, proto) = (self.slots[c].block.clone()?, self.slots[c].proto?);
-                let ids = scene.zones[block.zones.clone()].iter().enumerate().map(|(k, z)| (z.id.to_owned(), k as u32)).collect();
-                Some((order as u32, proto, ids))
-            })
-            .collect();
-        for (order, _, _) in &attached {
-            self.slots[i].child_zones.retain(|c| c.0 != *order);
-        }
-        self.slots[i].child_zones.extend(attached);
-    }
-
-    /// Gives a row back what it had when it was let go, when it comes back the same prototype.
+    /// Gives an instance back what it had when it was let go, when it comes back the same prototype
+    /// (one inside another, from what its parent keeps for its place). What was inside it waits for
+    /// what comes in there.
     pub(crate) fn restore_state(&mut self, i: usize, block: &SlotBlock, proto: u32, props: &mut crate::render::Props, facts: &mut crate::render::Facts) {
-        let Some(kept) = self.slots[i].kept.as_mut() else { return };
-        if kept.proto != proto {
-            self.slots[i].kept = None;
-            return;
-        }
+        let kept = match self.slots[i].parent {
+            None => self.slots[i].kept.take().filter(|k| k.proto == proto).map(|k| *k),
+            Some(parent) => {
+                let order = self.order_in(parent, i);
+                let Some(of) = self.slots[parent].kept.as_mut() else { return };
+                let Some(k) = of.children.iter().position(|c| c.order == order && c.proto == proto) else { return };
+                let mine = of.children.remove(k);
+                if of.children.is_empty() { self.slots[parent].kept = None; }
+                Some(mine)
+            }
+        };
+        let Some(kept) = kept else { return };
         for &(k, x, v, target) in &kept.props {
             let j = block.props.start + k as usize;
             if j < block.props.end {
@@ -2392,32 +2734,9 @@ impl LazyRuntime {
             let j = block.facts.start + k as usize;
             if j < block.facts.end { facts[j] = v; }
         }
-        kept.props.clear();
-        kept.facts.clear();
-        if kept.children.is_empty() { self.slots[i].kept = None; }
-    }
-
-    /// Gives a site inside a row back what it had when it was let go, when it comes back the same
-    /// prototype. Its place among the row's sites says which of them it is.
-    pub(crate) fn restore_child_state(&mut self, parent: usize, i: usize, block: &SlotBlock, proto: u32, props: &mut crate::render::Props, facts: &mut crate::render::Facts) {
-        let Some(order) = self.slots[parent].children.iter().position(|&c| c == i) else { return };
-        let Some(kept) = self.slots[parent].kept.as_mut() else { return };
-        let Some(k) = kept.children.iter().position(|c| c.order as usize == order && c.proto == proto) else { return };
-        let child = kept.children.remove(k);
-        for &(n, x, v, target) in &child.props {
-            let j = block.props.start + n as usize;
-            if j < block.props.end {
-                let a = &mut props[j];
-                a.x = x;
-                a.v = v;
-                a.target = target;
-            }
+        if !kept.children.is_empty() {
+            self.slots[i].kept = Some(Box::new(Kept { proto, children: kept.children, ..Default::default() }));
         }
-        for &(n, v) in &child.facts {
-            let j = block.facts.start + n as usize;
-            if j < block.facts.end { facts[j] = v; }
-        }
-        if kept.children.is_empty() { self.slots[parent].kept = None; }
     }
 
     pub fn relocate_bindings(&self, scene: &Scene, i: usize, b: &mut crate::units::mount::Bindings) {
@@ -2431,29 +2750,70 @@ impl LazyRuntime {
         for (_, s) in &mut b.signals { *s = r.signal(*s); }
     }
 
-    /// Splice a row's children within its range, including the boundary after its last rule.
-    fn order(&self, scene: &Scene, base: usize, at: fn(&LazySlot) -> usize, range: fn(&SlotBlock) -> Range<usize>) -> Vec<usize> {
+    /// Splice what is inside each instance within its range, including the boundary after its last rule.
+    fn order(&self, scene: &Scene, base: usize, at: fn(&LazySlot) -> usize, range: fn(&SlotBlock) -> Range<usize>, whole: Option<fn(&cut::Own) -> &[u32]>) -> Vec<usize> {
         let mut out = Vec::new();
         let mut start = 0;
-        let mut roots: Vec<_> = self.slots.iter().enumerate().filter(|(_, s)| s.block.is_some() && s.parent.is_none()).collect();
-        roots.sort_by_key(|&(i, _)| at(&scene.lazy.slots[i]));
-        for (i, state) in roots {
+        let mut roots: Vec<_> = self.slots.iter().enumerate().filter(|(_, s)| s.block.is_some() && s.parent.is_none()).map(|(i, _)| i).collect();
+        roots.sort_by_key(|&i| at(&scene.lazy.slots[i]));
+        for i in roots {
             let place = at(&scene.lazy.slots[i]);
             out.extend(start..place);
             start = place;
-            let block = range(state.block.as_ref().unwrap());
-            let mut k = block.start;
-            for &j in &state.children {
-                if let Some(child) = &self.slots[j].block {
-                    let before = at(&scene.lazy.slots[j]);
-                    out.extend(k..before);
-                    out.extend(range(child));
-                    k = before;
-                }
-            }
-            out.extend(k..block.end);
+            self.splice(scene, i, at, range, whole, &mut out);
         }
         out.extend(start..base);
+        out
+    }
+
+    /// `whole`: where those of a cut instance were in the whole prototype's list, for what its parts
+    /// have is gone through in that order, among the rest (`None`: each part's in one go).
+    fn splice(&self, scene: &Scene, i: usize, at: fn(&LazySlot) -> usize, range: fn(&SlotBlock) -> Range<usize>, whole: Option<fn(&cut::Own) -> &[u32]>, out: &mut Vec<usize>) {
+        let st = &self.slots[i];
+        let Some(block) = &st.block else { return };
+        let block = range(block);
+        let own = |i: usize| self.slots[i].proto.and_then(|p| scene.lazy.protos[p as usize].own.as_deref());
+        if let (Some(whole), Some(mine)) = (whole, own(i))
+            && st.parts.iter().any(|p| p.slot.is_some())
+        {
+            let mut all: Vec<(u32, bool, usize)> = Vec::new();
+            for &j in &st.children {
+                let before = at(&scene.lazy.slots[j]) - block.start;
+                all.push((whole(mine).get(before).copied().unwrap_or(u32::MAX), false, j));
+            }
+            let mut family = vec![i];
+            while let Some(j) = family.pop() {
+                if let (Some(b), Some(own)) = (&self.slots[j].block, own(j)) {
+                    all.extend(whole(own).iter().zip(range(b)).map(|(w, k)| (*w, true, k)));
+                }
+                family.extend(self.slots[j].parts.iter().filter_map(|p| p.slot));
+            }
+            all.sort_by_key(|x| (x.0, x.1));
+            for (_, its, k) in all {
+                if its {
+                    out.push(k);
+                } else {
+                    self.splice(scene, k, at, range, Some(whole), out);
+                }
+            }
+            return;
+        }
+        let mut k = block.start;
+        let mut inside: Vec<usize> = self.inside(i).filter(|&j| self.slots[j].block.is_some()).collect();
+        inside.sort_by_key(|&j| at(&scene.lazy.slots[j]));
+        for j in inside {
+            let before = at(&scene.lazy.slots[j]);
+            out.extend(k..before);
+            self.splice(scene, j, at, range, whole, out);
+            k = before;
+        }
+        out.extend(k..block.end);
+    }
+
+    /// The behaviors of an instance and of all inside it, in their order.
+    pub fn behaviors_of(&self, scene: &Scene, i: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.splice(scene, i, |s| s.at_behavior, |b| b.behaviors.clone(), Some(|o| &o.behaviors), &mut out);
         out
     }
 
@@ -2483,8 +2843,8 @@ impl LazyRuntime {
                 }
             }
         }
-        let behaviors = self.order(scene, scene.lazy.base_behaviors, |s| s.at_behavior, |b| b.behaviors.clone());
-        let rules = self.order(scene, scene.lazy.base_rules, |s| s.at_rule, |b| b.rules.clone());
+        let behaviors = self.order(scene, scene.lazy.base_behaviors, |s| s.at_behavior, |b| b.behaviors.clone(), Some(|o| &o.behaviors));
+        let rules = self.order(scene, scene.lazy.base_rules, |s| s.at_rule, |b| b.rules.clone(), Some(|o| &o.rules));
         self.behavior_order = Some(behaviors.into_iter().map(|i| i as u32).collect());
         self.rule_order = Some(rules.into_iter().map(|i| i as u32).collect());
         self.generation += 1;
@@ -2496,7 +2856,7 @@ impl LazyRuntime {
         if !self.has_tail_parts(scene) {
             return scene.z_arrange(c);
         }
-        let raw_order = self.order(scene, scene.lazy.base_instrs, |s| s.at_instr, |b| b.instrs.clone());
+        let raw_order = self.order(scene, scene.lazy.base_instrs, |s| s.at_instr, |b| b.instrs.clone(), None);
 
         // Map each instruction index to its position in `raw_order` (usize::MAX if detached).
         let mut raw_pos = vec![usize::MAX; scene.instrs.len()];
@@ -2551,8 +2911,9 @@ impl LazyRuntime {
             ends[r.start] = r.end as u32;
         }
         for set in by_parent.chunk_by(|&a, &b| active_zblocks[a].2 == active_zblocks[b].2) {
+            // (As they are drawn: what comes in later has its groups after the others' in the list.)
             let mut set: Vec<(f32, usize, Range<usize>)> = set.iter().map(|&a| (scene.zblocks[active_zblocks[a].0].z.eval(c), active_zblocks[a].0, active_zblocks[a].1.clone())).collect();
-            set.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            set.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.start.cmp(&b.2.start)).then(a.1.cmp(&b.1)));
             let mut at = 0usize;
             for (r, (_, k, span)) in set.into_iter().enumerate() {
                 rank[k] = r;

@@ -69,6 +69,7 @@ fn fake(component: Option<&str>) -> UnitProto {
         ext_texts: vec![(TextId(2), "iface.title".into())],
         ext_props: vec![(PropId(9), "param.room".into())],
         ext_images: vec![],
+        ..Default::default()
     };
     let iface = UnitIface {
         component: component.unwrap_or("Piece").to_owned(),
@@ -81,7 +82,7 @@ fn fake(component: Option<&str>) -> UnitProto {
         imports: vec![],
         ..Default::default()
     };
-    UnitProto { key: UnitKey([0, 0]), iface, proto: proto.into(), ext_signals: Vec::new(), own_texts: Vec::new(), own_images: Vec::new(), shaders: Vec::new(), fonts: Vec::new(), assets: Vec::new(), files_key: None }
+    UnitProto { key: UnitKey([0, 0]), iface, proto: proto.into(), ext_signals: Vec::new(), own_texts: Vec::new(), own_images: Vec::new(), shaders: Vec::new(), fonts: Vec::new(), assets: Vec::new(), files_key: None, cut: Default::default() }
 }
 
 /// A compile step that counts its calls.

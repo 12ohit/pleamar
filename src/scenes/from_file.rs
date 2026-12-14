@@ -326,6 +326,7 @@ fn read_noted(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
 /// (`render::prepare_readers`) and kept with it; a scene given back has it already, and it is
 /// only put in place again.
 pub fn prepare(e: &mut Scene) {
+    crate::lazy::cut::cut_scene(e);
     put_in_place(e);
     carry_if_kept(e);
 }

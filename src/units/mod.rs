@@ -225,9 +225,28 @@ pub struct UnitProto {
     /// disk; `key` is this one with `assets` (the same when it carries none).
     #[serde(default)]
     pub files_key: Option<UnitKey>,
+    /// `proto` without what it hides (`crate::lazy::cut`), worked out once, where the unit is
+    /// loaded; not kept on disk.
+    #[serde(skip)]
+    pub cut: std::sync::OnceLock<std::sync::Arc<LazyProto>>,
 }
 
 impl UnitProto {
+    pub fn cut(&self) -> &std::sync::Arc<LazyProto> {
+        self.cut.get_or_init(|| crate::lazy::cut::cut_unit(&self.proto))
+    }
+
+    /// The prototype a scene mounts: the unit's own, shared; a copy only to number its shaders as
+    /// the scene has them. `cut`: whether the scene's are.
+    pub fn numbered(&self, shaders: Vec<(u32, u32)>, cut: bool) -> std::sync::Arc<LazyProto> {
+        if shaders.is_empty() {
+            return if cut { self.cut() } else { &self.proto }.clone();
+        }
+        let p = &self.proto;
+        let p = std::sync::Arc::new(crate::lazy::renumbered(p, &crate::lazy::Renumber { props_at: p.src_props, facts_at: p.src_facts, shaders, ..Default::default() }));
+        if cut { crate::lazy::cut::cut_unit(&p) } else { p }
+    }
+
     /// The values a unit's `LazyProto` has in its `row_*` fields: it belongs to no row.
     /// (`row_var`, `row_model`, `row_k`, `row_keyed`, `row_count`)
     pub fn neutral_row() -> (String, String, usize, bool, Option<FactId>) {
