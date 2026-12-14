@@ -209,6 +209,11 @@ pub struct DrawList {
     /// Where the walk is making a piece apart, at the end of the lists: the elements there were
     /// before it, and where its own will go.
     apart: Option<(usize, usize)>,
+    /// How the piece being made would be put somewhere else.
+    placing: Placing,
+    /// What `place_again` works with, used again.
+    turned: Vec<(Affine, [f32; 8])>,
+    stack: Vec<(usize, [f32; 4])>,
     asides: Asides,
     /// Of each body with a tile table: its element, and where in `points` the table is and how long.
     tiles: Vec<(u32, u32, u32)>,
@@ -234,6 +239,8 @@ pub struct DrawList {
     /// What the whole drawing read, while each stretch's own reads are told apart.
     reads: Seen,
     one_stretch: Seen,
+    /// What the transforms of the piece being made read, told apart from the rest of it.
+    turn_seen: Seen,
     /// Put together whole, copying nothing (to compare, see PLEAMAR_CHECK_SHORTCUTS).
     pub no_copy: bool,
     /// The properties written since the stretches were last looked at, as the render hands them
@@ -282,6 +289,8 @@ pub struct DrawList {
     why_kinds: std::collections::BTreeMap<&'static str, (std::time::Duration, u64)>,
     /// This frame: stretches copied, and stretches put together.
     pub copied: (u32, u32),
+    /// Of those copied, the ones put somewhere else.
+    pub moved: u32,
     /// (`PLEAMAR_TIMING`) why nothing was copied in the last composing, if it was not.
     pub copy_off: &'static str,
     /// (`PLEAMAR_TIMING`) nanoseconds in compose: before the walk, copying stretches, keeping them, the rest of the walk and after.
@@ -522,6 +531,19 @@ pub struct Changes {
     pub elements: Vec<Range<usize>>,
     pub points: Vec<Range<usize>>,
     pub stops: Vec<Range<usize>>,
+    /// Pieces put somewhere else and nothing more (`DrawList::place_again`): what they are has all
+    /// changed, and is in no range of `elements` nor `shapes` as the drawing says it (`differences` puts
+    /// it there too, for the card); and the box of all they painted before and paint now. A list
+    /// scrolled is a few of these, not two boxes for each of its letters.
+    pub moved: Vec<Moved>,
+}
+
+/// See `Changes::moved`: its elements and its shapes, which no other element uses, in floats.
+#[derive(Clone, Debug)]
+pub struct Moved {
+    pub elements: Range<usize>,
+    pub shapes: Range<usize>,
+    pub bounds: [f32; 4],
 }
 
 /// Where two lists of the same kind differ, in runs of whole `unit`s: looked for in the places `said`
@@ -592,6 +614,7 @@ impl Changes {
     /// With what had changed before and nobody had taken yet.
     fn after(mut self, was: Changes) -> Changes {
         self.whole |= was.whole;
+        self.moved.extend(was.moved);
         for (mine, theirs) in [(&mut self.shapes, was.shapes), (&mut self.elements, was.elements), (&mut self.points, was.points), (&mut self.stops, was.stops)] {
             if theirs.is_empty() {
                 continue;
@@ -636,12 +659,29 @@ impl PreviousFrame {
     /// places the card has to be written, and where `changed_rects` looks. Exact, so never `whole`.
     /// With `check`, what differs outside those places is told: the drawing left it out.
     pub fn differences(&self, d: &DrawList, said: &Changes, check: bool) -> Changes {
+        // What was only put somewhere else, by a composing after which nothing in it was made again:
+        // all of it is written, without comparing it. The rest of what moved is looked at as any other.
+        let apart = |a: &Range<usize>, list: &[Range<usize>]| list.iter().all(|r| r.end <= a.start || a.end <= r.start);
+        let alike = self.valid && !said.whole && !check && self.shapes.len() == d.shapes.len() && self.elements.len() == d.elements.len();
+        let (moved, looked): (Vec<Moved>, Vec<Moved>) = said.moved.iter().cloned().partition(|m| alike && apart(&m.elements, &said.elements) && apart(&m.shapes, &said.shapes));
         let of = |known: bool| {
             let places = |r: &'_ Vec<Range<usize>>| if known && !said.whole { Some(r.clone()) } else { None };
+            let with = |r: &Vec<Range<usize>>, of: fn(&Moved) -> &Range<usize>| places(r).map(|r| r.into_iter().chain(looked.iter().map(|m| of(m).clone())).collect::<Vec<_>>());
+            let and = |found: Vec<Range<usize>>, of: fn(&Moved) -> &Range<usize>| {
+                if moved.is_empty() {
+                    return found;
+                }
+                let mut all: Vec<Range<usize>> = found.into_iter().chain(moved.iter().map(|m| of(m).clone())).collect();
+                all.sort_unstable_by_key(|r| r.start);
+                let mut joined = Vec::with_capacity(all.len());
+                all.into_iter().for_each(|r| Changes::add(&mut joined, r));
+                joined
+            };
             Changes {
                 whole: false,
-                shapes: differing(&self.shapes, &d.shapes, places(&said.shapes).as_deref(), PER_SHAPE),
-                elements: differing(&self.elements, &d.elements, places(&said.elements).as_deref(), PER_ELEMENT),
+                moved: moved.clone(),
+                shapes: and(differing(&self.shapes, &d.shapes, with(&said.shapes, |m| &m.shapes).as_deref(), PER_SHAPE), |m| &m.shapes),
+                elements: and(differing(&self.elements, &d.elements, with(&said.elements, |m| &m.elements).as_deref(), PER_ELEMENT), |m| &m.elements),
                 points: differing(&self.points, &d.points, places(&said.points).as_deref(), 1),
                 stops: differing(&self.stops, &d.stops, places(&said.stops).as_deref(), 4),
             }
@@ -688,10 +728,20 @@ impl PreviousFrame {
             shape_changed.clear();
             shape_changed.resize(d.shapes.len() / PER_SHAPE, false);
             let mut any = false;
+            // What only moved is in the box of its piece, and its shapes are nobody else's.
+            let mut moved = vec![false; if c.moved.is_empty() { 0 } else { d.element_count() }];
+            for m in &c.moved {
+                moved[m.elements.start / PER_ELEMENT..m.elements.end / PER_ELEMENT].fill(true);
+                shape_changed[m.shapes.start / PER_SHAPE..m.shapes.end / PER_SHAPE].fill(true);
+                if m.bounds[2] > m.bounds[0] && m.bounds[3] > m.bounds[1] {
+                    rects.push(m.bounds);
+                    self.changed_of.push((m.elements.start / PER_ELEMENT) as u32);
+                }
+            }
             for k in c.shapes.iter().flat_map(|r| r.start / PER_SHAPE..r.end / PER_SHAPE) {
                 let (a, b) = (&self.shapes[k * PER_SHAPE..(k + 1) * PER_SHAPE], &d.shapes[k * PER_SHAPE..(k + 1) * PER_SHAPE]);
-                let differs = bits(&a[..3]) != bits(&b[..3]) || bits(&a[4..]) != bits(&b[4..]);
-                shape_changed[k] = differs;
+                let differs = !shape_changed[k] && (bits(&a[..3]) != bits(&b[..3]) || bits(&a[4..]) != bits(&b[4..]));
+                shape_changed[k] |= differs;
                 any |= differs;
             }
             if !same_points {
@@ -703,6 +753,9 @@ impl PreviousFrame {
             }
             let changed = |k: f32| k >= 0.0 && shape_changed.get(k as usize).copied().unwrap_or(true);
             let mut look = |k: usize, change: bool| {
+                if moved.get(k) == Some(&true) {
+                    return;
+                }
                 let (a, b) = (&self.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT], &d.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT]);
                 // A clip is also a shape.
                 let change = change || b[32..36].iter().any(|&r| changed(r)) || (b[0] == 0.0 && !same_stops && b[15] > 0.5);
@@ -1024,6 +1077,9 @@ impl Lens {
     }
 }
 
+/// A body of fewer shapes than these needs no table of which reach each tile (`DrawList::table_of`).
+const LEAST_SHAPES: usize = 6;
+
 /// What a piece of the drawing is under: what is open when it starts. Each transform is already
 /// the product of all those above it; each clip, the place of its shape in `shapes` and its box.
 #[derive(Clone, Default)]
@@ -1067,6 +1123,26 @@ impl Under {
         }
         (alike, equal)
     }
+
+    /// Whether something put together under `o` is the same here but for its place: the same groups
+    /// as seen, and as many clips. (A piece that closes all it opens reads only the innermost transform.)
+    fn moved_from(&self, o: &Under) -> bool {
+        self.clips.len() == o.clips.len()
+            && self.groups.len() == o.groups.len()
+            && self.groups.iter().zip(&o.groups).all(|(a, b)| match (a, b) {
+                (OpacityGroup::Layer { alpha: a, .. }, OpacityGroup::Layer { alpha: b, .. }) => a.to_bits() == b.to_bits(),
+                _ => a == b,
+            })
+    }
+}
+
+/// Whether what a piece read is what it read then (see `DrawList::holds`).
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    Same,
+    /// Only its own groups are somewhere else.
+    Moved,
+    No,
 }
 
 /// What a piece of the drawing made the last time it was put together, from what and under what: a
@@ -1113,6 +1189,242 @@ struct Kept {
     glass: bool,
     /// It closes a layer that was open when it started: what is inside decides what it makes.
     blends: bool,
+    /// How it is put somewhere else (see `Placing`).
+    placing: Placing,
+}
+
+/// Where a piece's element comes from: what of it is a place in the scene's plane, and from what it
+/// is worked out again when all that changed is where the piece is (`DrawList::place_again`). Of an
+/// element's numbers these are places: its box (4..8), the clips that still cut it (32..36), what
+/// takes the plane to its group (44..52), the width of its bevel and the taps of its picture (41 and
+/// 13, out of its box), a letter's corner (36, 37: whole pixels of the card are whole ones where the
+/// group is now) and a shader group's box (36..40). The rest —colours, gradients, masks, the corner
+/// of a picture, a shadow's offset— is in the group's own measure, or is no place.
+#[derive(Clone, Copy)]
+enum Source {
+    /// Its destination (36..40), grown by that much; and whether its taps go by its box.
+    Dest(f32, bool),
+    /// A letter of that text, and where in it.
+    Glyph(u32, f32, f32),
+    /// Its one shape, grown across and down; and whether it has a bevel.
+    Flat(f32, f32, bool),
+    /// Its shapes, and whether it has a shadow.
+    Body(bool),
+    /// A layer: all from that element of the piece on, grown; whether it says its group, and its box.
+    Layer(u32, f32, bool, bool),
+}
+
+/// An element, a text to select or a link of a piece: from what, in which of its groups
+/// (`Placing::turns`) and under which of its clips (`Placing::cuts`); 0, what the piece came in under.
+#[derive(Clone, Copy)]
+struct Place {
+    source: Source,
+    turn: u32,
+    cut: u32,
+}
+
+/// A text of a piece: where its corner was to be, where it ended up on whole pixels, and whether its
+/// letters are all that depends on it.
+#[derive(Clone, Copy)]
+struct TextPlace {
+    asked: (f32, f32),
+    at: (f32, f32),
+    turn: u32,
+    plain: bool,
+}
+
+/// What a piece left out because it was not seen, of a group and under a clip of it: the edges nearest
+/// to what cut it out, in the scene's plane. While those stay outside, it is still not seen. `links`:
+/// cut out by its clips alone, not by the surface. `nowhere`: there was nothing to be seen in.
+#[derive(Clone, Copy)]
+struct Lost {
+    turn: u32,
+    cut: u32,
+    links: bool,
+    above: f32,
+    below: f32,
+    left: f32,
+    right: f32,
+    nowhere: bool,
+}
+
+impl Lost {
+    /// Closer than this to an edge, it is not told from touching it.
+    const NEAR: f32 = 1.0 / 32.0;
+
+    /// Whether all of it, moved by `d`, stays out of `o`.
+    fn still(&self, d: [f32; 2], o: [f32; 4]) -> bool {
+        if o[2] <= o[0] || o[3] <= o[1] {
+            return true;
+        }
+        !self.nowhere && self.above + d[1] <= o[1] - Lost::NEAR && self.below + d[1] >= o[3] + Lost::NEAR && self.left + d[0] <= o[0] - Lost::NEAR && self.right + d[0] >= o[2] + Lost::NEAR
+    }
+}
+
+/// A group a piece opens: inside which, by which instruction, its own transform and where that left it.
+#[derive(Clone, Copy)]
+struct Turn {
+    inside: u32,
+    at: u32,
+    own: Affine,
+    was: Affine,
+}
+
+/// A clip a piece opens: inside which, in which group, its shape (from the piece's first), and how
+/// far its box goes past it.
+#[derive(Clone, Copy)]
+struct Cut {
+    inside: u32,
+    turn: u32,
+    shape: u32,
+    past: f32,
+}
+
+/// How to put a piece of the drawing somewhere else without working out again what it is: from what
+/// each thing it made takes its place. It is worked out anew, with the same sums as the first time,
+/// and not moved by adding to it: the result is the same number to the last bit, whatever the offset.
+#[derive(Default)]
+struct Placing {
+    /// Something in it depends on where it is in a way not told here: it is put together again.
+    fixed: bool,
+    /// Where the lists were when it started (shapes and elements), and how many clips were open.
+    base: (usize, usize),
+    outer: usize,
+    /// What it was under, and the surfaces there were, all of them together.
+    was: Affine,
+    surfaces: [f32; 4],
+    turns: Vec<Turn>,
+    cuts: Vec<Cut>,
+    /// What its groups read to be where they are, and what of it nothing else of the piece reads:
+    /// that written, the piece only goes somewhere else. (`stepped`: the clock among it, in steps.)
+    turn_facts: Vec<u32>,
+    turn_props: Vec<u32>,
+    only_facts: Vec<u32>,
+    only_props: Vec<u32>,
+    stepped: bool,
+    /// Of each shape, its group and, if its stroke was put on whole pixels, what it was before (`raws`).
+    shapes: Vec<(u32, u32)>,
+    raws: Vec<crate::shapes::FlatShape>,
+    elements: Vec<Place>,
+    texts: Vec<TextPlace>,
+    selectable: Vec<Place>,
+    links: Vec<(Place, [f32; 4])>,
+    lost: Vec<Lost>,
+    /// Something was cut out by a clip of its own group, and a picture was asked for at the size it
+    /// is drawn: it can be moved, but not turned nor scaled.
+    cut_out: bool,
+    sized: bool,
+    /// While it is made: the group and the clip that are open, and what the next element and the next shape come from.
+    turn: u32,
+    cut: u32,
+    /// Of the clips that are open, the group each is in.
+    open_cuts: Vec<u32>,
+    next: Option<Source>,
+    raw: Option<crate::shapes::FlatShape>,
+}
+
+impl Placing {
+    fn start(&mut self, base: (usize, usize), under: &Under, size: (f32, f32), views: &[[f32; 4]]) {
+        (self.fixed, self.stepped, self.cut_out, self.sized) = (false, false, false, false);
+        self.turns.clear();
+        self.cuts.clear();
+        self.shapes.clear();
+        self.raws.clear();
+        self.elements.clear();
+        self.texts.clear();
+        self.selectable.clear();
+        self.links.clear();
+        self.lost.clear();
+        self.open_cuts.clear();
+        (self.turn, self.cut, self.next, self.raw) = (0, 0, None, None);
+        (self.base, self.outer) = (base, under.clips.len());
+        self.was = under.transforms.last().copied().unwrap_or(Affine::IDENTITY);
+        self.surfaces = Placing::all_surfaces(size, views);
+    }
+
+    fn all_surfaces(size: (f32, f32), views: &[[f32; 4]]) -> [f32; 4] {
+        views.iter().fold([0.0, 0.0, size.0, size.1], |o, v| union(Some(o), *v))
+    }
+
+    fn open_turn(&mut self, at: usize, own: Affine, was: Affine) {
+        self.turns.push(Turn { inside: self.turn, at: at as u32, own, was });
+        self.turn = self.turns.len() as u32;
+    }
+
+    fn close_turn(&mut self) {
+        match self.turn.checked_sub(1).and_then(|k| self.turns.get(k as usize)) {
+            Some(t) => self.turn = t.inside,
+            None => self.fixed = true,
+        }
+    }
+
+    /// The clip of that shape of the drawing, whose box goes `past` it.
+    fn open_cut(&mut self, shape: usize, past: f32) {
+        self.cuts.push(Cut { inside: self.cut, turn: self.turn, shape: shape.saturating_sub(self.base.0) as u32, past });
+        self.open_cuts.push(self.turn);
+        self.cut = self.cuts.len() as u32;
+    }
+
+    fn close_cut(&mut self) {
+        self.open_cuts.pop();
+        match self.cut.checked_sub(1).and_then(|k| self.cuts.get(k as usize)) {
+            Some(t) => self.cut = t.inside,
+            None => self.fixed = true,
+        }
+    }
+
+    fn here(&self, source: Source) -> Place {
+        Place { source, turn: self.turn, cut: self.cut }
+    }
+
+    /// Something left out for not being seen, in that box of the plane (`links`: for its clips alone).
+    fn lose(&mut self, b: [f32; 4], clips: &[(usize, [f32; 4])], links: bool) {
+        if self.fixed || b[2] <= b[0] || b[3] <= b[1] {
+            return;
+        }
+        // What a clip of its own group cuts out goes wherever the group does; the rest is what it was cut to.
+        let (mut i, mut o) = (b, if links { [f32::MIN, f32::MIN, f32::MAX, f32::MAX] } else { self.surfaces });
+        for (k, (_, r)) in clips.iter().enumerate() {
+            let c = if k >= self.outer && self.open_cuts.get(k - self.outer) == Some(&self.turn) { &mut i } else { &mut o };
+            *c = [c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[2]), c[3].min(r[3])];
+        }
+        if i[2] <= i[0] - Lost::NEAR || i[3] <= i[1] - Lost::NEAR {
+            self.cut_out = true;
+            return;
+        }
+        let (turn, cut) = (self.turn, self.cut);
+        if self.lost.last().is_none_or(|l| (l.turn, l.cut, l.links) != (turn, cut, links)) {
+            self.lost.push(Lost { turn, cut, links, above: f32::MIN, below: f32::MAX, left: f32::MIN, right: f32::MAX, nowhere: false });
+        }
+        let Some(l) = self.lost.last_mut() else { return };
+        if o[2] <= o[0] || o[3] <= o[1] {
+            l.nowhere = true;
+        } else if i[3] <= o[1] {
+            l.above = l.above.max(i[3]);
+        } else if i[1] >= o[3] {
+            l.below = l.below.min(i[1]);
+        } else if i[2] <= o[0] {
+            l.left = l.left.max(i[2]);
+        } else if i[0] >= o[2] {
+            l.right = l.right.min(i[0]);
+        } else {
+            self.fixed = true;
+        }
+    }
+}
+
+/// A text's corner on whole pixels of the card where it ends up, not only where it is written: a
+/// layout's slot, a `move:` or a centring (`cx - w / 2` with an odd width) put it at half a pixel, and
+/// it came out blurred and heavier (M22). Only when nothing turns or skews it: a turned text has no
+/// pixel grid to sit on.
+fn on_pixels((x0, y0): (f32, f32), affine: Affine, s: f32) -> (f32, f32) {
+    if affine.m[1] == 0.0 && affine.m[2] == 0.0 && affine.m[0] > 0.0 && affine.m[3] > 0.0 {
+        let (ax, ay) = affine.apply(x0, y0);
+        let (sx, sy) = ((ax * s).round() / s, (ay * s).round() / s);
+        (x0 + (sx - ax) / affine.m[0], y0 + (sy - ay) / affine.m[3])
+    } else {
+        (x0, y0)
+    }
 }
 
 /// The lists of the frame before, to copy kept stretches from.
@@ -2341,6 +2653,11 @@ impl DrawList {
         for s in chosen {
             if let Some(r) = runs.last_mut()
                 && s.to - r.from <= RUN
+                // (Who is joined with whom goes by the instructions they are, not by what comes before:
+                // a list's row that comes or goes shifted all the joins after it, and what was kept of
+                // them was no longer any of the pieces there were.)
+                && sequence[s.from] as usize / RUN == sequence[r.from] as usize / RUN
+                && sequence[s.from] as usize == sequence[r.from] as usize + s.from - r.from
                 && !(r.to..s.from).any(opens_or_closes)
             {
                 r.to = s.to;
@@ -2367,7 +2684,12 @@ impl DrawList {
         // (A terminal's screen is not something it read, nor what an emitter or an event of it is at.)
         k.still = !mine.timed && !mine.particles && !mine.emitter && self.texts_seen.len() == o.before.1 && self.terminals.len() == o.before.2;
         (k.timed, k.particles, k.wake, k.cut, k.glass, k.blends) = (mine.timed, mine.particles, mine.wake, mine.cut, mine.glass, mine.blends);
+        std::mem::swap(&mut k.placing, &mut self.placing);
+        // (A glass looks at what is behind it, and who closes a layer at what others put in it.)
+        k.placing.fixed |= mine.glass || mine.blends || !k.level;
         let (mut facts, mut props) = (Vec::new(), Vec::new());
+        let p = &mut k.placing;
+        self.turn_seen.take(&mut p.turn_facts, &mut p.turn_props);
         if let Some(seen) = c.seen {
             k.clock = seen.take_clock();
             k.clock.0 |= mine.steady;
@@ -2375,6 +2697,15 @@ impl DrawList {
             self.one_stretch.take_from(seen);
             seen.pass_to(&self.reads);
             self.one_stretch.take(&mut facts, &mut props);
+            for (all, of_turns, only, reads) in [(&mut facts, &p.turn_facts, &mut p.only_facts, true), (&mut props, &p.turn_props, &mut p.only_props, false)] {
+                only.clear();
+                only.extend(of_turns.iter().filter(|k| all.binary_search(k).is_err()));
+                if !only.is_empty() {
+                    only.iter().for_each(|k| if reads { self.reads.fact(*k as usize) } else { self.reads.prop(*k as usize) });
+                    all.extend_from_slice(only);
+                    all.sort_unstable();
+                }
+            }
         }
         k.keys = tip.recorded();
         k.fact_values.clear();
@@ -2409,32 +2740,48 @@ impl DrawList {
 
     /// Whether what a piece kept read is what it read then, and nothing of it has moved on by itself.
     /// Only those that read something written since (`suspect`) have it compared.
-    fn holds(&self, which: usize, k: &Kept, c: Ctx) -> bool {
+    fn holds(&self, which: usize, k: &Kept, c: Ctx) -> Held {
         if k.stale || !k.still || !k.closed || k.wake.is_some_and(|t| self.clock >= t) {
-            return false;
+            return Held::No;
         }
         let clock = c.seen.and_then(Seen::clock);
-        let facts_same = || k.facts.iter().zip(&k.fact_values).all(|(f, v)| c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()));
-        let props_same = || {
+        let mut held = Held::Same;
+        // What differs is read by its own groups alone, or it does not hold.
+        let mut other = |only: &[u32], k: u32| {
+            held = if held != Held::No && only.binary_search(&k).is_ok() { Held::Moved } else { Held::No };
+            held != Held::No
+        };
+        let p = &k.placing;
+        let mut facts_same = || k.facts.iter().zip(&k.fact_values).all(|(f, v)| c.facts.get(*f as usize).is_some_and(|x| x.to_bits() == v.to_bits()) || other(&p.only_facts, *f));
+        if self.suspect_facts.get(which).copied().unwrap_or(true) {
+            facts_same();
+        } else if self.check_written && (!facts_same() || held != Held::Same) {
+            eprintln!("check dirty · a piece none of whose facts was written read something else: {which}");
+        }
+        if held == Held::No {
+            return held;
+        }
+        let was = held;
+        let mut other = |only: &[u32], k: u32| {
+            held = if only.binary_search(&k).is_ok() { Held::Moved } else { Held::No };
+            held != Held::No
+        };
+        let mut props_same = || {
             k.props.iter().zip(&k.prop_values).all(|(p, v)| {
                 c.props.get(*p as usize).is_some_and(|x| {
                     (x.x.to_bits() == v.0.to_bits() && x.v.to_bits() == v.1.to_bits())
                         // The clock read only in steps: the same until the next one. (`clock_next` is
                         // a little past it, so that who wakes for it finds it changed.)
                         || (clock == Some(*p) && !k.clock.0 && x.x >= v.0 && x.x < k.clock.1 - 2e-4 - k.clock.1.abs() * 2e-6)
-                })
+                }) || other(&k.placing.only_props, *p)
             })
         };
-        for (suspect, same, what) in [(&self.suspect_facts, &facts_same as &dyn Fn() -> bool, "facts"), (&self.suspect, &props_same, "properties")] {
-            if suspect.get(which).copied().unwrap_or(true) {
-                if !same() {
-                    return false;
-                }
-            } else if self.check_written && !same() {
-                eprintln!("check dirty · a piece none of whose {what} was written read something else: {which}");
-            }
+        if self.suspect.get(which).copied().unwrap_or(true) {
+            props_same();
+        } else if self.check_written && (!props_same() || held != was) {
+            eprintln!("check dirty · a piece none of whose properties was written read something else: {which}");
         }
-        true
+        held
     }
 
     /// The loose instructions being kept end at `to`.
@@ -2455,6 +2802,7 @@ impl DrawList {
     /// A piece starts to be put together: what it reads, shows and leaves noted is its own from here on.
     fn open(&mut self, which: usize, span: Range<usize>, entry: u64, starts: Lens, under: Under, tip: &mut Texts) -> Open {
         tip.record();
+        self.placing.start((self.shapes.len() / PER_SHAPE, self.elements.len() / PER_ELEMENT), &under, self.size, &self.views);
         let before = (std::mem::take(&mut self.asides), self.texts_seen.len(), self.terminals.len());
         Open { which, from: span.start, to: span.end, entry, starts, under, before, hidden_from: self.hidden_ranges.len() }
     }
@@ -2599,7 +2947,7 @@ impl DrawList {
         let mut layer_changed = false;
         let (mut reads_changed, mut hidden_changed) = (false, false);
         let mut bodies: Vec<usize> = Vec::new();
-        let (mut made, mut spliced) = (0u32, 0usize);
+        let (mut made, mut spliced, mut moved) = (0u32, 0usize, 0u32);
         let mut whole = true;
         for n in 0..self.track.len() {
             let which = self.track[n] as usize;
@@ -2607,18 +2955,40 @@ impl DrawList {
                 whole = false;
                 break;
             };
-            let mut again = (k.blends && layer_changed) || !self.holds(which, k, c);
-            if let Some(u) = carry.take() {
-                let (alike, equal) = u.against(&k.under, k.glass);
-                if !equal {
-                    again |= !alike || !k.level;
-                    let entry = if which < self.stretch_list.len() { self.entry_of(&u.transforms, &u.clips, &u.groups, &mut Vec::new()) } else { 0 };
-                    if let Some(k) = self.kept[which].as_deref_mut() {
-                        k.under.become_like(&u);
-                        k.entry = entry;
-                    }
-                    carry = Some(u);
+            let mut held = if k.blends && layer_changed { Held::No } else { self.holds(which, k, c) };
+            let here = carry.take().filter(|u| !u.against(&k.under, k.glass).1);
+            if let Some(u) = &here {
+                held = match held {
+                    Held::Same if !k.level => Held::No,
+                    Held::Same if u.against(&k.under, k.glass).0 => Held::Same,
+                    _ if !k.level || !u.moved_from(&k.under) => Held::No,
+                    h => h,
+                };
+            }
+            // Only somewhere else, by what it is under or by its own groups: what it made is put there.
+            let alike = here.as_ref().is_none_or(|u| u.against(&k.under, k.glass).0);
+            let mut again = held == Held::No;
+            if !again && (held == Held::Moved || !alike) && let Some(mut k) = self.kept[which].take() {
+                let at = k.starts;
+                let under = here.clone().unwrap_or_else(|| k.under.clone());
+                again = !k.level || !self.place_again(w, &mut k, held, at, &under, tip.scale(), Some(&mut bodies));
+                if again {
+                    // (Half of it may be written.)
+                    Changes::add(&mut changes.shapes, at.shapes..k.ends.shapes);
+                    Changes::add(&mut changes.elements, at.elements..k.ends.elements);
+                } else {
+                    moved += 1;
+                    layer_changed |= at.elements != k.ends.elements && under.groups.iter().any(|g| matches!(g, OpacityGroup::Layer { .. }));
                 }
+                self.kept[which] = Some(k);
+            }
+            if let Some(u) = here {
+                let entry = if which < self.stretch_list.len() { self.entry_of(&u.transforms, &u.clips, &u.groups, &mut Vec::new()) } else { 0 };
+                if let Some(k) = self.kept[which].as_deref_mut() {
+                    k.under.become_like(&u);
+                    k.entry = entry;
+                }
+                carry = Some(u);
             }
             if !again {
                 continue;
@@ -2647,6 +3017,7 @@ impl DrawList {
                 self.asides = Asides::default();
                 tip.recorded();
                 seen.pass_to(&self.one_stretch);
+                self.turn_seen.pass_to(&self.one_stretch);
                 seen.take_clock();
                 (self.shadow.this_frame, self.clipping.this_frame) = (false, false);
                 whole = false;
@@ -2719,7 +3090,7 @@ impl DrawList {
         }
         seen.take_from(&self.reads);
         self.gather(c);
-        if made > 0 {
+        if made + moved > 0 {
             self.share_layers();
             changes.whole |= groups_were != self.offscreen_groups;
             if spliced > 0 {
@@ -2730,7 +3101,266 @@ impl DrawList {
             }
         }
         self.changes = changes.after(std::mem::take(&mut self.changes));
-        self.copied = (self.track.len() as u32 - made, made);
+        (self.copied, self.moved) = ((self.track.len() as u32 - made, made), moved);
+        true
+    }
+
+    /// What a piece made, which is at `at` of the lists, put where it goes under `under`: the same
+    /// but for its place (`Under::moved_from`), so only its places are worked out again, from what
+    /// `Placing` says. `false`, it cannot be: something of it comes to be seen, or no longer is, or
+    /// depends on its place otherwise; then it is put together again (what was written stays half
+    /// way). `s`, the scale. The bodies whose tile table is no longer theirs go to `bodies`.
+    #[allow(clippy::too_many_arguments)]
+    fn place_again(&mut self, w: &Walk, k: &mut Kept, held: Held, at: Lens, under: &Under, s: f32, mut bodies: Option<&mut Vec<usize>>) -> bool {
+        let p = &mut k.placing;
+        let made = [k.ends.elements - k.starts.elements, k.ends.shapes - k.starts.shapes, k.ends.selectable - k.starts.selectable, k.ends.links - k.starts.links];
+        if p.fixed || made != [p.elements.len() * PER_ELEMENT, p.shapes.len() * PER_SHAPE, p.selectable.len(), p.links.len()] {
+            return false;
+        }
+        // Its own groups, where they are now: they must read what they read, or what it reads is not what it says.
+        if held == Held::Moved {
+            let Some(seen) = w.c.seen.filter(|_| !p.stepped) else { return false };
+            for t in &mut p.turns {
+                let Some(Instr::Transform(Some(own))) = w.instrs.get(t.at as usize) else { return false };
+                t.own = own.affine(Ctx { seen: Some(&self.turn_seen), ..w.c });
+            }
+            let (mut facts, mut props) = (Vec::new(), Vec::new());
+            self.turn_seen.take(&mut facts, &mut props);
+            let clock = self.turn_seen.take_clock();
+            if facts != p.turn_facts || props != p.turn_props || clock.1.is_finite() || (clock.0 && !k.clock.0) || seen.clock() != self.turn_seen.clock() {
+                return false;
+            }
+            for f in &p.only_facts {
+                if let (Ok(j), Some(v)) = (k.facts.binary_search(f), w.c.facts.get(*f as usize)) {
+                    k.fact_values[j] = *v;
+                }
+            }
+            for f in &p.only_props {
+                if let (Ok(j), Some(v)) = (k.props.binary_search(f), w.c.props.get(*f as usize)) {
+                    k.prop_values[j] = (v.x, v.v);
+                }
+            }
+        }
+        if k.starts == k.ends && p.lost.is_empty() {
+            return true;
+        }
+        let turned = &mut self.turned;
+        turned.clear();
+        let written = |a: Affine| {
+            let mut e = [0.0; 8];
+            a.encode(&mut e);
+            (a, e)
+        };
+        turned.push(written(under.transforms.last().copied().unwrap_or(Affine::IDENTITY)));
+        for t in &p.turns {
+            turned.push(written(turned[t.inside as usize].0.mul(t.own)));
+        }
+        // Where each was, and whether it is turned or scaled otherwise now.
+        let was = |turn: u32| turn.checked_sub(1).map_or(p.was, |t| p.turns[t as usize].was);
+        let otherwise = |turn: u32| turned[turn as usize].0.m.map(f32::to_bits) != was(turn).m.map(f32::to_bits);
+        if (p.cut_out || p.sized) && (0..turned.len() as u32).any(otherwise) {
+            return false;
+        }
+        // What was not seen is still not seen: first, where only what is outside the piece cut it.
+        let surfaces = Placing::all_surfaces(self.size, &self.views);
+        let outer = under.clips.len();
+        let stays = |l: &Lost, stack: &[(usize, [f32; 4])]| {
+            let (now, was) = (turned[l.turn as usize].0.t, was(l.turn).t);
+            let mut o = if l.links { [f32::MIN, f32::MIN, f32::MAX, f32::MAX] } else { surfaces };
+            let mut inner = l.cut;
+            for (j, (_, r)) in stack.iter().enumerate().rev() {
+                if j >= outer && inner != 0 {
+                    let cut = p.cuts[inner as usize - 1];
+                    inner = cut.inside;
+                    if cut.turn == l.turn {
+                        continue;
+                    }
+                }
+                o = [o[0].max(r[0]), o[1].max(r[1]), o[2].min(r[2]), o[3].min(r[3])];
+            }
+            !otherwise(l.turn) && l.still([now[0] - was[0], now[1] - was[1]], o)
+        };
+        if !p.lost.iter().filter(|l| l.cut == 0).all(|l| stays(l, &under.clips)) {
+            return false;
+        }
+        // Its shapes: only what they are under, and the strokes put on whole pixels.
+        for (j, (turn, raw)) in p.shapes.iter().enumerate() {
+            let (a, e) = &turned[*turn as usize];
+            let n = &mut self.shapes[at.shapes + j * PER_SHAPE..][..PER_SHAPE];
+            let shape = match p.raws.get(*raw as usize) {
+                Some(raw) => {
+                    let f = crisp_stroke(crate::shapes::FlatShape { affine: *a, ..*raw }, s);
+                    n[4..9].copy_from_slice(&[f.cx, f.cy, f.mx, f.my, f.radius]);
+                    f
+                }
+                None => crate::shapes::FlatShape::decode(n, *a),
+            };
+            n[12..20].copy_from_slice(e);
+            self.shape_bounds[at.shape_bounds + j] = shape.bounds().unwrap_or([0.0; 4]);
+        }
+        // Its texts, on whole pixels where they are now.
+        for t in &mut p.texts {
+            let to = on_pixels(t.asked, turned[t.turn as usize].0, s);
+            if !t.plain && (to.0.to_bits(), to.1.to_bits()) != (t.at.0.to_bits(), t.at.1.to_bits()) {
+                return false;
+            }
+            t.at = to;
+        }
+        // The clips something is under, from the outermost.
+        let (stack, shape_bounds) = (&mut self.stack, &self.shape_bounds);
+        stack.clear();
+        stack.extend_from_slice(&under.clips);
+        let mut stack_of = 0u32;
+        let mut under_cut = |stack: &mut Vec<(usize, [f32; 4])>, cut: u32| {
+            if cut != stack_of {
+                stack.truncate(outer);
+                let mut next = cut;
+                while next != 0 {
+                    let Cut { inside, shape, past, .. } = p.cuts[next as usize - 1];
+                    let b = shape_bounds[at.shape_bounds + shape as usize];
+                    let b = if past == 0.0 { b } else { [b[0] - past, b[1] - past, b[2] + past, b[3] + past] };
+                    stack.push((at.shapes / PER_SHAPE + shape as usize, b));
+                    next = inside;
+                }
+                stack[outer..].reverse();
+                stack_of = cut;
+            }
+        };
+        for l in p.lost.iter().filter(|l| l.cut != 0) {
+            under_cut(stack, l.cut);
+            if !stays(l, stack) {
+                return false;
+            }
+        }
+        let told = self.clipping.told && (self.shadow.told || self.screen_edges);
+        let mut warn: Vec<([f32; 4], f32, Option<(f32, f32, f32)>)> = Vec::new();
+        let first = at.elements / PER_ELEMENT;
+        let mut painted: Option<[f32; 4]> = None;
+        for (j, place) in p.elements.iter().enumerate() {
+            let (a, written) = &turned[place.turn as usize];
+            let (before, from) = self.elements.split_at_mut(at.elements + j * PER_ELEMENT);
+            let e = &mut from[..PER_ELEMENT];
+            let mut says_group = true;
+            let mut clipped = true;
+            let bounds = match place.source {
+                Source::Dest(..) | Source::Glyph(..) => {
+                    let (mut pad, mut taps) = (0.0, false);
+                    match place.source {
+                        Source::Glyph(t, dx, dy) => {
+                            let (x0, y0) = p.texts[t as usize].at;
+                            (e[36], e[37]) = (x0 + dx, y0 + dy);
+                        }
+                        Source::Dest(grown, by_box) => (pad, taps) = (grown, by_box),
+                        _ => {}
+                    }
+                    let d = &e[36..40];
+                    let b = a.bounds(if pad == 0.0 { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else { [d[0] - pad, d[1] - pad, d[0] + d[2] + pad, d[1] + d[3] + pad] });
+                    if taps {
+                        e[13] = minify_cap(&b);
+                    }
+                    [b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0]
+                }
+                Source::Flat(x, y, bevel) => {
+                    let b = self.shape_bounds[e[1] as usize];
+                    if bevel {
+                        e[41] = bevel_for(b);
+                    }
+                    if x == 0.0 && y == 0.0 { b } else { [b[0] - x, b[1] - y, b[2] + x, b[3] + y] }
+                }
+                Source::Body(shadow) => {
+                    let mine = e[1] as usize..e[1] as usize + e[2] as usize;
+                    let (mut all, mut slack) = (None, 0.0f32);
+                    for j in mine {
+                        let n = &self.shapes[j * PER_SHAPE..][..PER_SHAPE];
+                        slack = slack.max(n[1] * 0.5);
+                        // (A box less than a pixel across does not exist.)
+                        if n[0] != 1.0 || (n[6] >= 0.5 && n[7] >= 0.5) {
+                            all = Some(union(all, self.shape_bounds[j]));
+                        }
+                    }
+                    let Some(b) = all else { return false };
+                    e[41] = bevel_for(b);
+                    let h = slack + 2.0;
+                    let mut grown = [b[0] - h, b[1] - h, b[2] + h, b[3] + h];
+                    let (sx, sy, sd, sa) = (e[28], e[29], e[30], e[31]);
+                    if shadow {
+                        let d = sd + 2.0;
+                        grown = union(Some(grown), [grown[0] + sx - d, grown[1] + sy - d, grown[2] + sx + d, grown[3] + sy + d]);
+                    }
+                    if !told {
+                        warn.push((b, e[3], (shadow && sa > 0.01).then_some((sx, sy, sd))));
+                    }
+                    if let Some(bodies) = bodies.as_mut().filter(|_| e[2] as usize >= LEAST_SHAPES) {
+                        bodies.push(first + j);
+                    }
+                    grown
+                }
+                Source::Layer(from, spill, fx, shader) => {
+                    (says_group, clipped) = (fx, false);
+                    let mut all = None;
+                    for e in before[(first + from as usize) * PER_ELEMENT..].chunks_exact(PER_ELEMENT) {
+                        all = Some(union(all, [e[4], e[5], e[6], e[7]]));
+                    }
+                    let Some(b) = all else { return false };
+                    let b = [b[0] - spill, b[1] - spill, b[2] + spill, b[3] + spill];
+                    if shader {
+                        e[36..40].copy_from_slice(&[b[0] + spill, b[1] + spill, b[2] - b[0] - 2.0 * spill, b[3] - b[1] - 2.0 * spill]);
+                    }
+                    b
+                }
+            };
+            let frame = element_frame(bounds, self.size, &self.views);
+            let mut c = [bounds[0].max(frame[0]), bounds[1].max(frame[1]), bounds[2].min(frame[2]), bounds[3].min(frame[3])];
+            under_cut(stack, place.cut);
+            let clips: &[(usize, [f32; 4])] = if clipped { stack } else { &[] };
+            for (_, r) in clips {
+                c = [c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[2]), c[3].min(r[3])];
+            }
+            if c[2] <= c[0] || c[3] <= c[1] {
+                return false;
+            }
+            for c in [[e[4], e[5], e[6], e[7]], c] {
+                painted = Some(union(painted, c));
+            }
+            e[4..8].copy_from_slice(&c);
+            let asked = &clips[clips.len().saturating_sub(4)..];
+            for j in 0..4 {
+                e[32 + j] = asked.get(j).filter(|r| !holds(&self.shapes[r.0 * PER_SHAPE..], c)).map_or(-1.0, |r| r.0 as f32);
+            }
+            if says_group {
+                e[44..52].copy_from_slice(written);
+            }
+        }
+        // Its texts to select and its links.
+        for (t, place) in self.selectable[at.selectable..].iter_mut().zip(&p.selectable) {
+            under_cut(stack, place.cut);
+            if let Source::Glyph(text, ..) = place.source {
+                t.origin = p.texts[text as usize].at;
+            }
+            t.affine = turned[place.turn as usize].0;
+            t.limit = stack.iter().map(|k| k.1).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+        }
+        for (l, (place, own)) in self.links[at.links..].iter_mut().zip(&p.links) {
+            under_cut(stack, place.cut);
+            let r = stack.iter().map(|k| k.1).fold(turned[place.turn as usize].0.bounds(*own), |r, l| [r[0].max(l[0]), r[1].max(l[1]), r[2].min(l[2]), r[3].min(l[3])]);
+            if r[2] <= r[0] || r[3] <= r[1] {
+                return false;
+            }
+            l.rect = r;
+        }
+        if made[0] + made[1] > 0 {
+            self.changes.moved.push(Moved { elements: at.elements..at.elements + made[0], shapes: at.shapes..at.shapes + made[1], bounds: painted.unwrap_or([0.0; 4]) });
+        }
+        // What is cut now, as if it had been put together here.
+        for (b, a, shadow) in warn {
+            if let Some(shadow) = shadow.filter(|_| a > 0.01) {
+                self.check_shadow(b, shadow);
+            }
+            if a > 0.01 {
+                self.check_clipping(b);
+            }
+        }
+        k.cut = (std::mem::take(&mut self.shadow.this_frame), std::mem::take(&mut self.clipping.this_frame));
         true
     }
 
@@ -2938,6 +3568,11 @@ impl DrawList {
         self.shapes.resize(self.shapes.len() + PER_SHAPE, 0.0);
         p.encode(blend, &mut self.shapes[k * PER_SHAPE..]);
         self.shape_bounds.push(p.bounds().unwrap_or([0.0; 4]));
+        let raw = self.placing.raw.take().map_or(u32::MAX, |p| {
+            self.placing.raws.push(p);
+            self.placing.raws.len() as u32 - 1
+        });
+        self.placing.shapes.push((self.placing.turn, raw));
         k
     }
 
@@ -3276,6 +3911,7 @@ impl DrawList {
             let (cx, cy) = (at.0 + (b[0] + b[2]) * 0.5, at.1 + b[1] + tall * 0.55);
             let rect = crate::shapes::FlatShape { kind: 1, cx, cy, mx: (b[2] - b[0]) * 0.5, my: thick * 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine };
             let (k, bounds) = (self.push_shape(rect, 0.0), rect.bounds().unwrap_or([0.0; 4]));
+            self.placing.next = Some(Source::Flat(0.0, 0.0, false));
             self.element(0.0, bounds, clips, |e| {
                 affine.encode(&mut e[44..52]);
                 e[1] = k as f32;
@@ -3290,6 +3926,7 @@ impl DrawList {
         let bounds = affine.bounds([d[0], d[1], d[0] + d[2], d[1] + d[3]]);
         // Letters are laid out at the size they are drawn, and pixel art keeps its pixels.
         let taps = if text || sharp { 0.0 } else { minify_cap(&bounds) };
+        self.placing.next.get_or_insert(Source::Dest(0.0, !(text || sharp)));
         self.element(1.0, [bounds[0] - 1.0, bounds[1] - 1.0, bounds[2] + 1.0, bounds[3] + 1.0], clips, |e| {
             e[13] = taps;
             affine.encode(&mut e[44..52]);
@@ -3312,6 +3949,7 @@ impl DrawList {
     #[allow(clippy::too_many_arguments)]
     fn sprite_with_effects(&mut self, d: [f32; 4], uv: [f32; 4], alpha: f32, tint: [f32; 3], colored: bool, looks: &[f32; 20], pad: f32, affine: Affine, clips: &[(usize, [f32; 4])]) {
         let bounds = affine.bounds([d[0] - pad, d[1] - pad, d[0] + d[2] + pad, d[1] + d[3] + pad]);
+        self.placing.next = Some(Source::Dest(pad, false));
         self.element(1.0, [bounds[0] - 1.0, bounds[1] - 1.0, bounds[2] + 1.0, bounds[3] + 1.0], clips, |e| {
             affine.encode(&mut e[44..52]);
             e[2] = if colored { 0.0 } else { 2.0 };
@@ -3567,7 +4205,6 @@ impl DrawList {
     /// The tile table of body `k`, to go at `at` of `points`; `false`, it needs none.
     fn table_of(&self, k: usize, at: usize, table: &mut Vec<f32>) -> bool {
         const BODY_TILE: f32 = 64.0;
-        const LEAST_SHAPES: usize = 6;
         const LEAST_TILES: usize = 8;
         const MOST_TILES: usize = 16384;
         table.clear();
@@ -3669,8 +4306,14 @@ impl DrawList {
         for (_, r) in clips {
             c = [c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[2]), c[3].min(r[3])];
         }
+        let source = self.placing.next.take();
         if c[2] <= c[0] || c[3] <= c[1] {
+            self.placing.lose(bounds, clips, false);
             return;
+        }
+        match source {
+            Some(s) => self.placing.elements.push(self.placing.here(s)),
+            None => self.placing.fixed = true,
         }
         let k = self.elements.len();
         self.elements.resize(k + PER_ELEMENT, 0.0);
@@ -3920,6 +4563,11 @@ impl DrawList {
             }
             let mut next = 0;
             let mut ranges: Vec<Range<usize>> = said.clone();
+            match name {
+                "shapes" => ranges.extend(c.moved.iter().map(|m| m.shapes.clone())),
+                "elements" => ranges.extend(c.moved.iter().map(|m| m.elements.clone())),
+                _ => {}
+            }
             ranges.sort_unstable_by_key(|r| r.start);
             for r in ranges.into_iter().chain(std::iter::once(now.len()..now.len())) {
                 if let Some(k) = (next..r.start.min(now.len())).find(|k| was.get(*k).map(|v| v.to_bits()) != Some(now[*k].to_bits())) {
@@ -3948,23 +4596,25 @@ impl DrawList {
                 && k.scale == tip.scale()
                 && k.reduced_motion == self.reduced_motion
                 && k.selected == self.selected
-                && k.skip == self.skip
                 && k.views == self.views
                 && k.window_tex == self.window_tex
         }) && self.copy_texts.len() == texts.len();
         // A row came in or went since: the instructions are the same ones but for its own, in
         // another order, and the stretches with none of its own are found again in it.
         let spliced = std::mem::take(&mut self.spliced);
-        let respliced = alike && !spliced.is_empty();
-        let same_key = alike && spliced.is_empty() && self.copy_key.as_ref().is_some_and(|k| k.instrs == instrs_id && k.order == self.order);
+        let (same_instrs, same_skip) = self.copy_key.as_ref().map_or((false, false), |k| (k.instrs == instrs_id && k.order == self.order, k.skip == self.skip));
+        // Others are asleep (a list's row let go, a surface that closes): the stretches with none of
+        // them are still what they were. (A row gone put together again all the rest.)
+        let respliced = alike && (!spliced.is_empty() || (same_instrs && !same_skip));
+        let same_key = alike && spliced.is_empty() && same_instrs && same_skip;
         let copying = !self.no_copy && c.seen.is_some() && !self.collect_texts && (same_key || respliced);
         self.copy_off = if copying { "copying" } else if self.no_copy { "no_copy" } else if c.seen.is_none() { "no seen" } else if self.collect_texts { "collect_texts" } else if let Some(k) = self.copy_key.as_ref() {
-            if k.instrs != instrs_id { "instrs" } else if k.size != size { "size" } else if k.hud != hud { "hud" } else if k.scale != tip.scale() { "scale" } else if k.reduced_motion != self.reduced_motion { "reduced" } else if k.selected != self.selected { "selected" } else if k.skip != self.skip { "skip" } else if k.order != self.order { "order" } else if k.views != self.views { "views" } else if k.window_tex != self.window_tex { "window_tex" } else { "texts len" }
+            if k.instrs != instrs_id { "instrs" } else if k.size != size { "size" } else if k.hud != hud { "hud" } else if k.scale != tip.scale() { "scale" } else if k.reduced_motion != self.reduced_motion { "reduced" } else if k.selected != self.selected { "selected" } else if k.order != self.order { "order" } else if k.views != self.views { "views" } else if k.window_tex != self.window_tex { "window_tex" } else { "texts len" }
         } else { "no key" };
         if self.why_debug && !copying {
             let k = self.copy_key.as_ref();
             let r: &'static str = if self.no_copy { "no_copy" } else if c.seen.is_none() { "no seen" } else if self.collect_texts { "collect_texts" } else if let Some(k) = k {
-                if k.instrs != instrs_id { "instrs" } else if k.size != size { "size" } else if k.hud != hud { "hud" } else if k.scale != tip.scale() { "scale" } else if k.reduced_motion != self.reduced_motion { "reduced" } else if k.selected != self.selected { "selected" } else if k.skip != self.skip { "skip" } else if k.order != self.order { "order" } else if k.views != self.views { "views" } else if k.window_tex != self.window_tex { "window_tex" } else { "texts len" }
+                if k.instrs != instrs_id { "instrs" } else if k.size != size { "size" } else if k.hud != hud { "hud" } else if k.scale != tip.scale() { "scale" } else if k.reduced_motion != self.reduced_motion { "reduced" } else if k.selected != self.selected { "selected" } else if k.order != self.order { "order" } else if k.views != self.views { "views" } else if k.window_tex != self.window_tex { "window_tex" } else { "texts len" }
             } else { "no key" };
             *self.why_not.entry(r).or_default() += 1;
         }
@@ -4005,6 +4655,7 @@ impl DrawList {
         // (groups with `z:` drawn over their siblings as it says).
         let mut plan = std::mem::take(&mut self.plan);
         let was_sequence = if copying && respliced { std::mem::take(&mut plan.sequence) } else { Vec::new() };
+        let was_asleep = if copying && respliced && !same_skip { std::mem::take(&mut plan.asleep) } else { Vec::new() };
         if plan.made_for.as_ref().is_none_or(|(i, o, s)| *i != instrs_id || *o != self.order || *s != self.skip) {
             plan.asleep = vec![false; instrs.len()];
             for r in &self.skip {
@@ -4128,6 +4779,13 @@ impl DrawList {
             for k in &mut self.kept {
                 *k = None;
             }
+        } else if !same_skip {
+            let other = |i: u32| was_asleep.get(i as usize).copied().unwrap_or(false) != plan.asleep[i as usize];
+            for (k, s) in self.kept.iter_mut().zip(&self.stretch_list) {
+                if k.is_some() && sequence[s.from..s.to].iter().any(|i| other(*i)) {
+                    *k = None;
+                }
+            }
         }
         // The texts that changed since the last composing: the stretches that name them are put
         // together again; every other one is still what it was.
@@ -4199,6 +4857,8 @@ impl DrawList {
             self.written_facts.clear();
         }
         let why_t1 = self.why_debug.then(std::time::Instant::now);
+        self.turn_seen.watch_clock(c.seen.and_then(Seen::clock));
+        self.turn_seen.reset(c.facts.len(), c.props.len());
         self.measure_waiting = false;
         self.terminals.clear();
         self.texts_seen.clear();
@@ -4235,6 +4895,7 @@ impl DrawList {
         self.measure_waiting = false;
         self.reads.reset(c.facts.len(), c.props.len());
         let mut counts = (0u32, 0u32);
+        self.moved = 0;
         self.measurements.clear();
         self.fields.clear();
         self.terminals.clear();
@@ -4500,8 +5161,7 @@ impl DrawList {
                     let check_t = timing_inside.then(std::time::Instant::now);
                     let entry = self.entry_of(transforms, clips, opacity_groups, &mut clip_prints);
                     let starts = self.lens(placed_stops.len());
-                    let last = &self.last;
-                    let fits = |k: &Kept| {
+                    let fits = |last: &LastFrame, k: &Kept| {
                         let e = &k.ends;
                         e.shapes <= last.shapes.len()
                             && e.shape_bounds <= last.shape_bounds.len()
@@ -4522,7 +5182,13 @@ impl DrawList {
                     // Where it starts in the lists need not be where it started:
                     // what it made is moved along (see `moved_along`).
                     // (Points go in pairs: a path says which pair it starts at.)
-                    let same = |k: &Kept| k.level && k.entry == entry && k.starts.particle_marks == k.ends.particle_marks && (k.starts.points + starts.points) % 2 == 0 && fits(k) && self.holds(which, k, c);
+                    // Under the same but for its place, what it made is put where it goes now.
+                    let held = self.kept.get(which).and_then(Option::as_deref).map_or(Held::No, |k| if copying { self.holds(which, k, c) } else { Held::No });
+                    let moved = self.kept.get(which).and_then(Option::as_deref).is_some_and(|k| (k.entry != entry || held == Held::Moved) && !k.placing.fixed) && {
+                        let here = Under { transforms: transforms.clone(), clips: clips.clone(), groups: opacity_groups.clone() };
+                        self.kept[which].as_deref().is_some_and(|k| here.moved_from(&k.under))
+                    };
+                    let same = |k: &Kept| k.level && (k.entry == entry || moved) && k.starts.particle_marks == k.ends.particle_marks && (k.starts.points + starts.points) % 2 == 0 && fits(&self.last, k) && (held == Held::Same || (held == Held::Moved && moved));
                     let copy_t = timing_inside.then(std::time::Instant::now);
                     if copying && self.kept.get(which).and_then(Option::as_deref).is_some_and(same) {
                         if let (Some(a), Some(b)) = (check_t, timing_inside.then(std::time::Instant::now)) {
@@ -4565,30 +5231,41 @@ impl DrawList {
                                 }
                             }
                         }
-                        self.hidden_ranges.extend_from_slice(&k.hidden_ranges);
-                        for f in &k.facts {
-                            self.reads.fact(*f as usize);
+                        let here = moved.then(|| Under { transforms: transforms.clone(), clips: clips.clone(), groups: opacity_groups.clone() });
+                        if here.is_some_and(|here| !self.place_again(w, &mut k, held, starts, &here, tip_scale, None)) {
+                            // Not as it was: put together again, below.
+                            placed_stops.truncate(starts.stops);
+                            self.cut_to(Lens { stops: self.stops.len(), ..starts });
+                            k.stale = true;
+                            self.kept[which] = Some(k);
+                        } else {
+                            self.moved += moved as u32;
+                            self.hidden_ranges.extend_from_slice(&k.hidden_ranges);
+                            for f in &k.facts {
+                                self.reads.fact(*f as usize);
+                            }
+                            for p in &k.props {
+                                self.reads.prop(*p as usize);
+                            }
+                            // Next frame copies it from where it is in this one.
+                            if a != starts {
+                                k.ends = starts.plus(b, a);
+                                k.starts = starts;
+                            }
+                            k.entry = entry;
+                            k.under.transforms.clone_from(transforms);
+                            k.under.clips.clone_from(clips);
+                            k.under.groups.clone_from(opacity_groups);
+                            self.kept[which] = Some(k);
+                            if let Some(n) = &mut counts {
+                                n.0 += 1;
+                            }
+                            next = to;
+                            if let Some(t) = copy_t {
+                                self.inside_ns[1] += t.elapsed().as_nanos() as u64;
+                            }
+                            continue;
                         }
-                        for p in &k.props {
-                            self.reads.prop(*p as usize);
-                        }
-                        // Next frame copies it from where it is in this one.
-                        if a != starts {
-                            k.ends = starts.plus(b, a);
-                            k.starts = starts;
-                        }
-                        k.under.transforms.clone_from(transforms);
-                        k.under.clips.clone_from(clips);
-                        k.under.groups.clone_from(opacity_groups);
-                        self.kept[which] = Some(k);
-                        if let Some(n) = &mut counts {
-                            n.0 += 1;
-                        }
-                        next = to;
-                        if let Some(t) = copy_t {
-                            self.inside_ns[1] += t.elapsed().as_nanos() as u64;
-                        }
-                        continue;
                     }
                     if self.why_debug {
                         let r = match self.kept.get(which).and_then(Option::as_deref).filter(|k| !k.stale) {
@@ -4597,7 +5274,7 @@ impl DrawList {
                             Some(k) if !k.still || !k.closed || !k.level => 2,
                             Some(k) if k.entry != entry => 3,
                             Some(k) if (k.starts.points + starts.points) % 2 != 0 => 4,
-                            Some(k) if !fits(k) => 5,
+                            Some(k) if !fits(&self.last, k) => 5,
                             Some(k) => {
                                 let mut r = 8;
                                 for (f, v) in k.facts.iter().zip(&k.fact_values) {
@@ -4884,6 +5561,10 @@ impl DrawList {
                             if let Some(f) = fx.filter(|f| f.mode >= 2) {
                                 self.blend_marks.push((before as u32, f.mode));
                             }
+                            match fx.is_none_or(|f| f.affine == affine) {
+                                true => self.placing.next = Some(Source::Layer((first_element.saturating_sub(self.placing.base.1)) as u32, spill, fx.is_some(), fx.is_some_and(|f| f.shader.is_some()))),
+                                false => self.placing.fixed = true,
+                            }
                             self.element(2.0, bounds, &[], |e| {
                                 e[1] = 0.0;
                                 e[3] = alpha * mult;
@@ -4918,6 +5599,7 @@ impl DrawList {
                         _ => (shape.flatten_into(c, &mut self.points), blend.eval(c).max(0.0)),
                     };
                     p.affine = affine;
+                    self.placing.raw = (p.stroke > 0.0 && p.kind != 4).then_some(p);
                     let p = crisp_stroke(p, tip_scale);
                     let bounds = p.bounds();
                     self.push_shape(p, k);
@@ -4971,6 +5653,9 @@ impl DrawList {
                         // is behind, and one that does not frosts it (a veil, see `fs_veil_cut`).
                         self.glass_marks.push(self.element_count() as u32);
                     }
+                    // (Glass goes towards its light from the middle of its box.)
+                    self.placing.fixed |= glass_spec.as_ref().is_some_and(|g| g.shine.is_some());
+                    self.placing.next = Some(Source::Body(shadow.is_some()));
                     self.element(0.0, bounds, clips, |e| {
                         affine.encode(&mut e[44..52]);
                         e[1] = g.first as f32;
@@ -5024,7 +5709,9 @@ impl DrawList {
                     if a <= 0.001 {
                         continue; // what is invisible does not take up even a quad
                     }
-                    let p = crisp_stroke(flatten(shape, transforms, &mut self.points), tip_scale);
+                    let p = flatten(shape, transforms, &mut self.points);
+                    let raw = (p.stroke > 0.0 && p.kind != 4).then_some(p);
+                    let p = crisp_stroke(p, tip_scale);
                     let Some(b) = p.bounds() else { continue };
                     let v = glass_spec.as_ref().map_or(0.0, |v| v.amount.eval(c).clamp(0.0, 1.0));
                     let lens = glass_spec.as_ref().is_some_and(|v| v.lens.is_true(c));
@@ -5035,8 +5722,11 @@ impl DrawList {
                         // is behind, and one that does not frosts it (a veil, see `fs_veil_cut`).
                         self.glass_marks.push(self.element_count() as u32);
                     }
+                    self.placing.raw = raw;
                     let k = self.push_shape(p, 0.0);
                     let rgb = color(col);
+                    self.placing.fixed |= glass_spec.as_ref().is_some_and(|g| g.shine.is_some());
+                    self.placing.next = Some(Source::Flat(2.0, 2.0, true));
                     self.element(0.0, [b[0] - 2.0, b[1] - 2.0, b[2] + 2.0, b[3] + 2.0], clips, |e| {
                         affine.encode(&mut e[44..52]);
                         e[1] = k as f32;
@@ -5059,6 +5749,7 @@ impl DrawList {
                     // One read the size of its box (#161): that box in real pixels, with what a group
                     // scales it by (the atlas's scale is applied where it is asked for).
                     let grown = affine.m[0].hypot(affine.m[1]).max(affine.m[2].hypot(affine.m[3]));
+                    self.placing.sized = true;
                     // A sheet made cell by cell (`text::sheet_images`), or one read the size of its box.
                     let made = match tip.sheet_image(image.0 as usize) {
                         Some(slot) => Some(slot),
@@ -5138,6 +5829,7 @@ impl DrawList {
                     let d = [b[0], b[1], (g[2] * sx).max(1.0), (g[3] * sy).max(1.0)];
                     // (A picture is not where the mouse reaches the window: the copy
                     // that lays it out is.)
+                    self.placing.fixed = true;
                     if !picture {
                         self.windows_drawn.push((*slot, d, affine));
                     }
@@ -5176,6 +5868,7 @@ impl DrawList {
                     let b = affine.bounds([d[0], d[1], d[0] + d[2], d[1] + d[3]]);
                     // What is behind it is captured like a lens's: its box.
                     if *behind {
+                        self.placing.fixed = true;
                         self.glass_regions.push((b, Behind::Read));
                         self.glass_marks.push(self.element_count() as u32);
                     }
@@ -5189,6 +5882,7 @@ impl DrawList {
                     let over = (px >= d[0] && px <= d[0] + d[2] && py >= d[1] && py <= d[1] + d[3]) as u8 as f32;
                     let corner = corner.eval(c).max(0.0);
                     let emitted_before = self.elements.len();
+                    self.placing.next = Some(Source::Dest(0.0, false));
                     self.element(3.0, [b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0], clips, |e| {
                         affine.encode(&mut e[44..52]);
                         e[1] = *shader as f32;
@@ -5276,6 +5970,7 @@ impl DrawList {
                     // lines, if it goes out below, the text goes up.
                     let scroll = if multi { 0.0 } else { mine.map_or(0.0, |v| (x_at_byte(caret_byte(v)) - w + 6.0).max(0.0)) };
                     let scroll_y = if multi { mine.map_or(0.0, |v| (caret_xy(v).2 - box_h).max(0.0)) } else { 0.0 };
+                    self.placing.fixed |= mine.is_some();
                     let caret = mine.map(|v| {
                         let (cx, top, bottom) = caret_xy(v);
                         let b = affine.bounds([x0 - scroll + cx, y0 - scroll_y + top, x0 - scroll + cx + 1.0, y0 - scroll_y + bottom]);
@@ -5291,6 +5986,7 @@ impl DrawList {
                     let limit = rect.bounds().unwrap_or([0.0; 4]);
                     let kf = self.push_shape(rect, 0.0);
                     clips.push((kf, limit));
+                    self.placing.open_cut(kf, 0.0);
                     let rgb = color(&style.color);
                     if let (Some(v), Some(lm), true) = (mine.filter(|_| composing.is_none()), &m, multi && !empty) {
                         // On several lines, a box for each line it takes.
@@ -5342,6 +6038,7 @@ impl DrawList {
                             for b in boxes {
                                 let r = crate::shapes::FlatShape { cx: x0 - scroll + (b[0] + b[2]) * 0.5, cy: y0 - scroll_y + (b[1] + b[3]) * 0.5, mx: (b[2] - b[0]) * 0.5 + 3.0, my: (b[3] - b[1]) * 0.5 - 1.0, radius: ((b[3] - b[1]) * 0.5 - 1.0).max(0.0), ..rect };
                                 let (kf, bb) = (self.push_shape(r, 0.0), r.bounds().unwrap_or([0.0; 4]));
+                                self.placing.next = Some(Source::Flat(0.0, 0.0, false));
                                 self.element(0.0, bb, clips, |e| {
                                     affine.encode(&mut e[44..52]);
                                     e[1] = kf as f32;
@@ -5392,6 +6089,7 @@ impl DrawList {
                         });
                     }
                     clips.pop();
+                    self.placing.close_cut();
                 }
                 Instr::Terminal(t) => self.draw_terminal(idx, t, c, texts, tip, mult, affine, clips),
                 Instr::TextFx(fx) => text_fx = Some(fx),
@@ -5483,17 +6181,9 @@ impl DrawList {
                     let s = tip_scale;
                     let x0 = ((at.0.eval(c) - m.size.0 * anchor.0) * s).round() / s;
                     let y0 = ((at.1.eval(c) - m.size.1 * anchor.1) * s).round() / s;
-                    // And on whole pixels where it ends up, not only where it is written: a
-                    // layout's slot, a `move:` or a centring (`cx - w / 2` with an odd width)
-                    // put it at half a pixel, and it came out blurred and heavier (M22). Only
-                    // when nothing turns or skews it: a turned text has no pixel grid to sit on.
-                    let (x0, y0) = if affine.m[1] == 0.0 && affine.m[2] == 0.0 && affine.m[0] > 0.0 && affine.m[3] > 0.0 {
-                        let (ax, ay) = affine.apply(x0, y0);
-                        let (sx, sy) = ((ax * s).round() / s, (ay * s).round() / s);
-                        (x0 + (sx - ax) / affine.m[0], y0 + (sy - ay) / affine.m[3])
-                    } else {
-                        (x0, y0)
-                    };
+                    let asked = (x0, y0);
+                    let (x0, y0) = on_pixels(asked, affine, s);
+                    let mut plain = fx.is_none() && md_pictures.is_empty() && m.tables.is_empty() && m.pictures.is_empty() && (md_code.is_empty() || style.code_block.is_none());
                     if self.collect_texts {
                         let b = affine.bounds([x0, y0, x0 + m.size.0, y0 + m.size.1]);
                         let limit = clips.iter().map(|k| k.1).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
@@ -5565,6 +6255,7 @@ impl DrawList {
                                 (plate((top + bottom) * 0.5 + y0, (bottom - top) * 0.5, 1.0), [1.0, 1.0, 1.0], 0.12),
                             ] {
                                 let (kf, bb) = (self.push_shape(shape, 0.0), shape.bounds().unwrap_or([0.0; 4]));
+                                self.placing.next = Some(Source::Flat(0.0, 0.0, false));
                                 self.element(0.0, bb, clips, |e| {
                                     affine.encode(&mut e[44..52]);
                                     e[1] = kf as f32;
@@ -5589,6 +6280,7 @@ impl DrawList {
                             }
                             for (shape, alpha) in shapes {
                                 let (kf, bb) = (self.push_shape(shape, 0.0), shape.bounds().unwrap_or([0.0; 4]));
+                                self.placing.next = Some(Source::Flat(0.0, 0.0, false));
                                 self.element(0.0, bb, clips, |e| {
                                     affine.encode(&mut e[44..52]);
                                     e[1] = kf as f32;
@@ -5607,12 +6299,18 @@ impl DrawList {
                         for (from, to, href) in &md_links {
                             let href: std::sync::Arc<str> = href.as_str().into();
                             for b in m.spans(*from as usize, *to as usize) {
-                                let mut r = affine.bounds([x0 + b[0], y0 + b[1], x0 + b[2], y0 + b[3]]);
+                                let own = [x0 + b[0], y0 + b[1], x0 + b[2], y0 + b[3]];
+                                let mut r = affine.bounds(own);
+                                let whole = r;
+                                plain = false;
                                 if let Some(l) = limit {
                                     r = [r[0].max(l[0]), r[1].max(l[1]), r[2].min(l[2]), r[3].min(l[3])];
                                 }
                                 if r[2] > r[0] && r[3] > r[1] {
                                     self.links.push(PlacedLink { rect: r, href: href.clone() });
+                                    self.placing.links.push((self.placing.here(Source::Dest(0.0, false)), own));
+                                } else {
+                                    self.placing.lose(whole, clips, true);
                                 }
                             }
                         }
@@ -5625,6 +6323,8 @@ impl DrawList {
                             for b in m.spans(from.min(to), to.max(from)) {
                                 let rect = crate::shapes::FlatShape { kind: 1, cx: x0 + (b[0] + b[2]) * 0.5, cy: y0 + (b[1] + b[3]) * 0.5, mx: (b[2] - b[0]) * 0.5, my: (b[3] - b[1]) * 0.5, radius: 2.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine };
                                 let (kf, bounds) = (self.push_shape(rect, 0.0), rect.bounds().unwrap_or([0.0; 4]));
+                                plain = false;
+                                self.placing.next = Some(Source::Flat(0.0, 0.0, false));
                                 self.element(0.0, bounds, clips, |e| {
                                     affine.encode(&mut e[44..52]);
                                     e[1] = kf as f32;
@@ -5634,12 +6334,14 @@ impl DrawList {
                                 });
                             }
                         }
+                        self.placing.selectable.push(self.placing.here(Source::Glyph(self.placing.texts.len() as u32, 0.0, 0.0)));
                         self.selectable.push(PlacedText { at: idx, text: text.into(), layout: m.clone(), origin: (x0, y0), affine, limit, pictures: md_inline.into() });
                     }
                     // Its pictures among the words, each in the box its letter took: the cell of its
                     // sheet the clock is at (the first with less motion), woken for the next one.
                     // One cut out by a clip (a row scrolled away) is neither drawn nor woken for.
                     if !m.pictures.is_empty() {
+                        self.placing.sized = true;
                         let limit = clips.iter().map(|k| k.1).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
                         let grown = affine.m[0].hypot(affine.m[1]).max(affine.m[2].hypot(affine.m[3])).max(0.01);
                         let s = tip_scale;
@@ -5648,6 +6350,7 @@ impl DrawList {
                             let d = [x0 + placed.rect[0], y0 + placed.rect[1], placed.rect[2], placed.rect[3]];
                             let b = affine.bounds([d[0], d[1], d[0] + d[2], d[1] + d[3]]);
                             if limit.is_some_and(|l| b[0] >= l[2] || b[2] <= l[0] || b[1] >= l[3] || b[3] <= l[1]) {
+                                self.placing.lose(b, clips, true);
                                 continue;
                             }
                             // The sheet made cell by cell, each cell the size it is drawn at in whole real
@@ -5693,6 +6396,9 @@ impl DrawList {
                             m.spans(from as usize, to as usize).into_iter().map(move |b| (b, col))
                         })
                         .collect();
+                    // (How it is placed again: whatever of it is not letters goes with its corner.)
+                    let which = self.placing.texts.len() as u32;
+                    self.placing.texts.push(TextPlace { asked, at: (x0, y0), turn: self.placing.turn, plain: plain && struck.is_empty() });
                     let Some(fx) = fx else {
                         // Only the lines its clips let be seen (a long answer in a list scrolled, a
                         // row far from the screen): the letters cut out would make no element, and
@@ -5701,14 +6407,29 @@ impl DrawList {
                             Some(l) if affine.m[1] == 0.0 && affine.m[2] == 0.0 && affine.m[3] > 0.0 => ((l[1] - 2.0 - affine.t[1]) / affine.m[3] - y0, (l[3] + 2.0 - affine.t[1]) / affine.m[3] - y0),
                             _ => (f32::MIN, f32::MAX),
                         };
+                        // Where the letters left out end above and start below.
+                        let (mut over, mut beneath) = (f32::MIN, f32::MAX);
                         for g in &m.glyphs {
-                            if g.rect[1] > bottom || g.rect[1] + g.rect[3] < top {
+                            if g.rect[1] > bottom {
+                                beneath = beneath.min(g.rect[1]);
                                 continue;
                             }
+                            if g.rect[1] + g.rect[3] < top {
+                                over = over.max(g.rect[1] + g.rect[3]);
+                                continue;
+                            }
+                            self.placing.next = Some(Source::Glyph(which, g.rect[0], g.rect[1]));
                             let d = [x0 + g.rect[0], y0 + g.rect[1], g.rect[2], g.rect[3]];
                             self.sprite(d, g.uv, a, if g.colored { None } else { Some(tint(g)) }, true, false, affine, clips);
                         }
                         self.strike_through(&struck, (x0, y0), a, affine, clips);
+                        let (w, h) = (m.size.0.max(1.0), m.size.1.max(1.0));
+                        if over > f32::MIN {
+                            self.placing.lose(affine.bounds([x0, y0 + over - h, x0 + w, y0 + over + 1.0]), clips, false);
+                        }
+                        if beneath < f32::MAX {
+                            self.placing.lose(affine.bounds([x0, y0 + beneath - 1.0, x0 + w, y0 + beneath + h]), clips, false);
+                        }
                         continue;
                     };
                     // With effects: what is the same for every letter, worked out once.
@@ -5757,19 +6478,34 @@ impl DrawList {
                     let bounds = p.bounds().unwrap_or([0.0; 4]);
                     let k = self.push_shape(p, 0.0);
                     clips.push((k, [bounds[0] - 1.0, bounds[1] - 1.0, bounds[2] + 1.0, bounds[3] + 1.0]));
+                    self.placing.open_cut(k, 1.0);
                     if clips.len() == 5 && !std::mem::replace(&mut self.clips_warned, true) {
                         eprintln!("render · more than four nested clips: the outer ones clip by their box only, not by their shape");
                     }
                 }
                 Instr::Clip(None) => {
                     clips.pop();
+                    self.placing.close_cut();
                 }
                 Instr::Transform(Some(t)) => {
-                    let own = t.affine(c);
-                    transforms.push(affine.mul(own));
+                    // (What it reads says where the piece is, not what: apart, see `Placing`.)
+                    let own = match c.seen {
+                        Some(seen) => {
+                            let own = t.affine(Ctx { seen: Some(&self.turn_seen), ..c });
+                            let (mine, all) = (self.turn_seen.take_clock(), seen.clock_reads());
+                            self.placing.stepped |= mine.1.is_finite();
+                            seen.put_clock((mine.0 || all.0, mine.1.min(all.1)));
+                            own
+                        }
+                        None => t.affine(c),
+                    };
+                    let now = affine.mul(own);
+                    self.placing.open_turn(idx, own, now);
+                    transforms.push(now);
                 }
                 Instr::Transform(None) => {
                     transforms.pop();
+                    self.placing.close_turn();
                 }
             }
         }

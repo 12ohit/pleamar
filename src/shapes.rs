@@ -14,6 +14,12 @@ pub struct Affine {
     pub t: [f32; 2],
 }
 
+impl Default for Affine {
+    fn default() -> Affine {
+        Affine::IDENTITY
+    }
+}
+
 impl Affine {
     pub const IDENTITY: Affine = Affine { m: [1.0, 0.0, 0.0, 1.0], t: [0.0, 0.0] };
 
@@ -436,6 +442,11 @@ impl FlatShape {
         }
         let local = [self.cx - hx - half, self.cy - hy - half, self.cx + hx + half, self.cy + hy + half];
         Some(self.affine.bounds(local))
+    }
+
+    /// The shape `encode` wrote there, in that group.
+    pub fn decode(s: &[f32], affine: Affine) -> FlatShape {
+        FlatShape { kind: s[0] as u8, stroke: s[2], cx: s[4], cy: s[5], mx: s[6], my: s[7], radius: s[8], rotation: s[9], ex: s[10], ey: s[11], affine }
     }
 
     pub fn encode(&self, blend: f32, s: &mut [f32]) {
