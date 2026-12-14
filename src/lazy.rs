@@ -2114,23 +2114,71 @@ pub struct LazyRuntime {
     /// What an instance swapped had, by name, for the one attached in its place to start from:
     /// its properties (`x`, `v`, `target`) and its own facts.
     pub carry: HashMap<usize, Carried>,
-    /// What every slot's condition reads, worked out again when the slots change.
-    reads: Option<SlotReads>,
-    /// The last look at the slots that changed nothing: whether it was quiet, and when to look
-    /// again. While what they read is the same, looking at every slot again would find the same.
-    idle: Option<(bool, Option<Instant>)>,
+    /// The properties every slot's condition reads, in order, worked out again when the slots change;
+    /// and those of the ones that never come nor go (the sites are, with their rows).
+    reads: Option<Vec<u32>>,
+    reads_fixed: Option<Vec<u32>>,
+    /// Which slots the next look has to go through; `None`: all of them, and worked out again.
+    to_look: Option<ToLook>,
     written: Vec<u32>,
 }
 
-/// The properties and the facts the slots' conditions read, in order, and what each was at the last
-/// look (the bits of a property's value and its velocity).
-struct SlotReads {
-    props: Vec<u32>,
-    facts: Vec<u32>,
-    props_at: Vec<(u32, u32)>,
-    facts_at: Vec<u32>,
-    /// One is chosen by a text, which can change without a fact or a property doing so.
-    by_text: bool,
+/// The slots by what their conditions read, and those a round's first look has to go through: the
+/// ones that read something written since, the ones that have just come, and the ones left waiting
+/// (to be let go, for a unit still loading, for their turn). Looking at any other would find what
+/// was found. A row that is not attached is in none of it, nor are its sites, which are made with
+/// it: the look before the scroll does nothing with them, and they are most of the slots.
+#[derive(Default)]
+struct ToLook {
+    by_prop: HashMap<u32, Vec<u32>, ByNumber>,
+    by_fact: HashMap<u32, Vec<u32>, ByNumber>,
+    /// Chosen by a text, which says nothing of who reads it: looked at always.
+    by_text: std::collections::BTreeSet<u32>,
+    /// What each one reads: the properties and the facts.
+    of: HashMap<u32, (Vec<u32>, Vec<u32>), ByNumber>,
+    pending: std::collections::BTreeSet<u32>,
+    again: Vec<u32>,
+}
+
+type ByNumber = std::hash::BuildHasherDefault<crate::scene::KeyHasher>;
+
+impl ToLook {
+    fn come(&mut self, i: usize, slot: &LazySlot) {
+        self.gone(i);
+        let i = i as u32;
+        let (mut props, mut facts) = (Vec::new(), Vec::new());
+        slot.inputs(&mut props, &mut facts);
+        for p in &props { self.by_prop.entry(*p).or_default().push(i); }
+        for f in &facts { self.by_fact.entry(*f).or_default().push(i); }
+        if slot.text_selector.is_some() { self.by_text.insert(i); }
+        self.of.insert(i, (props, facts));
+        self.pending.insert(i);
+    }
+    fn gone(&mut self, i: usize) {
+        let i = i as u32;
+        let Some((props, facts)) = self.of.remove(&i) else { return };
+        for (reads, by) in [(props, &mut self.by_prop), (facts, &mut self.by_fact)] {
+            for k in reads {
+                if let Some(v) = by.get_mut(&k) {
+                    v.retain(|x| *x != i);
+                    if v.is_empty() { by.remove(&k); }
+                }
+            }
+        }
+        self.by_text.remove(&i);
+        self.pending.remove(&i);
+        self.again.retain(|x| *x != i);
+    }
+}
+
+impl LazySlot {
+    /// What its condition reads, and what picks its candidate if it is a mount chosen by a value.
+    fn inputs(&self, props: &mut Vec<u32>, facts: &mut Vec<u32>) {
+        self.when.inputs(props, facts);
+        if let Some(s) = &self.selector {
+            s.inputs(props, facts);
+        }
+    }
 }
 
 /// An instance's own state by name, carried across a swap (`LazyRuntime::carry`).
@@ -2178,75 +2226,93 @@ impl LazyRuntime {
         self.reads_of.clear();
         self.swap_now.clear();
         self.carry.clear();
-        self.reads = None;
-        self.idle = None;
+        self.recheck();
     }
 
-    fn slot_reads(scene: &Scene) -> SlotReads {
-        let (mut props, mut facts) = (Vec::new(), Vec::new());
-        for s in &scene.lazy.slots {
-            s.when.inputs(&mut props, &mut facts);
-            // A mount chosen by a value also reads what picks its candidate.
-            if let Some(sel) = &s.selector {
-                sel.inputs(&mut props, &mut facts);
+    fn look_list<'a>(to_look: &'a mut Option<ToLook>, slots: &[SlotState], scene: &Scene) -> &'a mut ToLook {
+        to_look.get_or_insert_with(|| {
+            let mut l = ToLook::default();
+            for (i, slot) in scene.lazy.slots.iter().enumerate() {
+                if !slot.row || slots.get(i).is_some_and(|s| s.block.is_some()) {
+                    l.come(i, slot);
+                }
             }
-        }
-        for v in [&mut props, &mut facts] {
-            v.sort_unstable();
-            v.dedup();
-        }
-        let by_text = scene.lazy.slots.iter().any(|s| s.text_selector.is_some());
-        SlotReads { props_at: Vec::with_capacity(props.len()), facts_at: Vec::with_capacity(facts.len()), props, facts, by_text }
+            l
+        })
     }
 
     /// The properties the slots' conditions read.
     pub(crate) fn slot_props(&mut self, scene: &Scene) -> &[u32] {
         if self.reads.is_none() {
-            // (What they were worth is not noted: the next look is a whole one.)
-            self.idle = None;
+            let slots = &self.slots;
+            let fixed = self.reads_fixed.get_or_insert_with(|| {
+                let (mut props, mut facts) = (Vec::new(), Vec::new());
+                for (i, s) in scene.lazy.slots.iter().enumerate() {
+                    if slots.get(i).is_none_or(|s| s.parent.is_none()) {
+                        s.inputs(&mut props, &mut facts);
+                    }
+                    // (`inputs` looks for each in the list: short lists, then.)
+                    if props.len() > 256 {
+                        props.sort_unstable();
+                        props.dedup();
+                    }
+                    facts.clear();
+                }
+                props
+            });
+            let mut all = fixed.clone();
+            all.extend(Self::look_list(&mut self.to_look, slots, scene).by_prop.keys());
+            all.sort_unstable();
+            all.dedup();
+            self.reads = Some(all);
         }
-        &self.reads.get_or_insert_with(|| Self::slot_reads(scene)).props
+        self.reads.as_deref().unwrap_or(&[])
     }
 
-    /// Whether looking at every slot again would find what the last look did: nothing read by any
-    /// condition has changed (only what was written since is compared), nothing is held
-    /// differently, and it is not yet the time they said to look again. Then it says when to look
-    /// again, as the last look did.
-    pub(crate) fn looked_already(&mut self, props: &mut crate::render::Props, facts: &mut crate::render::Facts, quiet: bool, now: Instant) -> Option<Option<Instant>> {
-        let (was_quiet, wake) = self.idle?;
-        let reads = self.reads.as_ref().filter(|r| !r.by_text)?;
-        if was_quiet != quiet || wake.is_some_and(|w| now >= w) {
-            return None;
-        }
+    /// A round's first look begins: what was written since the last one says who is looked at again.
+    pub(crate) fn look_from(&mut self, scene: &Scene, props: &mut crate::render::Props, facts: &mut crate::render::Facts, forced: impl Iterator<Item = usize>) {
+        let l = Self::look_list(&mut self.to_look, &self.slots, scene);
         props.take_written(crate::render::LOOK_SLOTS, &mut self.written);
-        let mut same = self.written.iter().all(|k| reads.props.binary_search(k).map_or(true, |i| reads.props_at[i] == (props[*k as usize].x.to_bits(), props[*k as usize].v.to_bits())));
+        l.pending.extend(self.written.iter().filter_map(|k| l.by_prop.get(k)).flatten());
         facts.take_written(crate::render::FLOOK_SLOTS, &mut self.written);
-        same &= self.written.iter().all(|k| reads.facts.binary_search(k).map_or(true, |i| reads.facts_at[i] == facts[*k as usize].to_bits()));
-        if !same {
-            self.idle = None;
-            return None;
-        }
-        Some(wake)
+        l.pending.extend(self.written.iter().filter_map(|k| l.by_fact.get(k)).flatten());
+        l.pending.extend(&l.by_text);
+        l.pending.extend(forced.map(|i| i as u32));
     }
 
-    /// A look at the slots that changed nothing (`looked_already`), or one that did.
-    pub(crate) fn looked(&mut self, scene: &Scene, props: &mut crate::render::Props, facts: &mut crate::render::Facts, quiet: bool, changed: bool, wake: Option<Instant>) {
-        self.idle = (!changed).then_some((quiet, wake));
-        if changed {
-            return;
-        }
-        props.take_written(crate::render::LOOK_SLOTS, &mut self.written);
-        facts.take_written(crate::render::FLOOK_SLOTS, &mut self.written);
-        let reads = self.reads.get_or_insert_with(|| Self::slot_reads(scene));
-        reads.props_at.clear();
-        reads.props_at.extend(reads.props.iter().map(|k| props.get(*k as usize).map_or((0, 0), |a| (a.x.to_bits(), a.v.to_bits()))));
-        reads.facts_at.clear();
-        reads.facts_at.extend(reads.facts.iter().map(|k| facts.get(*k as usize).map_or(0, |f| f.to_bits())));
+    pub(crate) fn next_to_look(&mut self) -> Option<usize> {
+        self.to_look.as_mut()?.pending.pop_first().map(|i| i as usize)
     }
 
+    /// That slot is not as its condition says yet, or may not be next round: it is looked at again then.
+    pub(crate) fn look_again(&mut self, i: usize) {
+        if let Some(l) = &mut self.to_look { l.again.push(i as u32); }
+    }
+
+    /// A look ends: those to look at again wait for the next.
+    pub(crate) fn looked(&mut self) {
+        if let Some(l) = &mut self.to_look { l.pending.extend(l.again.drain(..)); }
+    }
+
+    pub(crate) fn is_to_look(&self, i: usize) -> bool {
+        self.to_look.as_ref().is_none_or(|l| l.pending.contains(&(i as u32)))
+    }
+
+    /// A slot attached, or a site just made: looked at in the next look.
+    pub(crate) fn slot_came(&mut self, scene: &Scene, i: usize) {
+        if let Some(l) = &mut self.to_look { l.come(i, &scene.lazy.slots[i]); }
+    }
+
+    /// A row let go, or a site with its row: no look goes through it.
+    pub(crate) fn slot_gone(&mut self, i: usize) {
+        if let Some(l) = &mut self.to_look { l.gone(i); }
+    }
+
+    /// The slots are not what they were: all of them are looked at again.
     pub fn recheck(&mut self) {
-        self.idle = None;
         self.reads = None;
+        self.reads_fixed = None;
+        self.to_look = None;
     }
 
     pub fn make_sites(&mut self, scene: &mut Scene, parent: usize) {
@@ -2256,6 +2322,7 @@ impl LazyRuntime {
         let mut reloc = ProtoReloc::new(&l.protos[row.proto as usize], row, self.slots[parent].block.as_ref().unwrap());
         let made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize).map(|p| &**p))).collect();
         for (ordinal, site) in made.into_iter().enumerate() {
+            let l = &mut scene.lazy;
             let i = if let Some(i) = self.free_sites.pop() {
                 l.slots[i] = site;
                 i
@@ -2267,6 +2334,7 @@ impl LazyRuntime {
             self.slots[i].parent = Some(parent);
             self.slots[i].site = ordinal as u32;
             self.slots[parent].children.push(i);
+            self.slot_came(scene, i);
         }
         self.reads = None;
     }
@@ -2281,6 +2349,7 @@ impl LazyRuntime {
             site.text_selector = None;
             site.choices.clear();
             site.instance = None;
+            self.slot_gone(i);
             self.free_sites.push(i);
             self.reads = None;
         }

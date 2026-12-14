@@ -13925,6 +13925,12 @@ fn detach_slot(
     zone_memo.clear_range(block.zones.clone());
 
     rt.changes.note(block.clone(), Vec::new());
+    if scene.lazy.slots[slot_idx].row {
+        rt.slot_gone(slot_idx);
+    } else {
+        // (Swapped for a new compile, it comes back in this same look.)
+        rt.slot_came(scene, slot_idx);
+    }
     rt.free_lists[proto_idx].push(block);
     rt.total_detaches += 1;
     println!("lazy   · detach slot {slot_idx} ({what}) -> free list ({} free)", rt.free_lists[proto_idx].len());
@@ -14375,12 +14381,10 @@ fn sync_lazy_branches(
         force.extend(nearest_rows(scene, rt, props, facts, 4));
     }
     let force: std::collections::HashSet<usize> = force.into_iter().collect();
-    // Those rounds are work even when nothing else changed: the look that changes nothing cannot be reused.
-    // (Not when an instance was swapped for a new compile of its unit just above: that is a change.)
-    if !after_scroll && !changed && swapped.is_empty() && force.is_empty() {
-        if let Some(wake) = rt.looked_already(props, facts, quiet, now) {
-            return (false, wake);
-        }
+    // The first look goes only through the slots something written since may have changed, those
+    // just come and those left waiting (`lazy::ToLook`); the one after the scroll, through them all.
+    if !after_scroll {
+        rt.look_from(scene, props, facts, force.iter().copied());
     }
 
     // Newly attached rows append their sites. Visit those in this pass too.
@@ -14391,9 +14395,16 @@ fn sync_lazy_branches(
     let mut left_ahead = false;
     // The rows this pass attached: after a scroll, their sites come in with them.
     let mut came: std::collections::HashSet<usize> = Default::default();
-    while next_site < scene.lazy.slots.len() {
-        let slot_idx = next_site;
-        next_site += 1;
+    loop {
+        let slot_idx = if after_scroll {
+            next_site += 1;
+            next_site - 1
+        } else {
+            rt.next_to_look().unwrap_or(usize::MAX)
+        };
+        if slot_idx >= scene.lazy.slots.len() {
+            break;
+        }
         let is_row = scene.lazy.slots[slot_idx].row;
         let attached_already = rt.slots[slot_idx].block.is_some();
         if after_scroll && (attached_already || !(is_row || rt.slots[slot_idx].parent.is_some_and(|p| came.contains(&p)))) {
@@ -14403,6 +14414,10 @@ fn sync_lazy_branches(
         // and `keep:` included. (Here, only one an order needs; those that went far are let go.)
         if !after_scroll && is_row && !attached_already && !force.contains(&slot_idx) {
             continue;
+        }
+        // (Forced, it is there whatever its condition says: next round it may be let go.)
+        if force.contains(&slot_idx) {
+            rt.look_again(slot_idx);
         }
         // What is shown: its `when` and, for a mount chosen by a value, the candidate the value
         // picks (none: nothing, like `when` false).
@@ -14433,12 +14448,13 @@ fn sync_lazy_branches(
         };
         if is_ahead && ahead >= ROWS_AHEAD {
             left_ahead = true;
+            rt.look_again(slot_idx);
             continue;
         }
         if holds && !attached {
             let t0 = std::time::Instant::now();
             let lap_resolve = crate::laps::lap(crate::laps::RESOLVE);
-            let Some(use_slot) = loader.resolve(scene, rt, slot_idx, choice, to_self, start_plugins) else { continue };
+            let Some(use_slot) = loader.resolve(scene, rt, slot_idx, choice, to_self, start_plugins) else { rt.look_again(slot_idx); continue };
             drop(lap_resolve);
             let lap_stamp = crate::laps::lap(crate::laps::STAMP);
             // Incremental attach creates the runtime's parallel vectors and read indices.
@@ -14587,6 +14603,7 @@ fn sync_lazy_branches(
             st.reader_facts = reader_facts;
             st.reader_props = reader_props;
             st.onlooker_edges = onlooker_edges;
+            rt.slot_came(scene, slot_idx);
             if use_slot.row {
                 rt.make_sites(scene, slot_idx);
                 came.insert(slot_idx);
@@ -14636,6 +14653,7 @@ fn sync_lazy_branches(
                 detach_slot(slot_idx, proto_idx as usize, scene, rt, props, rules, inside, was_live, keeps, kept, sticks, stuck, stuck_resting, follows, readers, onlookers, draw, letters, zone_memo);
                 changed = true;
             } else {
+                rt.look_again(slot_idx);
                 let at = if now >= due { now + Duration::from_secs(1) } else { due };
                 wake = Some(wake.map_or(at, |w| w.min(at)));
             }
@@ -14671,9 +14689,22 @@ fn sync_lazy_branches(
         wake = Some(now);
         changed = true;
     }
-    // (The look after the scroll is not the whole one: it says nothing about those to let go.)
-    if !after_scroll || changed {
-        rt.looked(scene, props, facts, quiet, changed, wake);
+    rt.looked();
+    static CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("PLEAMAR_CHECK_SHORTCUTS").is_some());
+    if *CHECK && !after_scroll {
+        for (i, slot) in scene.lazy.slots.iter().enumerate() {
+            let there = rt.slots[i].block.is_some();
+            if rt.is_to_look(i) || (slot.row && !there) {
+                continue;
+            }
+            let c = Ctx { props, facts, seen: None };
+            let choices = scene.lazy.choices(slot);
+            let choice = if choices.is_empty() { Some(usize::MAX) } else { picked_choice(slot, choices, c, live_texts) };
+            let holds = rt.slots[i].parent.is_none_or(|p| rt.slots[p].block.is_some()) && slot.when.is_true(c) && choice.is_some();
+            if holds != there || (there && choice != rt.slots[i].choice) {
+                eprintln!("check  · a slot not looked at is not as it should be: {i} ({}) holds {holds}, attached {there}", slot.what());
+            }
+        }
     }
     (changed, wake)
 }
