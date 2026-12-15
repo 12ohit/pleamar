@@ -650,6 +650,40 @@ fn shared_path(tree: &[Entry], dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// The `translations` blocks of a scene's body (its own and its libraries'), as the compiler reads
+/// them (`read_translations`): each language once, in the order first met. One it cannot read is
+/// left to the compiler to say.
+pub(crate) fn translations_in(tree: &[Entry]) -> crate::scene::Translations {
+    let body = tree.iter().find_map(|e| match e {
+        Entry::Node(n) if matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "scene") => n.body.as_deref(),
+        _ => None,
+    });
+    let mut out: crate::scene::Translations = Vec::new();
+    for e in body.unwrap_or(tree) {
+        let Entry::Node(n) = e else { continue };
+        let (Some(TokenKind::Id(w)), Some(TokenKind::Id(code))) = (n.head.first().map(|t| &t.kind), n.head.get(1).map(|t| &t.kind)) else { continue };
+        if w != "translations" || code == "en" {
+            continue;
+        }
+        let k = match out.iter().position(|(c, _)| c == code) {
+            Some(k) => k,
+            None => {
+                out.push((code.clone(), Default::default()));
+                out.len() - 1
+            }
+        };
+        for p in n.body.as_deref().unwrap_or(&[]) {
+            if let Entry::Node(m) = p
+                && let [a, b, c] = m.head.as_slice()
+                && let (TokenKind::Str(a), TokenKind::Sym("="), TokenKind::Str(c)) = (&a.kind, &b.kind, &c.kind)
+            {
+                out[k].1.insert(a.clone(), c.clone());
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
     // What the host shares with every unit it mounts (`share "…"`): they are compiled with it.
     let shared_at = shared_path(tree, dirs);
@@ -694,7 +728,9 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
     let shared = shared.or_else(|| UNIT_HOST.with(|u| u.borrow().as_ref().and_then(|u| u.shared.clone())));
     let mut map: HashMap<Key, Loaded> = HashMap::default();
     let mut files = Vec::new();
-    for (_, key) in found {
+    // The scene's translations reach the units it mounts (a unit's own inner ones, the outer scene's).
+    let translations = if inside_unit { crate::units::host_translations() } else { Some(Arc::new(translations_in(tree))) };
+    crate::units::with_host_translations(translations, || for (_, key) in found {
         if map.contains_key(&key) {
             continue;
         }
@@ -736,7 +772,7 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
         let decls = interface_of(&key.0);
         let unit = unit.map(|eager| Arc::new(MountUnit { iface: eager.iface.clone(), eager: Some(eager), deferred: None }));
         map.insert(key, Loaded { unit, decls });
-    }
+    });
     MOUNTED_FILES.with(|m| {
         let mut m = m.borrow_mut();
         for f in files {

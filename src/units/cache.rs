@@ -96,13 +96,22 @@ pub fn key_for_shared(path: &Path, component: Option<&str>, shared: Option<&supe
 
 /// The key, and the shared names the unit is compiled with: those of `shared` its files mention.
 fn keyed_shared(path: &Path, component: Option<&str>, shared: Option<&super::Shared>) -> Option<(UnitKey, Option<super::Shared>)> {
+    keyed_with(path, component, shared).map(|(k, s, _)| (k, s))
+}
+
+/// `keyed_shared`, and the host's translations the unit is compiled with (`units::translations_read_by`).
+fn keyed_with(path: &Path, component: Option<&str>, shared: Option<&super::Shared>) -> Option<(UnitKey, Option<super::Shared>, Option<crate::scene::Translations>)> {
     let files = crate::language::unit_files::unit_files(path).ok()?;
     let mut files = with_mounts(path, files);
     let only = shared.map(|s| shared_read_by(&files, s));
+    let translations = super::host_translations().and_then(|t| super::translations_read_by(&files, &t));
     if let Some(s) = &only {
         files.push((s.path.clone(), format!("\0shared\0{}", s.text)));
     }
-    Some((key_of(&files, component)?, only))
+    if let Some(t) = &translations {
+        files.push((PathBuf::new(), super::translations_text(t)));
+    }
+    Some((key_of(&files, component)?, only, translations))
 }
 
 /// What of `shared` the unit made of `files` mentions: every word written in them (names and each
@@ -223,9 +232,12 @@ impl UnitCache {
             None => super::own_shared(path).transpose()?,
         };
         let shared = shared.or(own.as_ref());
-        match keyed_shared(path, component, shared) {
-            Some((key, only)) => self.load_keyed(path, component, Some(key), |p, c| super::compile_unit_shared(p, c, only.as_ref())),
-            None => self.load_keyed(path, component, None, |p, c| super::compile_unit_shared(p, c, shared)),
+        match keyed_with(path, component, shared) {
+            Some((key, only, tr)) => self.load_keyed(path, component, Some(key), |p, c| super::compiling_with_translations(tr, || super::compile_unit_shared(p, c, only.as_ref()))),
+            None => {
+                let tr = super::host_translations().map(|t| (*t).clone());
+                self.load_keyed(path, component, None, |p, c| super::compiling_with_translations(tr, || super::compile_unit_shared(p, c, shared)))
+            }
         }
     }
 

@@ -1,0 +1,9 @@
+// expect: ok
+language 0.14
+// Mounts tr_unit.plm with translations of its own (tests/units_compile.rs, track J).
+import "tr_lang.plm"
+scene TrHost {
+    surface { size: 200, 60 }
+    mount "tr_unit.plm" C() as a
+    text "Only the host says this" { at: 0, 30; size: 12; color: #ffffff }
+}

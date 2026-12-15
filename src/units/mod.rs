@@ -403,3 +403,81 @@ pub fn load_shared(path: &Path, component: Option<&str>, shared: Option<&Shared>
 pub fn load_with(path: &Path, component: Option<&str>, compile: impl FnOnce(&Path, Option<&str>) -> Result<UnitProto, String>) -> Result<Arc<UnitProto>, String> {
     cache::UnitCache::global().load_with(path, component, compile)
 }
+
+// ── the host's translations (track J) ───────────────────────────
+
+thread_local! {
+    /// The translations of the host whose units are being loaded (`with_host_translations`).
+    static HOST_TRANSLATIONS: std::cell::RefCell<Option<Arc<crate::scene::Translations>>> = const { std::cell::RefCell::new(None) };
+    /// The part of them the unit compiled now is compiled with (`cache::load_shared` sets it, the
+    /// unit's compile takes it).
+    static UNIT_TRANSLATIONS: std::cell::RefCell<Option<crate::scene::Translations>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (loading units) for a host with `translations`: each unit loaded in it is compiled with
+/// those of the host's texts it writes, and its `locale` is the host's (design-units.md, 7.4).
+pub fn with_host_translations<T>(translations: Option<Arc<crate::scene::Translations>>, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Arc<crate::scene::Translations>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let b = self.0.take();
+            HOST_TRANSLATIONS.with(|t| *t.borrow_mut() = b);
+        }
+    }
+    let _back = Back(HOST_TRANSLATIONS.with(|t| std::mem::replace(&mut *t.borrow_mut(), translations.filter(|t| !t.is_empty()))));
+    f()
+}
+
+pub(crate) fn host_translations() -> Option<Arc<crate::scene::Translations>> {
+    HOST_TRANSLATIONS.with(|t| t.borrow().clone())
+}
+
+/// Runs `compile` with `translations` for the unit it compiles (taken by its compile, so the units
+/// it mounts inside do not see them).
+pub(crate) fn compiling_with_translations<T>(translations: Option<crate::scene::Translations>, compile: impl FnOnce() -> T) -> T {
+    let before = UNIT_TRANSLATIONS.with(|t| std::mem::replace(&mut *t.borrow_mut(), translations));
+    let r = compile();
+    UNIT_TRANSLATIONS.with(|t| *t.borrow_mut() = before);
+    r
+}
+
+pub(crate) fn take_unit_translations() -> Option<crate::scene::Translations> {
+    UNIT_TRANSLATIONS.with(|t| t.borrow_mut().take())
+}
+
+/// What of the host's `all` a unit made of `files` is compiled with: every language, in the host's
+/// order (its `locale` is the host's, value for value), each with the texts its files write (as
+/// written, or with `\"` and `\\`: a text too many costs only a cache entry). `None` when it writes
+/// none of them and never names `locale`: then it is compiled as it would be alone.
+pub fn translations_read_by(files: &[(PathBuf, String)], all: &crate::scene::Translations) -> Option<crate::scene::Translations> {
+    let writes = |s: &str| {
+        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+        files.iter().any(|(_, t)| t.contains(s) || t.contains(&escaped))
+    };
+    let mut any = false;
+    let out: crate::scene::Translations = all
+        .iter()
+        .map(|(code, table)| {
+            let mine: std::collections::HashMap<String, String> = table.iter().filter(|(a, _)| writes(a)).map(|(a, b)| (a.clone(), b.clone())).collect();
+            any |= !mine.is_empty();
+            (code.clone(), mine)
+        })
+        .collect();
+    let names_locale = files.iter().any(|(_, t)| t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).any(|w| w == "locale"));
+    (any || names_locale).then_some(out)
+}
+
+/// `translations` as text, the same for the same tables: what a unit's key has of them.
+pub(crate) fn translations_text(translations: &crate::scene::Translations) -> String {
+    let mut text = String::from("\0translations\0");
+    for (code, table) in translations {
+        text.push_str(code);
+        text.push('\n');
+        let mut pairs: Vec<_> = table.iter().collect();
+        pairs.sort();
+        for (a, b) in pairs {
+            text.push_str(&format!("{a:?} = {b:?}\n"));
+        }
+    }
+    text
+}

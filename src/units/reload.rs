@@ -31,11 +31,14 @@ pub struct Mounted {
     pub host_files: Vec<PathBuf>,
     pub sources: Vec<UnitSource>,
     pub deferred: Vec<super::DeferredUnit>,
+    /// The scene's translations: a unit is compiled again with them, as the scene compiled it.
+    pub translations: Option<Arc<crate::scene::Translations>>,
 }
 
 impl Mounted {
     pub fn of(e: &Scene) -> Mounted {
-        Mounted { host_files: e.lazy.host_files.clone(), sources: e.lazy.unit_sources.clone(), deferred: e.lazy.deferred_units.clone() }
+        let translations = (!e.translations.is_empty() && !(e.lazy.unit_sources.is_empty() && e.lazy.deferred_units.is_empty())).then(|| Arc::new(e.translations.clone()));
+        Mounted { host_files: e.lazy.host_files.clone(), sources: e.lazy.unit_sources.clone(), deferred: e.lazy.deferred_units.clone(), translations }
     }
 }
 
@@ -153,7 +156,7 @@ pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
             (false, Ok(sh)) => sh,
             (false, Err(e)) => return Plan::Broken(e),
         };
-        let new = match super::load_shared(&s.path, Some(&s.component), shared.as_ref()) {
+        let new = match super::with_host_translations(m.translations.clone(), || super::load_shared(&s.path, Some(&s.component), shared.as_ref())) {
             Ok(u) => u,
             Err(e) => return Plan::Broken(e),
         };

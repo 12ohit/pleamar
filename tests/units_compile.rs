@@ -526,3 +526,50 @@ fn check_with_shared_names() {
     let (ok, said) = check_args(&[&scene_file("units_mount_one_iface.plm")]);
     assert!(ok, "{said}");
 }
+
+// ── Track J: an include in a unit, the host's language ──
+
+/// An `include` inside a library's component (a unit's, or a library the scene imports) is its part,
+/// put in place: it used to reach the compiler as a page mark and panic.
+#[test]
+fn an_include_inside_a_unit() {
+    let u = compiled("inc_unit.plm");
+    assert!(u.proto.instrs.iter().any(|i| matches!(i, pleamar::scene::Instr::Shape { .. } | pleamar::scene::Instr::Solid { .. })), "the part's box is in the unit");
+    let (ok, out, err) = check("inc_host.plm");
+    assert!(ok, "{out}{err}");
+}
+
+/// Mounted in a scene with translations, a unit is compiled with those of the texts it writes, its
+/// `locale` the scene's; alone, as before (and keyed apart).
+#[test]
+fn a_unit_speaks_its_hosts_language() {
+    use pleamar::scene::{Content, Instr};
+    let translations = || {
+        let mut es = std::collections::HashMap::new();
+        es.insert("Skip".to_owned(), "Omitir".to_owned());
+        es.insert("Only the host says this".to_owned(), "Solo la escena dice esto".to_owned());
+        std::sync::Arc::new(vec![("es".to_owned(), es)])
+    };
+    let translated = |u: &UnitProto| {
+        u.proto.instrs.iter().find_map(|i| match i {
+            Instr::Text { content, .. } => match &**content {
+                Content::Translated { versions, .. } => Some(versions.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" | ")),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let alone = units::load(&unit("tr_unit.plm"), Some("C")).expect("alone");
+    assert_eq!(translated(&alone), None);
+    let mounted = units::with_host_translations(Some(translations()), || units::load(&unit("tr_unit.plm"), Some("C"))).expect("with the host's");
+    let versions = translated(&mounted).expect("its text is translated");
+    assert!(versions.contains("Omitir") && !versions.contains("Solo"), "{versions}");
+    assert!(names(&mounted.proto.ext_facts).contains(&"locale"), "{:?}", names(&mounted.proto.ext_facts));
+    assert_ne!(alone.key, mounted.key, "a unit with the host's tables is another entry");
+    let (ok, out, err) = check("tr_host.plm");
+    assert!(ok, "{out}{err}");
+    // With tables of its own (it imports the language files): translated too, by the scene's `locale`.
+    let own = units::load(&unit("tr_own.plm"), Some("C")).expect("with its own tables");
+    assert!(translated(&own).is_some_and(|v| v.contains("Omitir")));
+    assert!(names(&own.proto.ext_facts).contains(&"locale"));
+}

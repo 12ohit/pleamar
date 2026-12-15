@@ -358,6 +358,7 @@ fn unknown_name(message: &str) -> Option<(&str, &'static str)> {
 /// Whether `name` is one every unit may read (`units::is_global`).
 pub(crate) fn is_global(name: &str) -> bool {
     always_facts().contains(&name)
+        || name == "locale"
         || matches!(name, "time" | "ticks" | "demo")
         || name.starts_with(super::compiler::LIVE_PREFIX)
         || crate::units::GLOBAL_PREFIXES.iter().any(|p| name.starts_with(p))
@@ -504,6 +505,8 @@ pub(crate) fn compile_unit(path: &Path, component: Option<&str>, shared: Option<
 }
 
 fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shared>) -> Result<UnitProto, String> {
+    // The host's translations of what it writes (`units::translations_read_by`), its own: taken here.
+    let translations = crate::units::take_unit_translations();
     // The library written for an include is not a file (`include_units`).
     let written = super::include_units::virtual_source(path);
     let whole = match &written {
@@ -602,7 +605,7 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     let host_source = lines.join("\n") + "\n";
 
     let _guard = HostGuard(UNIT_HOST.with(|u| u.borrow_mut().take()));
-    UNIT_HOST.with(|u| *u.borrow_mut() = Some(UnitHost { line: call_line, on_fact: format!("{ROWS}.0.on"), shared: shared.cloned(), ..Default::default() }));
+    UNIT_HOST.with(|u| *u.borrow_mut() = Some(UnitHost { line: call_line, on_fact: format!("{ROWS}.0.on"), shared: shared.cloned(), translations, ..Default::default() }));
     let host_s = host.to_string_lossy().into_owned();
     let read = super::read_with(&host_s, vec![(host.clone(), host_source)]);
     let state = UNIT_HOST.with(|u| u.borrow_mut().take()).unwrap_or_default();

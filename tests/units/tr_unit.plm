@@ -1,0 +1,8 @@
+// A unit with no translations of its own (tests/units_compile.rs, track J): mounted, it speaks its
+// host's language.
+library TrUnit {
+    component C() {
+        size: 100, 20
+        text "Skip" { at: 0, 0; size: 12; color: #ffffff }
+    }
+}

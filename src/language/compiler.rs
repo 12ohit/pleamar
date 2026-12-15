@@ -178,6 +178,9 @@ pub(crate) struct UnitHost {
     pub images: Vec<(String, u32)>,
     /// What the unit's host shares with it (`share "…"`), for the units it mounts itself too.
     pub shared: Option<crate::units::Shared>,
+    /// The translations of the scene that mounts the unit, of the texts it writes (`units::translations_read_by`):
+    /// its languages first, in that scene's order, so its `locale` is the scene's.
+    pub translations: Option<crate::scene::Translations>,
 }
 
 thread_local! {
@@ -5462,6 +5465,17 @@ impl<'a> Compiler<'a> {
             }
             if let Err(f) = self.translations_block(n) {
                 self.push_error(f);
+            }
+        }
+        // A unit's host: the languages of the scene that mounts it first, in its order, with what the
+        // unit's own tables say over them (a unit that imports `lang/*.plm` itself still can).
+        if let Some(host) = UNIT_HOST.with(|u| u.borrow().as_ref().and_then(|u| u.translations.clone())) {
+            let own = std::mem::replace(&mut self.translations, host);
+            for (code, table) in own {
+                match self.translations.iter().position(|(c, _)| *c == code) {
+                    Some(k) => self.translations[k].1.extend(table),
+                    None => self.translations.push((code, table)),
+                }
             }
         }
         if self.translations.is_empty() {

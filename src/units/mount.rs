@@ -225,6 +225,15 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
             (_, Some(_)) => None,
             _ => match name.strip_prefix("shared.") {
                 Some(bare) => shared_id(&site.shared_facts, bare).map(|f| f.0),
+                // A unit with translations of its own in a scene without any: the scene's `locale`
+                // is made, at its first language (`en`).
+                None if name == "locale" && !names.facts.contains_key("locale") => match new_facts.iter().position(|(n, _)| n == "locale") {
+                    Some(k) => Some(fact_at + k as u32),
+                    None => {
+                        new_facts.push(("locale".to_owned(), 0.0));
+                        Some(fact_at + new_facts.len() as u32 - 1)
+                    }
+                },
                 None => names.facts.get(name.as_str()).copied(),
             },
         };
