@@ -2756,7 +2756,15 @@ impl<'a> Compiler<'a> {
     }
     fn zone(&self, c: &mut Cur) -> R<ZoneId> {
         let written = c.tokens.get(c.i).map_or(0, |t| t.line) / super::PER_FILE;
-        let n = self.global(&c.id("the name of a shape or a zone")?);
+        let local = c.id("the name of a shape or a zone")?;
+        let mut n = self.global(&local);
+        // An `input`'s zone in a copy: its text's name with the copy's mark (`input_field`).
+        if self.texts.contains_key(&n) {
+            let marked = format!("{}{}", self.interpolate(&local), self.copy_suffix());
+            if marked != n && self.zone_named(&marked).is_some() {
+                n = marked;
+            }
+        }
         match self.zone_named(&n) {
             Some(z) => {
                 // Two zones of that name in this copy: the one written in the rule's own file.
@@ -6338,7 +6346,20 @@ impl<'a> Compiler<'a> {
         let height: Expr = height_of.clone().unwrap_or(Expr::K(line * lines as f32));
         // Its zone: pressing it focuses it, and over it the cursor is the typing one.
         // It is named like the text: `on drop query`, `on enter query`.
+        let written = self.interpolate(&local);
+        let before = self.scopes.last().and_then(|e| e.alias.get(&written).cloned());
         let zone = self.declare_zone(&local);
+        // In a copy (a component's, a `for`'s row, a unit's) the zone carries the copy's mark
+        // (`query#F1`), and the name is still the text's after it: `on submit query`, `query = ""`
+        // and `focus query` look for the text (`zone` finds the zone by its mark).
+        if self.scopes.last().and_then(|e| e.alias.get(&written)).is_some_and(|g| self.texts.get(g) != Some(&text)) {
+            if let Some(e) = self.last_scope_mut() {
+                match before {
+                    Some(b) => e.alias.insert(written, b),
+                    None => e.alias.remove(&written),
+                };
+            }
+        }
         self.candidates.push(Candidate { line: n.line,
             name: zone.clone(),
             at: self.e.instrs.len(),
