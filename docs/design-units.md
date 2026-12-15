@@ -645,3 +645,67 @@ on first use. Transparent include units retain their existing compile and fallba
 checks the host with the interfaces in scope. `--grammar` lists the flag under `check_options`.
 Detached blocks still go back to their free lists after the grace period. Loaded prototypes
 remain resident for reuse.
+
+## 11. What a unit costs (track I, 2026-12-15)
+
+In a self-building app an agent can make a unit that looks right and is too dear to draw: a clock whose
+spring never rests, a list of a thousand boxes, a shader on every row. The engine says what each unit
+costs, by its name (`as NAME`; a value mount's candidates each by theirs; a mount without `as` by its
+site's), all its instances together. Code: `src/cost.rs`.
+
+**To hold** — what one instance puts in the scene: instructions, properties (and how many have a
+spring), behaviors (binds, follows; and how many move by themselves every round they are seen: `blink`,
+`wave`, a spin, a gaze), rules, zones, facts, and roughly the bytes of those entries (a floor: what an
+expression points to is not counted). `pleamar --check host.plm` prints a line for each unit the host
+mounts, with its sites (one per mount, one per row for a mount inside a list's rows):
+
+```
+cost   · piece21 (pieces/beat/beat.plm): 212 instructions, 40 properties (3 with a spring), 18 behaviors (1 moving by itself), 3 rules, 5 zones, 0 facts · ~61 KB each · 160 sites in rows
+```
+
+and `pleamar --check pieces/beat/beat.plm` (a unit alone) the same for its component. A unit mounted
+`deferred` (F5) under `--check --host-only` says `not compiled yet`.
+
+**To run** — measured only while someone asks, over the scene's socket (the same one as `describe`,
+`probe`; `pleamar --say SCENE …`):
+
+| said | answer |
+|---|---|
+| `cost` | not measuring: starts, and says so; measuring: what each unit cost since it started (it goes on) |
+| `cost 3s` | starts again, measures three seconds (the socket's thread waits), says it and stops |
+| `cost stop` | says it and stops (`not measuring` if it was not) |
+| `… json` | the same as one JSON object, for a program |
+
+Nobody asking for a minute (`cost::IDLE_STOP`), it stops by itself. While it measures, the render notes:
+
+- **rules and behaviors**: whose each one it works out is known by its index (the instance's block, worked
+  out again when an instance comes or goes); the time is taken where a stretch of one unit's work starts
+  and ends (so a run of one unit's binds is one clock reading, not one per bind) — in the binds before
+  the rules, the rules, the behaviors, and the binds after the springs;
+- **springs**: the step's time, shared by how many of each unit's springs may move;
+- **drawing**: the instructions of each unit the drawing put together (not those copied from the frame
+  before), and the time of putting it together shared by them; painting on the card is not attributed;
+- **wakeups**: in each round, which unit's motion, where something sees it, kept the window going round (a
+  spring not at rest, a blink, a wave, a spin): `awake_per_s` is how many rounds a second it alone would
+  have asked for. A clock that only changes once a second is an appointment, not a wakeup.
+
+Per unit: `instances` now and `most`, `on_s` (seconds some instance was attached), `ms_frame` (its work per
+round of the window, averaged over all rounds), `ms_working` (per round it did something in), `ms_max` (the
+dearest round), `ms_second`, the parts per round (`ms_logic`, `ms_springs`, `ms_drawing`), `awake_per_s`,
+`worked_per_s`, counts (`rules`, `behaviors`, `spring_steps`, `drawn`) and `holds` (as `--check` says it).
+For the window: `seconds`, `rounds`, `frames` (rounds that put a drawing together), `ms_round`.
+
+```
+$ pleamar --say ola cost 3s
+cost · 3.0 s measured · 180 rounds (60.0 a second), 180 drew a frame · a round 2.41 ms
+piece21 (pieces/beat/beat.plm) · 1 instance now (1 at most), on 3.0 s · 0.412 ms a round (rules and behaviors 0.120, springs 0.002, drawing 0.290), 0.412 in the rounds it works, 0.700 at most · kept the window going 60.0 rounds a second · each holds …
+```
+
+**Overhead.** Off (`None`), each place costs one test of an `Option`. On, a clock reading where the owner
+of the work changes, a count per rule/behavior/instruction worked on, and the owners worked out again when
+an instance comes or goes (one `u16` per rule, behavior, property and instruction of the scene). Measured
+on ola's window with `release-tools/chatrows-rig`: see the track's report.
+
+A host app tells the agent who made a unit when it is over its budget (ola: `engine/agent/unitcost.py`
+for the budgets and the words, `watch_unit_costs` in `hub.py` for when it asks). Not yet: a unit's Luau logic's own time (it runs on the logic's thread: `LuauScript` could
+time each plugin's handlers the same way), and a `cost` query from the scene's own logic.

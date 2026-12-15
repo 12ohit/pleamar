@@ -1,0 +1,8 @@
+// A unit that rests: drawn once, nothing of it moves by itself (tests/unit_cost.rs).
+library CostStill {
+    component Piece() {
+        size: 60, 60
+        box { from: 0, 0; size: 60, 60; corner: 6; color: #30261c }
+        text "still" { at: 30, 30; anchor: center; size: 10; color: #ffffff }
+    }
+}

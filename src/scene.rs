@@ -4785,6 +4785,8 @@ pub enum ToRender {
     /// `pleamar --report`: measure every frame from now (`None`), or answer
     /// with what was measured and stop (`Some`).
     Probe(Option<std::sync::mpsc::Sender<String>>),
+    /// `cost`: what each mounted unit costs, measured from now, or said (`crate::cost`).
+    Cost(crate::cost::Ask),
     /// Something has been dropped on it, dragged from another application: (type, content).
     Dropped(String, String),
     /// What the compositor inside the scene has to say.
