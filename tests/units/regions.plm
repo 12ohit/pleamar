@@ -1,0 +1,20 @@
+// What a region of a window needs, inside a unit (tests/units_regions.rs): `z:` groups drawn by
+// their `z`, not as written, a window's own bar (`handle: self`) and a key heard by the whole scene.
+library Regions {
+    fact hits = 0
+    fact keys = 0
+    component Bar(width: number = 300) {
+        size: width, 40
+        group { size: width, 40
+            group { z: 5
+                box { from: 10, 10; size: 20, 20; color: #ff0000 }
+            }
+            group { z: 1
+                box { from: 0, 0; size: width, 40; color: #223344 }
+            }
+            zone box bar { from: 0, 0; size: width, 40; handle: self }
+            on press bar { hits = hits + 1 }
+            on key F9 { keys = keys + 1 }
+        }
+    }
+}

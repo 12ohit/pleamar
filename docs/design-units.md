@@ -350,6 +350,15 @@ library Thread {
   `nested_in_rows_with_parameters_while_and_a_value`, `a_change_in_a_unit_of_the_rows_swaps_the_outer_alone`);
   the imported-library logic: `an_imported_librarys_logic_runs_when_the_unit_is_mounted`.
 
+### 7.3 A region of a window as a unit (track D, 2026-12-15)
+
+A window's own bar, a side panel or a status strip can each be a unit: what such a region needs works inside
+one as written inline. A `z:` group is part of the prototype (`LazyProto::zblocks`, its `z` read as any
+expression of the unit), a zone keeps `handle: self` (`ZoneRare::handle`, copied with the zone: a press and a
+move carry the window, two presses never do), and `on key …` in the unit is a rule of the prototype, heard by
+the whole scene by each instance attached. A film says `film   · the window is carried
+(edges N)` where a compositor would take the window. Film: `tests/units_regions.rs`.
+
 ## 8. Includes as units (track N, 2026-12-12)
 
 An `include "chat/launcher.plm"` of the scene's body (or of a `group` of it) is a **transparent unit**: the part's
