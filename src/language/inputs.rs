@@ -70,6 +70,11 @@ pub fn real(path: &Path) -> std::borrow::Cow<'_, Path> {
     }
 }
 
+/// `path` made whole as a reading makes it (`PLEAMAR_READ_FROM` too), not noted.
+pub fn made_whole(path: &Path) -> std::io::Result<PathBuf> {
+    whole(path)
+}
+
 fn whole(path: &Path) -> std::io::Result<PathBuf> {
     match read_from() {
         Some(e) => e.whole(path),

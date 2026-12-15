@@ -498,7 +498,12 @@ fn parse_interface(path: &Path, component: &str, shared: Option<PathBuf>) -> (De
         relocate(d, 1, 1);
     }
     // Compare the declarations the host consumes, including types and defaults inside model blocks.
-    let fingerprint = format!("{iface:?}{decls:?}{imported_decls:?}");
+    // Its paths from the unit's folder: a scene kept apart from its folder (`scene_cache`) and read
+    // in another has the same interface there.
+    let mut fingerprint = format!("{iface:?}{decls:?}{imported_decls:?}");
+    if let Some(dir) = path.parent().map(|d| d.to_string_lossy().into_owned()).filter(|d| d.len() > 1) {
+        fingerprint = fingerprint.replace(&dir, "<unit>");
+    }
     source.interface = crate::scene_cache::quick_hash(0, fingerprint.as_bytes());
     for (name, nodes) in imported_decls {
         // Imported logic has a separate plugin prefix (NAME__LIB), like the eager mount.
