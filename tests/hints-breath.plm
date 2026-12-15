@@ -1,0 +1,29 @@
+// expect: ok
+// A list that breathes: its group moves 0.7 px five times a second, as a list boiling with its
+// outline does. Six zones on "asd": every chord has two letters (`tests/hints_walk.rs`).
+scene HintsBreath {
+    surface { size: 420, 300 }
+    fact got = 0
+    fact b = 0
+    every 200ms { b = 1 - b }
+    group {
+        move: 0, 0.7 * b
+        zone box z1 { from: 30, 20; size: 160, 30; label: "1" }
+        zone box z2 { from: 30, 60; size: 160, 30; label: "2" }
+        zone box z3 { from: 30, 100; size: 160, 30; label: "3" }
+        zone box z4 { from: 30, 140; size: 160, 30; label: "4" }
+        zone box z5 { from: 30, 180; size: 160, 30; label: "5" }
+        zone box z6 { from: 30, 220; size: 160, 30; label: "6" }
+    }
+    on press z1 { got = 1 }
+    on press z2 { got = 2 }
+    on press z3 { got = 3 }
+    on press z4 { got = 4 }
+    on press z5 { got = 5 }
+    on press z6 { got = 6 }
+    hints walk { keys: "asd"; max: 16 }
+    for h in walk {
+        box { from: h.x - 11, h.y - 8; size: 22, 16; corner: 8; color: #9ed6bd }
+        text "{upper(h.key)}" { at: h.x, h.y; anchor: center; size: 10; color: #10161a }
+    }
+}

@@ -236,3 +236,32 @@ fn the_walk_offers_only_what_a_press_lands_on() {
     assert!(got.contains(&5.0) && got.contains(&9.0), "the half one and the card were pressed: {got:?}");
     assert_eq!(frames.last().unwrap()[1], 7.0, "the button under the rows out of sight was pressed");
 }
+
+#[test]
+#[ignore = "films with a graphics card (a minute in debug on a software one); run with --ignored"]
+fn a_list_breathing_keeps_a_chord_half_typed() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // Each breath moved the boxes by less than a pixel, and the walk was read again on each one:
+    // the `s` typed was forgotten before the `a`, and `sa` pressed nothing.
+    let (frames, said) = film("hints-breath.plm", "got", "emit:walk@300 key:s@1000 key:a@1350");
+    assert!(said.contains("hints · 6 zones"), "{said}");
+    assert!(!said.contains("walked again"), "{said}");
+    assert_eq!(frames.last().unwrap()[0], 3.0, "`sa` did not press the third row: {said}");
+}
+
+#[test]
+#[ignore = "films with a graphics card (a minute in debug on a software one); run with --ignored"]
+fn a_list_easing_in_is_walked_again_once_and_keeps_a_chord() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // The last pixels of its way come a little each frame: read again on each of them, the walk
+    // was redone several times, and the `s` typed then was lost each time.
+    let (frames, said) = film_for("hints-slide.plm", "got", "emit:walk@300 emit:slide@500 key:s@1700 key:a@2050", "4");
+    assert_eq!(said.matches("walked again").count(), 1, "{said}");
+    assert_eq!(frames.last().unwrap()[0], 3.0, "`sa` did not press the third row: {said}");
+}

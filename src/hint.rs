@@ -154,9 +154,15 @@ impl Walking {
         let boxes: Vec<[f32; 4]> = boxes.into_iter().take(zones.len()).collect();
         let ids = ids.into_iter().take(zones.len()).collect();
         self.spots = label_spots(&boxes);
+        //  Walked again over the same zones (they moved, and settled): the chords are the same, so
+        //  a first letter already typed still means what it meant, and is kept with its wait.
+        let same = self.hint == Some(h) && self.zones == zones && self.chords == chords;
         self.hint = Some(h);
         self.picked = false;
-        self.typed.clear();
+        if !same {
+            self.typed.clear();
+            self.until = None;
+        }
         self.zones = zones;
         self.chords = chords;
         self.boxes = boxes;
@@ -164,7 +170,6 @@ impl Walking {
         self.wait = hint.wait;
         // It waits for a person, not for a clock: the badges stay until a chord
         // is typed or Escape. `wait` only times a half-typed prefix.
-        self.until = None;
         n
     }
 

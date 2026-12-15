@@ -623,10 +623,10 @@ pub fn run(
     // been typed, and the zone that was picked and waits for its press.
     let mut walking = crate::hint::Walking::default();
     let mut hint_wanted: Option<usize> = None;
-    // What it walked, as its boxes were last round, and whether they moved: once they settle,
-    // the walking is done again over the new ones (a page scrolled, a list grew).
+    // What it walked, as its boxes were when they last moved, and when that was: once they have
+    // been still a moment, the walking is done again over the new ones (a page scrolled, a list grew).
     let mut hint_seen: Vec<Option<[f32; 4]>> = Vec::new();
-    let mut hint_moved = false;
+    let mut hint_moved: Option<Instant> = None;
     let mut hint_pick: Option<usize> = None;
     let mut hint_reply: Option<std::sync::mpsc::Receiver<String>> = None;
     // The key that picked a zone, and whether its press is one to hold: a chord is a hand's
@@ -1405,7 +1405,7 @@ pub fn run(
                     // down with it, and no pick of it is pressed in this one.
                     walking.forget();
                     hint_seen.clear();
-                    hint_moved = false;
+                    hint_moved = None;
                     hint_pick = None;
                     hint_pick_key = None;
                     hint_pick_holds = false;
@@ -2902,7 +2902,7 @@ pub fn run(
                         // Its boxes as they are now: emptied, the next round took them all for
                         // moved and walked it again for nothing (forgetting a first letter typed).
                         hint_seen = walking.zones().iter().map(|k| bounds.get(*k).copied().flatten()).collect();
-                        hint_moved = false;
+                        hint_moved = None;
                         // The walking needs the keyboard: with `on_demand` the compositor only
                         // gives it with a click, and a walk started from a key bind has had
                         // none —Esc did not cancel it and the letters went to the window
@@ -4015,12 +4015,24 @@ pub fn run(
         }
 
         if walking.on() && let Some(h) = walking.current() {
-            let now: Vec<Option<[f32; 4]>> = walking.zones().iter().map(|k| zone_memo.bounds.get(*k).copied().flatten()).collect();
-            if offered_moved(&hint_seen, &now) {
-                hint_seen = now;
-                hint_moved = true;
-            } else if hint_moved {
-                hint_moved = false;
+            // Still means no box went past a hair for `HINT_STILL`: a panel easing in creeps the
+            // last pixels of its way a little each frame, and read again on each of them it was walked
+            // again five times on its way in (a chord half typed lost each time).
+            const HINT_STILL: Duration = Duration::from_millis(120);
+            let boxes: Vec<Option<[f32; 4]>> = walking.zones().iter().map(|k| zone_memo.bounds.get(*k).copied().flatten()).collect();
+            if offered_moved(&hint_seen, &boxes) {
+                hint_seen = boxes;
+                hint_moved = Some(now);
+                appointments.push(now + HINT_STILL);
+            } else if let Some(since) = hint_moved
+                && now.duration_since(since) < HINT_STILL
+            {
+                appointments.push(since + HINT_STILL);
+            } else if hint_moved.is_some() {
+                hint_moved = None;
+                //  Read again where they are now, not where they were when they last moved: the
+                //  pixel or two of their way left after that is not another move.
+                hint_seen = boxes;
                 let limit = scene.hints.get(h).and_then(|x| x.model.as_ref()).map_or(16, |m| m.rows.len());
                 let shown: Vec<[f32; 4]> = sheets.iter().filter(|s| s.open).map(|s| s.view.bounds()).collect();
                 let c2 = Ctx { props: &props, facts: &facts, seen: None };
