@@ -426,6 +426,25 @@ impl<'a> ser::Serializer for &'a mut Writer {
         self.len(len)?;
         Ok(MapWriter { w: self, entries: Vec::new(), key: None })
     }
+    /// A map (`HashMap`, `BTreeMap`): its keys first, apart, to put the entries in the order of their
+    /// bytes, and then each value written in that order, in place. A value written apart and moved
+    /// would number the shared nodes it meets (`Kid`, `shared`) in one order and be read in another:
+    /// a node read by its number before the one that makes it (`LazyBranches::nested`, a unit's sites).
+    fn collect_map<K: Serialize, V: Serialize, I: IntoIterator<Item = (K, V)>>(self, iter: I) -> R<()> {
+        let mut entries = Vec::new();
+        for (k, v) in iter {
+            let mut w = Writer { out: Vec::new() };
+            k.serialize(&mut w)?;
+            entries.push((w.out, v));
+        }
+        self.varint(entries.len() as u64);
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in entries {
+            self.out.extend_from_slice(&k);
+            v.serialize(&mut *self)?;
+        }
+        Ok(())
+    }
     fn serialize_struct(self, _: &'static str, _: usize) -> R<Self> {
         Ok(self)
     }

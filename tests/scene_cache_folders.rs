@@ -19,6 +19,10 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn check(dir: &Path, scene: &Path, from: &Path) -> String {
+    check_with(dir, scene, from, &[])
+}
+
+fn check_with(dir: &Path, scene: &Path, from: &Path, extra: &[(&str, &str)]) -> String {
     let home = dir.join("home");
     let mut c = Command::new(env!("CARGO_BIN_EXE_pleamar"));
     c.env_clear();
@@ -27,6 +31,7 @@ fn check(dir: &Path, scene: &Path, from: &Path) -> String {
             c.env(keep, v);
         }
     }
+    c.envs(extra.iter().copied());
     let done = c
         .current_dir(from)
         .env("HOME", &home)
@@ -168,5 +173,44 @@ fn a_folder_named_in_another_way_keeps_its_scene_by_its_folder() {
     assert!(first.contains("by its folder"), "{first}");
     let again = check(&dir, &a.join("app.plm"), &dir);
     assert!(hit(&again), "read back in its own folder: {again}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A host mounting several units, each mounting an inner unit twice under `show:` conditions
+/// (`LazyBranches::nested`: a map whose sites hold expressions shared with the rest of the scene). The map's entries are written in
+/// the order of their keys; its values were written apart and moved, so the shared nodes in them
+/// were numbered in one order and read in another: the second check said `let go (a node numbered
+/// before it was read)` and compiled everything again. Now it is read back, and written again it
+/// is the same bytes.
+#[test]
+fn nested_units_are_read_back_as_written() {
+    let dir = scratch("nested");
+    let root = dir.join("app");
+    std::fs::create_dir_all(root.join("cards")).unwrap();
+    std::fs::create_dir_all(root.join("faces")).unwrap();
+    std::fs::write(
+        root.join("faces/face.plm"),
+        "library Face {\n    fact n = 0\n    component Face(tone: number = 1) {\n        size: 40, 40\n        box { from: 0, 0; size: 40, 40; corner: 20; color: rgb(0.2 * tone, 0.4, 0.6) }\n        text \"{n, 0}\" { at: 20, 20; anchor: center; size: 10; color: #ffffff }\n    }\n}\n",
+    )
+    .unwrap();
+    let mut host = String::from("language 0.14\nscene Nested {\n    surface { size: 400, 400 }\n    fact on = 1\n    column { at: 0, 0; gap: 4\n");
+    for k in 0..4 {
+        std::fs::write(
+            root.join(format!("cards/card{k}.plm")),
+            format!(
+                "library Card{k} {{\n    fact open = 1\n    fact mode = 0\n    component Card(w: number = 300) {{\n        size: w, 50\n        column {{ show: open > 0 and w > 10\n            row {{ gap: 4; show: mode < 3 or w > 100\n                group {{ pivot: 0, 0; scale: 0.52; size: 46, 46; show: mode == 0;  mount \"../faces/face.plm\" Face(tone: w / 300) as a }}\n                box {{ from: 0, 0; size: w - 100, 40; color: #22334{k} }}\n                group {{ pivot: 0, 0; scale: 0.39; size: 46, 46; show: mode != 0 and w > 50;  mount \"../faces/face.plm\" Face(tone: {k}) while open > 0 as b }}\n            }}\n        }}\n    }}\n}}\n"
+            ),
+        )
+        .unwrap();
+        host.push_str(&format!("        mount \"cards/card{k}.plm\" Card(w: 300 - {k} * 10) while on > 0 as c{k}\n"));
+    }
+    host.push_str("    }\n}\n");
+    std::fs::write(root.join("app.plm"), host).unwrap();
+    let verify = [("PLEAMAR_SCENE_CACHE_VERIFY", "1")];
+    let first = check_with(&dir, &root.join("app.plm"), &root, &verify);
+    assert!(!hit(&first), "{first}");
+    assert!(first.contains(": verified: read back, it writes the same"), "written again, other bytes: {first}");
+    let second = check_with(&dir, &root.join("app.plm"), &root, &verify);
+    assert!(hit(&second) && !second.contains("let go"), "not read back: {second}");
     let _ = std::fs::remove_dir_all(&dir);
 }
