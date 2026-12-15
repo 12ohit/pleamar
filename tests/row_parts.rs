@@ -109,3 +109,77 @@ fn a_piece_cut_is_the_same_frame_by_frame() {
     for k in 0..20 { script += &format!(" wheel-@{}", 4000 + k * 35); }
     same("units_parts", &script, "5.5");
 }
+
+/// The largest row stamped (`attach slot N (row N, …) … (M instrs`) in `log`.
+fn row_instrs(log: &str) -> usize {
+    log.lines().filter(|l| l.contains("· attach slot") && l.contains("(row ")).filter_map(|l| l.rsplit_once(" instrs").and_then(|(a, _)| a.rsplit_once('(')).and_then(|(_, n)| n.parse::<usize>().ok())).max().unwrap_or(0)
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_scene_read_again_is_cut_too() {
+    if !has_card() { return; }
+    // A scratch copy, saved once its rows are made: the scene read again stamps its rows as cut as
+    // the first one did (only the first was cut, and after a save every row was stamped whole).
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("row-parts-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    for d in [".config", ".cache", ".local/share", ".local/state", "run"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    std::fs::create_dir_all(dir.join("frames")).unwrap();
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for f in ["row_parts.plm", "row_parts.luau"] {
+        std::fs::copy(here.join(f), dir.join(f)).unwrap();
+    }
+    let mut c = Command::new(env!("CARGO_BIN_EXE_pleamar"));
+    c.env_clear();
+    for keep in ["PATH", "LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "LIBGL_ALWAYS_SOFTWARE", "WGPU_BACKEND", "WGPU_ADAPTER_NAME"] {
+        if let Some(v) = std::env::var_os(keep) {
+            c.env(keep, v);
+        }
+    }
+    c.env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("PLEAMAR_SOCKETS", home.join("run"))
+        .env("PLEAMAR_NO_SKILL_REFRESH", "1")
+        .env("PLEAMAR_READ_AHEAD", "off")
+        .env("PLEAMAR_LAZY_ROWS_SECS", "0.3");
+    c.arg("--scene").arg(dir.join("row_parts.plm")).arg("--film").arg(dir.join("frames")).args(["--no-hud", "--seconds", "20000", "--fps", "4"]);
+    let mut child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().expect("pleamar runs");
+    let (mut before, mut after, mut saved, mut read_again) = (String::new(), String::new(), false, false);
+    let started = std::time::Instant::now();
+    use std::io::BufRead;
+    for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        if read_again {
+            after.push_str(&line);
+            after.push('\n');
+        } else {
+            before.push_str(&line);
+            before.push('\n');
+        }
+        if !saved && line.contains("· attach slot") {
+            saved = true;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let p = dir.join("row_parts.plm");
+            let s = std::fs::read_to_string(&p).unwrap().replacen("fact picked = 0", "fact picked = 0\n    fact saved_once = 0", 1);
+            std::fs::write(&p, s).unwrap();
+        }
+        read_again |= line.starts_with("reload ·") && line.contains(" read in ");
+        if (read_again && row_instrs(&after) > 0) || started.elapsed().as_secs() > 60 {
+            break;
+        }
+    }
+    // Ours: stopped by its own PID.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(read_again, "the scene was not read again:\n{before}");
+    let (first, again) = (row_instrs(&before), row_instrs(&after));
+    println!("a row stamped: {first} instructions at first, {again} read again");
+    assert!(first > 0 && again == first, "a row stamped {again} instructions after a save, {first} before:\n{after}");
+}
