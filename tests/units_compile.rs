@@ -573,3 +573,10 @@ fn a_unit_speaks_its_hosts_language() {
     assert!(translated(&own).is_some_and(|v| v.contains("Omitir")));
     assert!(names(&own.proto.ext_facts).contains(&"locale"));
 }
+
+/// A mount's `while` may read the unit's arguments by their names (a word the host does not have).
+#[test]
+fn a_mounts_while_reads_its_arguments() {
+    let (ok, out, err) = check("while_param_host.plm");
+    assert!(ok, "{out}{err}");
+}

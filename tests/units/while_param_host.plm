@@ -1,0 +1,13 @@
+// expect: ok
+language 0.14
+// A mount's `while` reading the unit's parameter by its name (tests/units_compile.rs, track J): `room`
+// is not the host's, so it is the argument's expression (`m.w`, in each row).
+scene WhileParam {
+    surface { size: 200, 200 }
+    model rows max 4 { w: number }
+    column {
+        for m in rows {
+            mount "box.plm" Piece(room: m.w) while room > 10 as p
+        }
+    }
+}

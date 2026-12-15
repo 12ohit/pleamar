@@ -938,7 +938,7 @@ impl<'a> Compiler<'a> {
             None => format!("mount{}", self.mounts.sites),
         };
         self.mounts.sites += 1;
-        let (when, row) = self.mount_condition(n, w.when)?;
+        let (when, row) = self.mount_condition(n, w.when, &w.args)?;
         let row = row.filter(|_| !self.in_unit_host_row());
         let b = self.bind(n, &w.args, name, &key, &unit, true)?;
         let slot = self.emit_lazy_slot(n, PENDING, when);
@@ -966,7 +966,7 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         if !self.lazy.row_proto && !(in_unit && self.lazy.in_proto) { stamp::refuse("it mounts a unit"); }
-        let (when, row) = self.mount_condition(n, w.when)?;
+        let (when, row) = self.mount_condition(n, w.when, &w.args)?;
         let row = row.filter(|_| !self.in_unit_host_row());
         let (selector, text_selector) = self.selector(value.selector, n)?;
         let found = PRELOADED.with(|p| p.borrow().clone());
@@ -1023,15 +1023,38 @@ impl<'a> Compiler<'a> {
 
     /// The `while` of a mount (or of a value mount) and its row: what a site is shown while, and
     /// the row it is in (section 3; `inside` below is the pages and panels around it).
-    fn mount_condition(&mut self, n: &'a Node, when_tokens: Option<&'a [Token]>) -> R<(Expr, Option<usize>)> {
-        let mut when = match when_tokens {
-            Some(tokens) => {
-                let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
-                let mut cur = Cur::new(tokens, l, c);
-                let e = self.expr(&mut cur)?;
-                cur.expect_end()?;
-                e.clamp(0.0, 1.0)
+    /// A mount's `while`, read in the host. A word of it the host does not know that is one of the
+    /// mount's arguments is that argument's expression: `mount "c.plm" Card(n: m.count) while n > 0`.
+    fn mount_while_expr(&mut self, n: &'a Node, tokens: &[Token], args: &[(String, &'a [Token], usize, usize)]) -> R<Expr> {
+        let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
+        let read = |o: &mut Self, tokens: &[Token]| -> R<Expr> {
+            let mut cur = Cur::new(tokens, l, c);
+            let e = o.expr(&mut cur)?;
+            cur.expect_end()?;
+            Ok(e)
+        };
+        let first = read(self, tokens);
+        let named = |t: &Token| matches!(&t.kind, TokenKind::Id(w) if args.iter().any(|a| a.0 == *w));
+        if first.is_ok() || !tokens.iter().any(named) {
+            return first;
+        }
+        let mut given = Vec::with_capacity(tokens.len() + 8);
+        for t in tokens {
+            match args.iter().find(|a| matches!(&t.kind, TokenKind::Id(w) if a.0 == *w)) {
+                Some(a) => {
+                    given.push(Token { kind: TokenKind::Sym("("), line: t.line, col: t.col });
+                    given.extend(a.1.iter().cloned());
+                    given.push(Token { kind: TokenKind::Sym(")"), line: t.line, col: t.col });
+                }
+                None => given.push(t.clone()),
             }
+        }
+        read(self, &given).or(first)
+    }
+
+    fn mount_condition(&mut self, n: &'a Node, when_tokens: Option<&'a [Token]>, args: &[(String, &'a [Token], usize, usize)]) -> R<(Expr, Option<usize>)> {
+        let mut when = match when_tokens {
+            Some(tokens) => self.mount_while_expr(n, tokens, args)?.clamp(0.0, 1.0),
             None => Expr::K(1.0),
         };
         let row_idx = self.scopes.iter().rposition(|s| s.row_of.is_some());
@@ -1390,12 +1413,9 @@ impl<'a> Compiler<'a> {
         if !is_mount(n) {
             return Ok(None);
         }
-        let Some(tokens) = self.written_mount(n)?.when else { return Ok(None) };
-        let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
-        let mut cur = Cur::new(tokens, l, c);
-        let e = self.expr(&mut cur)?;
-        cur.expect_end()?;
-        Ok(Some(e))
+        let w = self.written_mount(n)?;
+        let Some(tokens) = w.when else { return Ok(None) };
+        self.mount_while_expr(n, tokens, &w.args).map(Some)
     }
 
     /// The host's name of the instance `name`'s interface name `bare` (`count`, `items.3.v`): as
