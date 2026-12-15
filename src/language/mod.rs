@@ -358,7 +358,14 @@ impl Reader {
             self.surnames.push((target.clone(), surname.clone()));
             self.open_stack.push(target.clone());
             let number = self.files.len();
-            let theirs = self.open(&target)?;
+            let mut theirs = self.open(&target)?;
+            // An `include` inside the library (in a component) is its part, put there as in a scene;
+            // the imports its part's file carries are the library's (and so a unit's files, its key).
+            let (hoisted, level) = (std::mem::take(&mut self.hoisted), std::mem::replace(&mut self.scene_level, false));
+            let resolved = self.resolve_includes(&target, &mut theirs);
+            self.scene_level = level;
+            theirs.splice(0..0, std::mem::replace(&mut self.hoisted, hoisted));
+            resolved?;
             let theirs = self.resolve_imports(&target, theirs, brought)?;
             self.open_stack.pop();
             let [tree::Entry::Node(b)] = theirs.as_slice() else {

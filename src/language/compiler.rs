@@ -2072,6 +2072,11 @@ impl<'a> Compiler<'a> {
             Some(TokenKind::Str(w)) => w.clone(),
             _ => String::new(),
         };
+        // An `include` the reader did not put in place (it never should): said, not a page.
+        if n.head.len() < 4 {
+            self.push_error(CompileError::at(n.line, n.col, format!("this include of '{file}' was not read in: an include goes in a scene, a part or a library's component")));
+            return;
+        }
         let keep_at = n.head.iter().position(|t| matches!(&t.kind, TokenKind::Id(w) if w == "keep")).unwrap_or(n.head.len());
         let keep = match n.head.get(keep_at + 1).map(|t| &t.kind) {
             Some(TokenKind::Dur(d)) => Some(*d),

@@ -1,0 +1,4 @@
+// Included by inc_unit.plm inside its component (tests/units_compile.rs, track J).
+part Stripe {
+    box { from: 0, 0; size: 5, 5; color: #000000 }
+}
