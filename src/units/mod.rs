@@ -225,15 +225,29 @@ pub struct UnitProto {
     /// disk; `key` is this one with `assets` (the same when it carries none).
     #[serde(default)]
     pub files_key: Option<UnitKey>,
+    /// The units it mounts itself (`docs/design-units.md` 7.2), each compiled alone, and where:
+    /// a site per `mount` written in it (in its own `for`, one per row), over its own numbers as
+    /// its proto's (`row_*` map an inner unit's names to its own ids or its `ext_*`, `proto` and a
+    /// candidate's `proto` are places in `inner`; an inner unit's own text or image is
+    /// `INNER_OWN | inner << 16 | k`). Made at run time when an instance is attached
+    /// (`LazyRuntime::make_sites`), as the sites of a row made an instance are.
+    #[serde(default)]
+    pub nested: Vec<crate::lazy::LazySlot>,
+    #[serde(default)]
+    pub inner: Vec<UnitProto>,
     /// `proto` without what it hides (`crate::lazy::cut`), worked out once, where the unit is
     /// loaded; not kept on disk.
     #[serde(skip)]
     pub cut: std::sync::OnceLock<std::sync::Arc<LazyProto>>,
 }
 
+/// An inner unit's own text or image in a unit's `nested` sites (`UnitProto::nested`).
+pub const INNER_OWN: u32 = 1 << 30;
+
 impl UnitProto {
     pub fn cut(&self) -> &std::sync::Arc<LazyProto> {
-        self.cut.get_or_init(|| crate::lazy::cut::cut_unit(&self.proto))
+        // (One with sites inside is not cut: they are placed in the whole one.)
+        self.cut.get_or_init(|| if self.nested.is_empty() { crate::lazy::cut::cut_unit(&self.proto) } else { self.proto.clone() })
     }
 
     /// The prototype a scene mounts: the unit's own, shared; a copy only to number its shaders as
@@ -244,7 +258,7 @@ impl UnitProto {
         }
         let p = &self.proto;
         let p = std::sync::Arc::new(crate::lazy::renumbered(p, &crate::lazy::Renumber { props_at: p.src_props, facts_at: p.src_facts, shaders, ..Default::default() }));
-        if cut { crate::lazy::cut::cut_unit(&p) } else { p }
+        if cut && self.nested.is_empty() { crate::lazy::cut::cut_unit(&p) } else { p }
     }
 
     /// The values a unit's `LazyProto` has in its `row_*` fields: it belongs to no row.

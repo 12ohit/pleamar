@@ -1,0 +1,10 @@
+// expect: ok
+language 0.14
+// A unit mounting units in its own rows, with parameters, `while` and a value (tests/units_nested.rs).
+scene UnitsNestedRows {
+    surface { size: 320, 200 }
+    box { from: 0, 0; size: 320, 200; color: #0b0e12 }
+    column { at: 10, 10
+        mount "units/nest_thread.plm" List(width: 300) as P
+    }
+}

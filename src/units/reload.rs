@@ -277,6 +277,9 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
     let l = &mut scene.lazy;
     let proto = new.numbered(shader_map, l.cut);
     l.push_proto(proto);
+    // The units it mounts itself, and their sites (made again when its instances are).
+    super::mount::nested_sites(scene, new, new_idx as u32);
+    let l = &mut scene.lazy;
     rt.free_lists.resize_with(l.protos.len(), Vec::new);
     for u in l.units.iter_mut().filter(|(k, _)| *k == old.key) {
         *u = (new.key, new_idx as u32);

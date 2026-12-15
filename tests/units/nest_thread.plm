@@ -1,0 +1,20 @@
+// A unit that mounts units itself (tests/units_nested.rs): one with a parameter above its rows, and
+// in each row of its own `for` the one its record picks (`mount … of`), while the record says so.
+// Its logic (nest_thread.luau) fills the rows.
+library NestThread {
+    model rows max 3 { kind: number; on: number }
+    component List(width: number = 300) {
+        size: width, 150
+        column { at: 0, 0; gap: 4
+            mount "nest_a.plm" Card(width: width / 2) as Top
+            for r in rows {
+                group { size: width, 30
+                    mount r.kind of {
+                        1: "nest_a.plm" Card(width: width - 20) as A
+                        2: "nest_b.plm" Card(width: width - 40) as B
+                    } while r.on > 0
+                }
+            }
+        }
+    }
+}

@@ -159,13 +159,16 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
         }
     }
     let (instrs, behaviors, rules) = if l.slots.is_empty() || late_signals.is_some() { (scene.instrs.len(), scene.behaviors.len(), scene.rules.len()) } else { (l.base_instrs, l.base_behaviors, l.base_rules) };
-    if site.at_instr > instrs || site.at_behavior > behaviors || site.at_rule > rules {
+    // A site of a unit compiled alone (one it mounts itself) is numbered from the unit's prototype,
+    // not from the host written for it: there is nothing of that host to check it against.
+    let own = crate::language::unit_compile::compiling();
+    if !own && (site.at_instr > instrs || site.at_behavior > behaviors || site.at_rule > rules) {
         return Err(format!("unit {}: its site is past the scene ({}/{instrs} instructions, {}/{behaviors} behaviors, {}/{rules} rules)", site.name, site.at_instr, site.at_behavior, site.at_rule));
     }
-    if site.size_w.0 as usize >= scene.props.len() || site.size_h.0 as usize >= scene.props.len() {
+    if !own && (site.size_w.0 as usize >= scene.props.len() || site.size_h.0 as usize >= scene.props.len()) {
         return Err(format!("unit {}: its size properties are not in the scene", site.name));
     }
-    if site.within.is_some_and(|z| z.0 as usize >= scene.zones.len()) || site.zblock.is_some_and(|z| z as usize >= scene.zblocks.len()) {
+    if !own && (site.within.is_some_and(|z| z.0 as usize >= scene.zones.len()) || site.zblock.is_some_and(|z| z as usize >= scene.zblocks.len())) {
         return Err(format!("unit {}: the list or `z:` block around it is not in the scene", site.name));
     }
 
@@ -298,10 +301,11 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
         };
         row_signals.push((*id, to));
     }
-    if let Some(bad) = row_facts.iter().find(|&&(_, t)| t >= fact_at + new_facts.len() as u32) {
+    // (A unit's own site gives what its prototype holds: numbered from the prototype, see above.)
+    if let Some(bad) = row_facts.iter().find(|&&(_, t)| !own && t >= fact_at + new_facts.len() as u32) {
         missing.push(format!("fact {} given is not in the scene", bad.1));
     }
-    if let Some(bad) = row_props.iter().find(|&&(_, t)| t as usize >= scene.props.len()) {
+    if let Some(bad) = row_props.iter().find(|&&(_, t)| !own && t as usize >= scene.props.len()) {
         missing.push(format!("property {} given is not in the scene", bad.1));
     }
     if let Some(bad) = row_texts.iter().find(|&&(_, t)| t >= text_at + new_texts.len() as u32) {
@@ -379,10 +383,93 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
             let proto = unit.numbered(shader_map, l.cut);
             let k = l.push_proto(proto);
             l.units.push((unit.key, k));
+            nested_sites(scene, unit, k);
             k
         }
     };
     Ok(Prepared { proto, row_facts, row_texts, row_props, row_images, row_signals })
+}
+
+/// The sites of the units `unit` mounts itself (`UnitProto::nested`), put in the scene for its proto
+/// `outer` (`LazyBranches::nested`): each inner unit added once per scene (its proto, its own texts,
+/// images, fonts and shaders), the sites pointing at it. Made per instance when one is attached
+/// (`LazyRuntime::make_sites`). For a proto added to a scene: as read, or swapped in, or loaded late.
+pub(crate) fn nested_sites(scene: &mut Scene, unit: &UnitProto, outer: u32) {
+    if unit.nested.is_empty() {
+        return;
+    }
+    let placed: Vec<(u32, u32, u32)> = unit.inner.iter().map(|u| inner_unit(scene, u)).collect();
+    let own = |b: u32, images: bool| -> u32 {
+        if b & super::INNER_OWN == 0 {
+            return b;
+        }
+        let (k, at) = (((b & !super::INNER_OWN) >> 16) as usize, b & 0xffff);
+        placed.get(k).map_or(b, |p| if images { p.2 } else { p.1 } + at)
+    };
+    let sites = unit
+        .nested
+        .iter()
+        .map(|t| {
+            let mut s = t.clone();
+            s.proto = placed.get(t.proto as usize).map_or(t.proto, |p| p.0);
+            for (_, b) in &mut s.row_texts {
+                *b = own(*b, false);
+            }
+            for (_, b) in &mut s.row_images {
+                *b = own(*b, true);
+            }
+            for c in &mut s.choices {
+                c.proto = placed.get(c.proto as usize).map_or(c.proto, |p| p.0);
+                for (_, b) in &mut c.row_texts {
+                    *b = own(*b, false);
+                }
+                for (_, b) in &mut c.row_images {
+                    *b = own(*b, true);
+                }
+            }
+            s
+        })
+        .collect();
+    scene.lazy.nested.insert(outer, sites);
+}
+
+/// A unit mounted inside another, in `scene` once: its proto and where its own texts and images
+/// start, `(proto, text_at, image_at)`.
+fn inner_unit(scene: &mut Scene, unit: &UnitProto) -> (u32, u32, u32) {
+    let own = scene.lazy.unit_own.iter().find(|(k, _, _)| *k == unit.key).map(|&(_, t, i)| (t, i));
+    if let Some(k) = scene.lazy.unit_proto(unit.key) {
+        let (t, i) = own.unwrap_or((scene.texts.len() as u32, scene.images.len() as u32));
+        return (k, t, i);
+    }
+    let (text_at, image_at) = own.unwrap_or((scene.texts.len() as u32, scene.images.len() as u32));
+    let mut shader_map = Vec::new();
+    if own.is_none() && (!unit.own_texts.is_empty() || !unit.own_images.is_empty() || !unit.shaders.is_empty() || !unit.fonts.is_empty()) {
+        for (n, v) in &unit.own_texts {
+            scene.texts.push((intern(n), v.clone()));
+        }
+        for (_, source, size) in &unit.own_images {
+            let source = match source {
+                ImageSource::Live(t) if (t.0 as usize) < unit.own_texts.len() => ImageSource::Live(TextId(text_at + t.0)),
+                other => other.clone(),
+            };
+            scene.images.push((source, *size));
+        }
+        for f in &unit.fonts {
+            if !scene.fonts.contains(f) {
+                scene.fonts.push(f.clone());
+            }
+        }
+        for (k, sh) in unit.shaders.iter().enumerate() {
+            shader_map.push((k as u32, scene.shaders.len() as u32));
+            scene.shaders.push(sh.clone());
+        }
+        scene.lazy.unit_own.push((unit.key, text_at, image_at));
+    }
+    let l = &mut scene.lazy;
+    let k = l.push_proto(unit.numbered(shader_map, l.cut));
+    l.units.push((unit.key, k));
+    nested_sites(scene, unit, k);
+    (k, text_at, image_at)
 }
 
 /// Complete the name maps of the selected site with a unit returned by the worker.

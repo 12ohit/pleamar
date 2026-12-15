@@ -15085,7 +15085,8 @@ fn sync_lazy_branches(
                     || reads.behaviors.iter().any(|(k, _, props)| !matches!(scene.behaviors.get(first_behavior + *k as usize), Some(Behavior::Bind { .. })) && props.iter().any(of_it));
             }
             rt.slot_came(scene, slot_idx);
-            if use_slot.row {
+            // (A row made an instance, or a unit's instance that mounts units itself: their sites.)
+            if use_slot.row || (use_slot.instance.is_some() && scene.lazy.nested.contains_key(&(proto_idx as u32))) {
                 rt.make_sites(scene, slot_idx);
                 for &site in rt.slots[slot_idx].children.iter().rev() { coming.push_front(site); }
             }

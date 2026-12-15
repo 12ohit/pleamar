@@ -1,8 +1,9 @@
 //! A unit mounting another (7.2 of `docs/design-units.md`): `units/outer.plm` mounts
 //! `units/inner.plm` in its component; its interface is `F.label`, `F.n` in the outer one and
-//! `P.F.n` in the host. The inner prototype is spliced where the mount is written, so the piece is
-//! drawn as its unfolded equivalent (`units_nested_inline.plm`); a change in the inner file swaps
-//! the outer unit alone (the scene is not read again).
+//! `P.F.n` in the host. The mount is a site of the outer unit's own, made with each instance of it,
+//! so the piece is drawn as its unfolded equivalent (`units_nested_inline.plm`); a change in the
+//! inner file swaps the outer unit alone (the scene is not read again). `units/nest_thread.plm`
+//! mounts units per row of its own `for`, with parameters, `while` and a value.
 //!
 //! Run with: `cargo test --release --test units_nested -- --ignored --test-threads=1`.
 
@@ -104,7 +105,7 @@ fn check_text(path: &Path) -> (bool, String) {
 }
 
 #[test]
-fn a_nested_mount_needs_a_name_and_no_parameters_or_cycles() {
+fn a_nested_mount_needs_a_name_and_no_cycles() {
     let dir = scratch("nested-errors");
     std::fs::write(dir.join("inner.plm"), "library Inner { component Card(width: number = 10) { size: width, 10\n    box { from: 0, 0; size: width, 10; color: #ffffff }\n} }\n").unwrap();
     std::fs::write(dir.join("no-name.plm"), "library L { component Box() { size: 10, 10\n    box { from: 0, 0; size: 10, 10; color: #ffffff }\n    mount \"inner.plm\" Card(width: 10)\n} }\n").unwrap();
@@ -112,7 +113,14 @@ fn a_nested_mount_needs_a_name_and_no_parameters_or_cycles() {
     assert!(!ok && said.contains("a unit mounting another names it"), "{said}");
     std::fs::write(dir.join("with-arg.plm"), "library L { component Box() { size: 10, 10\n    box { from: 0, 0; size: 10, 10; color: #ffffff }\n    mount \"inner.plm\" Card(width: 10) as C\n} }\n").unwrap();
     let (ok, said) = check_text(&dir.join("with-arg.plm"));
-    assert!(!ok && said.contains("takes no parameters yet"), "{said}");
+    assert!(ok && said.contains(": ok ·"), "a nested mount takes parameters: {said}");
+    std::fs::write(dir.join("with-while.plm"), "library L { fact open = 1\n component Box() { size: 10, 10\n    box { from: 0, 0; size: 10, 10; color: #ffffff }\n    mount \"inner.plm\" Card(width: 10) while open > 0 as C\n} }\n").unwrap();
+    let (ok, said) = check_text(&dir.join("with-while.plm"));
+    assert!(ok && said.contains(": ok ·"), "a nested mount says `while`: {said}");
+    // Three levels: refused.
+    std::fs::write(dir.join("top.plm"), "library T { component Box() { size: 10, 10\n    mount \"with-arg.plm\" Box() as W\n} }\n").unwrap();
+    let (ok, said) = check_text(&dir.join("top.plm"));
+    assert!(!ok && said.contains("two levels of nesting are enough"), "{said}");
     std::fs::write(dir.join("a.plm"), "library A { component Box() { size: 10, 10\n    box { from: 0, 0; size: 10, 10; color: #ffffff }\n    mount \"b.plm\" Box() as B\n} }\n").unwrap();
     std::fs::write(dir.join("b.plm"), "library B { component Box() { size: 10, 10\n    box { from: 0, 0; size: 10, 10; color: #ffffff }\n    mount \"a.plm\" Box() as A2\n} }\n").unwrap();
     let (ok, said) = check_text(&dir.join("a.plm"));
@@ -147,7 +155,8 @@ fn nested_is_drawn_as_unfolded() {
     }
     let (said, on) = film("units_nested.plm", "1");
     let (said_inline, off) = film("units_nested_inline.plm", "1");
-    assert_eq!(lines(&said, "lazy   · attach").len(), 1, "{said}");
+    // The outer instance and the inner one, a site of it.
+    assert_eq!(lines(&said, "lazy   · attach").len(), 2, "{said}");
     assert!(!said_inline.contains("lazy   ·"), "the unfolded one made something at run time: {said_inline}");
     same_frames(&on, &off);
 }
@@ -257,4 +266,84 @@ fn emit_to_a_row_reaches_that_row_alone() {
     assert!(!changed(&frames, 9, 16, 10..310, 10..34), "the first row changed: {said}");
     assert!(changed(&frames, 9, 16, 10..310, 96..120), "the pressed row did not change (mine): {said}");
     assert!(!changed(&frames, 9, 16, 10..310, 182..206), "the third row changed: {said}");
+}
+
+/// Pixel `(x, y)` of the last frame.
+fn at(f: &[image::RgbaImage], x: u32, y: u32) -> [u8; 4] {
+    f.last().unwrap().get_pixel(x, y).0
+}
+
+fn near(a: [u8; 4], hex: u32) -> bool {
+    let b = [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8];
+    (0..3).all(|k| (a[k] as i32 - b[k] as i32).abs() <= 6)
+}
+
+/// A unit mounting units in its own rows (`units/nest_thread.plm`): one above with a parameter, one
+/// per row picked by the record's value, while the record says so, each with its parameter.
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn nested_in_rows_with_parameters_while_and_a_value() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    let (said, f) = film("units_nested_rows.plm", "1");
+    assert!(f.len() > 10, "short film: {said}");
+    // Above: `Top`, half the width (150).
+    assert!(near(at(&f, 15, 20), 0x2255cc) && near(at(&f, 155, 20), 0x2255cc), "Top: {:?} {said}", at(&f, 15, 20));
+    assert!(near(at(&f, 165, 20), 0x0b0e12), "Top is wider than its parameter: {said}");
+    // Row 0: A (280 wide); row 1: B (260 wide); row 2: not shown (`while`).
+    assert!(near(at(&f, 15, 55), 0x2255cc) && near(at(&f, 285, 55), 0x2255cc) && near(at(&f, 295, 55), 0x0b0e12), "row 0: {said}");
+    assert!(near(at(&f, 15, 90), 0xcc3322) && near(at(&f, 265, 90), 0xcc3322) && near(at(&f, 275, 90), 0x0b0e12), "row 1: {said}");
+    assert!(near(at(&f, 15, 125), 0x0b0e12), "row 2 shows a card: {said}");
+    assert!(said.contains("instance P.Top"), "{said}");
+}
+
+/// A change in a unit mounted in the rows of another swaps the outer one (the scene is not read again).
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_change_in_a_unit_of_the_rows_swaps_the_outer_alone() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    let dir = scratch("rows-swap");
+    std::fs::write(dir.join("host.plm"), std::fs::read_to_string(tests().join("units_nested_rows.plm")).unwrap()).unwrap();
+    for f in ["nest_thread.plm", "nest_thread.luau", "nest_a.plm", "nest_b.plm"] {
+        std::fs::copy(tests().join("units").join(f), dir.join("units").join(f)).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir.join("frames"));
+    std::fs::create_dir_all(dir.join("frames")).unwrap();
+    let mut c = command(&dir);
+    c.arg("--scene").arg(dir.join("host.plm")).arg("--film").arg(dir.join("frames")).args(["--no-hud", "--seconds", "20000", "--fps", "4"]);
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("pleamar runs");
+    let err = child.stderr.take().unwrap();
+    let errs = std::thread::spawn(move || std::io::read_to_string(err).unwrap_or_default());
+    let mut said = String::new();
+    let (mut changed_at, mut done_at) = (None::<std::time::Instant>, None::<std::time::Instant>);
+    let started = std::time::Instant::now();
+    for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        said.push_str(&line);
+        said.push('\n');
+        if changed_at.is_none() && line.contains("instance P.A") {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let a = std::fs::read_to_string(dir.join("units/nest_a.plm")).unwrap().replace("#2255cc", "#22cc55");
+            std::fs::write(dir.join("units/nest_a.plm"), a).unwrap();
+            changed_at = Some(std::time::Instant::now());
+        } else if changed_at.is_some() && done_at.is_none() && (line.contains("reload · the new scene on screen") || line.contains("is read again whole")) {
+            done_at = Some(std::time::Instant::now());
+        }
+        if done_at.is_some_and(|t| t.elapsed().as_millis() > 1500) || started.elapsed().as_secs() > 90 {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    said.push_str(&errs.join().unwrap());
+    let f = frames_of(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(done_at.is_some(), "the change was not done with: {said}");
+    assert!(said.contains("only units changed:"), "the outer unit was not swapped alone: {said}");
+    assert!(near(at(&f, 15, 55), 0x22cc55) && near(at(&f, 15, 20), 0x22cc55), "the changed card is not on screen: {:?} {said}", at(&f, 15, 55));
+    assert!(near(at(&f, 15, 90), 0xcc3322), "the other card is gone: {said}");
 }

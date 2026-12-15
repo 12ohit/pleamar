@@ -153,7 +153,7 @@ else `mountK`), per row inside a `for`; its events are mapped per instance (`Laz
 its own names carried to the instance's (`units::instance_marks`: `#unit__0` → `#@NAME[@ROW]`). A
 mount's `while` is its `show:` for the layout around it. A unit's error is said in the unit, then
 `mounted at HOST:line:col`. The unit's files are the host's too (watched, in the scene cache's check).
-Not yet: a unit mounting another; images in a unit's interface; defaults of text/colour parameters
+Not yet: images in a unit's interface; defaults of text/colour parameters
 (they must be given). (Reading `NAME.x` above the mount: done in track G.)
 Films: `tests/units_mount.rs`, `tests/units_runtime.rs`.
 
@@ -237,7 +237,6 @@ again in 0.02 ms; the rest is the watcher's polling and settling, 120 + 60 ms at
 read again whole (a host file or the unit's interface changed): 111–117 ms (read in 42–49 ms). The gap
 grows with the host: the swap does not depend on it.
 
-Not yet: a unit mounting another (7.2).
 
 ### 7.1 A unit's logic: one per `as NAME` (track K, built)
 
@@ -299,40 +298,56 @@ in the host for every instance of that name (also across the rows of a `for`), t
 
 Tests: `tests/units_logic.rs` (frames equal to the imported plugin's, once started, restarts, approval).
 
-### 7.2 A unit mounting another (built, track Q, 2026-12-12)
+### 7.2 A unit mounting another (built, track Q, 2026-12-12; sites of its own, track D, 2026-12-15)
 
 ```plm
-library Panel {
-    component Body() {
-        mount "inner.plm" Card() as F      // F.label, F.n are readable here
+library Thread {
+    model rows max 40 { kind: number; on: number }
+    component List(width: number = 300) {
+        mount "top.plm" Card(width: width / 2) as Top          // Top.label readable here
+        for r in rows {
+            mount r.kind of {
+                1: "ask.plm" Card(width: width - 20) as Ask
+                2: "plan.plm" Card(width: width - 40) as Plan
+            } while r.on > 0
+        }
     }
 }
 ```
 
-- Inside a unit's compile (`mount_statement::mount_inner`), the inner unit is loaded first (its own key,
-  through the same cache), its interface is declared in the outer synthetic scene as `NAME.x` (before the
-  component, so `NAME.count` is readable anywhere in it), and its **prototype is spliced into the outer
-  one** where the mount is written (`unit_compile::splice_inner`): instructions at that place, own
-  properties/facts/texts/images/shaders after the outer's, external ids after both, zones/springs/rules
-  shifted and named `·inK·…` so two instances never share them, and the measured-size properties of the
-  mount bound to the inner's size. So the inner is drawn exactly as `import "inner.plm"` + `Card()` would
-  draw it, and it is attached and detached with the outer instance (in rows too, since there is only one
-  instance). Two levels are enough: a unit mounted inside a unit that mounts another is refused, as is a
-  cycle (`a unit cannot mount itself: a.plm → b.plm → a.plm`).
-- **Interface**: the inner one's `text`/`fact`/`model`/`event` are part of the outer unit's interface under
-  `NAME.x` (`UnitIface::texts`/`facts`/`models`/`events`, with their starting values). A host that mounts
-  the outer one as `P` sees `P.NAME.x`; the outer's own code reads `NAME.x`.
-- **Not yet**: the inner unit takes no parameters (its arguments would read the outer instance's own
-  properties: refused with its reason), no `while`, no `for` inside the inner unit, no `z:` groups; the
-  inner's own logic is not collected (only its drawing and interface), and an inner's assets (an image
-  file) are not carried.
-- **Cache and hot reload**: the inner's `.plm` files are part of the outer's key (`cache::with_mounts`) and
-  are watched with it (`iface.imports`). A change in the inner file recompiles the outer unit (the inner's
-  proto is spliced into it) and swaps the outer's instances; the whole scene is not read again
-  (`reload · …: only units changed: outer.plm (N instances) swapped…`). So it is not the inner unit swapped
-  alone, as §7.2's first design wanted: the inlined form needs the outer compiled again. A change in the
-  inner's interface fails `reload::fits` and reads the scene again whole. `cache::FORMAT` 4.
-- Films: `tests/units_nested.rs` (`nested_is_drawn_as_unfolded`, `a_change_in_the_inner_unit_swaps_the_outer_alone`);
+- Inside a unit's compile a `mount` is a **site of the unit's own**: what a mount is in a host (a slot with its
+  size properties, splice point, what is around it, its `while` and value), emitted inside the outer prototype as
+  a site of a row made an instance is (§14 of `design-deferred-include.md`). The inner unit is loaded first (its
+  own key, through the same cache), compiled alone. Its arguments are hidden properties of the outer prototype
+  bound to their expressions (they read the outer's parameters, its own names and its row's record); `while`
+  reads facts (the outer's, its interface, its row's record); in the outer's `for` there is one site per row;
+  `mount EXPR of { … }` picks per site. Each must be named (`as NAME`): its interface is declared once in the
+  outer one as `NAME.x` (also across rows), part of the outer's interface (`UnitIface::texts`… under
+  `NAME.x`), so a host that mounts the outer as `P` sees `P.NAME.x`.
+- **Compiled form**: `UnitProto::nested` (the sites, in the outer's own numbers: an inner unit's name is the
+  outer's own id or one of its `ext_*`; an inner unit's own text or image is `units::INNER_OWN | k << 16 | i`)
+  and `UnitProto::inner` (the inner units, each whole). `lazy::renumbered_site` renumbers a site as
+  `renumbered` does the proto.
+- **In a host**: when the outer proto is added (`units::mount::nested_sites`: as read, swapped in, loaded late),
+  each inner unit is added once (proto, own texts, images, fonts, shaders) and the sites are the outer proto's
+  `LazyBranches::nested`. When an outer instance is attached, `LazyRuntime::make_sites` makes its sites
+  (`ProtoReloc::unit_site`: the maps composed through the instance's, its `when` times the instance's), and
+  each attaches its inner unit only while its own condition holds: one instance per row and only the card
+  the value picks. An inner instance's name is under the outer's (`P.Ask`, `P@3.Ask` for an outer in a host
+  row), so two never share a zone's or a property's name. Detached with the outer (and the outer kept while
+  one of its sites is attached).
+- **Not yet**: three levels (a unit mounted inside a unit that mounts another is refused, as is a cycle: `a
+  unit cannot mount itself: a.plm → b.plm → a.plm`); an inner unit's own logic is not run (only its drawing and
+  interface); a text argument or a value's selector in words in quotes inside a unit (they make a text, which a
+  prototype cannot carry: give a text the unit has); an outer unit with sites is not cut (`lazy::cut`).
+- **Cache and hot reload**: the inner's `.plm` files are part of the outer's key (`cache::with_mounts`) and are
+  watched with it (`iface.imports`). A change in an inner file recompiles the outer unit and swaps the outer's
+  instances (`reload::swap_in` puts the new sites in place; the instances are let go with what is inside them and
+  attached again); the whole scene is not read again (`reload · …: only units changed: outer.plm (N instances)
+  swapped…`). A change in the inner's interface fails `reload::fits` and reads the scene again whole.
+  `cache::FORMAT` 6.
+- Films: `tests/units_nested.rs` (`nested_is_drawn_as_unfolded`, `a_change_in_the_inner_unit_swaps_the_outer_alone`,
+  `nested_in_rows_with_parameters_while_and_a_value`, `a_change_in_a_unit_of_the_rows_swaps_the_outer_alone`);
   the imported-library logic: `an_imported_librarys_logic_runs_when_the_unit_is_mounted`.
 
 ## 8. Includes as units (track N, 2026-12-12)

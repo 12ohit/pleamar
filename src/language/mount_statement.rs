@@ -275,28 +275,14 @@ thread_local! {
     /// The files of the units the last compilation mounted: what the scene is made of too (watched,
     /// and part of the scene cache's check). Taken by `mounted_files`.
     static MOUNTED_FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
-    /// The units mounted inside a unit being compiled (`docs/design-units.md` 7.2): their protos are
-    /// spliced into the outer one where the mount is written. Taken by `unit_compile`.
-    static INNER_DRAFTS: RefCell<Vec<InnerDraft>> = const { RefCell::new(Vec::new()) };
+    /// The units mounted inside a unit being compiled, as sites of its own (`UnitProto::nested`).
+    /// Taken by `unit_compile`.
+    static INNER_UNITS: RefCell<Vec<(PathBuf, Arc<UnitProto>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A unit mounted inside a unit (`docs/design-units.md` 7.2): where its own instructions go in the
-/// outer prototype, and the properties that hold its measured size there.
-pub(crate) struct InnerDraft {
-    pub(crate) unit: Arc<UnitProto>,
-    pub(crate) path: PathBuf,
-    pub(crate) name: String,
-    /// Instruction index and property ids of the outer prototype, before its renumbering.
-    pub(crate) at_instr: usize,
-    pub(crate) size_w: u32,
-    pub(crate) size_h: u32,
-    pub(crate) line: usize,
-    pub(crate) col: usize,
-}
-
-/// The units mounted inside the unit compiled last.
-pub(crate) fn take_inner_drafts() -> Vec<InnerDraft> {
-    INNER_DRAFTS.with(|d| std::mem::take(&mut *d.borrow_mut()))
+/// The units mounted inside the unit compiled last, as sites (`UnitProto::nested`): each once.
+pub(crate) fn take_inner_units() -> Vec<(PathBuf, Arc<UnitProto>)> {
+    INNER_UNITS.with(|d| std::mem::take(&mut *d.borrow_mut()))
 }
 
 /// The files the units mounted by the compilation that just ended are made of.
@@ -602,22 +588,6 @@ fn component_shell(source: &str) -> std::borrow::Cow<'_, str> {
     String::from_utf8(shell).expect("component boundaries are ASCII").into()
 }
 
-/// The name a library file gives itself (`library Panel`): what its declarations are prefixed with
-/// inside a unit compiled alone.
-pub(crate) fn library_name(path: &Path) -> Option<String> {
-    let source = super::super::inputs::read_to_string(path).ok()?;
-    let tokens = super::super::tokens::tokenize(&source).ok()?;
-    let entries = super::super::tree::parse(&tokens).ok()?;
-    for e in &entries {
-        if let Entry::Node(n) = e {
-            if word(n.head.first()) == Some("library") {
-                return word(n.head.get(1)).map(str::to_owned);
-            }
-        }
-    }
-    None
-}
-
 /// The interface declarations of the units mounted inside `path`, named `NAME.x`.
 fn nested_interface(path: &Path, out: &mut Vec<Node>, depth: usize) {
     if depth >= 2 {
@@ -871,30 +841,20 @@ impl<'a> Compiler<'a> {
         if w.value.is_some() {
             return self.mount_value(n, &w);
         }
-        // A unit mounting another (7.2) has said what it cannot carry yet before either pass reads it.
-        if UNIT_HOST.with(|u| u.borrow().is_some()) {
-            if w.name.is_none() {
-                return Err(CompileError::at(n.line, n.col, "a unit mounting another names it (`mount … as NAME`), so its interface is `NAME.x` and it can be swapped alone"));
-            }
-            if !w.args.is_empty() {
-                return Err(CompileError::at(n.line, n.col, "a unit mounted inside a unit takes no parameters yet: its arguments would read the outer instance's own properties"));
-            }
-            if w.when.is_some() {
-                return Err(CompileError::at(n.line, n.col, "a unit mounted inside a unit cannot say `while` yet: it is there while the outer instance is"));
-            }
+        // A unit mounting another (7.2) names it: its interface is `NAME.x` in the outer one.
+        let in_unit = UNIT_HOST.with(|u| u.borrow().is_some());
+        if in_unit && w.name.is_none() {
+            return Err(CompileError::at(n.line, n.col, "a unit mounting another names it (`mount … as NAME`), so its interface is `NAME.x` and it can be swapped alone"));
         }
-        // Inside a unit being compiled: the inner unit is spliced into the outer one where the mount
-        // is written (7.2). Inside any other prototype a mount is not made, as before.
-        if self.lazy.in_proto && !self.lazy.row_proto {
-            if UNIT_HOST.with(|u| u.borrow().is_some()) {
-                return self.mount_inner(n, &w);
-            }
+        // Inside a unit being compiled the mount is a site of the unit's own (`UnitProto::nested`),
+        // made when an instance of it is. Inside any other prototype a mount is not made, as before.
+        if self.lazy.in_proto && !self.lazy.row_proto && !in_unit {
             stamp::refuse("it mounts a unit");
             self.last_size = Some((Expr::K(0.0), Expr::K(0.0)));
             return Ok(());
         }
         // A row that mounts a unit is read, not stamped from another row: each has its own instance.
-        if !self.lazy.row_proto { stamp::refuse("it mounts a unit"); }
+        if !self.lazy.row_proto && !(in_unit && self.lazy.in_proto) { stamp::refuse("it mounts a unit"); }
         let key = (unit_path(self.dirs, n, &w.path), w.component.clone());
         let found = PRELOADED.with(|p| p.borrow().clone());
         let Some(loaded) = found.as_ref().and_then(|m| m.get(&key)) else {
@@ -917,6 +877,7 @@ impl<'a> Compiler<'a> {
         };
         self.mounts.sites += 1;
         let (when, row) = self.mount_condition(n, w.when)?;
+        let row = row.filter(|_| !self.in_unit_host_row());
         let b = self.bind(n, &w.args, name, &key, &unit, true)?;
         let slot = self.emit_lazy_slot(n, PENDING, when);
         self.mounts.pending.push(Waiting::One(Pending {
@@ -936,16 +897,15 @@ impl<'a> Compiler<'a> {
     /// unit the value picks per instance, out of candidates that are each compiled alone.
     fn mount_value(&mut self, n: &'a Node, w: &Written<'a>) -> R<()> {
         let value = w.value.as_ref().expect("mount_value is called for a value mount");
-        if UNIT_HOST.with(|u| u.borrow().is_some()) {
-            return Err(CompileError::at(n.line, n.col, "a unit mounting another cannot be a mount chosen by a value: mount one of its candidates there"));
-        }
-        if self.lazy.in_proto && !self.lazy.row_proto {
+        let in_unit = UNIT_HOST.with(|u| u.borrow().is_some());
+        if self.lazy.in_proto && !self.lazy.row_proto && !in_unit {
             stamp::refuse("it mounts a unit");
             self.last_size = Some((Expr::K(0.0), Expr::K(0.0)));
             return Ok(());
         }
-        if !self.lazy.row_proto { stamp::refuse("it mounts a unit"); }
+        if !self.lazy.row_proto && !(in_unit && self.lazy.in_proto) { stamp::refuse("it mounts a unit"); }
         let (when, row) = self.mount_condition(n, w.when)?;
+        let row = row.filter(|_| !self.in_unit_host_row());
         let (selector, text_selector) = self.selector(value.selector, n)?;
         let found = PRELOADED.with(|p| p.borrow().clone());
         // A value mount with no row-specific arguments uses the same candidate table in
@@ -1013,9 +973,19 @@ impl<'a> Compiler<'a> {
             None => Expr::K(1.0),
         };
         let row_idx = self.scopes.iter().rposition(|s| s.row_of.is_some());
+        // Inside a unit being compiled, the record of the row written for it (`unit__rows`) is the
+        // outer instance's presence: its sites are made with the instance, so it is not theirs to read.
+        let host_row: Vec<FactId> = match UNIT_HOST.with(|u| u.borrow().is_some()) {
+            true => {
+                let rows = format!("{}.", super::super::unit_compile::row_names().1);
+                self.facts.iter().filter(|(k, _)| k.starts_with(&rows)).map(|(_, f)| *f).collect()
+            }
+            false => Vec::new(),
+        };
+        let theirs = |v: &Expr| host_row.is_empty() || !v.reads(|f| host_row.contains(&f));
         if let Some(r) = row_idx {
             for s in &self.scopes[..=r] {
-                if let Some(v) = &s.visible {
+                if let Some(v) = s.visible.as_ref().filter(|v| theirs(v)) {
                     when = v.clone() * when;
                 }
             }
@@ -1025,7 +995,7 @@ impl<'a> Compiler<'a> {
         // of the `while` below, which is the writer's and reads facts only.
         let mut inside: Option<Expr> = None;
         for s in &self.scopes[row_idx.map_or(0, |r| r + 1)..] {
-            if let Some(v) = &s.visible {
+            if let Some(v) = s.visible.as_ref().filter(|v| theirs(v)) {
                 inside = Some(match inside {
                     Some(i) => v.clone() * i,
                     None => v.clone(),
@@ -1289,66 +1259,17 @@ impl<'a> Compiler<'a> {
                 *id = local;
             }
         }
-        if self.lazy.row_proto {
+        if self.lazy.row_proto || (self.lazy.in_proto && UNIT_HOST.with(|u| u.borrow().is_some())) {
             self.lazy.mount_texts.extend(texts.iter().map(|(_, t)| t.0));
             self.lazy.mount_images.extend(images.iter().map(|(_, i)| i.0));
         }
         Ok(Bound { name, bindings: crate::units::mount::Bindings { facts, texts, images, params, signals: named_signals }, signals })
     }
 
-    /// A mount inside a unit being compiled (`docs/design-units.md` 7.2): the inner unit's proto is
-    /// spliced into the outer one where this is written (`unit_compile`), its interface declared
-    /// under its name (`NAME.x`). It keeps where its instructions go and the properties that hold
-    /// its size in the outer prototype.
-    fn mount_inner(&mut self, n: &'a Node, w: &Written<'a>) -> R<()> {
-        let Some(name) = &w.name else {
-            return Err(CompileError::at(n.line, n.col, "a unit mounting another names it (`mount … as NAME`), so its interface is `NAME.x` and it can be swapped alone"));
-        };
-        if !w.args.is_empty() {
-            return Err(CompileError::at(n.line, n.col, "a unit mounted inside a unit takes no parameters yet: its arguments would read the outer instance's own properties"));
-        }
-        if w.when.is_some() {
-            return Err(CompileError::at(n.line, n.col, "a unit mounted inside a unit cannot say `while` yet: it is there while the outer instance is"));
-        }
-        // (The unit's component is itself drawn as a row of the host written for it: that one is
-        // not the inner unit's.)
-        let host_row = super::super::unit_compile::row_names().1;
-        if self.scopes.iter().filter_map(|s| s.row_of.as_ref()).any(|r| r.model != host_row) {
-            return Err(CompileError::at(n.line, n.col, "a unit mounted inside another cannot be inside a `for` of the inner one yet"));
-        }
-        let key = (unit_path(self.dirs, n, &w.path), w.component.clone());
-        let found = PRELOADED.with(|p| p.borrow().clone());
-        let Some(loaded) = found.as_ref().and_then(|m| m.get(&key)) else {
-            return Err(CompileError::at(n.line, n.col, format!("'{}' was not loaded to be mounted", key.0.display())));
-        };
-        let unit = match &loaded.unit {
-            Ok(u) => u.eager.as_ref().expect("inner units are compiled eagerly").clone(),
-            Err(e) => return Err(CompileError::at(n.line, n.col, format!("{MOUNTED_MARK}{e}"))),
-        };
-        if unit.proto.ext_props.iter().any(|(_, x)| x.starts_with("param.")) {
-            return Err(CompileError::at(n.line, n.col, format!("'{}' reads a parameter, and a unit mounted inside a unit cannot give it one yet", unit.iface.component)));
-        }
-        if !unit.proto.zblocks.is_empty() {
-            return Err(CompileError::at(n.line, n.col, format!("'{}' has a `z:` group, and a unit mounted inside a unit cannot carry one yet", unit.iface.component)));
-        }
-        // Two properties in the outer prototype for the inner unit's measured size.
-        self.copies += 1;
-        let size_w = self.e.prop_with(interned(&self.counted("·mibw")), 0.0, Spring::INSTANT);
-        self.copies += 1;
-        let size_h = self.e.prop_with(interned(&self.counted("·mibh")), 0.0, Spring::INSTANT);
-        let at_instr = self.e.instrs.len() - self.lazy.proto_at_instrs;
-        INNER_DRAFTS.with(|d| d.borrow_mut().push(InnerDraft {
-            unit,
-            path: key.0,
-            name: name.clone(),
-            at_instr,
-            size_w: (size_w.0 as usize - self.lazy.proto_at_props) as u32,
-            size_h: (size_h.0 as usize - self.lazy.proto_at_props) as u32,
-            line: n.line,
-            col: n.col,
-        }));
-        self.last_size = Some((size_w.e(), size_h.e()));
-        Ok(())
+    /// Whether the innermost row around here is the one the host written for a unit draws its
+    /// component in (`unit_compile`): a mount there is in no row of the unit's own.
+    fn in_unit_host_row(&self) -> bool {
+        UNIT_HOST.with(|u| u.borrow().is_some()) && self.scopes.iter().rev().find_map(|s| s.row_of.as_ref()).is_some_and(|r| r.model == super::super::unit_compile::row_names().1)
     }
 
     /// The logics of the libraries the unit imports (7.2): each as a plugin of its own, `NAME__LIB`,
@@ -1771,6 +1692,14 @@ impl<'a> Compiler<'a> {
 
     /// Notes that a unit is mounted by the scene (hot reload) and its logic, one per `as NAME`.
     fn note_unit(&mut self, unit: &Arc<UnitProto>, name: &str, source: &Key, line: usize, col: usize) {
+        if UNIT_HOST.with(|u| u.borrow().is_some()) {
+            INNER_UNITS.with(|d| {
+                let mut d = d.borrow_mut();
+                if !d.iter().any(|(_, u)| u.key == unit.key) {
+                    d.push((source.0.clone(), unit.clone()));
+                }
+            });
+        }
         let source = crate::units::UnitSource { key: unit.key, path: source.0.clone(), component: source.1.clone(), shared: self.mounts.shared.as_ref().map(|sh| sh.path.clone()) };
         if !self.e.lazy.unit_sources.contains(&source) {
             self.e.lazy.unit_sources.push(source);
