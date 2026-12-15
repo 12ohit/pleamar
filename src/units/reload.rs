@@ -31,11 +31,14 @@ pub struct Mounted {
     pub host_files: Vec<PathBuf>,
     pub sources: Vec<UnitSource>,
     pub deferred: Vec<super::DeferredUnit>,
+    /// The scene's translations: a unit is compiled again with them, as the scene compiled it.
+    pub translations: Option<Arc<crate::scene::Translations>>,
 }
 
 impl Mounted {
     pub fn of(e: &Scene) -> Mounted {
-        Mounted { host_files: e.lazy.host_files.clone(), sources: e.lazy.unit_sources.clone(), deferred: e.lazy.deferred_units.clone() }
+        let translations = (!e.translations.is_empty() && !(e.lazy.unit_sources.is_empty() && e.lazy.deferred_units.is_empty())).then(|| Arc::new(e.translations.clone()));
+        Mounted { host_files: e.lazy.host_files.clone(), sources: e.lazy.unit_sources.clone(), deferred: e.lazy.deferred_units.clone(), translations }
     }
 }
 
@@ -153,7 +156,7 @@ pub fn plan(m: &Mounted, changed: &[PathBuf]) -> Plan {
             (false, Ok(sh)) => sh,
             (false, Err(e)) => return Plan::Broken(e),
         };
-        let new = match super::load_shared(&s.path, Some(&s.component), shared.as_ref()) {
+        let new = match super::with_host_translations(m.translations.clone(), || super::load_shared(&s.path, Some(&s.component), shared.as_ref())) {
             Ok(u) => u,
             Err(e) => return Plan::Broken(e),
         };
@@ -277,6 +280,9 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
     let l = &mut scene.lazy;
     let proto = new.numbered(shader_map, l.cut);
     l.push_proto(proto);
+    // The units it mounts itself, and their sites (made again when its instances are).
+    super::mount::nested_sites(scene, new, new_idx as u32);
+    let l = &mut scene.lazy;
     rt.free_lists.resize_with(l.protos.len(), Vec::new);
     for u in l.units.iter_mut().filter(|(k, _)| *k == old.key) {
         *u = (new.key, new_idx as u32);

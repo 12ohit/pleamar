@@ -1,0 +1,8 @@
+// A unit that lists a model by key: the unit is compiled with the key its `for` asks for.
+library K {
+    model rs max 4 { t: text; id: number }
+    component C() {
+        size: 200, 100
+        column { for r in rs key r.id { text r.t { at: 0, 0; size: 12; color: #fff } } }
+    }
+}

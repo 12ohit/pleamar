@@ -1143,6 +1143,11 @@ impl<'a> ProtoReloc<'a> {
     }
 
     fn child(&mut self, template: &LazySlot, inner: Option<&LazyProto>) -> LazySlot {
+        if template.instance.is_some() || !template.choices.is_empty() {
+            if self.slot.instance.is_some() {
+                return self.unit_site(template);
+            }
+        }
         let mut s = template.clone();
         s.row_k = self.slot.row_k;
         if let Some(p) = inner {
@@ -1168,6 +1173,60 @@ impl<'a> ProtoReloc<'a> {
         s.zblock = self.zblock(s.zblock);
         if let Some(i) = &mut s.instance { i.row = Some(s.row_k); }
         for c in &mut s.choices { c.row = Some(s.row_k); }
+        s
+    }
+
+    /// A site of a unit mounted inside this unit's instance (`UnitProto::nested`): what it maps of the
+    /// inner unit's names to the outer one's own or outside numbers, made this instance's; it is there
+    /// while the instance is (its `when` and the instance's); its name is under the instance's
+    /// (`P.F`, `P@2.F`), so two instances' inner ones never share a zone's or a property's name.
+    fn unit_site(&mut self, template: &LazySlot) -> LazySlot {
+        let mut s = template.clone();
+        s.row_k = self.slot.row_k;
+        let maps = |r: &mut Self, f: &[(u32, u32)], t: &[(u32, u32)], p: &[(u32, u32)], i: &[(u32, u32)], g: &[(u32, u32)]| {
+            let sorted = |mut v: Vec<(u32, u32)>| {
+                v.sort_unstable();
+                v
+            };
+            (
+                sorted(f.iter().map(|&(a, b)| (a, r.fact(FactId(b)).0)).collect()),
+                sorted(t.iter().map(|&(a, b)| (a, if b & crate::units::INNER_OWN != 0 { b } else { r.text(TextId(b)).0 })).collect()),
+                sorted(p.iter().map(|&(a, b)| (a, r.prop(PropId(b)).0)).collect()),
+                sorted(i.iter().map(|&(a, b)| (a, if b & crate::units::INNER_OWN != 0 { b } else { r.image(ImageId(b)).0 })).collect()),
+                sorted(g.iter().map(|&(a, b)| (a, r.signal(SignalId(b)).0)).collect()),
+            )
+        };
+        (s.row_facts, s.row_texts, s.row_props, s.row_images, s.row_signals) = maps(self, &template.row_facts, &template.row_texts, &template.row_props, &template.row_images, &template.row_signals);
+        for c in &mut s.choices {
+            (c.row_facts, c.row_texts, c.row_props, c.row_images, c.row_signals) = maps(self, &c.row_facts, &c.row_texts, &c.row_props, &c.row_images, &c.row_signals);
+        }
+        s.at_instr += self.block.instrs.start;
+        s.at_behavior += self.block.behaviors.start;
+        s.at_rule += self.block.rules.start;
+        s.size_w = self.prop(s.size_w);
+        s.size_h = self.prop(s.size_h);
+        s.when = self.expr(&s.when) * self.slot.when.clone();
+        s.selector = self.opt(&s.selector);
+        s.text_selector = s.text_selector.map(|t| self.text(t));
+        s.under = self.slot.under.iter().cloned().chain(template.under.iter().map(|t| self.transform(t))).collect();
+        s.visible = match (self.slot.visible.clone(), self.opt(&s.visible)) {
+            (Some(a), Some(b)) => Some(a * b),
+            (a, b) => a.or(b),
+        };
+        s.within = self.within(s.within);
+        s.zblock = self.zblock(s.zblock);
+        let outer = self.slot.instance.as_ref().map(|i| match i.row {
+            Some(r) => format!("{}@{r}", i.name),
+            None => i.name.clone(),
+        });
+        if let Some(outer) = outer {
+            if let Some(i) = &mut s.instance {
+                i.name = format!("{outer}.{}", i.name);
+            }
+            for c in &mut s.choices {
+                c.name = format!("{outer}.{}", c.name);
+            }
+        }
         s
     }
 
@@ -1339,6 +1398,79 @@ pub fn renumbered(proto: &LazyProto, r: &Renumber) -> LazyProto {
     out.src_props = r.props_at;
     out.src_facts = r.facts_at;
     out
+}
+
+/// A site of `proto` (`UnitProto::nested`) with its ids renumbered by `r`, as `renumbered` does the
+/// proto: what it reads and what its maps give, in the numbers the renumbered proto has.
+pub fn renumbered_site(proto: &LazyProto, r: &Renumber, site: &LazySlot) -> LazySlot {
+    let proto = proto.whole.as_deref().unwrap_or(proto);
+    let sorted = |v: &[(u32, u32)]| {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v
+    };
+    let mut slot = proto_slot(proto, r);
+    slot.row_signals = sorted(&r.signals);
+    slot.when = Expr::K(1.0);
+    let block = SlotBlock {
+        instrs: 0..proto.instrs.len(),
+        props: r.props_at..r.props_at + proto.props.len(),
+        behaviors: 0..proto.behaviors.len(),
+        zones: 0..proto.zones.len(),
+        rules: 0..proto.rules.len(),
+        zblocks: 0..proto.zblocks.len(),
+        zone_springs: 0..proto.zone_springs.len(),
+        facts: r.facts_at..r.facts_at + proto.facts.len(),
+        zparent_base: proto.src_zparent,
+        copies_base: proto.src_copies,
+    };
+    let mut reloc = ProtoReloc::new(proto, &slot, &block);
+    let mut out = reloc.unit_site(site);
+    // (Renumbered, not placed: it keeps its own name and no instance's `when`.)
+    out.when = reloc.expr(&site.when);
+    if let Some(i) = &mut out.instance {
+        i.name = site.instance.as_ref().map_or_else(String::new, |x| x.name.clone());
+    }
+    for (c, was) in out.choices.iter_mut().zip(&site.choices) {
+        c.name = was.name.clone();
+    }
+    out
+}
+
+/// The slot `renumbered` relocates a proto through: an instance of no site whose maps are `r`'s.
+fn proto_slot(proto: &LazyProto, r: &Renumber) -> LazySlot {
+    let sorted = |v: &[(u32, u32)]| {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v
+    };
+    LazySlot {
+        row: false, present: None, row_scroll: None, row_at: None, row_in_view: None, row_seen: None,
+        proto: 0,
+        row_k: proto.row_k,
+        when: Expr::K(1.0),
+        at_instr: 0,
+        at_behavior: 0,
+        at_rule: 0,
+        size_w: r.size_w.map(PropId).unwrap_or(SIZE_W_PLACEHOLDER),
+        size_h: r.size_h.map(PropId).unwrap_or(SIZE_H_PLACEHOLDER),
+        under: Vec::new(),
+        visible: None,
+        within: None,
+        zblock: None,
+        row_facts: sorted(&r.facts),
+        row_texts: sorted(&r.texts),
+        row_props: sorted(&r.props),
+        row_images: sorted(&r.images),
+        row_signals: sorted(&r.signals),
+        instance: Some(Box::new(InstanceOf { unit: crate::units::UnitKey([0, 0]), name: String::new(), row: None })),
+        selector: None,
+        text_selector: None,
+        choices: Vec::new(),
+        choice_set: None,
+        deferred: None,
+        part: false,
+    }
 }
 
 /// The signals and shaders a proto names: its rules' (`on`, `emit`), its particles' `burst`, its
@@ -2520,10 +2652,13 @@ impl LazyRuntime {
     }
 
     pub fn make_sites(&mut self, scene: &mut Scene, parent: usize) {
+        // (A unit's instance chosen by a value: the candidate it was stamped from.)
+        let chosen = (scene.lazy.slots[parent].instance.is_some() || self.slots[parent].choice.is_some()).then(|| self.stamped_as(scene, parent));
         let l = &mut scene.lazy;
-        let row = &l.slots[parent];
-        let Some(sites) = l.nested.get(&row.proto) else { return };
-        let mut reloc = ProtoReloc::new(&l.protos[row.proto as usize], row, self.slots[parent].block.as_ref().unwrap());
+        let row = chosen.as_ref().unwrap_or(&l.slots[parent]);
+        let proto = self.slots[parent].proto.filter(|_| chosen.is_some()).unwrap_or(row.proto);
+        let Some(sites) = l.nested.get(&proto) else { return };
+        let mut reloc = ProtoReloc::new(&l.protos[proto as usize], row, self.slots[parent].block.as_ref().unwrap());
         let made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize).map(|p| &**p))).collect();
         for (ordinal, site) in made.into_iter().enumerate() {
             let i = self.new_site(scene, parent, ordinal as u32, site);

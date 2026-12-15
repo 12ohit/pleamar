@@ -275,28 +275,14 @@ thread_local! {
     /// The files of the units the last compilation mounted: what the scene is made of too (watched,
     /// and part of the scene cache's check). Taken by `mounted_files`.
     static MOUNTED_FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
-    /// The units mounted inside a unit being compiled (`docs/design-units.md` 7.2): their protos are
-    /// spliced into the outer one where the mount is written. Taken by `unit_compile`.
-    static INNER_DRAFTS: RefCell<Vec<InnerDraft>> = const { RefCell::new(Vec::new()) };
+    /// The units mounted inside a unit being compiled, as sites of its own (`UnitProto::nested`).
+    /// Taken by `unit_compile`.
+    static INNER_UNITS: RefCell<Vec<(PathBuf, Arc<UnitProto>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A unit mounted inside a unit (`docs/design-units.md` 7.2): where its own instructions go in the
-/// outer prototype, and the properties that hold its measured size there.
-pub(crate) struct InnerDraft {
-    pub(crate) unit: Arc<UnitProto>,
-    pub(crate) path: PathBuf,
-    pub(crate) name: String,
-    /// Instruction index and property ids of the outer prototype, before its renumbering.
-    pub(crate) at_instr: usize,
-    pub(crate) size_w: u32,
-    pub(crate) size_h: u32,
-    pub(crate) line: usize,
-    pub(crate) col: usize,
-}
-
-/// The units mounted inside the unit compiled last.
-pub(crate) fn take_inner_drafts() -> Vec<InnerDraft> {
-    INNER_DRAFTS.with(|d| std::mem::take(&mut *d.borrow_mut()))
+/// The units mounted inside the unit compiled last, as sites (`UnitProto::nested`): each once.
+pub(crate) fn take_inner_units() -> Vec<(PathBuf, Arc<UnitProto>)> {
+    INNER_UNITS.with(|d| std::mem::take(&mut *d.borrow_mut()))
 }
 
 /// The files the units mounted by the compilation that just ended are made of.
@@ -326,7 +312,7 @@ fn top_interface(path: &Path) -> Vec<Node> {
     let Ok(source) = super::super::inputs::read_to_string(path) else { return Vec::new() };
     let Ok(tokens) = super::super::tokens::tokenize(&source) else { return Vec::new() };
     let Ok(entries) = super::super::tree::parse(&tokens) else { return Vec::new() };
-    interface_nodes(&entries).cloned().collect()
+    interface_decls(&entries)
 }
 
 fn library(entries: &[Entry]) -> Option<&Node> {
@@ -334,6 +320,50 @@ fn library(entries: &[Entry]) -> Option<&Node> {
         Entry::Node(n) if word(n.head.first()) == Some("library") => Some(n),
         _ => None,
     })
+}
+
+/// The models a file's `for`s walk with a `key` (`for r in rows key r.id` → `("rows", "id")`), by the
+/// names written: a unit declares them keyed (`UnitHost::model_keys`), and so does its host's interface.
+pub(crate) fn keyed_fors(entries: &[Entry]) -> Vec<(String, String)> {
+    fn walk(entries: &[Entry], out: &mut Vec<(String, String)>) {
+        for e in entries {
+            let Entry::Node(n) = e else { continue };
+            let h = &n.head;
+            if word(h.first()) == Some("for") && word(h.get(2)) == Some("in")
+                && let (Some(var), Some(model)) = (word(h.get(1)), word(h.get(3)))
+                && let Some(k) = h.iter().position(|t| word(Some(t)) == Some("key"))
+                && let Some(field) = word(h.get(k + 1)).and_then(|f| f.strip_prefix(&format!("{var}.")))
+                && !out.iter().any(|(m, _)| m == model)
+            {
+                out.push((model.to_owned(), field.to_owned()));
+            }
+            if let Some(b) = &n.body {
+                walk(b, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(entries, &mut out);
+    out
+}
+
+/// A library's interface declarations, a model its `for`s walk with a key written with it (`key id`).
+fn interface_decls(entries: &[Entry]) -> Vec<Node> {
+    let keys = keyed_fors(entries);
+    interface_nodes(entries)
+        .map(|n| {
+            let mut n = n.clone();
+            if word(n.head.first()) == Some("model")
+                && !n.head.iter().any(|t| word(Some(t)) == Some("key"))
+                && let Some((_, f)) = keys.iter().find(|(m, _)| Some(m.as_str()) == word(n.head.get(1)))
+            {
+                let (line, col) = n.head.last().map_or((n.line, n.col), |t| (t.line, t.col));
+                n.head.push(Token { kind: TokenKind::Id("key".into()), line, col });
+                n.head.push(Token { kind: TokenKind::Id(f.clone()), line, col });
+            }
+            n
+        })
+        .collect()
 }
 
 fn interface_nodes(entries: &[Entry]) -> impl Iterator<Item = &Node> {
@@ -441,7 +471,7 @@ fn parse_interface(path: &Path, component: &str, shared: Option<PathBuf>) -> (De
         let tokens = tokens::tokenize(&shell).map_err(|e| e.with_source(&[(path.to_owned(), written.clone())]))?;
         let entries = super::super::check_version(tree::parse(&tokens).map_err(|e| e.with_source(&[(path.to_owned(), written.clone())]))?)
             .map_err(|e| e.with_source(&[(path.to_owned(), written.clone())]))?;
-        decls.extend(interface_nodes(&entries).cloned());
+        decls.extend(interface_decls(&entries));
         nested_interface_in(path, &entries, &mut decls, 0);
         let logic = path.with_extension("luau");
         source.files.push(logic.clone());
@@ -483,7 +513,7 @@ fn parse_interface(path: &Path, component: &str, shared: Option<PathBuf>) -> (De
                 iface.imported_logics.push(crate::units::ImportedLogic {
                     library: name.to_owned(), logic, permissions, ..Default::default()
                 });
-                imported_decls.push((name.to_owned(), interface_nodes(&entries).cloned().collect::<Vec<_>>()));
+                imported_decls.push((name.to_owned(), interface_decls(&entries)));
             }
         }
         Ok(())
@@ -498,7 +528,12 @@ fn parse_interface(path: &Path, component: &str, shared: Option<PathBuf>) -> (De
         relocate(d, 1, 1);
     }
     // Compare the declarations the host consumes, including types and defaults inside model blocks.
-    let fingerprint = format!("{iface:?}{decls:?}{imported_decls:?}");
+    // Its paths from the unit's folder: a scene kept apart from its folder (`scene_cache`) and read
+    // in another has the same interface there.
+    let mut fingerprint = format!("{iface:?}{decls:?}{imported_decls:?}");
+    if let Some(dir) = path.parent().map(|d| d.to_string_lossy().into_owned()).filter(|d| d.len() > 1) {
+        fingerprint = fingerprint.replace(&dir, "<unit>");
+    }
     source.interface = crate::scene_cache::quick_hash(0, fingerprint.as_bytes());
     for (name, nodes) in imported_decls {
         // Imported logic has a separate plugin prefix (NAME__LIB), like the eager mount.
@@ -597,22 +632,6 @@ fn component_shell(source: &str) -> std::borrow::Cow<'_, str> {
     String::from_utf8(shell).expect("component boundaries are ASCII").into()
 }
 
-/// The name a library file gives itself (`library Panel`): what its declarations are prefixed with
-/// inside a unit compiled alone.
-pub(crate) fn library_name(path: &Path) -> Option<String> {
-    let source = super::super::inputs::read_to_string(path).ok()?;
-    let tokens = super::super::tokens::tokenize(&source).ok()?;
-    let entries = super::super::tree::parse(&tokens).ok()?;
-    for e in &entries {
-        if let Entry::Node(n) = e {
-            if word(n.head.first()) == Some("library") {
-                return word(n.head.get(1)).map(str::to_owned);
-            }
-        }
-    }
-    None
-}
-
 /// The interface declarations of the units mounted inside `path`, named `NAME.x`.
 fn nested_interface(path: &Path, out: &mut Vec<Node>, depth: usize) {
     if depth >= 2 {
@@ -675,6 +694,40 @@ fn shared_path(tree: &[Entry], dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// The `translations` blocks of a scene's body (its own and its libraries'), as the compiler reads
+/// them (`read_translations`): each language once, in the order first met. One it cannot read is
+/// left to the compiler to say.
+pub(crate) fn translations_in(tree: &[Entry]) -> crate::scene::Translations {
+    let body = tree.iter().find_map(|e| match e {
+        Entry::Node(n) if matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "scene") => n.body.as_deref(),
+        _ => None,
+    });
+    let mut out: crate::scene::Translations = Vec::new();
+    for e in body.unwrap_or(tree) {
+        let Entry::Node(n) = e else { continue };
+        let (Some(TokenKind::Id(w)), Some(TokenKind::Id(code))) = (n.head.first().map(|t| &t.kind), n.head.get(1).map(|t| &t.kind)) else { continue };
+        if w != "translations" || code == "en" {
+            continue;
+        }
+        let k = match out.iter().position(|(c, _)| c == code) {
+            Some(k) => k,
+            None => {
+                out.push((code.clone(), Default::default()));
+                out.len() - 1
+            }
+        };
+        for p in n.body.as_deref().unwrap_or(&[]) {
+            if let Entry::Node(m) = p
+                && let [a, b, c] = m.head.as_slice()
+                && let (TokenKind::Str(a), TokenKind::Sym("="), TokenKind::Str(c)) = (&a.kind, &b.kind, &c.kind)
+            {
+                out[k].1.insert(a.clone(), c.clone());
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
     // What the host shares with every unit it mounts (`share "…"`): they are compiled with it.
     let shared_at = shared_path(tree, dirs);
@@ -719,7 +772,9 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
     let shared = shared.or_else(|| UNIT_HOST.with(|u| u.borrow().as_ref().and_then(|u| u.shared.clone())));
     let mut map: HashMap<Key, Loaded> = HashMap::default();
     let mut files = Vec::new();
-    for (_, key) in found {
+    // The scene's translations reach the units it mounts (a unit's own inner ones, the outer scene's).
+    let translations = if inside_unit { crate::units::host_translations() } else { Some(Arc::new(translations_in(tree))) };
+    crate::units::with_host_translations(translations, || for (_, key) in found {
         if map.contains_key(&key) {
             continue;
         }
@@ -761,7 +816,7 @@ pub(super) fn preload(tree: &[Entry], dirs: &[PathBuf]) -> Preload {
         let decls = interface_of(&key.0);
         let unit = unit.map(|eager| Arc::new(MountUnit { iface: eager.iface.clone(), eager: Some(eager), deferred: None }));
         map.insert(key, Loaded { unit, decls });
-    }
+    });
     MOUNTED_FILES.with(|m| {
         let mut m = m.borrow_mut();
         for f in files {
@@ -845,6 +900,32 @@ pub(super) struct SharedHost {
     props: Vec<(String, PropId)>,
     facts: Vec<(String, FactId)>,
     texts: Vec<(String, TextId)>,
+    /// Track C: its images and events; a model's records are among the facts, texts and images.
+    images: Vec<(String, ImageId)>,
+    signals: Vec<(String, SignalId)>,
+}
+
+/// A shared model's declaration (`model items max 8 { name: text · v: number }`): its rows, and
+/// each field's name with whether it is a text (or an image) or a fact (`None`: a list inside).
+fn shared_model(decl: &str) -> Option<(usize, Vec<(String, Option<bool>)>)> {
+    let tokens = super::super::tokens::tokenize(decl).ok()?;
+    let entries = super::super::tree::parse(&tokens).ok()?;
+    let Some(Entry::Node(m)) = entries.first() else { return None };
+    let rows = match m.head.get(3).map(|t| &t.kind) {
+        Some(TokenKind::Num(v)) => *v as usize,
+        _ => 16,
+    };
+    let fields = m.body.as_deref().unwrap_or(&[]).iter().filter_map(|e| match e {
+        Entry::Prop { name, value, .. } => Some((name.clone(), Some(matches!(value.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "text" || w == "image")))),
+        Entry::Node(x) => word(x.head.get(1)).map(|w| (w.to_owned(), None)),
+    }).collect();
+    Some((rows, fields))
+}
+
+/// An event's values as written in a declaration (`event moved(x, y)`).
+fn shared_event_fields(decl: &str) -> Vec<String> {
+    let Some(open) = decl.find('(') else { return Vec::new() };
+    decl[open + 1..].trim_end().trim_end_matches(')').split(',').map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect()
 }
 
 /// A unit's error said where it is, then where it is mounted (`CompileError::with_source`).
@@ -866,30 +947,20 @@ impl<'a> Compiler<'a> {
         if w.value.is_some() {
             return self.mount_value(n, &w);
         }
-        // A unit mounting another (7.2) has said what it cannot carry yet before either pass reads it.
-        if UNIT_HOST.with(|u| u.borrow().is_some()) {
-            if w.name.is_none() {
-                return Err(CompileError::at(n.line, n.col, "a unit mounting another names it (`mount … as NAME`), so its interface is `NAME.x` and it can be swapped alone"));
-            }
-            if !w.args.is_empty() {
-                return Err(CompileError::at(n.line, n.col, "a unit mounted inside a unit takes no parameters yet: its arguments would read the outer instance's own properties"));
-            }
-            if w.when.is_some() {
-                return Err(CompileError::at(n.line, n.col, "a unit mounted inside a unit cannot say `while` yet: it is there while the outer instance is"));
-            }
+        // A unit mounting another (7.2) names it: its interface is `NAME.x` in the outer one.
+        let in_unit = UNIT_HOST.with(|u| u.borrow().is_some());
+        if in_unit && w.name.is_none() {
+            return Err(CompileError::at(n.line, n.col, "a unit mounting another names it (`mount … as NAME`), so its interface is `NAME.x` and it can be swapped alone"));
         }
-        // Inside a unit being compiled: the inner unit is spliced into the outer one where the mount
-        // is written (7.2). Inside any other prototype a mount is not made, as before.
-        if self.lazy.in_proto && !self.lazy.row_proto {
-            if UNIT_HOST.with(|u| u.borrow().is_some()) {
-                return self.mount_inner(n, &w);
-            }
+        // Inside a unit being compiled the mount is a site of the unit's own (`UnitProto::nested`),
+        // made when an instance of it is. Inside any other prototype a mount is not made, as before.
+        if self.lazy.in_proto && !self.lazy.row_proto && !in_unit {
             stamp::refuse("it mounts a unit");
             self.last_size = Some((Expr::K(0.0), Expr::K(0.0)));
             return Ok(());
         }
         // A row that mounts a unit is read, not stamped from another row: each has its own instance.
-        if !self.lazy.row_proto { stamp::refuse("it mounts a unit"); }
+        if !self.lazy.row_proto && !(in_unit && self.lazy.in_proto) { stamp::refuse("it mounts a unit"); }
         let key = (unit_path(self.dirs, n, &w.path), w.component.clone());
         let found = PRELOADED.with(|p| p.borrow().clone());
         let Some(loaded) = found.as_ref().and_then(|m| m.get(&key)) else {
@@ -911,7 +982,8 @@ impl<'a> Compiler<'a> {
             None => format!("mount{}", self.mounts.sites),
         };
         self.mounts.sites += 1;
-        let (when, row) = self.mount_condition(n, w.when)?;
+        let (when, row) = self.mount_condition(n, w.when, &w.args)?;
+        let row = row.filter(|_| !self.in_unit_host_row());
         let b = self.bind(n, &w.args, name, &key, &unit, true)?;
         let slot = self.emit_lazy_slot(n, PENDING, when);
         self.mounts.pending.push(Waiting::One(Pending {
@@ -931,16 +1003,15 @@ impl<'a> Compiler<'a> {
     /// unit the value picks per instance, out of candidates that are each compiled alone.
     fn mount_value(&mut self, n: &'a Node, w: &Written<'a>) -> R<()> {
         let value = w.value.as_ref().expect("mount_value is called for a value mount");
-        if UNIT_HOST.with(|u| u.borrow().is_some()) {
-            return Err(CompileError::at(n.line, n.col, "a unit mounting another cannot be a mount chosen by a value: mount one of its candidates there"));
-        }
-        if self.lazy.in_proto && !self.lazy.row_proto {
+        let in_unit = UNIT_HOST.with(|u| u.borrow().is_some());
+        if self.lazy.in_proto && !self.lazy.row_proto && !in_unit {
             stamp::refuse("it mounts a unit");
             self.last_size = Some((Expr::K(0.0), Expr::K(0.0)));
             return Ok(());
         }
-        if !self.lazy.row_proto { stamp::refuse("it mounts a unit"); }
-        let (when, row) = self.mount_condition(n, w.when)?;
+        if !self.lazy.row_proto && !(in_unit && self.lazy.in_proto) { stamp::refuse("it mounts a unit"); }
+        let (when, row) = self.mount_condition(n, w.when, &w.args)?;
+        let row = row.filter(|_| !self.in_unit_host_row());
         let (selector, text_selector) = self.selector(value.selector, n)?;
         let found = PRELOADED.with(|p| p.borrow().clone());
         // A value mount with no row-specific arguments uses the same candidate table in
@@ -996,21 +1067,54 @@ impl<'a> Compiler<'a> {
 
     /// The `while` of a mount (or of a value mount) and its row: what a site is shown while, and
     /// the row it is in (section 3; `inside` below is the pages and panels around it).
-    fn mount_condition(&mut self, n: &'a Node, when_tokens: Option<&'a [Token]>) -> R<(Expr, Option<usize>)> {
-        let mut when = match when_tokens {
-            Some(tokens) => {
-                let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
-                let mut cur = Cur::new(tokens, l, c);
-                let e = self.expr(&mut cur)?;
-                cur.expect_end()?;
-                e.clamp(0.0, 1.0)
+    /// A mount's `while`, read in the host. A word of it the host does not know that is one of the
+    /// mount's arguments is that argument's expression: `mount "c.plm" Card(n: m.count) while n > 0`.
+    fn mount_while_expr(&mut self, n: &'a Node, tokens: &[Token], args: &[(String, &'a [Token], usize, usize)]) -> R<Expr> {
+        let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
+        let read = |o: &mut Self, tokens: &[Token]| -> R<Expr> {
+            let mut cur = Cur::new(tokens, l, c);
+            let e = o.expr(&mut cur)?;
+            cur.expect_end()?;
+            Ok(e)
+        };
+        let first = read(self, tokens);
+        let named = |t: &Token| matches!(&t.kind, TokenKind::Id(w) if args.iter().any(|a| a.0 == *w));
+        if first.is_ok() || !tokens.iter().any(named) {
+            return first;
+        }
+        let mut given = Vec::with_capacity(tokens.len() + 8);
+        for t in tokens {
+            match args.iter().find(|a| matches!(&t.kind, TokenKind::Id(w) if a.0 == *w)) {
+                Some(a) => {
+                    given.push(Token { kind: TokenKind::Sym("("), line: t.line, col: t.col });
+                    given.extend(a.1.iter().cloned());
+                    given.push(Token { kind: TokenKind::Sym(")"), line: t.line, col: t.col });
+                }
+                None => given.push(t.clone()),
             }
+        }
+        read(self, &given).or(first)
+    }
+
+    fn mount_condition(&mut self, n: &'a Node, when_tokens: Option<&'a [Token]>, args: &[(String, &'a [Token], usize, usize)]) -> R<(Expr, Option<usize>)> {
+        let mut when = match when_tokens {
+            Some(tokens) => self.mount_while_expr(n, tokens, args)?.clamp(0.0, 1.0),
             None => Expr::K(1.0),
         };
         let row_idx = self.scopes.iter().rposition(|s| s.row_of.is_some());
+        // Inside a unit being compiled, the record of the row written for it (`unit__rows`) is the
+        // outer instance's presence: its sites are made with the instance, so it is not theirs to read.
+        let host_row: Vec<FactId> = match UNIT_HOST.with(|u| u.borrow().is_some()) {
+            true => {
+                let rows = format!("{}.", super::super::unit_compile::row_names().1);
+                self.facts.iter().filter(|(k, _)| k.starts_with(&rows)).map(|(_, f)| *f).collect()
+            }
+            false => Vec::new(),
+        };
+        let theirs = |v: &Expr| host_row.is_empty() || !v.reads(|f| host_row.contains(&f));
         if let Some(r) = row_idx {
             for s in &self.scopes[..=r] {
-                if let Some(v) = &s.visible {
+                if let Some(v) = s.visible.as_ref().filter(|v| theirs(v)) {
                     when = v.clone() * when;
                 }
             }
@@ -1020,7 +1124,7 @@ impl<'a> Compiler<'a> {
         // of the `while` below, which is the writer's and reads facts only.
         let mut inside: Option<Expr> = None;
         for s in &self.scopes[row_idx.map_or(0, |r| r + 1)..] {
-            if let Some(v) = &s.visible {
+            if let Some(v) = s.visible.as_ref().filter(|v| theirs(v)) {
                 inside = Some(match inside {
                     Some(i) => v.clone() * i,
                     None => v.clone(),
@@ -1284,66 +1388,17 @@ impl<'a> Compiler<'a> {
                 *id = local;
             }
         }
-        if self.lazy.row_proto {
+        if self.lazy.row_proto || (self.lazy.in_proto && UNIT_HOST.with(|u| u.borrow().is_some())) {
             self.lazy.mount_texts.extend(texts.iter().map(|(_, t)| t.0));
             self.lazy.mount_images.extend(images.iter().map(|(_, i)| i.0));
         }
         Ok(Bound { name, bindings: crate::units::mount::Bindings { facts, texts, images, params, signals: named_signals }, signals })
     }
 
-    /// A mount inside a unit being compiled (`docs/design-units.md` 7.2): the inner unit's proto is
-    /// spliced into the outer one where this is written (`unit_compile`), its interface declared
-    /// under its name (`NAME.x`). It keeps where its instructions go and the properties that hold
-    /// its size in the outer prototype.
-    fn mount_inner(&mut self, n: &'a Node, w: &Written<'a>) -> R<()> {
-        let Some(name) = &w.name else {
-            return Err(CompileError::at(n.line, n.col, "a unit mounting another names it (`mount … as NAME`), so its interface is `NAME.x` and it can be swapped alone"));
-        };
-        if !w.args.is_empty() {
-            return Err(CompileError::at(n.line, n.col, "a unit mounted inside a unit takes no parameters yet: its arguments would read the outer instance's own properties"));
-        }
-        if w.when.is_some() {
-            return Err(CompileError::at(n.line, n.col, "a unit mounted inside a unit cannot say `while` yet: it is there while the outer instance is"));
-        }
-        // (The unit's component is itself drawn as a row of the host written for it: that one is
-        // not the inner unit's.)
-        let host_row = super::super::unit_compile::row_names().1;
-        if self.scopes.iter().filter_map(|s| s.row_of.as_ref()).any(|r| r.model != host_row) {
-            return Err(CompileError::at(n.line, n.col, "a unit mounted inside another cannot be inside a `for` of the inner one yet"));
-        }
-        let key = (unit_path(self.dirs, n, &w.path), w.component.clone());
-        let found = PRELOADED.with(|p| p.borrow().clone());
-        let Some(loaded) = found.as_ref().and_then(|m| m.get(&key)) else {
-            return Err(CompileError::at(n.line, n.col, format!("'{}' was not loaded to be mounted", key.0.display())));
-        };
-        let unit = match &loaded.unit {
-            Ok(u) => u.eager.as_ref().expect("inner units are compiled eagerly").clone(),
-            Err(e) => return Err(CompileError::at(n.line, n.col, format!("{MOUNTED_MARK}{e}"))),
-        };
-        if unit.proto.ext_props.iter().any(|(_, x)| x.starts_with("param.")) {
-            return Err(CompileError::at(n.line, n.col, format!("'{}' reads a parameter, and a unit mounted inside a unit cannot give it one yet", unit.iface.component)));
-        }
-        if !unit.proto.zblocks.is_empty() {
-            return Err(CompileError::at(n.line, n.col, format!("'{}' has a `z:` group, and a unit mounted inside a unit cannot carry one yet", unit.iface.component)));
-        }
-        // Two properties in the outer prototype for the inner unit's measured size.
-        self.copies += 1;
-        let size_w = self.e.prop_with(interned(&self.counted("·mibw")), 0.0, Spring::INSTANT);
-        self.copies += 1;
-        let size_h = self.e.prop_with(interned(&self.counted("·mibh")), 0.0, Spring::INSTANT);
-        let at_instr = self.e.instrs.len() - self.lazy.proto_at_instrs;
-        INNER_DRAFTS.with(|d| d.borrow_mut().push(InnerDraft {
-            unit,
-            path: key.0,
-            name: name.clone(),
-            at_instr,
-            size_w: (size_w.0 as usize - self.lazy.proto_at_props) as u32,
-            size_h: (size_h.0 as usize - self.lazy.proto_at_props) as u32,
-            line: n.line,
-            col: n.col,
-        }));
-        self.last_size = Some((size_w.e(), size_h.e()));
-        Ok(())
+    /// Whether the innermost row around here is the one the host written for a unit draws its
+    /// component in (`unit_compile`): a mount there is in no row of the unit's own.
+    fn in_unit_host_row(&self) -> bool {
+        UNIT_HOST.with(|u| u.borrow().is_some()) && self.scopes.iter().rev().find_map(|s| s.row_of.as_ref()).is_some_and(|r| r.model == super::super::unit_compile::row_names().1)
     }
 
     /// The logics of the libraries the unit imports (7.2): each as a plugin of its own, `NAME__LIB`,
@@ -1402,12 +1457,9 @@ impl<'a> Compiler<'a> {
         if !is_mount(n) {
             return Ok(None);
         }
-        let Some(tokens) = self.written_mount(n)?.when else { return Ok(None) };
-        let (l, c) = tokens.first().map_or((n.line, n.col), |t| (t.line, t.col));
-        let mut cur = Cur::new(tokens, l, c);
-        let e = self.expr(&mut cur)?;
-        cur.expect_end()?;
-        Ok(Some(e))
+        let w = self.written_mount(n)?;
+        let Some(tokens) = w.when else { return Ok(None) };
+        self.mount_while_expr(n, tokens, &w.args).map(Some)
     }
 
     /// The host's name of the instance `name`'s interface name `bare` (`count`, `items.3.v`): as
@@ -1534,7 +1586,7 @@ impl<'a> Compiler<'a> {
     /// that is a `prop` of the scene is given as it is, not through a copy bound to it (an include made
     /// a unit writes the props it reads, and the host's code reads what it writes).
     fn build_shared(&mut self, n: &'a Node, shared: &Shared, direct: bool) -> R<SharedHost> {
-        let mut host = SharedHost { path: shared.path.clone(), line: n.line, props: Vec::new(), facts: Vec::new(), texts: Vec::new() };
+        let mut host = SharedHost { path: shared.path.clone(), line: n.line, props: Vec::new(), facts: Vec::new(), texts: Vec::new(), images: Vec::new(), signals: Vec::new() };
         let at = |m: String| CompileError::at(n.line, n.col, m);
         for (name, kind) in &shared.names {
             let token = [Token { kind: TokenKind::Id(name.clone()), line: n.line, col: n.col }];
@@ -1611,8 +1663,63 @@ impl<'a> Compiler<'a> {
                         }));
                     }
                 },
+                SharedKind::Image => match self.images.get(&g) {
+                    Some(&i) => host.images.push((name.clone(), i)),
+                    None => return Err(at(format!("'{name}' is shared ({file}) as an image, and this scene has none called so: give it one (`image {name} = file \"…\"`, or `= from path` for one a text says)"))),
+                },
+                SharedKind::Fact => match self.facts.get(&g) {
+                    Some(&f) => host.facts.push((name.clone(), f)),
+                    None => return Err(at(format!("'{name}' is shared ({file}) as a fact the units may set, and this scene has no `fact {name}`{}", if self.props.contains_key(&g) || is_colour { format!(": here it is {}", what()) } else { String::new() }))),
+                },
+                SharedKind::Prop => match self.props.get(&g) {
+                    Some(&p) => host.props.push((name.clone(), p)),
+                    None => return Err(at(format!("'{name}' is shared ({file}) as a property the units may move, and this scene has no `prop {name}` (a `let` is worked out, not moved: share it as a `number`)"))),
+                },
+                SharedKind::Event => {
+                    let Some(&s) = self.signals.get(&g) else {
+                        return Err(at(format!("'{name}' is shared ({file}) as an event, and this scene has none called so: give it one (`event {name}`)")));
+                    };
+                    let said = shared_event_fields(shared.decl(name).unwrap_or(""));
+                    let has: Vec<String> = self.event_fields.get(&g).map(|f| f.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
+                    if said != has {
+                        return Err(at(format!("'{name}' carries ({}) in this scene, and {file} says ({}): the same values, in the same order", has.join(", "), said.join(", "))));
+                    }
+                    host.signals.push((name.clone(), s));
+                }
+                SharedKind::Model => {
+                    let Some(&rows) = self.models.get(&g) else {
+                        return Err(at(format!("'{name}' is shared ({file}) as a model, and this scene has none called so: give it one, as the shared file writes it")));
+                    };
+                    let (want, fields) = shared_model(shared.decl(name).unwrap_or("")).unwrap_or_default();
+                    if want != rows {
+                        return Err(at(format!("'{name}' has {rows} rows in this scene, and {want} in {file}: the same `max` in both")));
+                    }
+                    for (f, text) in &fields {
+                        let whole = format!("{g}.0.{f}");
+                        let fits = match text {
+                            Some(true) => self.texts.contains_key(&whole),
+                            Some(false) => self.facts.contains_key(&whole),
+                            None => self.facts.contains_key(&format!("{whole}.count")),
+                        };
+                        if !fits {
+                            return Err(at(format!("'{name}' of {file} has the field '{f}' (a {}), and this scene's model has no such field: the same fields in both", match text { Some(true) => "text", Some(false) => "number", None => "list" })));
+                        }
+                    }
+                    // Every record's field and the counts, under the shared name.
+                    let prefix = format!("{g}.");
+                    let under = |n: &str| n.strip_prefix(prefix.as_str()).map(|rest| format!("{name}.{rest}"));
+                    host.facts.extend(self.facts.iter().filter_map(|(n, &id)| under(n).map(|x| (x, id))));
+                    host.texts.extend(self.texts.iter().filter_map(|(n, &id)| under(n).map(|x| (x, id))));
+                    host.images.extend(self.images.iter().filter_map(|(n, &id)| under(n).map(|x| (x, id))));
+                }
             }
         }
+        // Sorted by name: an instance looks each one up by halves (`units::mount::shared_id`).
+        host.props.sort_by(|a, b| a.0.cmp(&b.0));
+        host.facts.sort_by(|a, b| a.0.cmp(&b.0));
+        host.texts.sort_by(|a, b| a.0.cmp(&b.0));
+        host.images.sort_by(|a, b| a.0.cmp(&b.0));
+        host.signals.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(host)
     }
 
@@ -1632,7 +1739,7 @@ impl<'a> Compiler<'a> {
         if let Some(shared) = &self.mounts.shared {
             self.e.lazy.deferred_shared = crate::units::mount::Bindings {
                 facts: shared.facts.clone(), texts: shared.texts.clone(), params: shared.props.clone(),
-                ..Default::default()
+                images: shared.images.clone(), signals: shared.signals.clone(),
             };
         }
         for waiting in std::mem::take(&mut self.mounts.pending) {
@@ -1746,14 +1853,20 @@ impl<'a> Compiler<'a> {
     /// What the host shares, if the unit reads any of it: gives it to `site`, or says why not.
     fn shared_for(&mut self, site: &mut Site, unit: &UnitProto, include_shared: Option<&SharedHost>, line: usize, col: usize) -> bool {
         let p = &unit.proto;
-        let reads_shared = p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1)).find(|x| x.starts_with("shared."));
+        let ext = p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1));
+        let reads_shared = ext.chain(p.ext_images.iter().map(|x| &x.1)).chain(unit.ext_signals.iter().map(|x| &x.1)).find(|x| x.starts_with("shared."));
         let Some(x) = reads_shared else { return true };
-        let bare = x["shared.".len()..].split('.').next().unwrap_or_default();
+        let bare = x["shared.".len()..].split('.').next().unwrap_or_default().to_owned();
+        let reads = crate::units::mount::shared_read(unit);
         match include_shared.or(self.mounts.shared.as_ref()) {
             Some(sh) => {
-                site.shared_props = sh.props.clone();
-                site.shared_facts = sh.facts.clone();
-                site.shared_texts = sh.texts.clone();
+                // Only what it reads: a shared model is many names, and a row has an instance each.
+                use crate::units::mount::only_read;
+                site.shared_props = only_read(&sh.props, &reads);
+                site.shared_facts = only_read(&sh.facts, &reads);
+                site.shared_texts = only_read(&sh.texts, &reads);
+                site.shared_images = only_read(&sh.images, &reads);
+                site.shared_signals = only_read(&sh.signals, &reads);
                 true
             }
             None if self.mounts.share_said => false,
@@ -1766,6 +1879,14 @@ impl<'a> Compiler<'a> {
 
     /// Notes that a unit is mounted by the scene (hot reload) and its logic, one per `as NAME`.
     fn note_unit(&mut self, unit: &Arc<UnitProto>, name: &str, source: &Key, line: usize, col: usize) {
+        if UNIT_HOST.with(|u| u.borrow().is_some()) {
+            INNER_UNITS.with(|d| {
+                let mut d = d.borrow_mut();
+                if !d.iter().any(|(_, u)| u.key == unit.key) {
+                    d.push((source.0.clone(), unit.clone()));
+                }
+            });
+        }
         let source = crate::units::UnitSource { key: unit.key, path: source.0.clone(), component: source.1.clone(), shared: self.mounts.shared.as_ref().map(|sh| sh.path.clone()) };
         if !self.e.lazy.unit_sources.contains(&source) {
             self.e.lazy.unit_sources.push(source);

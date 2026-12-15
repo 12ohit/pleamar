@@ -56,7 +56,7 @@ live_values  = "live" "values" ;                                               (
 translations = "translations" name "{" { text "=" text end } "}" ;            (* name: a language code, `es`, `pt_br` *)
 surface      = "surface" [ name ] "{" { element_prop | statement } "}" ;   (* named: one of several, with its own things inside *)
 permissions  = "permissions" "{" { ( "run" | "services" | "env" ) ":" text { "," text } end } "}" ;
-model        = "model" name [ "max" number ] "{" { field | list } "}" ;
+model        = "model" name [ "max" number ] [ "key" name ] "{" { field | list } "}" ;
 service      = "service" service_name [ "as" name ] "{" { field } "}" ;     (* the services, and their fields, are in §17 *)
 field        = name ":" type [ "=" literal ] end ;
 list         = "list" name [ "max" number ] ( "{" { field | list } "}"          (* records inside the record *)
@@ -289,7 +289,9 @@ mount "pieces/clock/clock.plm" Piece(room: w - 32) while open_clock as clock
 
 `mount PATH Component(ARGS) [while EXPR] [as NAME]` goes wherever a drawing goes, also inside a `for` (one instance per row). The file at `PATH` (relative to the file that writes it) is a `library`, and its component is a **unit**: it is compiled alone, cached by its own bytes and those of what it imports, and mounted only while `while` holds (true when not written); when it stops holding it is let go, as a row's branch.
 
-A unit sees only its own file, what it imports, its parameters, the interface it declares (`text`, `fact`, `model`, `event` at the top of the library), the scene's global facts (`input.*`, `screen.*`, `pointer.*`, `clock.*`, `theme.*`) and what its host **shares** (below). Anything else it names is an error where it is read: pass it as a parameter, declare it, or share it.
+The `while` is read in the host; a word of it the host does not have that names one of the mount's arguments is that argument: `mount "card.plm" Card(n: m.count) while n > 0` is `while m.count > 0`. An `include` inside a unit's component puts its part there, as in a scene.
+
+A unit sees only its own file, what it imports, its parameters, the interface it declares (`text`, `fact`, `model`, `event` at the top of the library), the scene's global facts (`input.*`, `screen.*`, `pointer.*`, `clock.*`, `theme.*`, and `locale`: it speaks the scene's language, §11.1) and what its host **shares** (below). Anything else it names is an error where it is read: pass it as a parameter, declare it, or share it.
 
 `ARGS` are the host's expressions, evaluated in the host. With `as NAME`, the unit's interface is the host's `NAME.title`, `NAME.count`, `NAME.items`, and its events are `NAME.tell` (`on NAME.tell { … }`, and the logic hears them). **One name is one interface**: every mount that says `as NAME` —several in the file, or one inside a `for`, in every row— sees the same `NAME.count`, written once by the host or the logic; and `NAME.count` can be read anywhere in the scene, above the mount too. Without `as`, each mount has its own, and the host cannot address it. Each instance has its own zones and springs: pressing one does not light another. The host sees nothing else of a unit than its size and its interface.
 
@@ -297,7 +299,7 @@ A unit sees only its own file, what it imports, its parameters, the interface it
 
 **A library the unit imports, with a `.luau` beside it, also runs** when the unit is mounted: its own logic (its own sandbox, permissions and approval, by its `.luau` file), once for each `as NAME`, as the plugin `NAME__LIB` (its declarations are the host's `NAME__LIB.title`, `NAME__LIB.count`, …). Its boundary is that plugin's: it is not the unit's instances' interface (they have their own copies of the library's names).
 
-**A unit mounting another.** `mount "inner.plm" Card() as F` inside a unit's component mounts `inner.plm` there: its interface is `F.label`, `F.n`, … in the outer unit (and `NAME.F.n` in a host that mounts the outer one as `NAME`), and it is drawn where the mount is written, attached and detached with the outer instance. Two levels are enough, a unit cannot mount itself, and a unit mounted inside a unit takes no parameters, no `while`, no `for`, no `z:` groups yet. Saving the inner file compiles the outer unit again (the scene is not read again). Design: §7.2 of `docs/design-units.md`.
+**A unit mounting another.** `mount "inner.plm" Card() as F` inside a unit's component mounts `inner.plm` there: its interface is `F.label`, `F.n`, … in the outer unit (and `NAME.F.n` in a host that mounts the outer one as `NAME`), and it is drawn where the mount is written, attached and detached with the outer instance. It takes parameters (read from the outer unit's own names), `while`, a `for` of the outer unit's (one per row) and a value (`mount r.kind of { 1: "a.plm" Card() as A … }`). Two levels are enough and a unit cannot mount itself; the inner unit's own logic is not run, and a text in quotes as its argument is not taken yet. Saving the inner file compiles the outer unit again (the scene is not read again). Design: §7.2 of `docs/design-units.md`.
 
 **Shared names: `share`.** What a host has for all its pieces —its theme's colours, a size— is shared by name, without passing it to each mount. A shared file lists the names and their types, no values:
 
@@ -306,13 +308,18 @@ shared {
     colour card, ink, faint, mint
     number bw, bh
     bool dark
-    text who
+    text who, draft
+    image avatar
+    fact open
+    prop slide ~calm
+    event go, picked(k)
+    model items max 8 { name: text; v: number }
 }
 ```
 
-(`colour` or `color`; `number`; `bool`, a yes/no; `text`.) The scene says `share "chat/shared.plm"` at its level (the path relative to the file that says it; one shared file per scene), and must have each name, of a fitting type: a colour `let` for a `colour`; a `let`, `prop` or `fact` for a `number`; a `fact` for a `bool`; a `text` for a `text`. One missing, or of another type, is an error at the `share` line. Every unit the scene mounts reads them by their bare names (`color: card`, `size: bw, bh`, `if(dark, ink, faint)`), typed as declared, and they change and move with the host's: a colour `let` made from a spring animates in every unit. A unit that reads a shared name mounted by a scene that shares none is an error at the mount.
+(`colour` or `color`; `number`; `bool`, a yes/no; `text`; `image`; `fact`, a number the units may set; `prop`, a property the units may move, with the spring their rules move it with —`~calm`, `~300ms`; `lively` if unsaid—; `event`, with the values it carries as the scene declares them; `model`, one per line, written as the scene writes it.) The scene says `share "chat/shared.plm"` at its level (the path relative to the file that says it; one shared file per scene), and must have each name, of a fitting type: a colour `let` for a `colour`; a `let`, `prop` or `fact` for a `number`; a `fact` for a `bool`; a `text` for a `text`; an `image` (of a file, an icon, or live: `image avatar = from path`) for an `image`; its own `fact` for a `fact` and its own `prop` for a `prop` (not a `let`: a `let` is worked out, not set); an `event` carrying the same values for an `event`; a `model` with the same `max` and fields for a `model`. One missing, or of another type, is an error at the `share` line. Every unit the scene mounts reads them by their bare names (`color: card`, `size: bw, bh`, `if(dark, ink, faint)`, `for i in items`, `image avatar { … }`), typed as declared, and they change and move with the host's: a colour `let` made from a spring animates in every unit, a model the logic fills is listed in every unit that lists it. What a unit does to them is done to the host's: `open = 1`, `slide: 1`, `who = "…"`, `emit go` (the host's rules and logic hear it, and so does every unit with `on go`), and `input draft` types in the host's text. A unit that reads a shared name mounted by a scene that shares none is an error at the mount.
 
-A unit is compiled with the shared file's names, not with the host's values: the same unit and the same shared file are one entry of the cache, whatever the host's colours are; another shared file is another entry. To check a unit alone with them, `pleamar --check piece.plm --share chat/shared.plm`; or the unit says its own `share "…"` inside its library (relative to the unit), which is used when it is checked alone and when its host shares nothing. When it is mounted by a scene that shares a file, the scene's wins. Imported as a library (not mounted), its `share` means nothing: it reads the scene's names as any library does.
+A unit is compiled with the shared names it mentions, not with the host's values: the same unit and the same names are one entry of the cache, whatever the host's colours are. Its key has only the shared names its files write (in code, in a text's `{…}`, in a comment too): a name added to the shared file, or one changed that the unit never writes, leaves its entry as it was; a name it writes, changed (another type, another model's fields, another spring), is another entry. To check a unit alone with them, `pleamar --check piece.plm --share chat/shared.plm`; or the unit says its own `share "…"` inside its library (relative to the unit), which is used when it is checked alone and when its host shares nothing. When it is mounted by a scene that shares a file, the scene's wins. Imported as a library (not mounted), its `share` means nothing: it reads the scene's names as any library does.
 
 `pleamar --check pieces/clock/clock.plm` checks every component of a library as a unit, and says whether it came from the cache. Design: `docs/design-units.md`.
 
@@ -389,7 +396,7 @@ for m in menu { …  for it in m.items { text it.label { … } } }
 
 **A file that is written again under the same name** —a cover, a capture, a picture made for the moment— is asked for with a version: `"/tmp/cover.jpg?3"`, whatever follows the last `?` being a number. Each new number loads the file again **into the place the last one had** in the atlas, so changing it a thousand times costs the same as once; a new name, instead, takes new room. An image asked for bigger than a quarter of the atlas (2048² real pixels), or wider or taller than 2046, is not put in it: it is a texture of its own, with the file's own pixels —never made bigger on the way, only smaller where it is bigger than it is ever painted— up to what the card allows on a side (8192 at most). A wallpaper comes out as sharp as its file. Each is megabytes on the card, so a live one that goes unseen for 120 frames is let go and loaded again if it comes back.
 
-**Who each record is: `key`.** `for m in said key m.id` walks the model by identity: a record keeps the copy it got while it is in the list —its springs, its hover, what it has open stay with it— and a new one takes the first copy left free. In a `column` or a `row` each copy goes to its record's place, after what the records before it take —each as long as it is—, so with the layout's spring (`column feed ~quick`) taking the first away moves the others up instead of changing what each one says. `m.index` is the record's place. The key is a field of the model's own records (a number or a text the logic keeps unique), and a model has one.
+**Who each record is: `key`.** `for m in said key m.id` walks the model by identity: a record keeps the copy it got while it is in the list —its springs, its hover, what it has open stay with it— and a new one takes the first copy left free. In a `column` or a `row` each copy goes to its record's place, after what the records before it take —each as long as it is—, so with the layout's spring (`column feed ~quick`) taking the first away moves the others up instead of changing what each one says. `m.index` is the record's place. The key is a field of the model's own records (a number or a text the logic keeps unique), and a model has one. The model may say it too (`model said max 160 key id { … }`): a unit's model that a keyed `for` of the unit walks is declared so by itself, in the unit and in the interface its host declares, so a keyed list works inside a unit.
 
 An inner list is walked with `for it in m.items`, and it has its `m.items.count` and its `m.items.total`. **`list children max 6 depth 2`**, with no block, are records like the outer one, nested inside each other down to that depth (1 to 6): a tree, like the menu of an application. It is walked with as many `for` as levels are to be shown. Every record is declared on load —8 × 6 is 48 records, each field of each one a fact or a text, filled or not, about a hundred bytes each—, and a model declares 16384 at most across all its lists. **What is drawn of a list inside a record is made as it is filled:** read from a file, when a model holds more than 64 records of that list (`said max 160` with `list opts max 12` is 1920), a `for o in m.opts` makes its first 4 rows in every record, and when one record's list goes past them the scene is read again with more —twice as many, or as many as it has— in every record, as a big model's own list does. So a `max` inside a record can be what the longest list needs: records whose lists are empty cost their facts, not their drawing. `--check` says which: `said.*.opts 4 of 12`; `PLEAMAR_ROWS=all` makes them all.
 
@@ -1642,7 +1649,7 @@ A slot that does not exist is an error that says which ones there are (`'Panel' 
 
 An error **inside** a component also says where it was used from —`(inside 'Badge', used at scene.plm:6)`—, because often what is wrong is what was passed to it.
 
-`repeat i in 0..5 { … }` unfolds five turns on load (512 at most); inside, `i` is a number and `$i` is substituted into the names. What one at the scene's level declares (`prop glow.$i`, `fact open.$i`, an `event`, a `text`) is declared with the other declarations, so anything can read it wherever it is written; an `image` read again for each monitor's copy is still one image.
+`repeat i in 0..5 { … }` unfolds five turns on load (512 at most); inside, `i` is a number and `$i` is substituted into the names. What one at the scene's level declares (`prop glow.$i`, `fact open.$i`, an `event`, a `text`) is declared with the other declarations, so anything can read it wherever it is written; an `image` read again for each monitor's copy is still one image. Inside a component (and a unit, which is one), a zone or a named `row`/`column` made in a `repeat` (`row mcb.$j { … }`) is the copy's, and the rest of the copy names it by its number: `on press mcb.0 { … }` after the `repeat`.
 
 **Arrays: `let a[N]` and `a[i] = ...`.** A `let` declared in a `repeat` is that turn's own, and nothing outside it sees it. An array is declared once at the scene's level with its length, and each of its elements is defined **exactly once**, in a `repeat` there (or loose, with a number for its place); anything after it reads them, by place (§7):
 
@@ -2128,6 +2135,10 @@ lacks is shown as written there, and loading the scene says so, once:
 `translations · es: 2 texts without a translation, shown as written: «Wi-Fi», «Search»`.
 The same text translated twice into a language, a translation into `en`, or a scene
 fact of its own called `locale`, are errors.
+
+A unit the scene mounts (`mount "…"`) speaks the scene's language with no imports of its
+own: it is compiled with the scene's tables (the texts it writes), and `locale` in it is the
+scene's.
 
 ## 12. Layers
 

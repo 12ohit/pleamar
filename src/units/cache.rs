@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The units' own format: a change in how units are compiled or written makes every key another.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 const MAGIC: &[u8; 8] = b"PLMUNIT\0";
 /// Magic, format, build, key, the body's length, its checksum.
 const HEADER: usize = 8 + 4 + 8 + 16 + 8 + 8;
@@ -86,15 +86,49 @@ fn with_mounts(path: &Path, mut files: Vec<(PathBuf, String)>) -> Vec<(PathBuf, 
     files
 }
 
-/// Track G: the key of the unit at `path` compiled with the shared file `shared` (its bytes are
-/// part of it, after the unit's files); `key_for` when there is none.
+/// Track G: the key of the unit at `path` compiled with the shared file `shared`; `key_for` when
+/// there is none. Track C: only the shared names the unit's files mention are part of it
+/// (`shared_read_by`), so a name added to or changed in the shared file that the unit never
+/// mentions leaves its key (and its entry) as it was.
 pub fn key_for_shared(path: &Path, component: Option<&str>, shared: Option<&super::Shared>) -> Option<UnitKey> {
+    keyed_shared(path, component, shared).map(|(k, _)| k)
+}
+
+/// The key, and the shared names the unit is compiled with: those of `shared` its files mention.
+fn keyed_shared(path: &Path, component: Option<&str>, shared: Option<&super::Shared>) -> Option<(UnitKey, Option<super::Shared>)> {
+    keyed_with(path, component, shared).map(|(k, s, _)| (k, s))
+}
+
+/// `keyed_shared`, and the host's translations the unit is compiled with (`units::translations_read_by`).
+fn keyed_with(path: &Path, component: Option<&str>, shared: Option<&super::Shared>) -> Option<(UnitKey, Option<super::Shared>, Option<crate::scene::Translations>)> {
     let files = crate::language::unit_files::unit_files(path).ok()?;
     let mut files = with_mounts(path, files);
-    if let Some(s) = shared {
+    let only = shared.map(|s| shared_read_by(&files, s));
+    let translations = super::host_translations().and_then(|t| super::translations_read_by(&files, &t));
+    if let Some(s) = &only {
         files.push((s.path.clone(), format!("\0shared\0{}", s.text)));
     }
-    key_of(&files, component)
+    if let Some(t) = &translations {
+        files.push((PathBuf::new(), super::translations_text(t)));
+    }
+    Some((key_of(&files, component)?, only, translations))
+}
+
+/// What of `shared` the unit made of `files` mentions: every word written in them (names and each
+/// part of a dotted name, in code, in texts' `{…}`, in comments too: a word too many only costs a
+/// cache entry, never a wrong one). A unit cannot read a shared name without writing it, so what it
+/// is compiled with is the same with or without the names it never writes.
+pub fn shared_read_by(files: &[(PathBuf, String)], shared: &super::Shared) -> super::Shared {
+    let wanted: std::collections::HashSet<&str> = shared.names.iter().map(|(n, _)| n.as_str()).collect();
+    let mut read = std::collections::HashSet::new();
+    for (_, text) in files {
+        for w in text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')) {
+            if wanted.contains(w) {
+                read.insert(w.to_owned());
+            }
+        }
+    }
+    shared.only(&read)
 }
 
 fn key_name(key: UnitKey) -> String {
@@ -198,7 +232,13 @@ impl UnitCache {
             None => super::own_shared(path).transpose()?,
         };
         let shared = shared.or(own.as_ref());
-        self.load_keyed(path, component, key_for_shared(path, component, shared), |p, c| super::compile_unit_shared(p, c, shared))
+        match keyed_with(path, component, shared) {
+            Some((key, only, tr)) => self.load_keyed(path, component, Some(key), |p, c| super::compiling_with_translations(tr, || super::compile_unit_shared(p, c, only.as_ref()))),
+            None => {
+                let tr = super::host_translations().map(|t| (*t).clone());
+                self.load_keyed(path, component, None, |p, c| super::compiling_with_translations(tr, || super::compile_unit_shared(p, c, shared)))
+            }
+        }
     }
 
     fn load_keyed(&self, path: &Path, component: Option<&str>, key: Option<UnitKey>, compile: impl FnOnce(&Path, Option<&str>) -> Result<UnitProto, String>) -> Result<(Arc<UnitProto>, Came), String> {

@@ -1,0 +1,8 @@
+// A card mounted by tests/units/nest_thread.plm in its rows and above them (tests/units_nested.rs).
+library NestA {
+    fact n = 0
+    component Card(width: number = 50) {
+        size: width, 30
+        box { from: 0, 0; size: width, 30; color: #2255cc }
+    }
+}

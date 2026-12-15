@@ -116,7 +116,8 @@ A compiled unit is a `UnitProto` (`src/units/mod.rs`): a `crate::lazy::LazyProto
 ## 5. Cache (on disk, by content)
 
 `UnitKey` = hash of: `FORMAT`, the engine's `scene_cache::build_id()`, the unit file's bytes, the
-bytes of every file it imports (transitively), the component name. **Nothing of the host** goes
+bytes of every file it imports (transitively), the component name, and the shared names it mentions
+with their declarations (track C, section 6). **Nothing of the host** goes
 in the key: the same unit mounted by two hosts, two themes or two rows is one cache entry.
 
 Stored under the scene cache folder (`XDG_CACHE_HOME`/`PLEAMAR_SCENE_CACHE`) in `units/`, one file
@@ -153,7 +154,7 @@ else `mountK`), per row inside a `for`; its events are mapped per instance (`Laz
 its own names carried to the instance's (`units::instance_marks`: `#unit__0` → `#@NAME[@ROW]`). A
 mount's `while` is its `show:` for the layout around it. A unit's error is said in the unit, then
 `mounted at HOST:line:col`. The unit's files are the host's too (watched, in the scene cache's check).
-Not yet: a unit mounting another; images in a unit's interface; defaults of text/colour parameters
+Not yet: images in a unit's interface; defaults of text/colour parameters
 (they must be given). (Reading `NAME.x` above the mount: done in track G.)
 Films: `tests/units_mount.rs`, `tests/units_runtime.rs`.
 
@@ -192,6 +193,65 @@ Films: `tests/units_mount.rs`, `tests/units_runtime.rs`.
 
 Films: `tests/units_mount.rs` (`shared_names_are_drawn_as_inline`, `one_name_is_one_interface`);
 compile: `tests/units_compile.rs`.
+
+**Track C (theme architecture, 2026-12-15): what a host shares beyond values, and its key.**
+
+What a host needs to share with its regions (a sidebar, a composer, a thread) is more than colours and
+sizes: its lists, its events, its pictures, and values the region sets. A shared file now says them too:
+
+```plm
+shared {
+    colour card · number bw · bool dark · text who, draft
+    image avatar                                  // the host's image: a file, an icon, or live (`= from path`)
+    fact open                                     // a fact the unit sets: the host's own
+    prop slide ~calm                              // a property the unit moves, with that spring
+    event go, picked(k)                           // the host's event: the unit emits it and hears it
+    model items max 8 { name: text; v: number }   // the host's model: the unit lists it in a `for`
+}
+```
+
+- **Reading** (`shared_file::read`): `image`, `fact`, `prop`, `event` take names as the other types; a
+  `prop` line may end with its spring (`~calm`, `~300ms`, `~spring(300, 20)`), an `event` name may carry
+  its values (`picked(k)`; a trailing `->` is allowed and means nothing here); a `model` is one per line
+  with its block, as a scene writes it. What the unit needs beyond the kind is in `Shared::decls`
+  (`prop slide = 0 ~calm`, `event picked(k)`, the model's text): the unit's in-memory host declares them
+  as written (`unit_compile`); an image is declared there as a placeholder icon, as an image parameter is.
+- **In the unit's proto**: everything under `shared.`: `shared.pic` in `ext_images`, `shared.open` and a
+  model's `shared.items.3.v`, `shared.items.count` in `ext_facts`, `shared.items.3.name` in `ext_texts`
+  (an image field in `ext_images`), `shared.slide` in `ext_props`, `shared.go` in `UnitProto::ext_signals`.
+- **Host** (`build_shared`, at the `share` line): each name must be the host's, as the file says: an
+  `image`; its own `fact` and `prop` (given as they are, never a bound copy: what the unit writes is the
+  host's); an `event` with the same values; a `model` with the same `max` and fields. Else an error at
+  the `share` line that says what differs. A model is given as every record's field and its counts under
+  the shared name. `SharedHost` gains `images` and `signals`; `Site` gains `shared_images` and
+  `shared_signals`; `LazyBranches::deferred_shared` carries `images` and `signals` too.
+- **Per instance**: `shared_for` (and `prepare_deferred` for a deferred mount) gives a site only what its
+  unit reads (`units::mount::shared_read`, `only_read`): a shared model is many names and a row has an
+  instance each. The lists are sorted by name and looked up by halves (`mount::shared_id`).
+- **Live**: nothing is copied. The unit's ids map to the host's own, so the logic filling the model, a
+  live image's new picture, a fact set by the host or by any unit are seen at once, without compiling.
+- **Key**: by the shared names a unit **mentions**, not the shared file's bytes. `cache::shared_read_by`
+  scans the unit's files (and the inner units it mounts) for words, conservatively (code, texts' `{…}`,
+  comments: a word too many costs only a separate entry, never a wrong one), and `Shared::only` keeps
+  those names and their declarations, sorted by name (the file's order is not part of it); that is what is keyed (`key_for_shared`) **and** what the unit is
+  compiled with (`load_shared`), so the compiled unit is a function of its key. A name added to the
+  shared file, or one changed that the unit never writes, leaves its key; a name it writes changed
+  (another kind, another spring, another model) changes it. A unit cannot read a shared name without
+  writing it, so nothing it is compiled with is missing. `UnitIface::shared` now lists only those names.
+
+Films and checks: `tests/units_shared_more.rs` (`units_shared_wide.plm` against
+`units_shared_wide_inline.plm`, the key, the host's errors); `tests/units_compile.rs`
+(`the_key_changes_with_the_shared_file`).
+
+**Track C: `input` and `focus` on a text in a unit.** It was not the unit: in any copy —a component's,
+a `for`'s row, and so the row a unit is compiled in— an `input NAME` declares its zone under the text's
+name with the copy's mark (`lcq#F1`), and that alias shadowed the text for whatever came after it in the
+copy: `on submit lcq`, `lcq = "…"` failed (`there is no text called 'lcq#F1'`), and `focus lcq` quietly
+became a terminal's focus. Now `input_field` keeps the text's name in the copy (the alias is put back as
+it was), and `zone` finds a field's zone by the copy's mark when the name is a text (`on enter lcq`,
+`on drop lcq`). So a unit types in its own interface text (each instance's, also per row), in a shared
+text (the host's), and in a library text, with `focus`, `on submit` and the text written in its rules.
+Film: `typing_in_a_unit_per_row` (`units_input.plm`); check: `units_input_rows.plm`.
 
 Later phases (not now): (F2 hot reload of one unit and its Luau logic are built: sections 7 and 7.1);
 F3 ola mounts its pieces and faces and checks only the changed unit; F4 themes as `theme.*` values;
@@ -237,7 +297,6 @@ again in 0.02 ms; the rest is the watcher's polling and settling, 120 + 60 ms at
 read again whole (a host file or the unit's interface changed): 111–117 ms (read in 42–49 ms). The gap
 grows with the host: the swap does not depend on it.
 
-Not yet: a unit mounting another (7.2).
 
 ### 7.1 A unit's logic: one per `as NAME` (track K, built)
 
@@ -299,41 +358,117 @@ in the host for every instance of that name (also across the rows of a `for`), t
 
 Tests: `tests/units_logic.rs` (frames equal to the imported plugin's, once started, restarts, approval).
 
-### 7.2 A unit mounting another (built, track Q, 2026-12-12)
+### 7.2 A unit mounting another (built, track Q, 2026-12-12; sites of its own, track D, 2026-12-15)
 
 ```plm
-library Panel {
-    component Body() {
-        mount "inner.plm" Card() as F      // F.label, F.n are readable here
+library Thread {
+    model rows max 40 { kind: number; on: number }
+    component List(width: number = 300) {
+        mount "top.plm" Card(width: width / 2) as Top          // Top.label readable here
+        for r in rows {
+            mount r.kind of {
+                1: "ask.plm" Card(width: width - 20) as Ask
+                2: "plan.plm" Card(width: width - 40) as Plan
+            } while r.on > 0
+        }
     }
 }
 ```
 
-- Inside a unit's compile (`mount_statement::mount_inner`), the inner unit is loaded first (its own key,
-  through the same cache), its interface is declared in the outer synthetic scene as `NAME.x` (before the
-  component, so `NAME.count` is readable anywhere in it), and its **prototype is spliced into the outer
-  one** where the mount is written (`unit_compile::splice_inner`): instructions at that place, own
-  properties/facts/texts/images/shaders after the outer's, external ids after both, zones/springs/rules
-  shifted and named `·inK·…` so two instances never share them, and the measured-size properties of the
-  mount bound to the inner's size. So the inner is drawn exactly as `import "inner.plm"` + `Card()` would
-  draw it, and it is attached and detached with the outer instance (in rows too, since there is only one
-  instance). Two levels are enough: a unit mounted inside a unit that mounts another is refused, as is a
-  cycle (`a unit cannot mount itself: a.plm → b.plm → a.plm`).
-- **Interface**: the inner one's `text`/`fact`/`model`/`event` are part of the outer unit's interface under
-  `NAME.x` (`UnitIface::texts`/`facts`/`models`/`events`, with their starting values). A host that mounts
-  the outer one as `P` sees `P.NAME.x`; the outer's own code reads `NAME.x`.
-- **Not yet**: the inner unit takes no parameters (its arguments would read the outer instance's own
-  properties: refused with its reason), no `while`, no `for` inside the inner unit, no `z:` groups; the
-  inner's own logic is not collected (only its drawing and interface), and an inner's assets (an image
-  file) are not carried.
-- **Cache and hot reload**: the inner's `.plm` files are part of the outer's key (`cache::with_mounts`) and
-  are watched with it (`iface.imports`). A change in the inner file recompiles the outer unit (the inner's
-  proto is spliced into it) and swaps the outer's instances; the whole scene is not read again
-  (`reload · …: only units changed: outer.plm (N instances) swapped…`). So it is not the inner unit swapped
-  alone, as §7.2's first design wanted: the inlined form needs the outer compiled again. A change in the
-  inner's interface fails `reload::fits` and reads the scene again whole. `cache::FORMAT` 4.
-- Films: `tests/units_nested.rs` (`nested_is_drawn_as_unfolded`, `a_change_in_the_inner_unit_swaps_the_outer_alone`);
+- Inside a unit's compile a `mount` is a **site of the unit's own**: what a mount is in a host (a slot with its
+  size properties, splice point, what is around it, its `while` and value), emitted inside the outer prototype as
+  a site of a row made an instance is (§14 of `design-deferred-include.md`). The inner unit is loaded first (its
+  own key, through the same cache), compiled alone. Its arguments are hidden properties of the outer prototype
+  bound to their expressions (they read the outer's parameters, its own names and its row's record); `while`
+  reads facts (the outer's, its interface, its row's record); in the outer's `for` there is one site per row;
+  `mount EXPR of { … }` picks per site. Each must be named (`as NAME`): its interface is declared once in the
+  outer one as `NAME.x` (also across rows), part of the outer's interface (`UnitIface::texts`… under
+  `NAME.x`), so a host that mounts the outer as `P` sees `P.NAME.x`.
+- **Compiled form**: `UnitProto::nested` (the sites, in the outer's own numbers: an inner unit's name is the
+  outer's own id or one of its `ext_*`; an inner unit's own text or image is `units::INNER_OWN | k << 16 | i`)
+  and `UnitProto::inner` (the inner units, each whole). `lazy::renumbered_site` renumbers a site as
+  `renumbered` does the proto.
+- **In a host**: when the outer proto is added (`units::mount::nested_sites`: as read, swapped in, loaded late),
+  each inner unit is added once (proto, own texts, images, fonts, shaders) and the sites are the outer proto's
+  `LazyBranches::nested`. When an outer instance is attached, `LazyRuntime::make_sites` makes its sites
+  (`ProtoReloc::unit_site`: the maps composed through the instance's, its `when` times the instance's), and
+  each attaches its inner unit only while its own condition holds: one instance per row and only the card
+  the value picks. An inner instance's name is under the outer's (`P.Ask`, `P@3.Ask` for an outer in a host
+  row), so two never share a zone's or a property's name. Detached with the outer (and the outer kept while
+  one of its sites is attached).
+- **Not yet**: three levels (a unit mounted inside a unit that mounts another is refused, as is a cycle: `a
+  unit cannot mount itself: a.plm → b.plm → a.plm`); an inner unit's own logic is not run (only its drawing and
+  interface); a text argument or a value's selector in words in quotes inside a unit (they make a text, which a
+  prototype cannot carry: give a text the unit has); an outer unit with sites is not cut (`lazy::cut`).
+- **Cache and hot reload**: the inner's `.plm` files are part of the outer's key (`cache::with_mounts`) and are
+  watched with it (`iface.imports`). A change in an inner file recompiles the outer unit and swaps the outer's
+  instances (`reload::swap_in` puts the new sites in place; the instances are let go with what is inside them and
+  attached again); the whole scene is not read again (`reload · …: only units changed: outer.plm (N instances)
+  swapped…`). A change in the inner's interface fails `reload::fits` and reads the scene again whole.
+  `cache::FORMAT` 6.
+- Films: `tests/units_nested.rs` (`nested_is_drawn_as_unfolded`, `a_change_in_the_inner_unit_swaps_the_outer_alone`,
+  `nested_in_rows_with_parameters_while_and_a_value`, `a_change_in_a_unit_of_the_rows_swaps_the_outer_alone`);
   the imported-library logic: `an_imported_librarys_logic_runs_when_the_unit_is_mounted`.
+
+### 7.3 A region of a window as a unit (track D, 2026-12-15)
+
+A window's own bar, a side panel or a status strip can each be a unit: what such a region needs works inside
+one as written inline. A `z:` group is part of the prototype (`LazyProto::zblocks`, its `z` read as any
+expression of the unit), a zone keeps `handle: self` (`ZoneRare::handle`, copied with the zone: a press and a
+move carry the window, two presses never do), and `on key …` in the unit is a rule of the prototype, heard by
+the whole scene by each instance attached. A film says `film   · the window is carried
+(edges N)` where a compositor would take the window. Film: `tests/units_regions.rs`.
+
+### 7.4 A unit speaks the scene's language; an include inside a unit (track J, 2026-12-15)
+
+```plm
+// lang/es.plm, imported by the scene only
+library LangEs { translations es { "Skip" = "Omitir" } }
+
+// units/cards/ask.plm: no `import "../../lang/…"`, no `fact locale` of its own
+library Ask {
+    component Card() {
+        size: 200, 30
+        text "Skip" { at: 0, 0; size: 12; color: #fff }      // «Omitir» while the scene's locale is es
+        box { from: 0, 0; size: 4, 30; color: #f80; show: locale == es }
+        include "parts/stripe.plm"                             // a part, put in place as in a scene
+    }
+}
+```
+
+- **Translations**: a unit is compiled with the scene's `translations` (its own blocks and its libraries'),
+  only the pairs whose original its files write (as written, or with `\"`/`\\`), every language in the
+  scene's order. `locale` is a global name for a unit (`units::is_global`): it is the scene's `locale` fact,
+  so the scene or the logic switching it switches every instance at once. A unit that imports translations
+  itself still can: its pairs go over the scene's, a language the scene lacks after the scene's. In a scene
+  with no translations, a unit with its own gets a scene `locale` made at its first language (`en`; a unit
+  loaded late, F5, cannot make it and says so). `locale == es` names a language, so a unit that writes it is
+  compiled against the scene's tables; checked alone (`pleamar --check unit.plm`) it needs tables of its own
+  (an `import` of the language files), else `es` is unknown there.
+- **Key**: the pairs it is compiled with and the languages' order are part of it (`units::translations_text`);
+  a unit that writes none of the scene's texts and never names `locale` is compiled and keyed as alone.
+  The tables reach every way a unit is loaded: the scene's compile (`mount_statement::preload`, from the
+  `translations` blocks of its body: `translations_in`), a unit loaded late (`deferred::Loader`, from
+  `Scene::translations`), hot reload (`reload::Mounted::translations`) and an inner unit (the outer one's
+  scene's): `units::with_host_translations`.
+- **`include` in a library** (a unit's or an imported one): a part, put in place in the component as in a scene
+  (`Reader::resolve_imports` resolves the library's includes; the part's imports are the library's). Its file is
+  one of the unit's files, in its key and watched. Before, it reached the compiler as a page mark and panicked.
+
+- **A mount's `while` reads its arguments**: a word of the `while` the host does not have that is an argument's
+  name is that argument's expression, in parentheses (`mount_while_expr`; only when the `while` does not read as
+  written, so a host name keeps its meaning).
+- **A text's live size, still, is exact**: a `size:` from a property or a fact was laid out at whole quarter pixels
+  (so a size that glides does not make a layout each frame); now only while a property it reads moves. At rest (a
+  token, a size shared with a unit) it is laid out at its value, as the same number written (`gpu::at_rest`).
+- **A keyed list in a unit**: `for r in rs key r.id` over the unit's own model was refused («it changes what was
+  made before it»: the model was declared, unkeyed, before the `for` was read). The unit's keyed `for`s are read
+  from its source first (`mount_statement::keyed_fors`) and its model is declared keyed (`UnitHost::model_keys`),
+  as is the interface the host declares (`interface_decls`). A model may also say it: `model rs max 4 key id { … }`.
+- **A box named in a `repeat` inside a unit** (`row mcb.$j { … }` with `on press mcb.0`): a named stack was the copy's
+  (`mcb.0#…`), but its alias lived in the `repeat` turn's scope, gone by the time the rule was read, so the rule
+  found «no named shape or zone». The alias now also goes in the copy's scope (`declare_here`), for zones and
+  named `row`/`column`s alike; in a scene's component too. In a `for` row the stack stays the scene's, as before.
 
 ## 8. Includes as units (track N, 2026-12-12)
 
@@ -400,8 +535,10 @@ rewrite), `mount_statement.rs` (the transparent mount), `reload.rs` (the swap). 
 - A part that includes another (`picker` → `stickerpick`, `thread` → `appline`, `built` → `builtstate`) stays inline.
 - A part that calls a component of the *host*'s carries its source into the library (8.4). A component of its own file
   would need that file in the key; not yet.
-- A part that draws a *live* host image (`image pic = from path`), or uses a host text as an `input` (`input name`,
-  `focus name`), still stays inline or fails its unit compile (8.4: `bview`, `launcher`, `memory`, `agentpage`).
+- A part that draws a *live* host image (`image pic = from path`) still stays inline (8.4: `bview`); an explicit
+  `share` of an `image` (track C, section 6) carries one. A host text used as an `input` (`input name`, `focus name`)
+  no longer fails (track C); whether `launcher`, `memory` and `agentpage` now become units on the real scene is not
+  measured.
 - A part that includes pages, or is a page of its own with `while`, works against a page's names (8.3: the marks and
   the mount no longer make the host's file the page's).
 - A change in what the part declares for the host (a new `fact`, a `let`) reads the whole scene again. Next step:
@@ -447,12 +584,11 @@ the called component's source into the library — recursively, and with the fig
 `assets` (keyed and watched). An image of a *live* text (`image pic = from path`, a stream of the host's) is still not
 carried: a shared text is declared after the import that reads it. `bview` stays inline for this.
 
-`launcher` still stays inline for another reason, found here: `lcq` is a host *text* that the part uses as an `input`
-(`input lcq`, `focus lcq`). Inside the unit's synthetic host the component is drawn in a `for`, so the input's text is
-read with an instance mark (`lcq#unit__0#Piece1`) that the unit's scene does not have, and the nested compile fails.
-`memory`/`agentpage` fail the same way (`mcb.0`, `ap_name#unit__0#Piece1`). This is the next step: the unit host's row
-should not mark a text the scene declares (a narrow compiler change was tried and reverted: it moved the name to the
-library's boundary `IncUnit.lcq`, still not the scene's).
+`launcher` stayed inline for another reason, found here: `lcq` is a host *text* that the part uses as an `input`
+(`input lcq`, `focus lcq`). Inside the unit's synthetic host the component is drawn in a `for`, so the input's text was
+read with an instance mark (`lcq#unit__0#Piece1`) that the unit's scene does not have, and the nested compile failed.
+`memory`/`agentpage` failed the same way (`mcb.0`, `ap_name#unit__0#Piece1`). Fixed by track C (section 6): the mark
+was the input's zone's alias shadowing the text in any copy, not something of units.
 
 ### 8.5 Hot reload on the real scene
 

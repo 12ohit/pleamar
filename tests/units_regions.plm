@@ -1,0 +1,10 @@
+// expect: ok
+// A window that draws its own bar, the bar a unit (tests/units_regions.rs).
+language 0.14
+scene UnitsRegions {
+    surface { size: 320, 120; kind: window; decorations: none }
+    box { from: 0, 0; size: 320, 120; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        mount "units/regions.plm" Bar(width: 300) as F
+    }
+}

@@ -473,18 +473,23 @@ fn read_on_scenes_thread(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>),
     })
 }
 
-/// `prepare` on the scenes thread, in the scene's heap.
+/// `prepare` on the scenes thread, in the scene's heap. Its prototypes cut as the first scene's
+/// are: a scene read again (a save, its rows grown) stamped every row's parts whole.
 fn prepare_on_scenes_thread(e: Scene) -> Scene {
     on_scenes_thread(move || {
         let mut e = e;
         let key = heap_key(&e);
         let mut heaps = SCENE_HEAPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let work = |e: &mut Scene| {
+            crate::lazy::cut::cut_scene(e);
+            put_in_place(e);
+        };
         match heaps.iter_mut().find(|(k, ..)| Some(*k) == key) {
             Some((_, h, bytes)) => {
-                h.within(|| put_in_place(&mut e));
+                h.within(|| work(&mut e));
                 *bytes = h.bytes().unwrap_or(0);
             }
-            None => put_in_place(&mut e),
+            None => work(&mut e),
         }
         drop(heaps);
         carry_if_kept(&mut e);

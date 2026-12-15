@@ -1,0 +1,8 @@
+// A unit whose component includes a part (tests/units_compile.rs, track J): the part is put in place
+// as in a scene, and its file is one of the unit's.
+library IncUnit {
+    component C(k: number = 1) {
+        size: 10, 10
+        column { show: k > 0;  include "inc_part.plm" }
+    }
+}

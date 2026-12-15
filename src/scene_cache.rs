@@ -17,6 +17,24 @@
 //! that does not read whole, whose header, program, key or checksum are not this one's, and it is
 //! compiled as always (and written again). A file is written beside its place and renamed into it:
 //! two processes writing the same scene leave one whole file, never half of each.
+//!
+//! **Where the scene is: its folder is not in the key.** The same design checked in a draft folder,
+//! filmed in a temporary one and read by the window in its own is one entry. The scene's folder
+//! (the one its file is in: as the path says it, made absolute, and made whole, links followed) is
+//! written in the kept scene as a mark wherever a text names it (`scene_disk::apart`: every path
+//! the compilation made, what it noted, the files to watch, what it said), and read back as the
+//! folder it is read in now. So the key holds the scene's path *from its folder* (`ola.plm`; a path
+//! given relative to where pleamar runs stays as it was given, and is read from there), and whether
+//! the folder is the same made whole; and the inputs are checked where they are now: a file inside
+//! the folder at its place in the new one, with what it said. A file outside the folder stays as
+//! it was: reached by an absolute path (a font of the system, a library of `PLEAMAR_LIB_PATH`) it
+//! is the same file; reached from inside (`../lib/x.plm`), the path the compilation made whole is
+//! noted from inside (`Input::Resolved` of `FOLDER/../lib/x.plm`), and in another folder it leads
+//! elsewhere: not this entry. Kept by its folder as before (the path and where pleamar runs, in the
+//! key) is a scene whose bytes still name its folder after the marks (`/a/app2` beside `/a/app`, a
+//! name not written as text): its folder could be in it some way the marks do not see. A scene
+//! with a text that already holds a mark is not kept at all. `PLEAMAR_READ_FROM` changes nothing
+//! here: what is read from FROM is noted, made and kept as if at AT, the folder the path says.
 
 use crate::language::inputs::{Noted, Origin};
 use crate::render::Prepared;
@@ -28,7 +46,7 @@ use std::path::{Path, PathBuf};
 type Body = (Scene, Option<Prepared>);
 
 /// The format's version: a change in how scenes are written makes every kept one another key.
-const FORMAT: u32 = 11;
+const FORMAT: u32 = 12;
 const MAGIC: &[u8; 8] = b"PLMSCENE";
 
 /// The variables a compilation reads (the language's, the libraries' search path, the system's
@@ -41,6 +59,10 @@ const ENV: &[&str] = &[
     "PLEAMAR_LAZY_ROWS",
     "PLEAMAR_LET_GO",
     "PLEAMAR_LIB_PATH",
+    "PLEAMAR_INCLUDE_UNITS",
+    "PLEAMAR_ROWS_OF",
+    "PLEAMAR_BRANCHES",
+    "PLEAMAR_LAZY_ROWS_INNER",
     "XDG_DATA_HOME",
     "XDG_DATA_DIRS",
     "XDG_CACHE_HOME",
@@ -127,20 +149,56 @@ pub fn warm_up() {
     }
 }
 
+/// The folder a scene at `path` is in, as the path says it (made absolute) and made whole: what a
+/// kept scene is written apart from (`scene_disk::apart`). Empty for one at the top (`/x.plm`).
+fn folders(path: &str) -> Vec<String> {
+    let p = Path::new(path);
+    let abs = if p.is_absolute() { p.to_owned() } else { std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_owned()) };
+    let Some(dir) = abs.parent().filter(|d| d.is_absolute() && d.parent().is_some()) else { return Vec::new() };
+    let whole = crate::language::inputs::made_whole(dir).unwrap_or_else(|_| dir.to_owned());
+    [dir.to_owned(), whole].iter().map(|d| d.to_string_lossy().trim_end_matches(['/', '\\']).to_owned()).collect()
+}
+
 /// The key of a reading of `path` asked to make `rows`: everything it reads that is not a file.
-fn key(path: &str, rows: &str) -> Option<[u64; 2]> {
-    let mut words = String::new();
-    use std::fmt::Write;
-    let _ = write!(words, "{FORMAT}\n{path}\n{:?}\n{rows}\n", std::env::current_dir().ok());
+/// `apart`: where the scene is said from its folder (`folders`), for one written apart from it;
+/// else its path and the folder pleamar runs in, for one that names its folder (see the module).
+fn key(path: &str, rows: &str, apart: bool, folders: &[String]) -> Option<[u64; 2]> {
+    let mut words: Vec<u8> = Vec::new();
+    use std::io::Write;
+    let _ = write!(words, "{FORMAT}\n{rows}\n");
+    let lib = crate::language::libs::command_line_dirs();
+    if apart {
+        // The path and the `--lib` folders with the scene's folder as a mark; whether it is the
+        // same made whole (a link to it, or not).
+        let (marked, _) = crate::scene_disk::apart(folders, || crate::scene_disk::to_bytes(&(path, &lib)));
+        let _ = write!(words, "apart\n{}\n", folders.first() == folders.last());
+        words.extend_from_slice(&marked.ok()?);
+        words.push(b'\n');
+    } else {
+        let _ = write!(words, "{path}\n{:?}\nlib={lib:?}\n", std::env::current_dir().ok());
+    }
     for v in ENV {
         let _ = write!(words, "{v}={:?}\n", std::env::var_os(v));
     }
-    let _ = write!(words, "lib={:?}\n", crate::language::libs::command_line_dirs());
     if crate::units::CHECK_MOUNTS.load(std::sync::atomic::Ordering::Relaxed) {
-        words.push_str("check=all mounts\n");
+        words.extend_from_slice(b"check=all mounts\n");
     }
     let b = build_id()?;
-    Some([quick_hash(b, words.as_bytes()), quick_hash(b ^ 0x5555_5555_5555_5555, words.as_bytes())])
+    Some([quick_hash(b, &words), quick_hash(b ^ 0x5555_5555_5555_5555, &words)])
+}
+
+/// The keys a reading of `path` may be kept under: apart from its folder first, then by it.
+fn keys(path: &str, rows: &str, folders: &[String]) -> Vec<[u64; 2]> {
+    let apart = (!folders.is_empty()).then(|| key(path, rows, true, folders)).flatten();
+    apart.into_iter().chain(key(path, rows, false, folders)).collect()
+}
+
+/// Whether `bytes` name one of `folders` as they are (after the marks: then it is kept by its folder).
+fn names_a_folder(bytes: &[u8], folders: &[String]) -> bool {
+    folders.iter().filter(|f| !f.is_empty()).any(|f| {
+        let f = f.as_bytes();
+        bytes.windows(f.len()).any(|w| w[0] == f[0] && w[f.len() - 1] == f[f.len() - 1] && w == f)
+    })
 }
 
 fn key_name(key: [u64; 2]) -> String {
@@ -197,7 +255,7 @@ enum Tried {
     Hit(Box<Body>, Meta, usize, [std::time::Duration; 3]),
 }
 
-fn try_version(file: &Path, key: [u64; 2], path: &str, rows: &str) -> Tried {
+fn try_version(file: &Path, key: [u64; 2], path: &str, rows: &str, folders: &[String]) -> Tried {
     use std::io::Read;
     let t0 = std::time::Instant::now();
     let Ok(mut f) = std::fs::File::open(file) else { return Tried::Other("gone".into()) };
@@ -218,7 +276,7 @@ fn try_version(file: &Path, key: [u64; 2], path: &str, rows: &str) -> Tried {
     if f.read_exact(&mut meta).is_err() || quick_hash(key[0], &meta) != meta_sum {
         return Tried::Broken("its checksum is not right".into());
     }
-    let meta: Meta = match crate::scene_disk::from_bytes(&meta) {
+    let meta: Meta = match crate::scene_disk::apart(folders, || crate::scene_disk::from_bytes(&meta)).0 {
         Ok(m) => m,
         Err(e) => return Tried::Broken(e.0),
     };
@@ -238,13 +296,13 @@ fn try_version(file: &Path, key: [u64; 2], path: &str, rows: &str) -> Tried {
     if let Some(n) = std::env::var("PLEAMAR_SCENE_CACHE_BENCH").ok().and_then(|v| v.parse::<usize>().ok()) {
         for _ in 0..n {
             let t = std::time::Instant::now();
-            let s: Result<Body, _> = crate::scene_disk::from_bytes(&body);
+            let (s, _): (Result<Body, _>, _) = crate::scene_disk::apart(folders, || crate::scene_disk::from_bytes(&body));
             let t1 = t.elapsed();
             drop(s);
             println!("cache  · bench: read in {:.0} ms, let go in {:.0} ms", t1.as_secs_f64() * 1e3, (t.elapsed() - t1).as_secs_f64() * 1e3);
         }
     }
-    match crate::scene_disk::from_bytes::<Body>(&body) {
+    match crate::scene_disk::apart(folders, || crate::scene_disk::from_bytes::<Body>(&body)).0 {
         Ok(s) => Tried::Hit(Box::new(s), meta, size, [t_inputs, t_read - t_inputs, t0.elapsed() - t_read]),
         Err(e) => Tried::Broken(e.0),
     }
@@ -256,9 +314,9 @@ pub fn load(path: &str) -> Option<(Scene, Vec<PathBuf>)> {
     let dir = dir()?;
     let t0 = std::time::Instant::now();
     let rows = crate::language::rows::asked(path);
-    let key = key(path, &rows)?;
-    for (_, file) in versions(dir, key) {
-        match try_version(&file, key, path, &rows) {
+    let folders = folders(path);
+    for (key, (_, file)) in keys(path, &rows, &folders).into_iter().flat_map(|k| versions(dir, k).into_iter().map(move |v| (k, v))) {
+        match try_version(&file, key, path, &rows, &folders) {
             Tried::Other(why) => {
                 if log() {
                     println!("cache  · {path}: not {}: {why}", file.display());
@@ -306,7 +364,8 @@ pub fn load(path: &str) -> Option<(Scene, Vec<PathBuf>)> {
 /// version of it: whether its files still say the same is seen when it is read).
 pub fn kept_on_disk(path: &str) -> bool {
     let Some(dir) = dir() else { return false };
-    key(path, &crate::language::rows::asked(path)).is_some_and(|k| !versions(dir, k).is_empty())
+    let folders = folders(path);
+    keys(path, &crate::language::rows::asked(path), &folders).into_iter().any(|k| !versions(dir, k).is_empty())
 }
 
 /// What a byte of a scene's file took to become the scene, the last time one was read back, in
@@ -317,13 +376,14 @@ static PACE: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
 /// last one read back: `None` if it is not there, or none was read yet to know.
 pub fn would_take(o: &Origin) -> Option<std::time::Duration> {
     let pace = *PACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (dir, key) = (dir()?, key(&o.path, &o.rows)?);
+    let dir = dir()?;
     if pace == 0.0 {
         return None;
     }
+    let folders = folders(&o.path);
     let meta = Meta { path: o.path.clone(), rows: o.rows.clone(), noted: o.noted.clone(), files: o.files.clone() };
-    let version = quick_hash(key[1], &crate::scene_disk::to_bytes(&meta).ok()?);
-    let size = std::fs::metadata(file_for(dir, key, version)).ok()?.len();
+    let meta = crate::scene_disk::apart(&folders, || crate::scene_disk::to_bytes(&meta)).0.ok()?;
+    let size = keys(&o.path, &o.rows, &folders).into_iter().find_map(|key| std::fs::metadata(file_for(dir, key, quick_hash(key[1], &meta))).ok())?.len();
     Some(std::time::Duration::from_nanos((size as f64 * pace) as u64))
 }
 
@@ -335,23 +395,33 @@ pub fn store(path: &str, rows_before: &str, scene: &Scene, prepared: Option<&Pre
     if crate::language::rows::asked(path) != rows_before {
         return;
     }
-    let Some(key) = key(path, rows_before) else { return };
     let t0 = std::time::Instant::now();
+    let folders = folders(path);
     let meta = Meta { path: path.to_owned(), rows: rows_before.to_owned(), noted: noted.clone(), files: files.to_vec() };
-    let (meta, body) = match (crate::scene_disk::to_bytes(&meta), crate::scene_disk::to_bytes(&(scene, prepared))) {
-        (Ok(m), Ok(b)) => (m, b),
+    let ((meta, body), unmarked) = crate::scene_disk::apart(&folders, || (crate::scene_disk::to_bytes(&meta), crate::scene_disk::to_bytes(&(scene, prepared))));
+    let (meta, body) = match (meta, body) {
+        (Ok(m), Ok(b)) if unmarked => (m, b),
         (Err(e), _) | (_, Err(e)) => {
             if log() {
                 println!("cache  · {path}: not kept ({e})");
             }
             return;
         }
+        _ => {
+            if log() {
+                println!("cache  · {path}: not kept (a text of it holds the mark its folder would be written as)");
+            }
+            return;
+        }
     };
+    // Apart from its folder, unless its bytes still name it.
+    let apart = !folders.is_empty() && !names_a_folder(&meta, &folders) && !names_a_folder(&body, &folders);
+    let Some(key) = key(path, rows_before, apart, &folders) else { return };
     let t_bytes = t0.elapsed();
     // `PLEAMAR_SCENE_CACHE_VERIFY`: the bytes read back and written again have to be the same
     // bytes (every field, every node shared as it was), or the scene is not kept.
     if std::env::var_os("PLEAMAR_SCENE_CACHE_VERIFY").is_some() {
-        let again = crate::scene_disk::from_bytes::<Body>(&body).and_then(|(s, p)| crate::scene_disk::to_bytes(&(&s, p.as_ref())));
+        let again = crate::scene_disk::apart(&folders, || crate::scene_disk::from_bytes::<Body>(&body).and_then(|(s, p)| crate::scene_disk::to_bytes(&(&s, p.as_ref())))).0;
         match again {
             Ok(a) if a == body => println!("cache  · {path}: verified: read back, it writes the same {} bytes", a.len()),
             Ok(a) => {
@@ -396,7 +466,8 @@ pub fn store(path: &str, rows_before: &str, scene: &Scene, prepared: Option<&Pre
         match written {
             Ok(()) => {
                 if log() {
-                    println!("cache  · {path}: kept in {} ({:.1} MB; made in {:.0} ms, written in {:.0} ms)", file.display(), size as f64 / 1048576.0, t_bytes.as_secs_f64() * 1e3, (t0.elapsed() - t_bytes).as_secs_f64() * 1e3);
+                    let by = if apart { "apart from its folder" } else { "by its folder" };
+                    println!("cache  · {path}: kept in {} ({:.1} MB, {by}; made in {:.0} ms, written in {:.0} ms)", file.display(), size as f64 / 1048576.0, t_bytes.as_secs_f64() * 1e3, (t0.elapsed() - t_bytes).as_secs_f64() * 1e3);
                 }
                 for (_, old) in versions(&dir, key).into_iter().skip(VERSIONS) {
                     let _ = std::fs::remove_file(old);

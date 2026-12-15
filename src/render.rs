@@ -439,6 +439,9 @@ struct Cycle {
     /// it is two clocks per frame, and it is the only way for whoever writes a
     /// scene to find out they have made it too expensive.
     compose_ms: f32,
+    /// What the frames waited on purpose: a slower `rate:` (`30 while input.idle > 2`), a surface
+    /// the compositor is not showing. Not time the scene took.
+    waited_ms: f32,
     slow_reported: bool,
 }
 
@@ -451,7 +454,9 @@ impl Cycle {
         if self.slow_reported || self.dts.len() < 240 {
             return;
         }
-        let mean = self.dts.iter().sum::<f32>() / self.dts.len() as f32;
+        // Without what was waited on purpose: a scene at `rate: 240, 30 while input.idle > 2` went
+        // at 33 ms a frame while idle, and the first touch (240 again) read that as 33 ms against 6.
+        let mean = ((self.dts.iter().sum::<f32>() - self.waited_ms) / self.dts.len() as f32).max(0.0);
         if mean <= period_ms * 1.35 {
             return;
         }
@@ -8621,6 +8626,7 @@ pub fn run(
         history.copy_within(1.., 0);
         history[119] = if blocked { -ms } else { ms };
         cycle.dts.push(ms);
+        cycle.waited_ms += waited_ms;
         if !op.no_vsync && !op.naive && !blocked {
             // The LEARNT period is no good here: a scene that is always
             // late teaches it that the screen gives 28 ms and then it is never
@@ -15085,7 +15091,8 @@ fn sync_lazy_branches(
                     || reads.behaviors.iter().any(|(k, _, props)| !matches!(scene.behaviors.get(first_behavior + *k as usize), Some(Behavior::Bind { .. })) && props.iter().any(of_it));
             }
             rt.slot_came(scene, slot_idx);
-            if use_slot.row {
+            // (A row made an instance, or a unit's instance that mounts units itself: their sites.)
+            if use_slot.row || (use_slot.instance.is_some() && scene.lazy.nested.contains_key(&(proto_idx as u32))) {
                 rt.make_sites(scene, slot_idx);
                 for &site in rt.slots[slot_idx].children.iter().rev() { coming.push_front(site); }
             }

@@ -19,6 +19,8 @@ struct Request {
     ticket: u64,
     index: u32,
     source: DeferredUnit,
+    /// The scene's translations (a unit is compiled with them, as the scene would).
+    translations: Option<Arc<crate::scene::Translations>>,
 }
 
 type Loaded = (u64, u32, Result<Arc<UnitProto>, String>);
@@ -40,6 +42,8 @@ pub(crate) struct Loader {
     /// What this frame may still wait for drawings asked for in it (`begin_frame`).
     patience: Duration,
     pub started_plugins: std::collections::HashSet<String>,
+    /// The scene's translations, made once per scene (`reset`).
+    translations: Option<Option<Arc<crate::scene::Translations>>>,
 }
 
 enum Poll {
@@ -54,6 +58,7 @@ impl Loader {
         self.states.clear();
         self.states.resize_with(sources, || State::Idle);
         self.started_plugins.clear();
+        self.translations = None;
     }
 
     pub fn begin_frame(&mut self) {
@@ -81,7 +86,8 @@ impl Loader {
         self.patience = self.patience.saturating_sub(began.elapsed());
     }
 
-    fn request(&mut self, index: u32, sources: &[DeferredUnit], to_render: &mpsc::Sender<ToRender>) -> Poll {
+    fn request(&mut self, index: u32, scene: &Scene, to_render: &mpsc::Sender<ToRender>) -> Poll {
+        let sources = &scene.lazy.deferred_units;
         let state = &mut self.states[index as usize];
         match state {
             State::Loading(_) => return Poll::Pending,
@@ -90,6 +96,7 @@ impl Loader {
             State::Idle => {}
         }
         let source = sources[index as usize].clone();
+        let translations = self.translations.get_or_insert_with(|| (!scene.translations.is_empty()).then(|| Arc::new(scene.translations.clone()))).clone();
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         *state = State::Loading(ticket);
@@ -100,12 +107,12 @@ impl Loader {
             let to_render = to_render.clone();
             let generation = self.generation.clone();
             let opened = std::thread::Builder::new().name("unit loader".into()).spawn(move || {
-                while let Ok(Request { ticket, index, source }) = receive.recv() {
+                while let Ok(Request { ticket, index, source, translations }) = receive.recv() {
                     if ticket < generation.load(Ordering::Relaxed) {
                         continue;
                     }
                     let started = std::time::Instant::now();
-                    let loaded = load(&source);
+                    let loaded = super::with_host_translations(translations, || load(&source));
                     if let Ok((_, came)) = &loaded {
                         println!("units  · {}: {:?} in {:.2} ms", source.path.display(), came, started.elapsed().as_secs_f64() * 1000.0);
                     }
@@ -118,11 +125,11 @@ impl Loader {
                 self.jobs = Some(send);
             }
         }
-        let sent = self.jobs.as_ref().is_some_and(|jobs| jobs.send(Request { ticket, index, source }).is_ok());
+        let sent = self.jobs.as_ref().is_some_and(|jobs| jobs.send(Request { ticket, index, source, translations: translations.clone() }).is_ok());
         if !sent {
             // No thread to be had: read here, and taken as one that came.
             let (send, receive) = mpsc::channel::<Loaded>();
-            let _ = send.send((ticket, index, load(&sources[index as usize]).map(|(unit, _)| unit)));
+            let _ = send.send((ticket, index, super::with_host_translations(translations, || load(&sources[index as usize])).map(|(unit, _)| unit)));
             self.loaded = Some(receive);
             self.jobs = None;
             let _ = to_render.send(ToRender::UnitsLoaded);
@@ -162,10 +169,10 @@ impl Loader {
         }
         let Some(mount) = selected.deferred else { return Some(selected) };
         let unit = if selected.proto == u32::MAX {
-            let mut poll = self.request(mount.source, &scene.lazy.deferred_units, to_render);
+            let mut poll = self.request(mount.source, scene, to_render);
             if matches!(poll, Poll::Pending) && !self.patience.is_zero() {
                 self.wait_for(mount.source, scene, rt);
-                poll = self.request(mount.source, &scene.lazy.deferred_units, to_render);
+                poll = self.request(mount.source, scene, to_render);
             }
             match poll {
                 Poll::Pending => return None,

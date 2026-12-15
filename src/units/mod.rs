@@ -125,6 +125,20 @@ pub enum SharedKind {
     Bool,
     /// A text, `shared.NAME`; the host's `text`.
     Text,
+    /// Added by track C (theme-arch): an image, `shared.NAME` in `ext_images`; the host's `image`
+    /// (one of a file, an icon, or live: `image pic = from path`).
+    Image,
+    /// A fact the unit may set, `shared.NAME`; the host's own `fact` (a number).
+    Fact,
+    /// A property the unit may move, `shared.NAME`; the host's own `prop`/`pose`. A rule of the
+    /// unit moves it with the spring the shared file gives (`prop slide ~calm`).
+    Prop,
+    /// An event, `shared.NAME` in `UnitProto::ext_signals`; the host's `event`: the unit emits it
+    /// and hears it.
+    Event,
+    /// A model, `shared.NAME.K.FIELD` and `shared.NAME.count`/`.total`; the host's `model` of the
+    /// same rows and fields: the unit reads it in a `for` and the logic fills it as ever.
+    Model,
 }
 
 impl SharedKind {
@@ -134,6 +148,11 @@ impl SharedKind {
             SharedKind::Number => "number",
             SharedKind::Bool => "bool",
             SharedKind::Text => "text",
+            SharedKind::Image => "image",
+            SharedKind::Fact => "fact",
+            SharedKind::Prop => "prop",
+            SharedKind::Event => "event",
+            SharedKind::Model => "model",
         }
     }
 }
@@ -145,6 +164,39 @@ pub struct Shared {
     pub path: PathBuf,
     pub text: String,
     pub names: Vec<(String, SharedKind)>,
+    /// Added by track C: what a unit is compiled with for a name beyond its kind, as written in
+    /// the shared file: an event's values (`event moved(x, y)`), a prop's spring (`prop slide =
+    /// 0 ~calm`), a model whole (`model items max 8 { name: text }`).
+    pub decls: Vec<(String, String)>,
+}
+
+impl Shared {
+    /// Only the names in `read` (track C): what a unit that mentions those words is compiled with,
+    /// and keyed by (`cache::key_for_shared`). `text` is then these names and declarations alone, so
+    /// a name added to or changed in the shared file that the unit does not mention leaves its key.
+    pub fn only(&self, read: &std::collections::HashSet<String>) -> Shared {
+        // By name: the order the file lists them in is not part of what the unit is compiled with.
+        let mut names: Vec<(String, SharedKind)> = self.names.iter().filter(|(n, _)| read.contains(n)).cloned().collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let decls: Vec<(String, String)> = self.decls.iter().filter(|(n, _)| read.contains(n)).cloned().collect();
+        let mut text = String::new();
+        for (n, k) in &names {
+            text.push_str(k.word());
+            text.push(' ');
+            text.push_str(n);
+            if let Some((_, d)) = decls.iter().find(|(x, _)| x == n) {
+                text.push_str(" = ");
+                text.push_str(d);
+            }
+            text.push('\n');
+        }
+        Shared { path: self.path.clone(), text, names, decls }
+    }
+
+    /// The declaration written for `name`, if the shared file gives one.
+    pub fn decl(&self, name: &str) -> Option<&str> {
+        self.decls.iter().find(|(n, _)| n == name).map(|(_, d)| d.as_str())
+    }
 }
 
 /// Track G: reads a shared file. Errors are ready to show.
@@ -225,15 +277,29 @@ pub struct UnitProto {
     /// disk; `key` is this one with `assets` (the same when it carries none).
     #[serde(default)]
     pub files_key: Option<UnitKey>,
+    /// The units it mounts itself (`docs/design-units.md` 7.2), each compiled alone, and where:
+    /// a site per `mount` written in it (in its own `for`, one per row), over its own numbers as
+    /// its proto's (`row_*` map an inner unit's names to its own ids or its `ext_*`, `proto` and a
+    /// candidate's `proto` are places in `inner`; an inner unit's own text or image is
+    /// `INNER_OWN | inner << 16 | k`). Made at run time when an instance is attached
+    /// (`LazyRuntime::make_sites`), as the sites of a row made an instance are.
+    #[serde(default)]
+    pub nested: Vec<crate::lazy::LazySlot>,
+    #[serde(default)]
+    pub inner: Vec<UnitProto>,
     /// `proto` without what it hides (`crate::lazy::cut`), worked out once, where the unit is
     /// loaded; not kept on disk.
     #[serde(skip)]
     pub cut: std::sync::OnceLock<std::sync::Arc<LazyProto>>,
 }
 
+/// An inner unit's own text or image in a unit's `nested` sites (`UnitProto::nested`).
+pub const INNER_OWN: u32 = 1 << 30;
+
 impl UnitProto {
     pub fn cut(&self) -> &std::sync::Arc<LazyProto> {
-        self.cut.get_or_init(|| crate::lazy::cut::cut_unit(&self.proto))
+        // (One with sites inside is not cut: they are placed in the whole one.)
+        self.cut.get_or_init(|| if self.nested.is_empty() { crate::lazy::cut::cut_unit(&self.proto) } else { self.proto.clone() })
     }
 
     /// The prototype a scene mounts: the unit's own, shared; a copy only to number its shaders as
@@ -244,7 +310,7 @@ impl UnitProto {
         }
         let p = &self.proto;
         let p = std::sync::Arc::new(crate::lazy::renumbered(p, &crate::lazy::Renumber { props_at: p.src_props, facts_at: p.src_facts, shaders, ..Default::default() }));
-        if cut { crate::lazy::cut::cut_unit(&p) } else { p }
+        if cut && self.nested.is_empty() { crate::lazy::cut::cut_unit(&p) } else { p }
     }
 
     /// The values a unit's `LazyProto` has in its `row_*` fields: it belongs to no row.
@@ -336,4 +402,82 @@ pub fn load_shared(path: &Path, component: Option<&str>, shared: Option<&Shared>
 /// compiles a unit another way). The program's cache (`cache::UnitCache::global`).
 pub fn load_with(path: &Path, component: Option<&str>, compile: impl FnOnce(&Path, Option<&str>) -> Result<UnitProto, String>) -> Result<Arc<UnitProto>, String> {
     cache::UnitCache::global().load_with(path, component, compile)
+}
+
+// ── the host's translations (track J) ───────────────────────────
+
+thread_local! {
+    /// The translations of the host whose units are being loaded (`with_host_translations`).
+    static HOST_TRANSLATIONS: std::cell::RefCell<Option<Arc<crate::scene::Translations>>> = const { std::cell::RefCell::new(None) };
+    /// The part of them the unit compiled now is compiled with (`cache::load_shared` sets it, the
+    /// unit's compile takes it).
+    static UNIT_TRANSLATIONS: std::cell::RefCell<Option<crate::scene::Translations>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (loading units) for a host with `translations`: each unit loaded in it is compiled with
+/// those of the host's texts it writes, and its `locale` is the host's (design-units.md, 7.4).
+pub fn with_host_translations<T>(translations: Option<Arc<crate::scene::Translations>>, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Arc<crate::scene::Translations>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let b = self.0.take();
+            HOST_TRANSLATIONS.with(|t| *t.borrow_mut() = b);
+        }
+    }
+    let _back = Back(HOST_TRANSLATIONS.with(|t| std::mem::replace(&mut *t.borrow_mut(), translations.filter(|t| !t.is_empty()))));
+    f()
+}
+
+pub(crate) fn host_translations() -> Option<Arc<crate::scene::Translations>> {
+    HOST_TRANSLATIONS.with(|t| t.borrow().clone())
+}
+
+/// Runs `compile` with `translations` for the unit it compiles (taken by its compile, so the units
+/// it mounts inside do not see them).
+pub(crate) fn compiling_with_translations<T>(translations: Option<crate::scene::Translations>, compile: impl FnOnce() -> T) -> T {
+    let before = UNIT_TRANSLATIONS.with(|t| std::mem::replace(&mut *t.borrow_mut(), translations));
+    let r = compile();
+    UNIT_TRANSLATIONS.with(|t| *t.borrow_mut() = before);
+    r
+}
+
+pub(crate) fn take_unit_translations() -> Option<crate::scene::Translations> {
+    UNIT_TRANSLATIONS.with(|t| t.borrow_mut().take())
+}
+
+/// What of the host's `all` a unit made of `files` is compiled with: every language, in the host's
+/// order (its `locale` is the host's, value for value), each with the texts its files write (as
+/// written, or with `\"` and `\\`: a text too many costs only a cache entry). `None` when it writes
+/// none of them and never names `locale`: then it is compiled as it would be alone.
+pub fn translations_read_by(files: &[(PathBuf, String)], all: &crate::scene::Translations) -> Option<crate::scene::Translations> {
+    let writes = |s: &str| {
+        let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+        files.iter().any(|(_, t)| t.contains(s) || t.contains(&escaped))
+    };
+    let mut any = false;
+    let out: crate::scene::Translations = all
+        .iter()
+        .map(|(code, table)| {
+            let mine: std::collections::HashMap<String, String> = table.iter().filter(|(a, _)| writes(a)).map(|(a, b)| (a.clone(), b.clone())).collect();
+            any |= !mine.is_empty();
+            (code.clone(), mine)
+        })
+        .collect();
+    let names_locale = files.iter().any(|(_, t)| t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).any(|w| w == "locale"));
+    (any || names_locale).then_some(out)
+}
+
+/// `translations` as text, the same for the same tables: what a unit's key has of them.
+pub(crate) fn translations_text(translations: &crate::scene::Translations) -> String {
+    let mut text = String::from("\0translations\0");
+    for (code, table) in translations {
+        text.push_str(code);
+        text.push('\n');
+        let mut pairs: Vec<_> = table.iter().collect();
+        pairs.sort();
+        for (a, b) in pairs {
+            text.push_str(&format!("{a:?} = {b:?}\n"));
+        }
+    }
+    text
 }

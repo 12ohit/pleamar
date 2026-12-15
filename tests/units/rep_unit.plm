@@ -1,0 +1,16 @@
+// A unit whose rule names a box made in a `repeat` by its number.
+library P {
+    event chose(k)
+    component C() {
+        size: 300, 40
+        row { gap: 6
+            repeat j in 0..3 {
+                row mcb.$j { padding: 6; cursor: pointer; fill: #333
+                    text "x" { size: 10; color: #fff }
+                }
+            }
+            on press mcb.0 { emit chose(0) }
+            on press mcb.1 { emit chose(1) }
+        }
+    }
+}

@@ -1,0 +1,7 @@
+// The other card tests/units/nest_thread.plm picks by a row's value (tests/units_nested.rs).
+library NestB {
+    component Card(width: number = 50) {
+        size: width, 30
+        box { from: 0, 0; size: width, 30; color: #cc3322 }
+    }
+}

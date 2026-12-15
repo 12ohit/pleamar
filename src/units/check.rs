@@ -96,8 +96,11 @@ pub fn check_shared_in(cache: &UnitCache, path: &str, share: Option<&str>) -> i3
                     println!("unit   · {}: imports {}", i.component, f.display());
                 }
                 if !i.shared.is_empty() {
-                    let read: Vec<&str> = i.shared.iter().map(|(n, _)| n.as_str()).filter(|n| reads_shared(&u, n)).collect();
-                    println!("unit   · {}: shared names {} · reads {}", i.component, i.shared.len(), if read.is_empty() { "none".to_owned() } else { read.join(", ") });
+                    // The shared file's names, in its order (the unit is compiled with the ones it mentions).
+                    let own = if shared.is_none() { super::own_shared(file).and_then(Result::ok) } else { None };
+                    let offered = shared.as_ref().or(own.as_ref()).map_or(&i.shared, |s| &s.names);
+                    let read: Vec<&str> = offered.iter().map(|(n, _)| n.as_str()).filter(|n| reads_shared(&u, n)).collect();
+                    println!("unit   · {}: shared names {} · reads {}", i.component, offered.len(), if read.is_empty() { "none".to_owned() } else { read.join(", ") });
                 }
                 let how = match came {
                     Came::Compiled => format!("compiled in {}", ms(took)),
@@ -134,5 +137,6 @@ pub fn check_shared_in(cache: &UnitCache, path: &str, share: Option<&str>) -> i3
 fn reads_shared(u: &super::UnitProto, name: &str) -> bool {
     let whole = format!("shared.{name}");
     let p = &u.proto;
-    p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1)).any(|x| *x == whole || x.strip_prefix(whole.as_str()).is_some_and(|r| r.starts_with('.')))
+    let names = p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1));
+    names.chain(p.ext_images.iter().map(|x| &x.1)).chain(u.ext_signals.iter().map(|x| &x.1)).any(|x| *x == whole || x.strip_prefix(whole.as_str()).is_some_and(|r| r.starts_with('.')))
 }

@@ -51,6 +51,12 @@ pub struct Site {
     pub shared_props: Vec<(String, PropId)>,
     pub shared_facts: Vec<(String, FactId)>,
     pub shared_texts: Vec<(String, TextId)>,
+    /// Added by track C: the host's images and events it shares (`image pic`, `event go`), by bare
+    /// name. A model's records are in `shared_facts`/`shared_texts`/`shared_images` as
+    /// `items.3.name`, `items.count`; a writable `fact`/`prop` is the host's own id. Each list is
+    /// looked up by halves when it is sorted by name (as the compiler gives them).
+    pub shared_images: Vec<(String, ImageId)>,
+    pub shared_signals: Vec<(String, SignalId)>,
 }
 
 /// Host names resolved while the interface is declared, before the drawing is available.
@@ -94,7 +100,18 @@ impl Site {
             shared_props: Vec::new(),
             shared_facts: Vec::new(),
             shared_texts: Vec::new(),
+            shared_images: Vec::new(),
+            shared_signals: Vec::new(),
         }
+    }
+}
+
+/// What the host shares under `bare` (`site.shared_*`): found by halves in a list sorted by name,
+/// else by walking it.
+fn shared_id<T: Copy>(list: &[(String, T)], bare: &str) -> Option<T> {
+    match list.binary_search_by(|(n, _)| n.as_str().cmp(bare)) {
+        Ok(k) => Some(list[k].1),
+        Err(_) => list.iter().find(|(n, _)| n == bare).map(|&(_, id)| id),
     }
 }
 
@@ -159,13 +176,16 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
         }
     }
     let (instrs, behaviors, rules) = if l.slots.is_empty() || late_signals.is_some() { (scene.instrs.len(), scene.behaviors.len(), scene.rules.len()) } else { (l.base_instrs, l.base_behaviors, l.base_rules) };
-    if site.at_instr > instrs || site.at_behavior > behaviors || site.at_rule > rules {
+    // A site of a unit compiled alone (one it mounts itself) is numbered from the unit's prototype,
+    // not from the host written for it: there is nothing of that host to check it against.
+    let own = crate::language::unit_compile::compiling();
+    if !own && (site.at_instr > instrs || site.at_behavior > behaviors || site.at_rule > rules) {
         return Err(format!("unit {}: its site is past the scene ({}/{instrs} instructions, {}/{behaviors} behaviors, {}/{rules} rules)", site.name, site.at_instr, site.at_behavior, site.at_rule));
     }
-    if site.size_w.0 as usize >= scene.props.len() || site.size_h.0 as usize >= scene.props.len() {
+    if !own && (site.size_w.0 as usize >= scene.props.len() || site.size_h.0 as usize >= scene.props.len()) {
         return Err(format!("unit {}: its size properties are not in the scene", site.name));
     }
-    if site.within.is_some_and(|z| z.0 as usize >= scene.zones.len()) || site.zblock.is_some_and(|z| z as usize >= scene.zblocks.len()) {
+    if !own && (site.within.is_some_and(|z| z.0 as usize >= scene.zones.len()) || site.zblock.is_some_and(|z| z as usize >= scene.zblocks.len())) {
         return Err(format!("unit {}: the list or `z:` block around it is not in the scene", site.name));
     }
 
@@ -193,9 +213,6 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
     let site_texts: Vec<(String, u32)> = site.texts.iter().map(|(n, t)| (n.clone(), t.0)).collect();
     let site_params: Vec<(String, u32)> = site.params.iter().map(|(n, q)| (n.clone(), q.0)).collect();
     let site_images: Vec<(String, u32)> = site.images.iter().map(|(n, i)| (n.clone(), i.0)).collect();
-    let shared_props: Vec<(String, u32)> = site.shared_props.iter().map(|(n, q)| (n.clone(), q.0)).collect();
-    let shared_facts: Vec<(String, u32)> = site.shared_facts.iter().map(|(n, f)| (n.clone(), f.0)).collect();
-    let shared_texts: Vec<(String, u32)> = site.shared_texts.iter().map(|(n, t)| (n.clone(), t.0)).collect();
 
     let mut row_facts = Vec::with_capacity(p.ext_facts.len());
     for (id, name) in &p.ext_facts {
@@ -207,7 +224,16 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
             }),
             (_, Some(_)) => None,
             _ => match name.strip_prefix("shared.") {
-                Some(bare) => given(&shared_facts, bare),
+                Some(bare) => shared_id(&site.shared_facts, bare).map(|f| f.0),
+                // A unit with translations of its own in a scene without any: the scene's `locale`
+                // is made, at its first language (`en`).
+                None if name == "locale" && !names.facts.contains_key("locale") => match new_facts.iter().position(|(n, _)| n == "locale") {
+                    Some(k) => Some(fact_at + k as u32),
+                    None => {
+                        new_facts.push(("locale".to_owned(), 0.0));
+                        Some(fact_at + new_facts.len() as u32 - 1)
+                    }
+                },
                 None => names.facts.get(name.as_str()).copied(),
             },
         };
@@ -235,7 +261,7 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
                 made(bare, v, &mut new_texts)
             }),
             _ => match name.strip_prefix("shared.") {
-                Some(bare) => given(&shared_texts, bare),
+                Some(bare) => shared_id(&site.shared_texts, bare).map(|t| t.0),
                 None => names.texts.get(name.as_str()).copied(),
             },
         };
@@ -250,7 +276,7 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
             (Some(bare), _) => given(&site_params, bare),
             (_, Some(_)) => None,
             _ => match name.strip_prefix("shared.") {
-                Some(bare) => given(&shared_props, bare),
+                Some(bare) => shared_id(&site.shared_props, bare).map(|q| q.0),
                 None => names.props.get(name.as_str()).copied(),
             },
         };
@@ -267,9 +293,12 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
     for (id, name) in &p.ext_images {
         let to = match name.strip_prefix("param.") {
             Some(bare) => given(&site_images, bare).or_else(|| unit.iface.params.iter().find(|q| q.name == bare).and_then(|q| q.image.as_deref()).and_then(own_image)),
-            None => {
-                let bare = name.strip_prefix("iface.").unwrap_or(name);
-                given(&site_images, bare)
+            None => match name.strip_prefix("shared.") {
+                Some(bare) => shared_id(&site.shared_images, bare).map(|i| i.0),
+                None => {
+                    let bare = name.strip_prefix("iface.").unwrap_or(name);
+                    given(&site_images, bare)
+                }
             },
         };
         match to {
@@ -286,6 +315,16 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
         let bound = name.strip_prefix("iface.").and_then(|bare| {
             late_signals?.iter().find(|(n, _)| n == bare).map(|(_, id)| &id.0)
         });
+        // An event the host shares (`event go`): the host's own.
+        let shared = name.strip_prefix("shared.").and_then(|bare| shared_id(&site.shared_signals, bare)).map(|s| s.0);
+        if let Some(s) = shared {
+            row_signals.push((*id, s));
+            continue;
+        }
+        if name.starts_with("shared.") {
+            missing.push(format!("'{name}' (an event)"));
+            continue;
+        }
         let to = match bound.or_else(|| names.signals.get(host.as_str())) {
             Some(&s) => s,
             None => match new_signals.iter().position(|n| *n == host) {
@@ -298,10 +337,11 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
         };
         row_signals.push((*id, to));
     }
-    if let Some(bad) = row_facts.iter().find(|&&(_, t)| t >= fact_at + new_facts.len() as u32) {
+    // (A unit's own site gives what its prototype holds: numbered from the prototype, see above.)
+    if let Some(bad) = row_facts.iter().find(|&&(_, t)| !own && t >= fact_at + new_facts.len() as u32) {
         missing.push(format!("fact {} given is not in the scene", bad.1));
     }
-    if let Some(bad) = row_props.iter().find(|&&(_, t)| t as usize >= scene.props.len()) {
+    if let Some(bad) = row_props.iter().find(|&&(_, t)| !own && t as usize >= scene.props.len()) {
         missing.push(format!("property {} given is not in the scene", bad.1));
     }
     if let Some(bad) = row_texts.iter().find(|&&(_, t)| t >= text_at + new_texts.len() as u32) {
@@ -379,10 +419,93 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
             let proto = unit.numbered(shader_map, l.cut);
             let k = l.push_proto(proto);
             l.units.push((unit.key, k));
+            nested_sites(scene, unit, k);
             k
         }
     };
     Ok(Prepared { proto, row_facts, row_texts, row_props, row_images, row_signals })
+}
+
+/// The sites of the units `unit` mounts itself (`UnitProto::nested`), put in the scene for its proto
+/// `outer` (`LazyBranches::nested`): each inner unit added once per scene (its proto, its own texts,
+/// images, fonts and shaders), the sites pointing at it. Made per instance when one is attached
+/// (`LazyRuntime::make_sites`). For a proto added to a scene: as read, or swapped in, or loaded late.
+pub(crate) fn nested_sites(scene: &mut Scene, unit: &UnitProto, outer: u32) {
+    if unit.nested.is_empty() {
+        return;
+    }
+    let placed: Vec<(u32, u32, u32)> = unit.inner.iter().map(|u| inner_unit(scene, u)).collect();
+    let own = |b: u32, images: bool| -> u32 {
+        if b & super::INNER_OWN == 0 {
+            return b;
+        }
+        let (k, at) = (((b & !super::INNER_OWN) >> 16) as usize, b & 0xffff);
+        placed.get(k).map_or(b, |p| if images { p.2 } else { p.1 } + at)
+    };
+    let sites = unit
+        .nested
+        .iter()
+        .map(|t| {
+            let mut s = t.clone();
+            s.proto = placed.get(t.proto as usize).map_or(t.proto, |p| p.0);
+            for (_, b) in &mut s.row_texts {
+                *b = own(*b, false);
+            }
+            for (_, b) in &mut s.row_images {
+                *b = own(*b, true);
+            }
+            for c in &mut s.choices {
+                c.proto = placed.get(c.proto as usize).map_or(c.proto, |p| p.0);
+                for (_, b) in &mut c.row_texts {
+                    *b = own(*b, false);
+                }
+                for (_, b) in &mut c.row_images {
+                    *b = own(*b, true);
+                }
+            }
+            s
+        })
+        .collect();
+    scene.lazy.nested.insert(outer, sites);
+}
+
+/// A unit mounted inside another, in `scene` once: its proto and where its own texts and images
+/// start, `(proto, text_at, image_at)`.
+fn inner_unit(scene: &mut Scene, unit: &UnitProto) -> (u32, u32, u32) {
+    let own = scene.lazy.unit_own.iter().find(|(k, _, _)| *k == unit.key).map(|&(_, t, i)| (t, i));
+    if let Some(k) = scene.lazy.unit_proto(unit.key) {
+        let (t, i) = own.unwrap_or((scene.texts.len() as u32, scene.images.len() as u32));
+        return (k, t, i);
+    }
+    let (text_at, image_at) = own.unwrap_or((scene.texts.len() as u32, scene.images.len() as u32));
+    let mut shader_map = Vec::new();
+    if own.is_none() && (!unit.own_texts.is_empty() || !unit.own_images.is_empty() || !unit.shaders.is_empty() || !unit.fonts.is_empty()) {
+        for (n, v) in &unit.own_texts {
+            scene.texts.push((intern(n), v.clone()));
+        }
+        for (_, source, size) in &unit.own_images {
+            let source = match source {
+                ImageSource::Live(t) if (t.0 as usize) < unit.own_texts.len() => ImageSource::Live(TextId(text_at + t.0)),
+                other => other.clone(),
+            };
+            scene.images.push((source, *size));
+        }
+        for f in &unit.fonts {
+            if !scene.fonts.contains(f) {
+                scene.fonts.push(f.clone());
+            }
+        }
+        for (k, sh) in unit.shaders.iter().enumerate() {
+            shader_map.push((k as u32, scene.shaders.len() as u32));
+            scene.shaders.push(sh.clone());
+        }
+        scene.lazy.unit_own.push((unit.key, text_at, image_at));
+    }
+    let l = &mut scene.lazy;
+    let k = l.push_proto(unit.numbered(shader_map, l.cut));
+    l.units.push((unit.key, k));
+    nested_sites(scene, unit, k);
+    (k, text_at, image_at)
 }
 
 /// Complete the name maps of the selected site with a unit returned by the worker.
@@ -394,10 +517,28 @@ pub(crate) fn prepare_deferred(scene: &mut Scene, unit: &UnitProto, slot: &LazyS
     site.texts = bindings.texts;
     site.params = bindings.params;
     site.images = bindings.images;
-    site.shared_props = scene.lazy.deferred_shared.params.clone();
-    site.shared_facts = scene.lazy.deferred_shared.facts.clone();
-    site.shared_texts = scene.lazy.deferred_shared.texts.clone();
+    // Only what the unit reads of what the host shares (a shared model is many names).
+    let reads = shared_read(unit);
+    let sh = &scene.lazy.deferred_shared;
+    site.shared_props = only_read(&sh.params, &reads);
+    site.shared_facts = only_read(&sh.facts, &reads);
+    site.shared_texts = only_read(&sh.texts, &reads);
+    site.shared_images = only_read(&sh.images, &reads);
+    site.shared_signals = only_read(&sh.signals, &reads);
     prepare_with(scene, unit, site, Some(&bindings.signals))
+}
+
+/// The bare names of what `unit` reads of its host's shared names (`shared.NAME` in its `ext_*`).
+pub fn shared_read(unit: &UnitProto) -> std::collections::HashSet<&str> {
+    let p = &unit.proto;
+    let names = p.ext_props.iter().map(|x| x.1.as_str()).chain(p.ext_facts.iter().map(|x| x.1.as_str())).chain(p.ext_texts.iter().map(|x| x.1.as_str()));
+    let names = names.chain(p.ext_images.iter().map(|x| x.1.as_str())).chain(unit.ext_signals.iter().map(|x| x.1.as_str()));
+    names.filter_map(|n| n.strip_prefix("shared.")).collect()
+}
+
+/// The entries of a shared list that `reads` names, in its order.
+pub fn only_read<T: Copy>(list: &[(String, T)], reads: &std::collections::HashSet<&str>) -> Vec<(String, T)> {
+    list.iter().filter(|(n, _)| reads.contains(n.as_str())).cloned().collect()
 }
 
 /// Adds `unit` to `scene` (once per `unit.key`: a second instance reuses its proto) and an

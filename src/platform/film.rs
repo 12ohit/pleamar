@@ -520,6 +520,10 @@ impl super::PlatformWindow for FilmWindow {
     fn update_input_region(&self, _: &[[i32; 4]]) {}
     fn cursor(&self, _: crate::scene::Cursor) {}
     fn keyboard(&self, _: crate::scene::Keyboard) {}
+    // No compositor to carry it: said, so a film can tell a `handle: self` was pressed and moved.
+    fn begin_move(&self, edges: u32) {
+        println!("film   · the window is carried (edges {edges})");
+    }
 }
 
 /// `PLEAMAR_FILM_HANDED=1`: the surfaces filmed as handed to another compositor (`FilmFrames::whole_screen`).

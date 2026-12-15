@@ -1,0 +1,7 @@
+// The language tr_host.plm imports (tests/units_compile.rs, track J).
+library TrEs {
+    translations es {
+        "Skip" = "Omitir"
+        "Only the host says this" = "Solo la escena dice esto"
+    }
+}

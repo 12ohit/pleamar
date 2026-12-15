@@ -1854,10 +1854,13 @@ fn text_layout_key(text: &str, style: &Style, width: &Option<Kid>, c: Ctx, texts
     };
     let key = key.paragraphed(style.paragraph.filter(|_| style.markdown)).blocked(md_blocks.to_vec()).pictured(md_inline);
     // A size that changes, at the value it has now (whole quarter
-    // pixels: a size that glides does not shape a new layout each frame).
+    // pixels while it glides: a size that glides does not shape a new layout each frame).
     let key = match &style.size {
         // (Only numbers written, with `live values`: exactly, as a constant size is.)
         Some(e) if style.size_exact => key.sized(e.eval(c)),
+        // Still (facts, or properties at rest: a token, a size shared with a unit): exactly, as the
+        // same number written would be.
+        Some(e) if at_rest(e, c) => key.sized(e.eval(c)),
         Some(e) => key.sized((e.eval(c) * 4.0).round().max(4.0) / 4.0),
         None => key,
     };
@@ -1878,6 +1881,13 @@ fn text_layout_key(text: &str, style: &Style, width: &Option<Kid>, c: Ctx, texts
         None => key,
     };
     key
+}
+
+/// Whether every property `e` reads is where it is going, and still.
+fn at_rest(e: &Expr, c: Ctx) -> bool {
+    let (mut props, mut facts) = (Vec::new(), Vec::new());
+    e.inputs(&mut props, &mut facts);
+    props.iter().all(|&p| c.props.get(p as usize).is_none_or(|a| a.v == 0.0 && a.x == a.target))
 }
 
 pub(crate) fn measured_key(instr: &Instr, c: Ctx, texts: &[String]) -> LayoutKey {

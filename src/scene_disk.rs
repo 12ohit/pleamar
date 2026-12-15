@@ -72,6 +72,116 @@ fn tabled<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+// ── paths apart from their folder ───────────────────────────────
+
+/// While a scene is written or read apart from its folder (`scene_cache`: one scene kept for every
+/// folder it is read in): the folder's names, each written as a mark in its place (`\u{1}N\u{1}`,
+/// `N` its place in the list); while it is read, what each mark is now. And whether a text written
+/// already held a mark of its own: then the bytes cannot be read back as they were.
+struct Folders {
+    names: Vec<String>,
+    marked: bool,
+}
+
+thread_local! {
+    static FOLDERS: RefCell<Option<Folders>> = const { RefCell::new(None) };
+}
+
+const MARK: char = '\u{1}';
+
+/// Runs `f` (`to_bytes` or `from_bytes`) with every text naming one of `folders` (at most ten:
+/// absolute paths, a path ending where one does) written as a mark, or the marks read back as
+/// `folders`. Says whether every text could be written so (none held a mark of its own already).
+pub fn apart<T>(folders: &[String], f: impl FnOnce() -> T) -> (T, bool) {
+    struct Gone(Option<Folders>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            FOLDERS.with(|t| *t.borrow_mut() = outer);
+        }
+    }
+    let names = folders.iter().take(10).cloned().collect();
+    let gone = Gone(FOLDERS.with(|t| t.borrow_mut().replace(Folders { names, marked: false })));
+    let r = f();
+    let marked = FOLDERS.with(|t| t.borrow().as_ref().is_some_and(|f| f.marked));
+    drop(gone);
+    (r, !marked)
+}
+
+/// A letter that goes on a file's or a folder's name: a folder's name followed by one is another
+/// folder (`/a/app` is not in `/a/app2`).
+fn in_name(c: char) -> bool {
+    c.is_alphanumeric() || "._-+~@#%/\\".contains(c)
+}
+
+/// `s` with the folders written as marks, if any is in it (longest first: a folder inside another).
+fn to_marks(s: &str) -> Option<String> {
+    FOLDERS.with(|t| {
+        let mut t = t.borrow_mut();
+        let f = t.as_mut()?;
+        if s.contains(MARK) {
+            f.marked = true;
+            return None;
+        }
+        let mut order: Vec<usize> = (0..f.names.len()).filter(|&i| !f.names[i].is_empty() && s.contains(f.names[i].as_str())).collect();
+        if order.is_empty() {
+            return None;
+        }
+        order.sort_by_key(|&i| std::cmp::Reverse(f.names[i].len()));
+        let mut out = s.to_owned();
+        for i in order {
+            let name = &f.names[i];
+            let mut done = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            while let Some(at) = rest.find(name.as_str()) {
+                let before = if at > 0 { rest[..at].chars().last() } else { done.chars().last() };
+                let after = rest[at + name.len()..].chars().next();
+                done.push_str(&rest[..at]);
+                if before.is_some_and(in_name) || after.is_some_and(|c| c != '/' && c != '\\' && in_name(c)) {
+                    done.push_str(name);
+                } else {
+                    done.push(MARK);
+                    done.push((b'0' + i as u8) as char);
+                    done.push(MARK);
+                }
+                rest = &rest[at + name.len()..];
+            }
+            done.push_str(rest);
+            out = done;
+        }
+        Some(out)
+    })
+}
+
+/// `s` with its marks read back as the folders they are now.
+fn from_marks(s: &str) -> Option<String> {
+    if !s.contains(MARK) {
+        return None;
+    }
+    FOLDERS.with(|t| {
+        let t = t.borrow();
+        let f = t.as_ref()?;
+        let mut out = String::with_capacity(s.len() + 64);
+        let mut rest = s;
+        while let Some(at) = rest.find(MARK) {
+            out.push_str(&rest[..at]);
+            let b = rest.as_bytes();
+            match (b.get(at + 1), b.get(at + 2)) {
+                (Some(d @ b'0'..=b'9'), Some(&m)) if m == MARK as u8 && f.names.get((d - b'0') as usize).is_some() => {
+                    out.push_str(&f.names[(d - b'0') as usize]);
+                    rest = &rest[at + 3..];
+                }
+                _ => {
+                    out.push(MARK);
+                    rest = &rest[at + 1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        Some(out)
+    })
+}
+
 /// For `Kid`: whether the node at `address` was already written, and its number.
 pub(crate) fn kid_written(address: usize) -> Option<u32> {
     with_tables(|t| t.out.get(&address).copied())
@@ -262,6 +372,8 @@ impl<'a> ser::Serializer for &'a mut Writer {
         Ok(())
     }
     fn serialize_str(self, v: &str) -> R<()> {
+        let marked = to_marks(v);
+        let v = marked.as_deref().unwrap_or(v);
         self.varint(v.len() as u64);
         self.out.extend_from_slice(v.as_bytes());
         Ok(())
@@ -313,6 +425,25 @@ impl<'a> ser::Serializer for &'a mut Writer {
     fn serialize_map(self, len: Option<usize>) -> R<MapWriter<'a>> {
         self.len(len)?;
         Ok(MapWriter { w: self, entries: Vec::new(), key: None })
+    }
+    /// A map (`HashMap`, `BTreeMap`): its keys first, apart, to put the entries in the order of their
+    /// bytes, and then each value written in that order, in place. A value written apart and moved
+    /// would number the shared nodes it meets (`Kid`, `shared`) in one order and be read in another:
+    /// a node read by its number before the one that makes it (`LazyBranches::nested`, a unit's sites).
+    fn collect_map<K: Serialize, V: Serialize, I: IntoIterator<Item = (K, V)>>(self, iter: I) -> R<()> {
+        let mut entries = Vec::new();
+        for (k, v) in iter {
+            let mut w = Writer { out: Vec::new() };
+            k.serialize(&mut w)?;
+            entries.push((w.out, v));
+        }
+        self.varint(entries.len() as u64);
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in entries {
+            self.out.extend_from_slice(&k);
+            v.serialize(&mut *self)?;
+        }
+        Ok(())
     }
     fn serialize_struct(self, _: &'static str, _: usize) -> R<Self> {
         Ok(self)
@@ -604,12 +735,15 @@ impl<'r, 'a> de::Deserializer<'static> for &'r mut Reader<'a> {
     /// A `&'static str`: interned, as the compiler leaves the scene's names.
     fn deserialize_str<V: Visitor<'static>>(self, v: V) -> R<V::Value> {
         let s = self.str()?;
-        let s = self.names.get(s);
+        let s = match from_marks(s) {
+            Some(back) => self.names.get(&back),
+            None => self.names.get(s),
+        };
         v.visit_borrowed_str(s)
     }
     fn deserialize_string<V: Visitor<'static>>(self, v: V) -> R<V::Value> {
         let s = self.str()?;
-        v.visit_string(s.to_owned())
+        v.visit_string(from_marks(s).unwrap_or_else(|| s.to_owned()))
     }
     fn deserialize_bytes<V: Visitor<'static>>(self, v: V) -> R<V::Value> {
         let n = self.len()?;

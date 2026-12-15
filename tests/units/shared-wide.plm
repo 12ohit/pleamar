@@ -1,0 +1,11 @@
+// What a host shares beyond values (track C): a model the unit lists, an event it emits and hears,
+// an image, a fact and a property it sets. Read by units/wide.plm, mounted by units_shared_wide.plm.
+shared {
+    colour ink
+    model items max 4 { name: text; v: number }
+    event go, picked(k)
+    image pic
+    fact chosen
+    prop slide ~calm
+    text who
+}

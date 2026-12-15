@@ -1,0 +1,9 @@
+// expect: ok
+language 0.14
+// Mounts inc_unit.plm and imports it (tests/units_compile.rs, track J): an include inside a library.
+import "inc_unit.plm"
+scene IncHost {
+    surface { size: 50, 50 }
+    mount "inc_unit.plm" C(k: 1) as u
+    C(k: 1)
+}

@@ -322,6 +322,8 @@ fn site(scene: &pleamar::scene::Scene, name: &str, params: &[(&str, u32)]) -> un
         shared_props: Vec::new(),
         shared_facts: Vec::new(),
         shared_texts: Vec::new(),
+        shared_images: Vec::new(),
+        shared_signals: Vec::new(),
     }
 }
 
@@ -468,14 +470,15 @@ fn errors_about_colours() {
     assert!(!e.contains("not something this unit can see"), "{e}");
 }
 
-/// The key has the shared file's bytes: another shared file, another key; the same, the same.
+/// The key has the shared names the unit reads (track C): another shared file that only adds a name
+/// it does not read, the same key; one that changes a name it reads, another.
 #[test]
 fn the_key_changes_with_the_shared_file() {
     let a = units::read_shared(&unit("shared.plm")).unwrap();
     let b = units::read_shared(&unit("shared-more.plm")).unwrap();
     let k = |s: Option<&units::Shared>| units::cache::key_for_shared(&unit("themed.plm"), Some("Piece"), s).expect("a key");
     assert_eq!(k(Some(&a)), k(Some(&a)));
-    assert_ne!(k(Some(&a)), k(Some(&b)));
+    assert_eq!(k(Some(&a)), k(Some(&b)), "shared-more.plm only adds `text who`, which themed.plm does not read");
     assert_ne!(k(Some(&a)), k(None));
     // The same bytes at another path: the same key (only the bytes count).
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("units-shared-{}", std::process::id()));
@@ -483,6 +486,9 @@ fn the_key_changes_with_the_shared_file() {
     std::fs::write(dir.join("copy.plm"), &a.text).unwrap();
     let c = units::read_shared(&dir.join("copy.plm")).unwrap();
     assert_eq!(k(Some(&a)), k(Some(&c)));
+    std::fs::write(dir.join("other.plm"), a.text.replace("number bw, bh", "number bw\n    prop bh")).unwrap();
+    let d = units::read_shared(&dir.join("other.plm")).unwrap();
+    assert_ne!(k(Some(&a)), k(Some(&d)), "`bh` is read, and now it is another kind");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -515,7 +521,83 @@ fn check_with_shared_names() {
     assert!(said.contains("units_shared_bad_type.plm:11:") && said.contains("'bw' is a number in shared.plm, and here it is a colour"), "{said}");
     let (ok, said) = check_args(&[&scene_file("units_shared_none.plm")]);
     assert!(!ok, "{said}");
-    assert!(said.contains("reads 'card', a name its host shares, and this scene shares nothing"), "{said}");
+    // (The first it reads: the shared names it is compiled with are in the order of their names.)
+    assert!(said.contains("reads 'bh', a name its host shares, and this scene shares nothing"), "{said}");
     let (ok, said) = check_args(&[&scene_file("units_mount_one_iface.plm")]);
     assert!(ok, "{said}");
+}
+
+// ── Track J: an include in a unit, the host's language ──
+
+/// An `include` inside a library's component (a unit's, or a library the scene imports) is its part,
+/// put in place: it used to reach the compiler as a page mark and panic.
+#[test]
+fn an_include_inside_a_unit() {
+    let u = compiled("inc_unit.plm");
+    assert!(u.proto.instrs.iter().any(|i| matches!(i, pleamar::scene::Instr::Shape { .. } | pleamar::scene::Instr::Solid { .. })), "the part's box is in the unit");
+    let (ok, out, err) = check("inc_host.plm");
+    assert!(ok, "{out}{err}");
+}
+
+/// Mounted in a scene with translations, a unit is compiled with those of the texts it writes, its
+/// `locale` the scene's; alone, as before (and keyed apart).
+#[test]
+fn a_unit_speaks_its_hosts_language() {
+    use pleamar::scene::{Content, Instr};
+    let translations = || {
+        let mut es = std::collections::HashMap::new();
+        es.insert("Skip".to_owned(), "Omitir".to_owned());
+        es.insert("Only the host says this".to_owned(), "Solo la escena dice esto".to_owned());
+        std::sync::Arc::new(vec![("es".to_owned(), es)])
+    };
+    let translated = |u: &UnitProto| {
+        u.proto.instrs.iter().find_map(|i| match i {
+            Instr::Text { content, .. } => match &**content {
+                Content::Translated { versions, .. } => Some(versions.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>().join(" | ")),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let alone = units::load(&unit("tr_unit.plm"), Some("C")).expect("alone");
+    assert_eq!(translated(&alone), None);
+    let mounted = units::with_host_translations(Some(translations()), || units::load(&unit("tr_unit.plm"), Some("C"))).expect("with the host's");
+    let versions = translated(&mounted).expect("its text is translated");
+    assert!(versions.contains("Omitir") && !versions.contains("Solo"), "{versions}");
+    assert!(names(&mounted.proto.ext_facts).contains(&"locale"), "{:?}", names(&mounted.proto.ext_facts));
+    assert_ne!(alone.key, mounted.key, "a unit with the host's tables is another entry");
+    let (ok, out, err) = check("tr_host.plm");
+    assert!(ok, "{out}{err}");
+    // With tables of its own (it imports the language files): translated too, by the scene's `locale`.
+    let own = units::load(&unit("tr_own.plm"), Some("C")).expect("with its own tables");
+    assert!(translated(&own).is_some_and(|v| v.contains("Omitir")));
+    assert!(names(&own.proto.ext_facts).contains(&"locale"));
+}
+
+/// A mount's `while` may read the unit's arguments by their names (a word the host does not have).
+#[test]
+fn a_mounts_while_reads_its_arguments() {
+    let (ok, out, err) = check("while_param_host.plm");
+    assert!(ok, "{out}{err}");
+}
+
+/// A unit's `for … key …` over its own model: the model is made keyed (it used to be refused,
+/// «it changes what was made before it»), alone and mounted.
+#[test]
+fn a_keyed_list_inside_a_unit() {
+    let u = compiled("keyed_unit.plm");
+    assert!(!u.proto.instrs.is_empty());
+    let (ok, out, err) = check("keyed_host.plm");
+    assert!(ok, "{out}{err}");
+}
+
+/// A box named in a `repeat` (`row mcb.$j`) is named by its number by the rules after it, in a
+/// unit and in a component's copies.
+#[test]
+fn a_box_named_in_a_repeat_inside_a_unit() {
+    compiled("rep_unit.plm");
+    for host in ["rep_comp_host.plm", "rep_for_host.plm"] {
+        let (ok, out, err) = check(host);
+        assert!(ok, "{host}: {out}{err}");
+    }
 }
