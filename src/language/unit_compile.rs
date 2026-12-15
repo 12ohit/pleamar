@@ -603,9 +603,11 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     lines.push("    }".into());
     lines.push("}".into());
     let host_source = lines.join("\n") + "\n";
+    // Its models a keyed `for` walks: declared keyed (`UnitHost::model_keys`).
+    let model_keys = super::tokens::tokenize(&source).ok().and_then(|t| tree::parse(&t).ok()).map(|e| super::compiler::mount_statement::keyed_fors(&e)).unwrap_or_default();
 
     let _guard = HostGuard(UNIT_HOST.with(|u| u.borrow_mut().take()));
-    UNIT_HOST.with(|u| *u.borrow_mut() = Some(UnitHost { line: call_line, on_fact: format!("{ROWS}.0.on"), shared: shared.cloned(), translations, ..Default::default() }));
+    UNIT_HOST.with(|u| *u.borrow_mut() = Some(UnitHost { line: call_line, on_fact: format!("{ROWS}.0.on"), shared: shared.cloned(), translations, model_keys, ..Default::default() }));
     let host_s = host.to_string_lossy().into_owned();
     let read = super::read_with(&host_s, vec![(host.clone(), host_source)]);
     let state = UNIT_HOST.with(|u| u.borrow_mut().take()).unwrap_or_default();

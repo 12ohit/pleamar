@@ -580,3 +580,24 @@ fn a_mounts_while_reads_its_arguments() {
     let (ok, out, err) = check("while_param_host.plm");
     assert!(ok, "{out}{err}");
 }
+
+/// A unit's `for … key …` over its own model: the model is made keyed (it used to be refused,
+/// «it changes what was made before it»), alone and mounted.
+#[test]
+fn a_keyed_list_inside_a_unit() {
+    let u = compiled("keyed_unit.plm");
+    assert!(!u.proto.instrs.is_empty());
+    let (ok, out, err) = check("keyed_host.plm");
+    assert!(ok, "{out}{err}");
+}
+
+/// A box named in a `repeat` (`row mcb.$j`) is named by its number by the rules after it, in a
+/// unit and in a component's copies.
+#[test]
+fn a_box_named_in_a_repeat_inside_a_unit() {
+    compiled("rep_unit.plm");
+    for host in ["rep_comp_host.plm", "rep_for_host.plm"] {
+        let (ok, out, err) = check(host);
+        assert!(ok, "{host}: {out}{err}");
+    }
+}

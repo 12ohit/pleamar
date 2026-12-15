@@ -312,7 +312,7 @@ fn top_interface(path: &Path) -> Vec<Node> {
     let Ok(source) = super::super::inputs::read_to_string(path) else { return Vec::new() };
     let Ok(tokens) = super::super::tokens::tokenize(&source) else { return Vec::new() };
     let Ok(entries) = super::super::tree::parse(&tokens) else { return Vec::new() };
-    interface_nodes(&entries).cloned().collect()
+    interface_decls(&entries)
 }
 
 fn library(entries: &[Entry]) -> Option<&Node> {
@@ -320,6 +320,50 @@ fn library(entries: &[Entry]) -> Option<&Node> {
         Entry::Node(n) if word(n.head.first()) == Some("library") => Some(n),
         _ => None,
     })
+}
+
+/// The models a file's `for`s walk with a `key` (`for r in rows key r.id` → `("rows", "id")`), by the
+/// names written: a unit declares them keyed (`UnitHost::model_keys`), and so does its host's interface.
+pub(crate) fn keyed_fors(entries: &[Entry]) -> Vec<(String, String)> {
+    fn walk(entries: &[Entry], out: &mut Vec<(String, String)>) {
+        for e in entries {
+            let Entry::Node(n) = e else { continue };
+            let h = &n.head;
+            if word(h.first()) == Some("for") && word(h.get(2)) == Some("in")
+                && let (Some(var), Some(model)) = (word(h.get(1)), word(h.get(3)))
+                && let Some(k) = h.iter().position(|t| word(Some(t)) == Some("key"))
+                && let Some(field) = word(h.get(k + 1)).and_then(|f| f.strip_prefix(&format!("{var}.")))
+                && !out.iter().any(|(m, _)| m == model)
+            {
+                out.push((model.to_owned(), field.to_owned()));
+            }
+            if let Some(b) = &n.body {
+                walk(b, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(entries, &mut out);
+    out
+}
+
+/// A library's interface declarations, a model its `for`s walk with a key written with it (`key id`).
+fn interface_decls(entries: &[Entry]) -> Vec<Node> {
+    let keys = keyed_fors(entries);
+    interface_nodes(entries)
+        .map(|n| {
+            let mut n = n.clone();
+            if word(n.head.first()) == Some("model")
+                && !n.head.iter().any(|t| word(Some(t)) == Some("key"))
+                && let Some((_, f)) = keys.iter().find(|(m, _)| Some(m.as_str()) == word(n.head.get(1)))
+            {
+                let (line, col) = n.head.last().map_or((n.line, n.col), |t| (t.line, t.col));
+                n.head.push(Token { kind: TokenKind::Id("key".into()), line, col });
+                n.head.push(Token { kind: TokenKind::Id(f.clone()), line, col });
+            }
+            n
+        })
+        .collect()
 }
 
 fn interface_nodes(entries: &[Entry]) -> impl Iterator<Item = &Node> {
@@ -427,7 +471,7 @@ fn parse_interface(path: &Path, component: &str, shared: Option<PathBuf>) -> (De
         let tokens = tokens::tokenize(&shell).map_err(|e| e.with_source(&[(path.to_owned(), written.clone())]))?;
         let entries = super::super::check_version(tree::parse(&tokens).map_err(|e| e.with_source(&[(path.to_owned(), written.clone())]))?)
             .map_err(|e| e.with_source(&[(path.to_owned(), written.clone())]))?;
-        decls.extend(interface_nodes(&entries).cloned());
+        decls.extend(interface_decls(&entries));
         nested_interface_in(path, &entries, &mut decls, 0);
         let logic = path.with_extension("luau");
         source.files.push(logic.clone());
@@ -469,7 +513,7 @@ fn parse_interface(path: &Path, component: &str, shared: Option<PathBuf>) -> (De
                 iface.imported_logics.push(crate::units::ImportedLogic {
                     library: name.to_owned(), logic, permissions, ..Default::default()
                 });
-                imported_decls.push((name.to_owned(), interface_nodes(&entries).cloned().collect::<Vec<_>>()));
+                imported_decls.push((name.to_owned(), interface_decls(&entries)));
             }
         }
         Ok(())

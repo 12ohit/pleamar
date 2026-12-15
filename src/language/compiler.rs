@@ -181,6 +181,9 @@ pub(crate) struct UnitHost {
     /// The translations of the scene that mounts the unit, of the texts it writes (`units::translations_read_by`):
     /// its languages first, in that scene's order, so its `locale` is the scene's.
     pub translations: Option<crate::scene::Translations>,
+    /// The models its `for`s walk with a `key` (`model`, `field`), by the names written: declared keyed,
+    /// so the `for` in its prototype changes nothing made before it (`mount_statement::keyed_fors`).
+    pub model_keys: Vec<(String, String)>,
 }
 
 thread_local! {
@@ -2299,10 +2302,10 @@ impl<'a> Compiler<'a> {
                 if let Some(e) = self.last_scope_mut() {
                     e.alias.insert(format!("{interpolated}.{part}"), name.clone());
                 }
-                // By its number from the rest of the row too: `port.0.hover`.
+                // By its number from the rest of the row (or of the component's copy) too: `port.0.hover`.
                 if local.contains('$') {
-                    if let Some(e) = self.row_scope_mut() {
-                        e.alias.insert(format!("{interpolated}.{part}"), name);
+                    if let Some(k) = self.scopes.iter().rposition(|e| e.row || e.instance.is_some()) {
+                        self.scope_mut_at(k).alias.insert(format!("{interpolated}.{part}"), name);
                     }
                 }
             }
@@ -2316,12 +2319,6 @@ impl<'a> Compiler<'a> {
     /// Inside a `for`'s row (and not just in a `repeat`, whose turns a `$` tells apart).
     fn in_row(&self) -> bool {
         self.scopes.iter().any(|e| e.row)
-    }
-
-    /// The scope of the `for`'s row being read, the innermost one.
-    fn row_scope_mut(&mut self) -> Option<&mut Scope> {
-        let k = self.scopes.iter().rposition(|e| e.row)?;
-        Some(self.scope_mut_at(k))
     }
 
     /// The innermost scope, to write in. Every scope written goes through `scope_mut_at`:
@@ -2487,12 +2484,18 @@ impl<'a> Compiler<'a> {
         // of them —the last row's—, and `on press port.$j` was heard in no other.
         let in_row = self.declaring_zone && local.contains('$') && self.in_row();
         let in_component = self.scopes.iter().any(|e| e.instance.is_some()) || in_row;
-        if in_row && !from_scene && !suffix.is_empty() {
-            // The rest of the row names it by its number: `on press port.0`.
+        // The rest of the row, or of the component's copy (a unit is one), names it by its number:
+        // `on press port.0` after the `repeat`, whose turn is a scope of its own.
+        // (A zone, or a named `row`/`column`, whose box is a zone when a rule names it.)
+        let zone_like = self.declaring_zone || matches!(self.current_class.as_str(), "row" | "column");
+        // (Only where the name is the copy's: a stack in a `for` row stays the scene's, as before.)
+        let own_scope = match zone_like && local.contains('$') && in_component {
+            true => self.scopes.iter().rposition(|e| e.row || e.instance.is_some()),
+            false => None,
+        };
+        if let Some(k) = own_scope.filter(|_| !from_scene && !suffix.is_empty()) {
             let g = format!("{own}{interpolated}{suffix}");
-            if let Some(e) = self.row_scope_mut() {
-                e.alias.insert(interpolated.clone(), g);
-            }
+            self.scope_mut_at(k).alias.insert(interpolated.clone(), g);
         }
         match self.last_scope_mut() {
             Some(e) if !e.suffix.is_empty() && (!local.contains('$') || in_component) && !from_scene => {
@@ -10572,9 +10575,32 @@ impl<'a> Compiler<'a> {
             return Err(CompileError::at(n.line, n.col, format!("there is already a `hints` called '{name}', and its rows are a model of that name. Give one of them another name")));
         }
         let capacity = if c.word("max") { c.num()? as usize } else { 16 };
+        // `key id`: walked by that field wherever a `for` walks it (as `for r in rows key r.id`). A unit's
+        // model a keyed `for` of its walks is declared so (in the unit and in its host's interface).
+        let written = n.head.get(1).and_then(|t| match &t.kind { TokenKind::Id(w) => Some(w.clone()), _ => None }).unwrap_or_default();
+        let mut key = if c.word("key") { Some(c.id("the record's field that says who it is: `model rows max 8 key id`")?) } else { None };
         c.expect_end()?;
+        if key.is_none() {
+            key = UNIT_HOST.with(|u| u.borrow().as_ref().and_then(|u| u.model_keys.iter().find(|(m, _)| *m == written).map(|(_, f)| f.clone())));
+        }
         let fields = self.fields_of(n, capacity)?;
-        let model = Model { name: name.clone(), capacity, fields, key: None };
+        if let Some(f) = &key
+            && !fields.iter().any(|x| x.name == *f && !matches!(x.kind, FieldType::List(_)))
+        {
+            return Err(CompileError::at(n.line, n.col, format!("model '{name}' has no field '{f}' to be its key")));
+        }
+        if key.is_some() {
+            for k in 0..capacity {
+                for (part, initial) in [("__there", 0.0), ("__place", -1.0)] {
+                    let full = format!("{name}.{k}.{part}");
+                    if !self.facts.contains_key(&full) {
+                        let id = self.e.fact(interned(&full), initial);
+                        self.facts.insert(full, id);
+                    }
+                }
+            }
+        }
+        let model = Model { name: name.clone(), capacity, fields, key };
         // Every record of every list is declared (its fields are facts and texts, filled or not);
         // what is drawn of them is made as the lists reach it (`rows`). The ceiling is on those.
         let records = records_of(&model);
@@ -10759,8 +10785,10 @@ impl<'a> Compiler<'a> {
             return self.unknown(c, "no model", &model, self.models.keys().collect());
         };
         if let Some(field) = key {
-            // (A `for`'s row that does this is read, not stamped.)
-            stamp::refuse("it changes what was made before it");
+            // (A `for`'s row that does this is read, not stamped; a model declared with this key, nothing.)
+            if !self.e.models.iter().any(|m| m.name == model && m.key.as_deref() == Some(field.as_str())) {
+                stamp::refuse("it changes what was made before it");
+            }
             let Some(m) = self.e.models.iter_mut().find(|m| m.name == model) else {
                 return c.error("`key` goes on a model's own list, not on a list inside a record");
             };

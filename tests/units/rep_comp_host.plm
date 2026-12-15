@@ -1,0 +1,19 @@
+// The same in a scene's component, used twice: each copy's rule names its own box.
+scene PC {
+    surface { size: 300, 400 }
+    event chose(k)
+    component C() {
+        row { gap: 6
+            repeat j in 0..3 {
+                row mcb.$j { padding: 6; cursor: pointer; fill: #333
+                    text "x" { size: 10; color: #fff }
+                }
+            }
+            on press mcb.0 { emit chose(0) }
+        }
+    }
+    column {
+        C()
+        C()
+    }
+}

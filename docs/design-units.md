@@ -419,6 +419,57 @@ move carry the window, two presses never do), and `on key …` in the unit is a 
 the whole scene by each instance attached. A film says `film   · the window is carried
 (edges N)` where a compositor would take the window. Film: `tests/units_regions.rs`.
 
+### 7.4 A unit speaks the scene's language; an include inside a unit (track J, 2026-12-15)
+
+```plm
+// lang/es.plm, imported by the scene only
+library LangEs { translations es { "Skip" = "Omitir" } }
+
+// units/cards/ask.plm: no `import "../../lang/…"`, no `fact locale` of its own
+library Ask {
+    component Card() {
+        size: 200, 30
+        text "Skip" { at: 0, 0; size: 12; color: #fff }      // «Omitir» while the scene's locale is es
+        box { from: 0, 0; size: 4, 30; color: #f80; show: locale == es }
+        include "parts/stripe.plm"                             // a part, put in place as in a scene
+    }
+}
+```
+
+- **Translations**: a unit is compiled with the scene's `translations` (its own blocks and its libraries'),
+  only the pairs whose original its files write (as written, or with `\"`/`\\`), every language in the
+  scene's order. `locale` is a global name for a unit (`units::is_global`): it is the scene's `locale` fact,
+  so the scene or the logic switching it switches every instance at once. A unit that imports translations
+  itself still can: its pairs go over the scene's, a language the scene lacks after the scene's. In a scene
+  with no translations, a unit with its own gets a scene `locale` made at its first language (`en`; a unit
+  loaded late, F5, cannot make it and says so). `locale == es` names a language, so a unit that writes it is
+  compiled against the scene's tables; checked alone (`pleamar --check unit.plm`) it needs tables of its own
+  (an `import` of the language files), else `es` is unknown there.
+- **Key**: the pairs it is compiled with and the languages' order are part of it (`units::translations_text`);
+  a unit that writes none of the scene's texts and never names `locale` is compiled and keyed as alone.
+  The tables reach every way a unit is loaded: the scene's compile (`mount_statement::preload`, from the
+  `translations` blocks of its body: `translations_in`), a unit loaded late (`deferred::Loader`, from
+  `Scene::translations`), hot reload (`reload::Mounted::translations`) and an inner unit (the outer one's
+  scene's): `units::with_host_translations`.
+- **`include` in a library** (a unit's or an imported one): a part, put in place in the component as in a scene
+  (`Reader::resolve_imports` resolves the library's includes; the part's imports are the library's). Its file is
+  one of the unit's files, in its key and watched. Before, it reached the compiler as a page mark and panicked.
+
+- **A mount's `while` reads its arguments**: a word of the `while` the host does not have that is an argument's
+  name is that argument's expression, in parentheses (`mount_while_expr`; only when the `while` does not read as
+  written, so a host name keeps its meaning).
+- **A text's live size, still, is exact**: a `size:` from a property or a fact was laid out at whole quarter pixels
+  (so a size that glides does not make a layout each frame); now only while a property it reads moves. At rest (a
+  token, a size shared with a unit) it is laid out at its value, as the same number written (`gpu::at_rest`).
+- **A keyed list in a unit**: `for r in rs key r.id` over the unit's own model was refused («it changes what was
+  made before it»: the model was declared, unkeyed, before the `for` was read). The unit's keyed `for`s are read
+  from its source first (`mount_statement::keyed_fors`) and its model is declared keyed (`UnitHost::model_keys`),
+  as is the interface the host declares (`interface_decls`). A model may also say it: `model rs max 4 key id { … }`.
+- **A box named in a `repeat` inside a unit** (`row mcb.$j { … }` with `on press mcb.0`): a named stack was the copy's
+  (`mcb.0#…`), but its alias lived in the `repeat` turn's scope, gone by the time the rule was read, so the rule
+  found «no named shape or zone». The alias now also goes in the copy's scope (`declare_here`), for zones and
+  named `row`/`column`s alike; in a scene's component too. In a `for` row the stack stays the scene's, as before.
+
 ## 8. Includes as units (track N, 2026-12-12)
 
 An `include "chat/launcher.plm"` of the scene's body (or of a `group` of it) is a **transparent unit**: the part's
