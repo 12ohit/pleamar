@@ -1,0 +1,18 @@
+// A unit with fields (track C): one on its own interface text `q` (each instance's), one on the
+// text its host shares, `draft` (the host's one). Submitting `q` hands it to `draft`.
+library Field {
+    share "shared-field.plm"
+    text q = ""
+    fact sent = 0
+    component Piece() {
+        size: 300, 50
+        box { from: 0, 0; size: 300, 50; color: #1a2028 }
+        input q { at: 4, 4; width: 140; size: 12; color: #ffffff; placeholder: "own" }
+        input draft { at: 156, 4; width: 140; size: 12; color: #ffffff; placeholder: "shared" }
+        text "{q}|{draft}|{sent, 0}" { at: 4, 38; anchor: left center; size: 10; color: #f0c040 }
+        zone box both { from: 0, 26; size: 300, 24 }
+        on press both { focus draft }
+        on submit q { sent = sent + 1; draft = q; q = "" }
+        on submit draft { sent = sent + 10 }
+    }
+}

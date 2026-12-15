@@ -125,6 +125,20 @@ pub enum SharedKind {
     Bool,
     /// A text, `shared.NAME`; the host's `text`.
     Text,
+    /// Added by track C (theme-arch): an image, `shared.NAME` in `ext_images`; the host's `image`
+    /// (one of a file, an icon, or live: `image pic = from path`).
+    Image,
+    /// A fact the unit may set, `shared.NAME`; the host's own `fact` (a number).
+    Fact,
+    /// A property the unit may move, `shared.NAME`; the host's own `prop`/`pose`. A rule of the
+    /// unit moves it with the spring the shared file gives (`prop slide ~calm`).
+    Prop,
+    /// An event, `shared.NAME` in `UnitProto::ext_signals`; the host's `event`: the unit emits it
+    /// and hears it.
+    Event,
+    /// A model, `shared.NAME.K.FIELD` and `shared.NAME.count`/`.total`; the host's `model` of the
+    /// same rows and fields: the unit reads it in a `for` and the logic fills it as ever.
+    Model,
 }
 
 impl SharedKind {
@@ -134,6 +148,11 @@ impl SharedKind {
             SharedKind::Number => "number",
             SharedKind::Bool => "bool",
             SharedKind::Text => "text",
+            SharedKind::Image => "image",
+            SharedKind::Fact => "fact",
+            SharedKind::Prop => "prop",
+            SharedKind::Event => "event",
+            SharedKind::Model => "model",
         }
     }
 }
@@ -145,6 +164,39 @@ pub struct Shared {
     pub path: PathBuf,
     pub text: String,
     pub names: Vec<(String, SharedKind)>,
+    /// Added by track C: what a unit is compiled with for a name beyond its kind, as written in
+    /// the shared file: an event's values (`event moved(x, y)`), a prop's spring (`prop slide =
+    /// 0 ~calm`), a model whole (`model items max 8 { name: text }`).
+    pub decls: Vec<(String, String)>,
+}
+
+impl Shared {
+    /// Only the names in `read` (track C): what a unit that mentions those words is compiled with,
+    /// and keyed by (`cache::key_for_shared`). `text` is then these names and declarations alone, so
+    /// a name added to or changed in the shared file that the unit does not mention leaves its key.
+    pub fn only(&self, read: &std::collections::HashSet<String>) -> Shared {
+        // By name: the order the file lists them in is not part of what the unit is compiled with.
+        let mut names: Vec<(String, SharedKind)> = self.names.iter().filter(|(n, _)| read.contains(n)).cloned().collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let decls: Vec<(String, String)> = self.decls.iter().filter(|(n, _)| read.contains(n)).cloned().collect();
+        let mut text = String::new();
+        for (n, k) in &names {
+            text.push_str(k.word());
+            text.push(' ');
+            text.push_str(n);
+            if let Some((_, d)) = decls.iter().find(|(x, _)| x == n) {
+                text.push_str(" = ");
+                text.push_str(d);
+            }
+            text.push('\n');
+        }
+        Shared { path: self.path.clone(), text, names, decls }
+    }
+
+    /// The declaration written for `name`, if the shared file gives one.
+    pub fn decl(&self, name: &str) -> Option<&str> {
+        self.decls.iter().find(|(n, _)| n == name).map(|(_, d)| d.as_str())
+    }
 }
 
 /// Track G: reads a shared file. Errors are ready to show.

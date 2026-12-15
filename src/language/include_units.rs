@@ -733,7 +733,7 @@ pub(crate) fn rebuild(at: &Path) -> Result<(), String> {
     if built.host_part != old.host_part {
         return Err(format!("{}: what it declares for the host (props, facts, texts, models, events, lets) changed", old.real.display()));
     }
-    let shared = Shared { path: at.to_owned(), text: shared_text(&built.names), names: built.names };
+    let shared = Shared { path: at.to_owned(), text: shared_text(&built.names), names: built.names, decls: Vec::new() };
     register(at.to_owned(), Spec { real: old.real.clone(), source: built.source, shared, host_decls: built.decls.into_iter().chain(old.host_decls.clone()).collect(), host_kinds: old.host_kinds.clone(), host_springs: old.host_springs.clone(), host_part: old.host_part.clone(), host_components: old.host_components.clone(), host_graphics: old.host_graphics.clone() });
     Ok(())
 }
@@ -848,7 +848,7 @@ fn apply_body(body: &mut Vec<Entry>, files: &[(PathBuf, String)], host: &Host, t
                 made_files.push(real.clone());
                 MOUNT_AT.with(|m| m.borrow_mut().insert(begin.line, real.clone()));
                 let at = virtual_path(&real);
-                let shared = Shared { path: at.clone(), text: shared_text(&built.names), names: built.names.clone() };
+                let shared = Shared { path: at.clone(), text: shared_text(&built.names), names: built.names.clone(), decls: Vec::new() };
                 let mount = Node {
                     head: vec![
                         Token { kind: TokenKind::Id("mount".into()), line: begin.line, col: begin.col },

@@ -1,0 +1,17 @@
+// expect: ok
+language 0.14
+// Track C: units/field.plm mounted in each row of a `for` (an instance per row, each with its own
+// `q`), typing in its own text and in the one the host shares (tests/units_shared_more.rs).
+scene UnitsInput {
+    surface { size: 320, 140 }
+    text draft = ""
+    model rows max 2 { id: number }
+    share "units/shared-field.plm"
+    box { from: 0, 0; size: 320, 140; color: #0b0e12 }
+    column { at: 10, 10; gap: 6
+        for r in rows key r.id {
+            mount "units/field.plm" Piece()
+        }
+    }
+    text "{draft}" { at: 10, 130; anchor: left center; size: 10; color: #ffffff }
+}

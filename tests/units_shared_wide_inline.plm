@@ -1,0 +1,22 @@
+// expect: ok
+language 0.14
+import "units/wide.plm"
+// What units_shared_wide.plm must draw: the piece imported and called inline.
+scene UnitsSharedWide {
+    surface { size: 320, 140 }
+    let ink = #f0f0f0
+    model items max 4 { name: text; v: number }
+    event go
+    event picked(k)
+    image pic = file "units/logo.png", 40, 40
+    fact chosen = 0
+    prop slide = 0 ~calm
+    text who = "rows"
+    fact heard = 0
+    on picked(k) { heard = k }
+    box { from: 0, 0; size: 320, 140; color: #0b0e12 }
+    column { at: 10, 10
+        Piece()
+    }
+    box { from: 300, 120; size: 10, 10; color: if(heard == 2, #ff0000, #333333) }
+}

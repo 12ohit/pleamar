@@ -322,6 +322,8 @@ fn site(scene: &pleamar::scene::Scene, name: &str, params: &[(&str, u32)]) -> un
         shared_props: Vec::new(),
         shared_facts: Vec::new(),
         shared_texts: Vec::new(),
+        shared_images: Vec::new(),
+        shared_signals: Vec::new(),
     }
 }
 
@@ -468,14 +470,15 @@ fn errors_about_colours() {
     assert!(!e.contains("not something this unit can see"), "{e}");
 }
 
-/// The key has the shared file's bytes: another shared file, another key; the same, the same.
+/// The key has the shared names the unit reads (track C): another shared file that only adds a name
+/// it does not read, the same key; one that changes a name it reads, another.
 #[test]
 fn the_key_changes_with_the_shared_file() {
     let a = units::read_shared(&unit("shared.plm")).unwrap();
     let b = units::read_shared(&unit("shared-more.plm")).unwrap();
     let k = |s: Option<&units::Shared>| units::cache::key_for_shared(&unit("themed.plm"), Some("Piece"), s).expect("a key");
     assert_eq!(k(Some(&a)), k(Some(&a)));
-    assert_ne!(k(Some(&a)), k(Some(&b)));
+    assert_eq!(k(Some(&a)), k(Some(&b)), "shared-more.plm only adds `text who`, which themed.plm does not read");
     assert_ne!(k(Some(&a)), k(None));
     // The same bytes at another path: the same key (only the bytes count).
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("units-shared-{}", std::process::id()));
@@ -483,6 +486,9 @@ fn the_key_changes_with_the_shared_file() {
     std::fs::write(dir.join("copy.plm"), &a.text).unwrap();
     let c = units::read_shared(&dir.join("copy.plm")).unwrap();
     assert_eq!(k(Some(&a)), k(Some(&c)));
+    std::fs::write(dir.join("other.plm"), a.text.replace("number bw, bh", "number bw\n    prop bh")).unwrap();
+    let d = units::read_shared(&dir.join("other.plm")).unwrap();
+    assert_ne!(k(Some(&a)), k(Some(&d)), "`bh` is read, and now it is another kind");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -515,7 +521,8 @@ fn check_with_shared_names() {
     assert!(said.contains("units_shared_bad_type.plm:11:") && said.contains("'bw' is a number in shared.plm, and here it is a colour"), "{said}");
     let (ok, said) = check_args(&[&scene_file("units_shared_none.plm")]);
     assert!(!ok, "{said}");
-    assert!(said.contains("reads 'card', a name its host shares, and this scene shares nothing"), "{said}");
+    // (The first it reads: the shared names it is compiled with are in the order of their names.)
+    assert!(said.contains("reads 'bh', a name its host shares, and this scene shares nothing"), "{said}");
     let (ok, said) = check_args(&[&scene_file("units_mount_one_iface.plm")]);
     assert!(ok, "{said}");
 }

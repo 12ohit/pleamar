@@ -306,13 +306,18 @@ shared {
     colour card, ink, faint, mint
     number bw, bh
     bool dark
-    text who
+    text who, draft
+    image avatar
+    fact open
+    prop slide ~calm
+    event go, picked(k)
+    model items max 8 { name: text; v: number }
 }
 ```
 
-(`colour` or `color`; `number`; `bool`, a yes/no; `text`.) The scene says `share "chat/shared.plm"` at its level (the path relative to the file that says it; one shared file per scene), and must have each name, of a fitting type: a colour `let` for a `colour`; a `let`, `prop` or `fact` for a `number`; a `fact` for a `bool`; a `text` for a `text`. One missing, or of another type, is an error at the `share` line. Every unit the scene mounts reads them by their bare names (`color: card`, `size: bw, bh`, `if(dark, ink, faint)`), typed as declared, and they change and move with the host's: a colour `let` made from a spring animates in every unit. A unit that reads a shared name mounted by a scene that shares none is an error at the mount.
+(`colour` or `color`; `number`; `bool`, a yes/no; `text`; `image`; `fact`, a number the units may set; `prop`, a property the units may move, with the spring their rules move it with —`~calm`, `~300ms`; `lively` if unsaid—; `event`, with the values it carries as the scene declares them; `model`, one per line, written as the scene writes it.) The scene says `share "chat/shared.plm"` at its level (the path relative to the file that says it; one shared file per scene), and must have each name, of a fitting type: a colour `let` for a `colour`; a `let`, `prop` or `fact` for a `number`; a `fact` for a `bool`; a `text` for a `text`; an `image` (of a file, an icon, or live: `image avatar = from path`) for an `image`; its own `fact` for a `fact` and its own `prop` for a `prop` (not a `let`: a `let` is worked out, not set); an `event` carrying the same values for an `event`; a `model` with the same `max` and fields for a `model`. One missing, or of another type, is an error at the `share` line. Every unit the scene mounts reads them by their bare names (`color: card`, `size: bw, bh`, `if(dark, ink, faint)`, `for i in items`, `image avatar { … }`), typed as declared, and they change and move with the host's: a colour `let` made from a spring animates in every unit, a model the logic fills is listed in every unit that lists it. What a unit does to them is done to the host's: `open = 1`, `slide: 1`, `who = "…"`, `emit go` (the host's rules and logic hear it, and so does every unit with `on go`), and `input draft` types in the host's text. A unit that reads a shared name mounted by a scene that shares none is an error at the mount.
 
-A unit is compiled with the shared file's names, not with the host's values: the same unit and the same shared file are one entry of the cache, whatever the host's colours are; another shared file is another entry. To check a unit alone with them, `pleamar --check piece.plm --share chat/shared.plm`; or the unit says its own `share "…"` inside its library (relative to the unit), which is used when it is checked alone and when its host shares nothing. When it is mounted by a scene that shares a file, the scene's wins. Imported as a library (not mounted), its `share` means nothing: it reads the scene's names as any library does.
+A unit is compiled with the shared names it mentions, not with the host's values: the same unit and the same names are one entry of the cache, whatever the host's colours are. Its key has only the shared names its files write (in code, in a text's `{…}`, in a comment too): a name added to the shared file, or one changed that the unit never writes, leaves its entry as it was; a name it writes, changed (another type, another model's fields, another spring), is another entry. To check a unit alone with them, `pleamar --check piece.plm --share chat/shared.plm`; or the unit says its own `share "…"` inside its library (relative to the unit), which is used when it is checked alone and when its host shares nothing. When it is mounted by a scene that shares a file, the scene's wins. Imported as a library (not mounted), its `share` means nothing: it reads the scene's names as any library does.
 
 `pleamar --check pieces/clock/clock.plm` checks every component of a library as a unit, and says whether it came from the cache. Design: `docs/design-units.md`.
 
