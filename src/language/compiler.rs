@@ -6842,7 +6842,7 @@ impl<'a> Compiler<'a> {
 
     /// `time`: the seconds since the scene started. Created the first time
     /// something needs it, with the hand that keeps it going.
-    fn time_prop(&mut self) -> PropId {
+    pub(super) fn time_prop(&mut self) -> PropId {
         if let Some(p) = self.props.get("time") {
             return *p;
         }

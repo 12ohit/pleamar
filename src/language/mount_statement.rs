@@ -1742,6 +1742,24 @@ impl<'a> Compiler<'a> {
                 images: shared.images.clone(), signals: shared.signals.clone(),
             };
         }
+        // `time`, the scene's clock, is made only when the scene names it: a unit (or a library it
+        // imports) may read it where the file that mounts it does not, as a unit's face that sways.
+        let reads_time = |u: &UnitProto| u.proto.ext_props.iter().any(|(_, n)| n == "time");
+        let wants_time = self.mounts.pending.iter().any(|w| match w {
+            Waiting::One(m) => m.unit.eager.as_deref().is_some_and(reads_time),
+            Waiting::Value { choices, .. } => choices.iter().flatten().any(|c| c.unit.eager.as_deref().is_some_and(reads_time)),
+        });
+        if wants_time && !self.props.contains_key("time") {
+            // Made after the scene was read: what the scene is "as read" grows with it, so the units'
+            // instances still go into a scene as read.
+            let l = &self.e.lazy;
+            let as_read = (self.e.props.len(), self.e.behaviors.len()) == (l.base_props, l.base_behaviors);
+            self.time_prop();
+            if as_read {
+                self.e.lazy.base_props = self.e.props.len();
+                self.e.lazy.base_behaviors = self.e.behaviors.len();
+            }
+        }
         for waiting in std::mem::take(&mut self.mounts.pending) {
             match waiting {
                 Waiting::One(m) => {
