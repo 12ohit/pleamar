@@ -845,6 +845,32 @@ pub(super) struct SharedHost {
     props: Vec<(String, PropId)>,
     facts: Vec<(String, FactId)>,
     texts: Vec<(String, TextId)>,
+    /// Track C: its images and events; a model's records are among the facts, texts and images.
+    images: Vec<(String, ImageId)>,
+    signals: Vec<(String, SignalId)>,
+}
+
+/// A shared model's declaration (`model items max 8 { name: text · v: number }`): its rows, and
+/// each field's name with whether it is a text (or an image) or a fact (`None`: a list inside).
+fn shared_model(decl: &str) -> Option<(usize, Vec<(String, Option<bool>)>)> {
+    let tokens = super::super::tokens::tokenize(decl).ok()?;
+    let entries = super::super::tree::parse(&tokens).ok()?;
+    let Some(Entry::Node(m)) = entries.first() else { return None };
+    let rows = match m.head.get(3).map(|t| &t.kind) {
+        Some(TokenKind::Num(v)) => *v as usize,
+        _ => 16,
+    };
+    let fields = m.body.as_deref().unwrap_or(&[]).iter().filter_map(|e| match e {
+        Entry::Prop { name, value, .. } => Some((name.clone(), Some(matches!(value.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if w == "text" || w == "image")))),
+        Entry::Node(x) => word(x.head.get(1)).map(|w| (w.to_owned(), None)),
+    }).collect();
+    Some((rows, fields))
+}
+
+/// An event's values as written in a declaration (`event moved(x, y)`).
+fn shared_event_fields(decl: &str) -> Vec<String> {
+    let Some(open) = decl.find('(') else { return Vec::new() };
+    decl[open + 1..].trim_end().trim_end_matches(')').split(',').map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect()
 }
 
 /// A unit's error said where it is, then where it is mounted (`CompileError::with_source`).
@@ -1534,7 +1560,7 @@ impl<'a> Compiler<'a> {
     /// that is a `prop` of the scene is given as it is, not through a copy bound to it (an include made
     /// a unit writes the props it reads, and the host's code reads what it writes).
     fn build_shared(&mut self, n: &'a Node, shared: &Shared, direct: bool) -> R<SharedHost> {
-        let mut host = SharedHost { path: shared.path.clone(), line: n.line, props: Vec::new(), facts: Vec::new(), texts: Vec::new() };
+        let mut host = SharedHost { path: shared.path.clone(), line: n.line, props: Vec::new(), facts: Vec::new(), texts: Vec::new(), images: Vec::new(), signals: Vec::new() };
         let at = |m: String| CompileError::at(n.line, n.col, m);
         for (name, kind) in &shared.names {
             let token = [Token { kind: TokenKind::Id(name.clone()), line: n.line, col: n.col }];
@@ -1611,8 +1637,63 @@ impl<'a> Compiler<'a> {
                         }));
                     }
                 },
+                SharedKind::Image => match self.images.get(&g) {
+                    Some(&i) => host.images.push((name.clone(), i)),
+                    None => return Err(at(format!("'{name}' is shared ({file}) as an image, and this scene has none called so: give it one (`image {name} = file \"…\"`, or `= from path` for one a text says)"))),
+                },
+                SharedKind::Fact => match self.facts.get(&g) {
+                    Some(&f) => host.facts.push((name.clone(), f)),
+                    None => return Err(at(format!("'{name}' is shared ({file}) as a fact the units may set, and this scene has no `fact {name}`{}", if self.props.contains_key(&g) || is_colour { format!(": here it is {}", what()) } else { String::new() }))),
+                },
+                SharedKind::Prop => match self.props.get(&g) {
+                    Some(&p) => host.props.push((name.clone(), p)),
+                    None => return Err(at(format!("'{name}' is shared ({file}) as a property the units may move, and this scene has no `prop {name}` (a `let` is worked out, not moved: share it as a `number`)"))),
+                },
+                SharedKind::Event => {
+                    let Some(&s) = self.signals.get(&g) else {
+                        return Err(at(format!("'{name}' is shared ({file}) as an event, and this scene has none called so: give it one (`event {name}`)")));
+                    };
+                    let said = shared_event_fields(shared.decl(name).unwrap_or(""));
+                    let has: Vec<String> = self.event_fields.get(&g).map(|f| f.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
+                    if said != has {
+                        return Err(at(format!("'{name}' carries ({}) in this scene, and {file} says ({}): the same values, in the same order", has.join(", "), said.join(", "))));
+                    }
+                    host.signals.push((name.clone(), s));
+                }
+                SharedKind::Model => {
+                    let Some(&rows) = self.models.get(&g) else {
+                        return Err(at(format!("'{name}' is shared ({file}) as a model, and this scene has none called so: give it one, as the shared file writes it")));
+                    };
+                    let (want, fields) = shared_model(shared.decl(name).unwrap_or("")).unwrap_or_default();
+                    if want != rows {
+                        return Err(at(format!("'{name}' has {rows} rows in this scene, and {want} in {file}: the same `max` in both")));
+                    }
+                    for (f, text) in &fields {
+                        let whole = format!("{g}.0.{f}");
+                        let fits = match text {
+                            Some(true) => self.texts.contains_key(&whole),
+                            Some(false) => self.facts.contains_key(&whole),
+                            None => self.facts.contains_key(&format!("{whole}.count")),
+                        };
+                        if !fits {
+                            return Err(at(format!("'{name}' of {file} has the field '{f}' (a {}), and this scene's model has no such field: the same fields in both", match text { Some(true) => "text", Some(false) => "number", None => "list" })));
+                        }
+                    }
+                    // Every record's field and the counts, under the shared name.
+                    let prefix = format!("{g}.");
+                    let under = |n: &str| n.strip_prefix(prefix.as_str()).map(|rest| format!("{name}.{rest}"));
+                    host.facts.extend(self.facts.iter().filter_map(|(n, &id)| under(n).map(|x| (x, id))));
+                    host.texts.extend(self.texts.iter().filter_map(|(n, &id)| under(n).map(|x| (x, id))));
+                    host.images.extend(self.images.iter().filter_map(|(n, &id)| under(n).map(|x| (x, id))));
+                }
             }
         }
+        // Sorted by name: an instance looks each one up by halves (`units::mount::shared_id`).
+        host.props.sort_by(|a, b| a.0.cmp(&b.0));
+        host.facts.sort_by(|a, b| a.0.cmp(&b.0));
+        host.texts.sort_by(|a, b| a.0.cmp(&b.0));
+        host.images.sort_by(|a, b| a.0.cmp(&b.0));
+        host.signals.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(host)
     }
 
@@ -1632,7 +1713,7 @@ impl<'a> Compiler<'a> {
         if let Some(shared) = &self.mounts.shared {
             self.e.lazy.deferred_shared = crate::units::mount::Bindings {
                 facts: shared.facts.clone(), texts: shared.texts.clone(), params: shared.props.clone(),
-                ..Default::default()
+                images: shared.images.clone(), signals: shared.signals.clone(),
             };
         }
         for waiting in std::mem::take(&mut self.mounts.pending) {
@@ -1746,14 +1827,20 @@ impl<'a> Compiler<'a> {
     /// What the host shares, if the unit reads any of it: gives it to `site`, or says why not.
     fn shared_for(&mut self, site: &mut Site, unit: &UnitProto, include_shared: Option<&SharedHost>, line: usize, col: usize) -> bool {
         let p = &unit.proto;
-        let reads_shared = p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1)).find(|x| x.starts_with("shared."));
+        let ext = p.ext_props.iter().map(|x| &x.1).chain(p.ext_facts.iter().map(|x| &x.1)).chain(p.ext_texts.iter().map(|x| &x.1));
+        let reads_shared = ext.chain(p.ext_images.iter().map(|x| &x.1)).chain(unit.ext_signals.iter().map(|x| &x.1)).find(|x| x.starts_with("shared."));
         let Some(x) = reads_shared else { return true };
-        let bare = x["shared.".len()..].split('.').next().unwrap_or_default();
+        let bare = x["shared.".len()..].split('.').next().unwrap_or_default().to_owned();
+        let reads = crate::units::mount::shared_read(unit);
         match include_shared.or(self.mounts.shared.as_ref()) {
             Some(sh) => {
-                site.shared_props = sh.props.clone();
-                site.shared_facts = sh.facts.clone();
-                site.shared_texts = sh.texts.clone();
+                // Only what it reads: a shared model is many names, and a row has an instance each.
+                use crate::units::mount::only_read;
+                site.shared_props = only_read(&sh.props, &reads);
+                site.shared_facts = only_read(&sh.facts, &reads);
+                site.shared_texts = only_read(&sh.texts, &reads);
+                site.shared_images = only_read(&sh.images, &reads);
+                site.shared_signals = only_read(&sh.signals, &reads);
                 true
             }
             None if self.mounts.share_said => false,

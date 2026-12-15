@@ -1,0 +1,4 @@
+// A text the host shares for its units to type in (units/field.plm).
+shared {
+    text draft
+}

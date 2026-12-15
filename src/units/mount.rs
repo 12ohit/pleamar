@@ -51,6 +51,12 @@ pub struct Site {
     pub shared_props: Vec<(String, PropId)>,
     pub shared_facts: Vec<(String, FactId)>,
     pub shared_texts: Vec<(String, TextId)>,
+    /// Added by track C: the host's images and events it shares (`image pic`, `event go`), by bare
+    /// name. A model's records are in `shared_facts`/`shared_texts`/`shared_images` as
+    /// `items.3.name`, `items.count`; a writable `fact`/`prop` is the host's own id. Each list is
+    /// looked up by halves when it is sorted by name (as the compiler gives them).
+    pub shared_images: Vec<(String, ImageId)>,
+    pub shared_signals: Vec<(String, SignalId)>,
 }
 
 /// Host names resolved while the interface is declared, before the drawing is available.
@@ -94,7 +100,18 @@ impl Site {
             shared_props: Vec::new(),
             shared_facts: Vec::new(),
             shared_texts: Vec::new(),
+            shared_images: Vec::new(),
+            shared_signals: Vec::new(),
         }
+    }
+}
+
+/// What the host shares under `bare` (`site.shared_*`): found by halves in a list sorted by name,
+/// else by walking it.
+fn shared_id<T: Copy>(list: &[(String, T)], bare: &str) -> Option<T> {
+    match list.binary_search_by(|(n, _)| n.as_str().cmp(bare)) {
+        Ok(k) => Some(list[k].1),
+        Err(_) => list.iter().find(|(n, _)| n == bare).map(|&(_, id)| id),
     }
 }
 
@@ -193,9 +210,6 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
     let site_texts: Vec<(String, u32)> = site.texts.iter().map(|(n, t)| (n.clone(), t.0)).collect();
     let site_params: Vec<(String, u32)> = site.params.iter().map(|(n, q)| (n.clone(), q.0)).collect();
     let site_images: Vec<(String, u32)> = site.images.iter().map(|(n, i)| (n.clone(), i.0)).collect();
-    let shared_props: Vec<(String, u32)> = site.shared_props.iter().map(|(n, q)| (n.clone(), q.0)).collect();
-    let shared_facts: Vec<(String, u32)> = site.shared_facts.iter().map(|(n, f)| (n.clone(), f.0)).collect();
-    let shared_texts: Vec<(String, u32)> = site.shared_texts.iter().map(|(n, t)| (n.clone(), t.0)).collect();
 
     let mut row_facts = Vec::with_capacity(p.ext_facts.len());
     for (id, name) in &p.ext_facts {
@@ -207,7 +221,7 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
             }),
             (_, Some(_)) => None,
             _ => match name.strip_prefix("shared.") {
-                Some(bare) => given(&shared_facts, bare),
+                Some(bare) => shared_id(&site.shared_facts, bare).map(|f| f.0),
                 None => names.facts.get(name.as_str()).copied(),
             },
         };
@@ -235,7 +249,7 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
                 made(bare, v, &mut new_texts)
             }),
             _ => match name.strip_prefix("shared.") {
-                Some(bare) => given(&shared_texts, bare),
+                Some(bare) => shared_id(&site.shared_texts, bare).map(|t| t.0),
                 None => names.texts.get(name.as_str()).copied(),
             },
         };
@@ -250,7 +264,7 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
             (Some(bare), _) => given(&site_params, bare),
             (_, Some(_)) => None,
             _ => match name.strip_prefix("shared.") {
-                Some(bare) => given(&shared_props, bare),
+                Some(bare) => shared_id(&site.shared_props, bare).map(|q| q.0),
                 None => names.props.get(name.as_str()).copied(),
             },
         };
@@ -267,9 +281,12 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
     for (id, name) in &p.ext_images {
         let to = match name.strip_prefix("param.") {
             Some(bare) => given(&site_images, bare).or_else(|| unit.iface.params.iter().find(|q| q.name == bare).and_then(|q| q.image.as_deref()).and_then(own_image)),
-            None => {
-                let bare = name.strip_prefix("iface.").unwrap_or(name);
-                given(&site_images, bare)
+            None => match name.strip_prefix("shared.") {
+                Some(bare) => shared_id(&site.shared_images, bare).map(|i| i.0),
+                None => {
+                    let bare = name.strip_prefix("iface.").unwrap_or(name);
+                    given(&site_images, bare)
+                }
             },
         };
         match to {
@@ -286,6 +303,16 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
         let bound = name.strip_prefix("iface.").and_then(|bare| {
             late_signals?.iter().find(|(n, _)| n == bare).map(|(_, id)| &id.0)
         });
+        // An event the host shares (`event go`): the host's own.
+        let shared = name.strip_prefix("shared.").and_then(|bare| shared_id(&site.shared_signals, bare)).map(|s| s.0);
+        if let Some(s) = shared {
+            row_signals.push((*id, s));
+            continue;
+        }
+        if name.starts_with("shared.") {
+            missing.push(format!("'{name}' (an event)"));
+            continue;
+        }
         let to = match bound.or_else(|| names.signals.get(host.as_str())) {
             Some(&s) => s,
             None => match new_signals.iter().position(|n| *n == host) {
@@ -394,10 +421,28 @@ pub(crate) fn prepare_deferred(scene: &mut Scene, unit: &UnitProto, slot: &LazyS
     site.texts = bindings.texts;
     site.params = bindings.params;
     site.images = bindings.images;
-    site.shared_props = scene.lazy.deferred_shared.params.clone();
-    site.shared_facts = scene.lazy.deferred_shared.facts.clone();
-    site.shared_texts = scene.lazy.deferred_shared.texts.clone();
+    // Only what the unit reads of what the host shares (a shared model is many names).
+    let reads = shared_read(unit);
+    let sh = &scene.lazy.deferred_shared;
+    site.shared_props = only_read(&sh.params, &reads);
+    site.shared_facts = only_read(&sh.facts, &reads);
+    site.shared_texts = only_read(&sh.texts, &reads);
+    site.shared_images = only_read(&sh.images, &reads);
+    site.shared_signals = only_read(&sh.signals, &reads);
     prepare_with(scene, unit, site, Some(&bindings.signals))
+}
+
+/// The bare names of what `unit` reads of its host's shared names (`shared.NAME` in its `ext_*`).
+pub fn shared_read(unit: &UnitProto) -> std::collections::HashSet<&str> {
+    let p = &unit.proto;
+    let names = p.ext_props.iter().map(|x| x.1.as_str()).chain(p.ext_facts.iter().map(|x| x.1.as_str())).chain(p.ext_texts.iter().map(|x| x.1.as_str()));
+    let names = names.chain(p.ext_images.iter().map(|x| x.1.as_str())).chain(unit.ext_signals.iter().map(|x| x.1.as_str()));
+    names.filter_map(|n| n.strip_prefix("shared.")).collect()
+}
+
+/// The entries of a shared list that `reads` names, in its order.
+pub fn only_read<T: Copy>(list: &[(String, T)], reads: &std::collections::HashSet<&str>) -> Vec<(String, T)> {
+    list.iter().filter(|(n, _)| reads.contains(n.as_str())).cloned().collect()
 }
 
 /// Adds `unit` to `scene` (once per `unit.key`: a second instance reuses its proto) and an

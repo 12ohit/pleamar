@@ -574,8 +574,17 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
                 Some(spring) => lines.push(format!("    prop {name} = 0 ~{spring}")),
                 None => lines.push(format!("    prop {name} = 0")),
             },
-            SharedKind::Bool => lines.push(format!("    fact {name} = 0")),
+            SharedKind::Bool | SharedKind::Fact => lines.push(format!("    fact {name} = 0")),
             SharedKind::Text => lines.push(format!("    text {name} = \"\"")),
+            SharedKind::Image => lines.push(format!("    image {name} = icon \"unit-shared\", 64, 64")),
+            // As the shared file writes them: a prop with its spring, an event with its values, a
+            // model whole.
+            SharedKind::Prop | SharedKind::Event | SharedKind::Model => {
+                let d = shared.and_then(|s| s.decl(name)).map(str::to_owned).unwrap_or_else(|| format!("{} {name}", kind.word()));
+                for l in d.lines() {
+                    lines.push(format!("    {l}"));
+                }
+            }
         }
     }
     lines.push("    column {".into());
@@ -784,7 +793,9 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
             let (p, c) = rest.rsplit_once("__")?;
             return Some(format!("shared.{p}.{c}"));
         }
-        shared_names.iter().any(|(x, k)| x == n && *k != SharedKind::Colour).then(|| format!("shared.{n}"))
+        // A model's records and counts (`items.3.name`, `items.count`) are its name's.
+        let model = |x: &str| n.len() > x.len() && n.starts_with(x) && n[x.len()..].starts_with('.');
+        shared_names.iter().any(|(x, k)| (x == n && *k != SharedKind::Colour) || (*k == SharedKind::Model && model(x))).then(|| format!("shared.{n}"))
     };
     let bad = std::cell::RefCell::new(None::<String>);
     let name_of = |n: &str| -> Option<String> {

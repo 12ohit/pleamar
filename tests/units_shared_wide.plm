@@ -1,0 +1,23 @@
+// expect: ok
+language 0.14
+// Track C: a unit mounted with a model, an event, an image, a fact and a property its host shares
+// (units/shared-wide.plm); drawn as units_shared_wide_inline.plm (tests/units_shared_more.rs).
+scene UnitsSharedWide {
+    surface { size: 320, 140 }
+    let ink = #f0f0f0
+    model items max 4 { name: text; v: number }
+    event go
+    event picked(k)
+    image pic = file "units/logo.png", 40, 40
+    fact chosen = 0
+    prop slide = 0 ~calm
+    text who = "rows"
+    fact heard = 0
+    share "units/shared-wide.plm"
+    on picked(k) { heard = k }
+    box { from: 0, 0; size: 320, 140; color: #0b0e12 }
+    column { at: 10, 10
+        mount "units/wide.plm" Piece()
+    }
+    box { from: 300, 120; size: 10, 10; color: if(heard == 2, #ff0000, #333333) }
+}
