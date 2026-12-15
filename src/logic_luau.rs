@@ -2268,7 +2268,8 @@ impl Script for LuauScript {
     fn scene(&mut self) -> Scene {
         let e = super::scenes::from_file::read(&self.scene).unwrap_or_else(|m| {
             eprintln!("{m}");
-            std::process::exit(1)
+            // Not `process::exit`: the card is being made on its own thread meanwhile (see `crate::leave`).
+            crate::leave(1)
         });
         // What the scene takes as true at birth is what the logic believes until someone says otherwise.
         self.learn(&e, e.permissions.clone());

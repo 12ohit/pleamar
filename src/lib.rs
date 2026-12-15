@@ -1006,7 +1006,7 @@ pub fn run_with(options: Vec<String>) {
         path if std::path::Path::new(path).is_file() => scenes::from_file::script_for(path, to_render.clone(), to_logic.clone(), blocked.clone()),
         other => {
             eprintln!("I don't know the scene '{other}', and it is not a file\n{HELP}");
-            std::process::exit(2)
+            leave(2)
         }
     };
     // The scene says which surface it wants; the command line can overrule
@@ -1051,7 +1051,7 @@ pub fn run_with(options: Vec<String>) {
     if let Some(out) = &a.film {
         if let Err(e) = platform::film::start(out, a.fps, a.mouse.as_deref(), a.seconds) {
             eprintln!("film   · {e}");
-            std::process::exit(2);
+            leave(2);
         }
         a.no_vsync = true;
         a.hud = false;
@@ -1488,7 +1488,8 @@ fn quit() -> ! {
 /// but without the exit handlers of the libraries it loaded. NVIDIA's driver (620)
 /// takes its own down in one of them, while threads of ours may still be inside it
 /// —the one building the pipelines of particles and blends, the card being let go on
-/// another—: the process that had finished its work then died on its way out
+/// another, the card still being made (`gpu::Early`) when the scene turns out not to
+/// compile—: the process that had finished its work then died on its way out
 /// (a segfault, `free(): invalid pointer`, `corrupted double-linked list`, or hung),
 /// a film whose frames were all written ended as a failure. The system takes back
 /// the card, the memory and the files of a process that ends; nothing of ours waits for

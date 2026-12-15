@@ -7750,7 +7750,7 @@ impl Gpu {
         device.set_device_lost_callback(|reason, message| {
             if reason != wgpu::DeviceLostReason::Destroyed {
                 eprintln!("render · the graphics card was lost ({message}): leaving, so that it can be started again");
-                std::process::exit(70);
+                crate::leave(70);
             }
         });
         let info = adapter.get_info();

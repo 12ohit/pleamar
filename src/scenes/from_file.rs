@@ -1211,7 +1211,8 @@ impl Script for FromFile {
     fn scene(&mut self) -> Scene {
         read(&self.path).unwrap_or_else(|m| {
             eprintln!("{m}");
-            std::process::exit(1)
+            // Not `process::exit`: the card is being made on its own thread meanwhile (see `crate::leave`).
+            crate::leave(1)
         })
     }
 
