@@ -482,6 +482,61 @@ impl Cycle {
     }
 }
 
+/// The zones a walk may offer: alive, with a box, and not hidden under another zone drawn over
+/// them — the settings page behind an open list, another drop-down's head. A letter for something
+/// nobody sees is a letter for nothing; on a list those zones' pills fell between the rows' and
+/// read as a second pill for the row beside it. The question is the one `describe` answers with
+/// "covered by": who is on top at the zone's own middle, or at any point of what is in sight that
+/// is its own (the middle of a ring is not on it).
+fn walkable_live(scene: &Scene, c: Ctx, live: &[bool], bounds: &[Option<[f32; 4]>]) -> Vec<bool> {
+    let mut out = live.to_vec();
+    let cand: Vec<usize> = (0..scene.zones.len())
+        .filter(|k| out[*k] && bounds[*k].is_some() && scene.hints.iter().any(|h| h.instrs.contains(&scene.zones[*k].at)))
+        .collect();
+    if cand.is_empty() {
+        return out;
+    }
+    let live_list: Vec<(usize, [f32; 4])> = (0..scene.zones.len()).filter(|j| out[*j]).filter_map(|j| bounds[j].map(|b| (j, b))).collect();
+    let ar = scene.z_arrange(c);
+    let rank = |k: usize| ar.as_ref().map_or((k, 0u8, 0usize), |a| a.zone_rank[k]);
+    let top_at = |x: f32, y: f32| -> Option<usize> {
+        live_list
+            .iter()
+            .filter(|(j, b)| {
+                x >= b[0]
+                    && x <= b[2]
+                    && y >= b[1]
+                    && y <= b[3]
+                    //  A row scrolled out of its list is not drawn: it covers nothing.
+                    && scene.visible_part(*j, |q| bounds[q]).is_some_and(|p| x >= p[0] && x <= p[2] && y >= p[1] && y <= p[3])
+                    && scene.zones[*j].contains(c, x, y)
+            })
+            .map(|(j, _)| *j)
+            .max_by_key(|j| (rank(*j), *j))
+    };
+    for k in cand {
+        let b = bounds[k].unwrap_or([0.0; 4]);
+        let v = scene.visible_part(k, |j| bounds[j]).unwrap_or(b);
+        let (cx, cy) = ((v[0] + v[2]) * 0.5, (v[1] + v[3]) * 0.5);
+        let mine = |x: f32, y: f32| scene.zones[k].contains(c, x, y) && top_at(x, y) == Some(k);
+        let mut ok = mine(cx, cy);
+        if !ok {
+            'puntos: for i in 1..4 {
+                for j in 1..4 {
+                    if mine(v[0] + (v[2] - v[0]) * i as f32 / 4.0, v[1] + (v[3] - v[1]) * j as f32 / 4.0) {
+                        ok = true;
+                        break 'puntos;
+                    }
+                }
+            }
+        }
+        if !ok {
+            out[k] = false;
+        }
+    }
+    out
+}
+
 pub fn run(
     instance: wgpu::Instance,
     rx: Receiver<ToRender>,
@@ -2777,6 +2832,9 @@ pub fn run(
                 // (`include … while`), whose zones a hand cannot reach either.
                 let absent: Vec<std::ops::Range<usize>> = scene.spans.iter().filter(|t| scene.surfaces.get(t.surface).is_some_and(|s| s.instance > 0) && !sheets.iter().any(|l| l.view.surface == t.surface)).map(|t| t.instrs.clone()).chain(scene.pages_asleep(c).into_iter().map(|p| p.instrs.clone())).collect();
                 let (live, bounds) = ZoneMemo::fresh(&scene, c, &draw.hidden, &absent);
+                //  What a hand would land on: a zone under another that is drawn over it is not offered
+                //  (see `walkable_live`).
+                let live = walkable_live(&scene, c, &live, &bounds);
                 let shown: Vec<[f32; 4]> = sheets.iter().filter(|s| s.open).map(|s| s.view.bounds()).collect();
                 let limit_of = |h: usize| scene.hints[h].model.as_ref().map_or(16, |m| m.rows.len());
                 //  Which copy to walk: the one the pointer is over —the monitor someone is working
@@ -3960,8 +4018,10 @@ pub fn run(
                 hint_moved = false;
                 let limit = scene.hints.get(h).and_then(|x| x.model.as_ref()).map_or(16, |m| m.rows.len());
                 let shown: Vec<[f32; 4]> = sheets.iter().filter(|s| s.open).map(|s| s.view.bounds()).collect();
-                let cut = crate::gpu::clip_rects(&scene, Ctx { props: &props, facts: &facts, seen: None });
-                if !walking.picked() && walking.start(&scene, h, &zone_memo.live, &zone_memo.bounds, &cut, &shown, limit) > 0 {
+                let c2 = Ctx { props: &props, facts: &facts, seen: None };
+                let cut = crate::gpu::clip_rects(&scene, c2);
+                let live = walkable_live(&scene, c2, &zone_memo.live, &zone_memo.bounds);
+                if !walking.picked() && walking.start(&scene, h, &live, &zone_memo.bounds, &cut, &shown, limit) > 0 {
                     crate::hint::publish(&scene, h, &walking, &mut texts, &mut facts);
                     eprintln!("hints · walked again (what it offered settled)");
                 }
