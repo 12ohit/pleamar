@@ -482,6 +482,22 @@ impl Cycle {
     }
 }
 
+/// Whether what the walk offered has really moved since it was read.
+///
+/// A hair of motion is not a move: an open shader list breathes with its outline (its group's `move`
+/// is a fraction of a pixel, five times a second) and comparing the boxes exactly walked it again on
+/// every breath — clearing the chord half typed, and paying a long frame each time. A settling panel
+/// or a row scrolled moves many pixels; that is a move.
+fn offered_moved(seen: &[Option<[f32; 4]>], now: &[Option<[f32; 4]>]) -> bool {
+    const HAIR: f32 = 2.0;
+    seen.len() != now.len()
+        || seen.iter().zip(now.iter()).any(|(a, b)| match (a, b) {
+            (Some(a), Some(b)) => (0..4).any(|i| (a[i] - b[i]).abs() > HAIR),
+            (None, None) => false,
+            _ => true,
+        })
+}
+
 pub fn run(
     instance: wgpu::Instance,
     rx: Receiver<ToRender>,
@@ -3953,7 +3969,7 @@ pub fn run(
 
         if walking.on() && let Some(h) = walking.current() {
             let now: Vec<Option<[f32; 4]>> = walking.zones().iter().map(|k| zone_memo.bounds.get(*k).copied().flatten()).collect();
-            if now != hint_seen {
+            if offered_moved(&hint_seen, &now) {
                 hint_seen = now;
                 hint_moved = true;
             } else if hint_moved {
@@ -10755,5 +10771,25 @@ mod double_press_tests {
         assert!(!carry_starts((100.0, 20.0), (104.0, 23.0)), "a hand that shakes a little");
         assert!(carry_starts((100.0, 20.0), (108.0, 20.0)));
         assert!(carry_starts((100.0, 20.0), (90.0, 30.0)));
+    }
+}
+
+#[cfg(test)]
+mod walk_motion_tests {
+    use super::*;
+
+    #[test]
+    fn a_breath_of_a_pixel_is_not_a_move_but_a_swing_of_a_row_is() {
+        let start = vec![Some([10.0, 20.0, 100.0, 40.0]), None];
+        // A list boiling with its outline: the whole group moves ±0.7 px.
+        let breath = vec![Some([10.68, 20.68, 100.68, 40.68]), None];
+        assert!(!offered_moved(&start, &breath));
+        assert!(!offered_moved(&start, &start));
+        // A row scrolled, a panel settled: the zone moved its own height.
+        let settled = vec![Some([10.0, 64.0, 100.0, 84.0]), None];
+        assert!(offered_moved(&start, &settled));
+        // A zone appeared or went away.
+        assert!(offered_moved(&start, &vec![Some([10.0, 20.0, 100.0, 40.0]), Some([0.0, 0.0, 1.0, 1.0])]));
+        assert!(offered_moved(&start, &vec![Some([10.0, 20.0, 100.0, 40.0])]));
     }
 }
