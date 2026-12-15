@@ -1,0 +1,20 @@
+// expect: ok
+language 0.14
+// A page of `pages` whose content is an `include … while` (#194): left out of the reading while
+// another page is shown, made when it opens and let go after its `keep`, sliding as any page
+// (`tests/page_let_go.rs`): opened, closed, opened again.
+scene PageLetGoPages {
+    surface { size: 300, 200 }
+    event open
+    event close
+    on open { v = panel }
+    on close { v = home }
+    box { from: 0, 0; size: 300, 200; color: #000000 }
+    box { from: 10, 10; size: 30, 30; color: if(v == panel, #00ff00, #404040) }
+    group { move: 60, 10
+        pages v {
+            page home "Home" { box { from: 0, 0; size: 200, 20; color: #808080 } }
+            page panel "Panel" { include "parts/let-go-panel.plm" while v == panel keep 1s }
+        }
+    }
+}

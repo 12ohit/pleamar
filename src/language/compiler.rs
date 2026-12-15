@@ -9799,6 +9799,11 @@ impl<'a> Compiler<'a> {
             let mut group = nodes[2].clone();
             group.body.get_or_insert_with(Vec::new).extend(page.body.clone().unwrap_or_default());
             let group = self.generated.alloc(group);
+            // Its `include … while` are a copy now: each stands for the page it was found as
+            // (`find_pages`), so it is let go as one written in a `group` (#194).
+            let written = page.body.as_deref().unwrap_or(&[]);
+            let copied = group.body.as_deref().unwrap_or(&[]);
+            self.same_pages(written, &copied[copied.len() - written.len()..]);
             self.statement(group, &mut no_clips)?;
         }
         if let Some((value, line, col)) = header {
@@ -9845,6 +9850,19 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The pages (`include … while`) of `copied`, a copy of `written`, are those found in it.
+    fn same_pages(&mut self, written: &[Entry], copied: &'a [Entry]) {
+        for (w, c) in written.iter().zip(copied) {
+            let (Entry::Node(w), Entry::Node(c)) = (w, c) else { continue };
+            if let Some(&def) = self.page_def_of.get(&(w as *const Node)) {
+                self.page_def_of.insert(c as *const Node, def);
+            }
+            if let (Some(wb), Some(cb)) = (&w.body, &c.body) {
+                self.same_pages(wb, cb);
+            }
+        }
     }
 
     /// A zone about to be declared outside `group` —an expansion—: its springs.

@@ -17,15 +17,15 @@ fn has_card() -> bool {
 
 const FPS: u32 = 20;
 
-fn film(let_go: &str) -> (String, Vec<image::RgbaImage>) {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("page-let-go-{}-{let_go}", std::process::id()));
+fn film(scene: &str, let_go: &str) -> (String, Vec<image::RgbaImage>) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{scene}-{}-{let_go}", std::process::id()));
     let home = dir.join("home");
     for d in [".config", ".cache", ".local/share", ".local/state", "run"] {
         std::fs::create_dir_all(home.join(d)).unwrap();
     }
     let frames = dir.join("frames");
     std::fs::create_dir_all(&frames).unwrap();
-    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/page-let-go.plm");
+    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{scene}.plm"));
     let mut c = Command::new(env!("CARGO_BIN_EXE_pleamar"));
     c.env_clear();
     for keep in ["PATH", "LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "LIBGL_ALWAYS_SOFTWARE", "WGPU_BACKEND", "WGPU_ADAPTER_NAME"] {
@@ -57,12 +57,23 @@ fn film(let_go: &str) -> (String, Vec<image::RgbaImage>) {
 #[test]
 #[ignore = "films with a graphics card; run with --ignored"]
 fn a_page_opened_closed_and_opened_again_is_drawn_as_one_never_left_out() {
+    opened_closed_and_opened_again("page-let-go");
+}
+
+/// The same, with the page one of a `pages`, which slides in and out (#194).
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_page_of_pages_is_let_go_too() {
+    opened_closed_and_opened_again("page-let-go-pages");
+}
+
+fn opened_closed_and_opened_again(scene: &str) {
     if !has_card() {
         eprintln!("no graphics card: not filmed");
         return;
     }
-    let (said, paged) = film("on");
-    let (said_off, kept) = film("off");
+    let (said, paged) = film(scene, "on");
+    let (said_off, kept) = film(scene, "off");
     assert_eq!(said.matches("a page opened").count(), 2, "the page was not read in twice: {said}");
     assert!(said.contains("a page let go"), "the page was not let go: {said}");
     assert!(!said_off.contains("a page opened"), "PLEAMAR_LET_GO=off left the page out: {said_off}");

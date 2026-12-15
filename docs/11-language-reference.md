@@ -1727,6 +1727,12 @@ what is not seen is not pressed: its zones are only there while it is. With
 its name, translated like any other text— and, on any page but the first, a
 **←** beside it that goes back to the first; **Esc** goes back too.
 
+A big page can be a part that is made only while it is shown: `page look "Her
+look" { include "pages/look.plm" while settings == look }`. Out of the reading
+while another page is shown, made when it opens and let go after its `keep`,
+as an `include … while` in a `group` is (§5.1), it still slides in and fades out
+as any page (#194).
+
 ### 10.2. The pieces that come with pleamar: `pleamar:ui`
 
 `import "pleamar:ui"` brings pleamar's own library, which comes inside the
