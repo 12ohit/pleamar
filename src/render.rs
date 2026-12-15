@@ -482,6 +482,66 @@ impl Cycle {
     }
 }
 
+/// The zones a walk may offer: alive, with a box, and not hidden under another zone drawn over
+/// them — the settings page behind an open list, another drop-down's head. A letter for something
+/// nobody sees is a letter for nothing; on a list those zones' pills fell between the rows' and
+/// read as a second pill for the row beside it. It is the question a press asks
+/// (`agent::reach_point`), at the same points: is some point of what is in sight of it its own —
+/// on it, and with nothing drawn over it there? A rim left around a button laid on a card is still
+/// the card's, and pressed as the card.
+fn walkable_live(scene: &Scene, c: Ctx, live: &[bool], bounds: &[Option<[f32; 4]>]) -> Vec<bool> {
+    let mut out = live.to_vec();
+    let cand: Vec<usize> = (0..scene.zones.len())
+        .filter(|k| out[*k] && bounds[*k].is_some() && scene.hints.iter().any(|h| h.instrs.contains(&scene.zones[*k].at)))
+        //  A list is under its rows and its wheel reaches it all the same (as a press).
+        .filter(|k| scene.zones[*k].scrolls.is_none())
+        .collect();
+    if cand.is_empty() {
+        return out;
+    }
+    let live_list: Vec<(usize, [f32; 4])> = (0..scene.zones.len()).filter(|j| out[*j]).filter_map(|j| bounds[j].map(|b| (j, b))).collect();
+    let ar = scene.z_arrange(c);
+    let rank = |k: usize| ar.as_ref().map_or((k, 0u8, 0usize), |a| a.zone_rank[k]);
+    for k in cand {
+        let b = bounds[k].unwrap_or([0.0; 4]);
+        let v = scene.visible_part(k, |j| bounds[j]).unwrap_or(b);
+        //  Only what is drawn over it and meets its box can cover it: asked once, not at each
+        //  point (a page of thousands of zones under a list was asked thousands of times each).
+        let me = (rank(k), k);
+        let over: Vec<usize> = live_list
+            .iter()
+            .filter(|(j, o)| (rank(*j), *j) > me && o[0] <= v[2] && o[2] >= v[0] && o[1] <= v[3] && o[3] >= v[1])
+            .map(|(j, _)| *j)
+            .collect();
+        let covered = |x: f32, y: f32| {
+            over.iter().any(|j| {
+                //  A row scrolled out of its list is not drawn: it covers nothing.
+                scene.visible_part(*j, |q| bounds[q]).is_some_and(|p| x >= p[0] && x <= p[2] && y >= p[1] && y <= p[3]) && scene.zones[*j].contains(c, x, y)
+            })
+        };
+        if !crate::agent::reach_points(v).iter().any(|(x, y)| scene.zones[k].contains(c, *x, *y) && !covered(*x, *y)) {
+            out[k] = false;
+        }
+    }
+    out
+}
+
+/// Whether what the walk offered has really moved since it was read.
+///
+/// A hair of motion is not a move: an open shader list breathes with its outline (its group's `move`
+/// is a fraction of a pixel, five times a second) and comparing the boxes exactly walked it again on
+/// every breath — clearing the chord half typed, and paying a long frame each time. A settling panel
+/// or a row scrolled moves many pixels; that is a move.
+fn offered_moved(seen: &[Option<[f32; 4]>], now: &[Option<[f32; 4]>]) -> bool {
+    const HAIR: f32 = 2.0;
+    seen.len() != now.len()
+        || seen.iter().zip(now.iter()).any(|(a, b)| match (a, b) {
+            (Some(a), Some(b)) => (0..4).any(|i| (a[i] - b[i]).abs() > HAIR),
+            (None, None) => false,
+            _ => true,
+        })
+}
+
 pub fn run(
     instance: wgpu::Instance,
     rx: Receiver<ToRender>,
@@ -591,10 +651,10 @@ pub fn run(
     // been typed, and the zone that was picked and waits for its press.
     let mut walking = crate::hint::Walking::default();
     let mut hint_wanted: Option<usize> = None;
-    // What it walked, as its boxes were last round, and whether they moved: once they settle,
-    // the walking is done again over the new ones (a page scrolled, a list grew).
+    // What it walked, as its boxes were when they last moved, and when that was: once they have
+    // been still a moment, the walking is done again over the new ones (a page scrolled, a list grew).
     let mut hint_seen: Vec<Option<[f32; 4]>> = Vec::new();
-    let mut hint_moved = false;
+    let mut hint_moved: Option<Instant> = None;
     let mut hint_pick: Option<usize> = None;
     let mut hint_reply: Option<std::sync::mpsc::Receiver<String>> = None;
     // The key that picked a zone, and whether its press is one to hold: a chord is a hand's
@@ -1493,7 +1553,7 @@ pub fn run(
                     // down with it, and no pick of it is pressed in this one.
                     walking.forget();
                     hint_seen.clear();
-                    hint_moved = false;
+                    hint_moved = None;
                     hint_pick = None;
                     hint_pick_key = None;
                     hint_pick_holds = false;
@@ -3200,6 +3260,9 @@ pub fn run(
                 // (`include … while`), whose zones a hand cannot reach either.
                 let absent: Vec<std::ops::Range<usize>> = scene.spans.iter().filter(|t| scene.surfaces.get(t.surface).is_some_and(|s| s.instance > 0) && !sheets.iter().any(|l| l.view.surface == t.surface)).map(|t| t.instrs.clone()).chain(scene.pages_asleep(c).into_iter().map(|p| p.instrs.clone())).collect();
                 let (live, bounds) = ZoneMemo::fresh(&scene, c, &draw.hidden, &absent);
+                //  What a hand would land on: a zone under another that is drawn over it is not offered
+                //  (see `walkable_live`).
+                let live = walkable_live(&scene, c, &live, &bounds);
                 let shown: Vec<[f32; 4]> = sheets.iter().filter(|s| s.open).map(|s| s.view.bounds()).collect();
                 let limit_of = |h: usize| scene.hints[h].model.as_ref().map_or(16, |m| m.rows.len());
                 //  Which copy to walk: the one the pointer is over —the monitor someone is working
@@ -3262,7 +3325,7 @@ pub fn run(
                         // Its boxes as they are now: emptied, the next round took them all for
                         // moved and walked it again for nothing (forgetting a first letter typed).
                         hint_seen = walking.zones().iter().map(|k| bounds.get(*k).copied().flatten()).collect();
-                        hint_moved = false;
+                        hint_moved = None;
                         // The walking needs the keyboard: with `on_demand` the compositor only
                         // gives it with a click, and a walk started from a key bind has had
                         // none —Esc did not cancel it and the letters went to the window
@@ -4416,16 +4479,30 @@ pub fn run(
         }
 
         if walking.on() && let Some(h) = walking.current() {
-            let now: Vec<Option<[f32; 4]>> = walking.zones().iter().map(|k| zone_memo.bounds.get(*k).copied().flatten()).collect();
-            if now != hint_seen {
-                hint_seen = now;
-                hint_moved = true;
-            } else if hint_moved {
-                hint_moved = false;
+            // Still means no box went past a hair for `HINT_STILL`: a panel easing in creeps the
+            // last pixels of its way a little each frame, and read again on each of them it was walked
+            // again five times on its way in (a chord half typed lost each time).
+            const HINT_STILL: Duration = Duration::from_millis(120);
+            let boxes: Vec<Option<[f32; 4]>> = walking.zones().iter().map(|k| zone_memo.bounds.get(*k).copied().flatten()).collect();
+            if offered_moved(&hint_seen, &boxes) {
+                hint_seen = boxes;
+                hint_moved = Some(now);
+                appointments.push(now + HINT_STILL);
+            } else if let Some(since) = hint_moved
+                && now.duration_since(since) < HINT_STILL
+            {
+                appointments.push(since + HINT_STILL);
+            } else if hint_moved.is_some() {
+                hint_moved = None;
+                //  Read again where they are now, not where they were when they last moved: the
+                //  pixel or two of their way left after that is not another move.
+                hint_seen = boxes;
                 let limit = scene.hints.get(h).and_then(|x| x.model.as_ref()).map_or(16, |m| m.rows.len());
                 let shown: Vec<[f32; 4]> = sheets.iter().filter(|s| s.open).map(|s| s.view.bounds()).collect();
-                let cut = crate::gpu::clip_rects(&scene, Ctx { props: &props, facts: &facts, seen: None });
-                if !walking.picked() && walking.start(&scene, h, &zone_memo.live, &zone_memo.bounds, &cut, &shown, limit) > 0 {
+                let c2 = Ctx { props: &props, facts: &facts, seen: None };
+                let cut = crate::gpu::clip_rects(&scene, c2);
+                let live = walkable_live(&scene, c2, &zone_memo.live, &zone_memo.bounds);
+                if !walking.picked() && walking.start(&scene, h, &live, &zone_memo.bounds, &cut, &shown, limit) > 0 {
                     crate::hint::publish(&scene, h, &walking, &mut texts, &mut facts);
                     eprintln!("hints · walked again (what it offered settled)");
                 }
@@ -15382,5 +15459,25 @@ mod double_press_tests {
         assert!(!carry_starts((100.0, 20.0), (104.0, 23.0)), "a hand that shakes a little");
         assert!(carry_starts((100.0, 20.0), (108.0, 20.0)));
         assert!(carry_starts((100.0, 20.0), (90.0, 30.0)));
+    }
+}
+
+#[cfg(test)]
+mod walk_motion_tests {
+    use super::*;
+
+    #[test]
+    fn a_breath_of_a_pixel_is_not_a_move_but_a_swing_of_a_row_is() {
+        let start = vec![Some([10.0, 20.0, 100.0, 40.0]), None];
+        // A list boiling with its outline: the whole group moves ±0.7 px.
+        let breath = vec![Some([10.68, 20.68, 100.68, 40.68]), None];
+        assert!(!offered_moved(&start, &breath));
+        assert!(!offered_moved(&start, &start));
+        // A row scrolled, a panel settled: the zone moved its own height.
+        let settled = vec![Some([10.0, 64.0, 100.0, 84.0]), None];
+        assert!(offered_moved(&start, &settled));
+        // A zone appeared or went away.
+        assert!(offered_moved(&start, &vec![Some([10.0, 20.0, 100.0, 40.0]), Some([0.0, 0.0, 1.0, 1.0])]));
+        assert!(offered_moved(&start, &vec![Some([10.0, 20.0, 100.0, 40.0])]));
     }
 }

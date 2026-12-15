@@ -624,6 +624,19 @@ pub fn locate(scene: &Scene, c: Ctx, name: &str, sight: &Sight) -> Option<usize>
     candidates.iter().find(|k| seen(k)).or(candidates.first()).copied()
 }
 
+/// The points of `v` (what is in sight of a zone) a press tries, in this order: its centre,
+/// then a grid of five by five. The walk asks at the same ones (`walkable_live`), so that what it
+/// offers is what a press reaches.
+pub fn reach_points(v: [f32; 4]) -> Vec<(f32, f32)> {
+    let mut out = vec![((v[0] + v[2]) * 0.5, (v[1] + v[3]) * 0.5)];
+    for i in 1..6 {
+        for j in 1..6 {
+            out.push((v[0] + (v[2] - v[0]) * i as f32 / 6.0, v[1] + (v[3] - v[1]) * j as f32 / 6.0));
+        }
+    }
+    out
+}
+
 /// Where a hand would press zone `k` now, or why it cannot: the point of
 /// it that is on top, its centre if that is. `Ok(None)`: it is scrolled out
 /// of its list, which has to bring it into sight first.
@@ -660,6 +673,9 @@ pub fn reach_point(scene: &Scene, c: Ctx, k: usize, sight: &Sight) -> Result<Opt
             .iter()
             .enumerate()
             .filter(|(_, o)| !(sight.gone)(o.at) && o.active.is_true(c) && o.contains(c, x, y))
+            //  A row scrolled out of its list is not drawn and takes no press (#157): it does
+            //  not cover what is under it either.
+            .filter(|(j, o)| o.within.is_none() || scene.visible_part(*j, |q| scene.zones[q].bounds(c)).is_some_and(|p| inside(p, x, y)))
             .max_by_key(|(j, _)| (rank(*j), *j))
             .map(|(j, _)| j)
     };
@@ -668,12 +684,7 @@ pub fn reach_point(scene: &Scene, c: Ctx, k: usize, sight: &Sight) -> Result<Opt
     // half out of its outer list was turned on its edge, which the outer one
     // does not reach, and the wheel had nowhere to go on to.
     let v = scene.visible_part(k, |j| scene.zones[j].bounds(c)).unwrap_or(b);
-    let mut candidates = vec![((v[0] + v[2]) * 0.5, (v[1] + v[3]) * 0.5)];
-    for i in 1..6 {
-        for j in 1..6 {
-            candidates.push((v[0] + (v[2] - v[0]) * i as f32 / 6.0, v[1] + (v[3] - v[1]) * j as f32 / 6.0));
-        }
-    }
+    let candidates = reach_points(v);
     // A list's zone is under its rows, and its wheel and its drag reach it all the same.
     // Not over a list inside it, though, while there is room elsewhere: there the wheel
     // goes to the inner list (`wheel_list` in the render), and `wheel chat -3` moved a card's list.

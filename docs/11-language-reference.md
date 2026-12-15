@@ -2240,13 +2240,19 @@ offered in reading order, so the first letters are the ones a person sees first.
 **What it will not offer.** A zone the scene clips away —a page scrolled takes a
 whole section out of its `clip`—, one on a page asleep (`include … while`), one
 that is not active, and the ones named in `except:` (a name there that is no zone
-of the group is an error). Neither does it offer what is not in its group. A zone
+of the group is an error). Neither does it offer what is not in its group. Nor one a press would not reach: a zone that another drawn over it covers at its middle and at every point of it a press would try —the page behind an open drop-down list— (#192). A zone
 counts for the group it is written in, whatever is painted after it: the last one
 of the group is offered, and one written just before the group is not (#181). A
 loose `clip` holds until the end of its group for zones as for what is painted: a
 zone written after it whose box falls outside it is out of sight, though the mouse
 still presses it. Write such a zone before the `clip`, or put the `clip` and what it
 cuts in a group of their own.
+
+**While what it offered moves.** Once a box it offered is more than 2 px from where it was
+read, the walking is read again, where the boxes are then, when none has moved that much for
+120 ms: a panel easing in is walked again once, as it comes to rest, and one that breathes by
+less than that is not walked again. Read again over the same zones, the chords stay the same, and
+a letter already typed keeps its meaning and its wait (#193).
 
 **Its keys.** With `keyboard: on_demand`, the copy it walks borrows the keyboard
 for as long as it lasts and gives it back when it ends, however it ends: a chord,
