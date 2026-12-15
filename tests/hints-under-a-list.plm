@@ -1,0 +1,65 @@
+// expect: ok
+language 0.15
+// The walk offers what a press lands on (`tests/hints_walk.rs`): a page with buttons and the head
+// of another drop-down under an open list (not offered), a card around a button written after
+// it, a zone half under the list, and a list with view: whose rows out of sight sit over a button.
+scene UnderAList {
+    surface { size: 520, 340 }
+    fact got = 0
+    box { from: 0, 0; size: 520, 340; color: #202830 }
+    group { z: 9
+        box { from: 370, 70; size: 140, 44; corner: 4; color: #c08040 }
+        zone box toast { from: 370, 70; size: 140, 44 }
+        on press toast { got = 9 }
+    }
+    box { from: 20, 250; size: 200, 24; corner: 4; color: #5a7090 }
+    zone box q { from: 20, 250; size: 200, 24 }
+    on press q { got = 7 }
+    box { from: 20, 20; size: 160, 24; corner: 4; color: #5a7090 }
+    zone box dd1 { from: 20, 20; size: 160, 24 }
+    box { from: 200, 50; size: 160, 24; corner: 4; color: #5a7090 }
+    zone box dd2 { from: 200, 50; size: 160, 24 }
+    box { from: 20, 80; size: 100, 24; corner: 4; color: #5a7090 }
+    zone box p1 { from: 20, 80; size: 100, 24 }
+    box { from: 140, 80; size: 100, 24; corner: 4; color: #5a7090 }
+    zone box p2 { from: 140, 80; size: 100, 24 }
+    box { from: 260, 80; size: 100, 24; corner: 4; color: #5a7090 }
+    zone box p3 { from: 260, 80; size: 100, 24 }
+    box { from: 380, 80; size: 100, 24; corner: 4; color: #5a7090 }
+    zone box p4 { from: 380, 80; size: 100, 24 }
+    box { from: 200, 110; size: 220, 20; corner: 4; color: #5a7090 }
+    zone box half { from: 200, 110; size: 220, 20 }
+    box { from: 400, 150; size: 100, 24; corner: 4; color: #5a7090 }
+    zone box free { from: 400, 150; size: 100, 24 }
+    on press dd1 { got = 11 }
+    on press dd2 { got = 12 }
+    on press p1 { got = 1 }
+    on press p2 { got = 2 }
+    on press p3 { got = 3 }
+    on press p4 { got = 4 }
+    on press half { got = 5 }
+    on press free { got = 6 }
+    column list {
+        at: 20, 160
+        view: 200, 60
+        step: 30
+        content: 150
+        repeat i in 1..5 {
+            group { size: 200, 30; box { from: 0, 0; size: 200, 28; corner: 4; color: #6a6aa0 }; zone box row { from: 0, 0; size: 200, 28 }; on press row { got = 50 } }
+        }
+    }
+    box { from: 20, 46; size: 360, 30; corner: 4; color: #4a8a6a }
+    zone box r1 { from: 20, 46; size: 360, 30 }
+    box { from: 20, 76; size: 360, 30; corner: 4; color: #4a8a6a }
+    zone box r2 { from: 20, 76; size: 360, 30 }
+    box { from: 20, 106; size: 360, 30; corner: 4; color: #4a8a6a }
+    zone box r3 { from: 20, 106; size: 360, 30 }
+    on press r1 { got = 21 }
+    on press r2 { got = 22 }
+    on press r3 { got = 23 }
+    hints walk { keys: "asdfghjklqwertyuiop"; max: 32 }
+    for h in walk {
+        box { from: h.x - 11, h.y - 8; size: 22, 16; corner: 8; color: #9ed6bd }
+        text "{upper(h.key)}" { at: h.x, h.y; anchor: center; size: 10; color: #10161a }
+    }
+}

@@ -207,9 +207,32 @@ fn a_pick_that_cannot_be_pressed_ends_the_walking() {
         eprintln!("no graphics card: not filmed");
         return;
     }
-    // `under` is covered by `over`: the press cannot be made, so the walking ends with it —
-    // Escape has nothing left to end, and the borrowed keyboard goes back.
-    let (frames, said) = film_for("hints-covered.plm", "walk.count,holds", "emit:walk@200 key:a@1000 key:Escape@2000", "4");
+    // `under` is covered by `over` once it was offered: the press cannot be made, so the walking
+    // ends with it — Escape has nothing left to end, and the borrowed keyboard goes back.
+    let (frames, said) = film_for("hints-covered.plm", "walk.count,holds", "emit:walk@200 emit:cover@600 key:a@1000 key:Escape@2000", "4");
     assert!(said.contains("is covered by"), "{said}");
     assert_eq!(frames.last().unwrap()[0], 0.0, "the walking did not end when the press could not be made: {frames:?}");
+}
+
+#[test]
+#[ignore = "films with a graphics card (a minute in debug on a software one); run with --ignored"]
+fn the_walk_offers_only_what_a_press_lands_on() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // Fifteen zones, eleven a press can land on: not the page and the other head under the open
+    // list; yes a zone half under it, a card around a button and a button under the rows that
+    // its list scrolled out. `j` is the half one, `g` the card and `w` that button.
+    let (frames, said) = film_for(
+        "hints-under-a-list.plm",
+        "walk.count,got",
+        "emit:walk@200 key:j@700 emit:walk@1200 key:g@1700 emit:walk@2200 key:w@2700",
+        "4",
+    );
+    assert!(said.contains("hints · 11 zones"), "{said}");
+    assert!(!said.contains("is covered by"), "{said}");
+    let got: Vec<f32> = frames.iter().map(|f| f[1]).collect();
+    assert!(got.contains(&5.0) && got.contains(&9.0), "the half one and the card were pressed: {got:?}");
+    assert_eq!(frames.last().unwrap()[1], 7.0, "the button under the rows out of sight was pressed");
 }

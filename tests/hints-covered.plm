@@ -1,12 +1,17 @@
 // expect: ok
-// Two zones over the same box: the one below cannot be pressed by a hand. A chord that picks
-// it must end the walking, not keep it on with the keyboard borrowed (`tests/hints_walk.rs`).
+// Two zones over the same box, the one on top shown once the walking began: the one below was
+// offered and now cannot be pressed by a hand. A chord that picks it must end the walking, not
+// keep it on with the keyboard borrowed (`tests/hints_walk.rs`). Covered when the walking
+// begins, it would not be offered at all (`hints-under-a-list.plm`).
 scene Covered {
     surface { size: 360, 240 }
     fact holds = 0
     fact taps = 0
+    fact shown = 0
+    event cover
+    on cover { shown = 1 }
     zone box under { from: 30, 40; size: 140, 40; label: "Under" }
-    zone box over { from: 30, 40; size: 140, 40; label: "Over" }
+    zone box over { from: 30, 40; size: 140, 40; label: "Over"; active: shown == 1 }
     on press under { taps = taps + 1 }
     on hold under for 700ms { holds = holds + 1 }
     hints walk { keys: "asdfgh"; max: 16 }

@@ -485,13 +485,16 @@ impl Cycle {
 /// The zones a walk may offer: alive, with a box, and not hidden under another zone drawn over
 /// them — the settings page behind an open list, another drop-down's head. A letter for something
 /// nobody sees is a letter for nothing; on a list those zones' pills fell between the rows' and
-/// read as a second pill for the row beside it. The question is the one `describe` answers with
-/// "covered by": who is on top at the zone's own middle, or at any point of what is in sight that
-/// is its own (the middle of a ring is not on it).
+/// read as a second pill for the row beside it. It is the question a press asks
+/// (`agent::reach_point`), at the same points: is some point of what is in sight of it its own —
+/// on it, and with nothing drawn over it there? A rim left around a button laid on a card is still
+/// the card's, and pressed as the card.
 fn walkable_live(scene: &Scene, c: Ctx, live: &[bool], bounds: &[Option<[f32; 4]>]) -> Vec<bool> {
     let mut out = live.to_vec();
     let cand: Vec<usize> = (0..scene.zones.len())
         .filter(|k| out[*k] && bounds[*k].is_some() && scene.hints.iter().any(|h| h.instrs.contains(&scene.zones[*k].at)))
+        //  A list is under its rows and its wheel reaches it all the same (as a press).
+        .filter(|k| scene.zones[*k].scrolls.is_none())
         .collect();
     if cand.is_empty() {
         return out;
@@ -499,38 +502,24 @@ fn walkable_live(scene: &Scene, c: Ctx, live: &[bool], bounds: &[Option<[f32; 4]
     let live_list: Vec<(usize, [f32; 4])> = (0..scene.zones.len()).filter(|j| out[*j]).filter_map(|j| bounds[j].map(|b| (j, b))).collect();
     let ar = scene.z_arrange(c);
     let rank = |k: usize| ar.as_ref().map_or((k, 0u8, 0usize), |a| a.zone_rank[k]);
-    let top_at = |x: f32, y: f32| -> Option<usize> {
-        live_list
-            .iter()
-            .filter(|(j, b)| {
-                x >= b[0]
-                    && x <= b[2]
-                    && y >= b[1]
-                    && y <= b[3]
-                    //  A row scrolled out of its list is not drawn: it covers nothing.
-                    && scene.visible_part(*j, |q| bounds[q]).is_some_and(|p| x >= p[0] && x <= p[2] && y >= p[1] && y <= p[3])
-                    && scene.zones[*j].contains(c, x, y)
-            })
-            .map(|(j, _)| *j)
-            .max_by_key(|j| (rank(*j), *j))
-    };
     for k in cand {
         let b = bounds[k].unwrap_or([0.0; 4]);
         let v = scene.visible_part(k, |j| bounds[j]).unwrap_or(b);
-        let (cx, cy) = ((v[0] + v[2]) * 0.5, (v[1] + v[3]) * 0.5);
-        let mine = |x: f32, y: f32| scene.zones[k].contains(c, x, y) && top_at(x, y) == Some(k);
-        let mut ok = mine(cx, cy);
-        if !ok {
-            'puntos: for i in 1..4 {
-                for j in 1..4 {
-                    if mine(v[0] + (v[2] - v[0]) * i as f32 / 4.0, v[1] + (v[3] - v[1]) * j as f32 / 4.0) {
-                        ok = true;
-                        break 'puntos;
-                    }
-                }
-            }
-        }
-        if !ok {
+        //  Only what is drawn over it and meets its box can cover it: asked once, not at each
+        //  point (a page of thousands of zones under a list was asked thousands of times each).
+        let me = (rank(k), k);
+        let over: Vec<usize> = live_list
+            .iter()
+            .filter(|(j, o)| (rank(*j), *j) > me && o[0] <= v[2] && o[2] >= v[0] && o[1] <= v[3] && o[3] >= v[1])
+            .map(|(j, _)| *j)
+            .collect();
+        let covered = |x: f32, y: f32| {
+            over.iter().any(|j| {
+                //  A row scrolled out of its list is not drawn: it covers nothing.
+                scene.visible_part(*j, |q| bounds[q]).is_some_and(|p| x >= p[0] && x <= p[2] && y >= p[1] && y <= p[3]) && scene.zones[*j].contains(c, x, y)
+            })
+        };
+        if !crate::agent::reach_points(v).iter().any(|(x, y)| scene.zones[k].contains(c, *x, *y) && !covered(*x, *y)) {
             out[k] = false;
         }
     }
