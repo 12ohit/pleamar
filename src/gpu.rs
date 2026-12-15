@@ -234,6 +234,10 @@ pub struct DrawList {
     /// How many times the texts had been written, as whoever calls `compose` counts them, and when
     /// `copy_texts` was last compared with them: the same, and there is nothing to compare.
     pub texts_said: Option<u64>,
+    /// (The cost meter, while it measures: `crate::cost`.) The unit each instruction is of (0 the
+    /// host), and how many of each were worked on while composing (not copied from the frame before).
+    pub cost_owner: Option<std::sync::Arc<Vec<u16>>>,
+    pub cost_made: Vec<u32>,
     copy_said: Option<u64>,
     stretch_names: Vec<Box<[u32]>>,
     /// What the whole drawing read, while each stretch's own reads are told apart.
@@ -5489,6 +5493,11 @@ impl DrawList {
             last_idx = idx;
             if asleep[idx] {
                 continue;
+            }
+            if let Some(o) = self.cost_owner.as_deref().and_then(|o| o.get(idx)).filter(|o| **o != 0) {
+                if let Some(n) = self.cost_made.get_mut(*o as usize) {
+                    *n += 1;
+                }
             }
             let i = &instrs[idx];
             if (open_loose.is_some() || !whole) && self.parts[idx] & part::NAMES != 0 {

@@ -961,6 +961,8 @@ pub fn run(
     let timing = crate::gpu::timing_enabled();
     let mut profiling: bool;
     let mut probe: Option<crate::probe::Probe> = None;
+    // What each mounted unit costs, while someone asks (`cost` over the socket, `crate::cost`).
+    let mut meter: Option<crate::cost::Meter> = None;
     // What the pacing slept in a round: waiting for the screen, not painting.
     let mut sec_paced = 0f64;
     let mut prof = [0f64; 8];
@@ -2001,6 +2003,24 @@ pub fn run(
                     None => eprintln!("render · I don't know the fact '{name}'"),
                 },
                 ToRender::Probe(None) => probe = Some(crate::probe::Probe::new()),
+                ToRender::Cost(crate::cost::Ask::Start) => meter = Some(crate::cost::Meter::new()),
+                ToRender::Cost(crate::cost::Ask::Say { json, stop, to }) => {
+                    let said = match meter.as_mut() {
+                        Some(m) => {
+                            m.asked = crate::clock::now();
+                            m.report(json)
+                        }
+                        None if stop => "not measuring\n".to_owned(),
+                        None => {
+                            meter = Some(crate::cost::Meter::new());
+                            "measuring: ask `cost` again for what each unit cost since\n".to_owned()
+                        }
+                    };
+                    if stop {
+                        meter = None;
+                    }
+                    let _ = to.send(said);
+                }
                 ToRender::Probe(Some(reply_to)) => {
                     let r = match probe.take() {
                         Some(p) => p.report(&crate::probe::Context {
@@ -4663,6 +4683,13 @@ pub fn run(
         let pages_asleep: Vec<&crate::scene::Page> = scene.pages_asleep(Ctx { props: &props, facts: &facts, seen: None });
         let hidden_ranges: Vec<_> = asleep.iter().map(|t| t.instrs.clone()).chain(pages_asleep.iter().map(|p| p.instrs.clone())).collect();
         let rule_asleep = |k: usize| asleep.iter().any(|t| t.rules.contains(&k)) || pages_asleep.iter().any(|t| t.rules.contains(&k)) || lazy_rt.detached_rules.iter().any(|r| r.contains(&k));
+        // (The meter: whose is what this round, worked out again when an instance came or went.)
+        if meter.as_ref().is_some_and(crate::cost::Meter::forgotten) {
+            meter = None;
+        }
+        if let Some(m) = meter.as_mut() {
+            m.round(&scene, &lazy_rt, props.len());
+        }
 
         // What is bound is brought up to date before the rules too, when a
         // fact has changed since it was computed. A big `let` is a property
@@ -4682,6 +4709,9 @@ pub fn run(
             while let Some(p) = binds_walk.next(from, &awake.binds, &mut readers) {
                 from = p + 1;
                 let k = awake.binds[p] as usize;
+                if let Some(m) = meter.as_mut() {
+                    m.behavior(k);
+                }
                 let behavior = &scene.behaviors[k];
                 if !readers.dirty[k] || sleepers.asleep(k) {
                     continue;
@@ -4706,6 +4736,9 @@ pub fn run(
                 }
             }
             binds_walk.end(&mut readers);
+            if let Some(m) = meter.as_mut() {
+                m.pause();
+            }
         }
 
         lap!(3);
@@ -4784,6 +4817,9 @@ pub fn run(
             let mut acted: Vec<usize> = Vec::new();
             for &k in &looked_at {
                 let k = k as usize;
+                if let Some(m) = meter.as_mut() {
+                    m.rule(k);
+                }
                 let (Some(r), Some(e)) = (scene.rules.get(k), rules.get_mut(k)) else { continue };
                 // (Asleep ones are not in the list: `RuleIndex::wake`.)
                 debug_assert!(!rule_asleep(k));
@@ -4940,6 +4976,9 @@ pub fn run(
                     effects.extend(r.effects.iter().cloned());
                 }
             }
+        }
+        if let Some(m) = meter.as_mut() {
+            m.pause();
         }
         match which {
             0 => rule_index.awake_with_events = looked_at,
@@ -5664,6 +5703,9 @@ pub fn run(
                 w * 64 + b
             };
             let (kw, kb) = (k >> 6, k & 63);
+            if let Some(m) = meter.as_mut() {
+                m.behavior(k);
+            }
             if timing {
                 let kind = match &scene.behaviors[k] {
                     Behavior::Bind { .. } if readers.dirty[k] => "bind (read something that changed)",
@@ -5844,6 +5886,9 @@ pub fn run(
             order_walk.added = l;
             order_walk.added.clear();
         }
+        if let Some(m) = meter.as_mut() {
+            m.pause();
+        }
         if profiling {
             beh_counts[0] += if order_walk.on { order_walk.words_seen * 64 } else if lazy_rt.behavior_order.is_some() { ord_pos } else { w * 64 } as u64;
         }
@@ -5893,7 +5938,15 @@ pub fn run(
         // animates (those went on chasing with their springs, against what the
         // reference says).
         // Only those that may be moving: one exactly still would stay as it is.
-        props.step(dt, reduced_motion);
+        match meter.as_mut() {
+            Some(m) => {
+                let moving = props.maybe_moving().to_vec();
+                let t = Instant::now();
+                props.step(dt, reduced_motion);
+                m.springs(&moving, t.elapsed().as_nanos() as u64);
+            }
+            None => props.step(dt, reduced_motion),
+        }
         if let Some((made, frames)) = &mut settle_made {
             for k in 0..props.len().min(made.len()) {
                 if made[k] && !exactly_still(&props[k]) {
@@ -5972,6 +6025,9 @@ pub fn run(
         while let Some(p) = binds_walk.next(from, &awake.binds, &mut readers) {
             from = p + 1;
             let k = awake.binds[p] as usize;
+            if let Some(m) = meter.as_mut() {
+                m.behavior(k);
+            }
             let behavior = &scene.behaviors[k];
             if !readers.dirty[k] || sleepers.asleep(k) {
                 continue;
@@ -6019,6 +6075,9 @@ pub fn run(
             }
         }
         binds_walk.end(&mut readers);
+        if let Some(m) = meter.as_mut() {
+            m.pause();
+        }
         // (And what one of these springs, not a rule, has just brought out.)
         for _ in 0..4 {
             if !parts_now!() {
@@ -6602,6 +6661,7 @@ pub fn run(
                     && props_hold(m)
             });
         let mut measured_in_frame = false;
+        let mut meter_drew = false;
         lap!(16);
         if !same_scene {
             // Something changed: the reader is told, now if its words are gathered, or soon.
@@ -6614,7 +6674,18 @@ pub fn run(
             draw.track_written = true;
             letters.need_anew();
             draw.texts_said = Some(texts.said);
+            // (The meter: the instructions of each unit worked on, and how long it took.)
+            let meter_t = meter.as_ref().map(|m| {
+                draw.cost_owner = Some(m.instrs.clone());
+                draw.cost_made.resize(m.owners(), 0);
+                Instant::now()
+            });
             draw.compose(to_paint, Ctx { seen: Some(&compose_seen), ..c }, &texts, &mut letters, view.clone(), size, op.hud);
+            if let (Some(m), Some(t)) = (meter.as_mut(), meter_t) {
+                m.composed(&mut draw.cost_made, t.elapsed().as_nanos() as u64);
+                meter_drew = true;
+            }
+            draw.cost_owner = None;
             if !draw.clock_readers.is_empty() {
                 clock_debug_said(&scene, to_paint, &draw.clock_readers);
             }
@@ -6660,7 +6731,16 @@ pub fn run(
                 draw.written_facts.extend_from_slice(&draw_take);
                 draw.track_written = true;
                 draw.texts_said = Some(texts.said);
+                let meter_t = meter.as_ref().map(|m| {
+                    draw.cost_owner = Some(m.instrs.clone());
+                    draw.cost_made.resize(m.owners(), 0);
+                    Instant::now()
+                });
                 draw.compose(to_paint, Ctx { props: &props, facts: &facts, seen: Some(&compose_seen) }, &texts, &mut letters, view.clone(), size, op.hud);
+                if let (Some(m), Some(t)) = (meter.as_mut(), meter_t) {
+                    m.composed(&mut draw.cost_made, t.elapsed().as_nanos() as u64);
+                }
+                draw.cost_owner = None;
             }
             // The drawing reads other properties than when the blinks and waves asleep were
             // worked out: worked out again, and one that something has come to see is woken —it
@@ -6986,7 +7066,7 @@ pub fn run(
         // (While `probe` measures: the names of what moved where something sees it.)
         let mut probe_moving: Vec<(&'static str, usize)> = Vec::new();
         for (p, what) in moved_by.drain(..) {
-            if alive && !timing && probe.is_none() {
+            if alive && !timing && probe.is_none() && meter.is_none() {
                 break;
             }
             // A `let` made from the scene's `time` moves with it: what it is worth to go round for
@@ -7019,6 +7099,9 @@ pub fn run(
                         if probe.is_some() && probe_moving.len() < 32 {
                             probe_moving.push((what, p.0 as usize));
                         }
+                        if let Some(m) = meter.as_mut() {
+                            m.awake(p.0 as usize);
+                        }
                         continue;
                     }
                 }
@@ -7030,6 +7113,9 @@ pub fn run(
                 }
                 if probe.is_some() && probe_moving.len() < 32 {
                     probe_moving.push((what, p.0 as usize));
+                }
+                if let Some(m) = meter.as_mut() {
+                    m.awake(p.0 as usize);
                 }
             } else {
                 unseen_moving += 1;
@@ -8593,6 +8679,15 @@ pub fn run(
             round_in.clear();
             round_visited = 0;
             round_writes = props.writes;
+        }
+        if let Some(m) = meter.as_mut() {
+            // The springs moving where something sees them kept this round going too.
+            for &k in props.maybe_moving() {
+                if !props[k as usize].at_rest() && onlookers.seen(k, &compose_seen) {
+                    m.awake(k as usize);
+                }
+            }
+            m.end_round(meter_drew);
         }
         if let Some(p) = &mut probe {
             // What kept this round going, by name: what moved on its own and the springs moving,

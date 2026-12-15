@@ -64,6 +64,7 @@ mod microphone;
 mod platform;
 mod laps;
 mod probe;
+pub mod cost;
 mod report;
 mod render;
 pub mod terminal;
@@ -643,6 +644,10 @@ fn args(given: Vec<String>) -> Args {
                             }
                         }
                         for note in &e.lazy.row_notes { println!("rows   · read as before: {note}"); }
+                        // What each unit it mounts holds, by its name (`cost.rs`).
+                        for line in crate::cost::check_lines(&e.lazy) {
+                            println!("{line}");
+                        }
                         if !e.lazy.is_empty() {
                             let proto_instrs: usize = e.lazy.protos.iter().map(|p| p.instrs.len()).sum();
                             let proto_props: usize = e.lazy.protos.iter().map(|p| p.props.len()).sum();
@@ -1183,6 +1188,21 @@ pub fn run_with(options: Vec<String>) {
                 let _ = tx.send(ToRender::Probe(None));
                 return Some("measuring\n".into());
             }
+            // `cost [3s] [json] [stop]`: what each unit the scene mounts costs it (`cost.rs`). With a
+            // time, measured for that long here and said; without, started, or said since it started.
+            if what == "cost" {
+                let (json, stop, secs) = match crate::cost::read_command(after) {
+                    Ok(c) => c,
+                    Err(m) => return Some(format!("? {m}\n")),
+                };
+                if let Some(d) = secs {
+                    let _ = tx.send(ToRender::Cost(crate::cost::Ask::Start));
+                    std::thread::sleep(d);
+                }
+                let (question, answer) = std::sync::mpsc::channel();
+                let _ = tx.send(ToRender::Cost(crate::cost::Ask::Say { json, stop: stop || secs.is_some(), to: question }));
+                return Some(answer.recv_timeout(std::time::Duration::from_secs(3)).unwrap_or_else(|_| "? the render does not answer\n".into()));
+            }
             // `describe`: what there is to read and touch, by name. `describe json`, as data.
             if what == "describe" {
                 let (question, answer) = std::sync::mpsc::channel();
@@ -1253,7 +1273,7 @@ pub fn run_with(options: Vec<String>) {
                 "quit" => quit_after_render(tx),
                 _ => {
                     eprintln!("orders · I don't understand '{line}'");
-                    return Some(format!("? I don't understand '{}': emit, fact, text, submit, focus, get, describe, press, hold, drag, wheel, type, key, wait, watch, hello, probe, quit", line.trim()));
+                    return Some(format!("? I don't understand '{}': emit, fact, text, submit, focus, get, describe, press, hold, drag, wheel, type, key, wait, watch, hello, probe, cost, quit", line.trim()));
                 }
             };
             None

@@ -116,6 +116,8 @@ pub fn check_shared_in(cache: &UnitCache, path: &str, share: Option<&str>) -> i3
                 };
                 println!("timing · unit {}: {how}{where_}", i.component);
                 let p = &u.proto;
+                // What an instance of it holds where it is mounted (`crate::cost`).
+                println!("cost   · {}: {} each", i.component, crate::cost::Holds::of(p).said());
                 said.push(format!("unit {} · {} instructions, {} properties, {} rules, {} zones · {how}", i.component, p.instrs.len(), p.props.len(), p.rules.len(), p.zones.len()));
             }
             Err(m) => {

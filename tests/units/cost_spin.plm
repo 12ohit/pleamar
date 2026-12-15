@@ -1,0 +1,10 @@
+// A unit that never rests: a spin carries a box along while it is seen (tests/unit_cost.rs).
+library CostSpin {
+    component Piece() {
+        size: 60, 60
+        prop turn = 0
+        spin turn by 1.5
+        box { from: 0, 0; size: 60, 60; corner: 6; color: #1c2630 }
+        box { from: mod(turn * 20, 40), 20; size: 20, 20; corner: 4; color: #66aa88 }
+    }
+}

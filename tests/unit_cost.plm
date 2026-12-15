@@ -1,0 +1,11 @@
+// expect: ok
+language 0.14
+// Two units, one that never rests and one that does: what each costs (`cost`, tests/unit_cost.rs).
+scene UnitCost {
+    surface { size: 160, 80 }
+    box { from: 0, 0; size: 160, 80; color: #0b0e12 }
+    row { at: 10, 10; gap: 10
+        mount "units/cost_spin.plm" Piece() as Spinner
+        mount "units/cost_still.plm" Piece() as Still
+    }
+}
