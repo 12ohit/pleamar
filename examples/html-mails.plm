@@ -1,0 +1,30 @@
+// Several documents in a list, each as tall as it comes out: the HTML of each comes from a model's
+// text, and each one is a component with a `measure` of its own, so that the column gives each
+// mail the room it measured (`page.height`, 0 until its document is ready) and the ones under it
+// move down as they arrive. The same would be a chat of mails.
+//
+// `pleamar --scene examples/html-mails.plm`
+language 0.12
+
+scene HtmlMails {
+    surface { size: 440, 560; kind: window; title: "pleamar · mails in a list" }
+
+    model mails max 8 { body: text }
+
+    component Mail(body: text) {
+        size: 400, page.height
+        measure page
+        image doc = html from body
+        box { from: 0, 0; size: 400, page.height; corner: 8; color: #ffffff }
+        image doc { at: 0, 0; size: 400, 0; measure: page }
+    }
+
+    box { from: 0, 0; size: 440, 560; color: #e9ecef }
+    column list {
+        at: 20, 20
+        gap: 12
+        for r in mails {
+            Mail(r.body)
+        }
+    }
+}

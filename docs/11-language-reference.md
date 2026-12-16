@@ -1048,6 +1048,21 @@ beyond that it is cut there and `m.height` is where. A scene sizes its card with
 or shows only the first part and offers the rest:
 `size: 416, if(all, 0, min(m.height, 420))`.
 
+**In a list, each with its own height.** A `measure` is one per name, so a list of mails (a chat's)
+gives each its own by making each a component, whose copies each have theirs; the column then
+gives every mail the room it measured, and the ones under it move down as each is made
+(`examples/html-mails.plm`):
+
+```
+component Mail(body: text) {
+    size: 400, page.height
+    measure page
+    image doc = html from body
+    image doc { at: 0, 0; size: 400, 0; measure: page }
+}
+column list { gap: 12;  for r in mails { Mail(r.body) } }
+```
+
 **Links.** A press on a link of the document, one of its `<a href="…">`, goes to the scene
 as a press on a link of a markdown text does: the logic hears `on("link", function(href) … end)`
 with the address as the document wrote it, and a scene that declares `event link` runs its
