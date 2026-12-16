@@ -4137,7 +4137,10 @@ pub fn run(
                     }
                     if let Some((k, o, _)) = drag.take() {
                         released = Some(k);
-                        release_caught = std::mem::take(&mut caught_glide);
+                        // A press that caught a gliding list is only that, not a tap; but dragged on from
+                        // there it is a drag, and its zone hears it end as it heard it move (a page drawn
+                        // by its edge, let go, goes back: else it stayed where the finger left it).
+                        release_caught = std::mem::take(&mut caught_glide) && !drag_far;
                         drag_ended = Some((o, pointer.or(pointer_seen).unwrap_or(o)));
                         if drag_far {
                             thrown = fling_speed(&drag_trail, now).map(|v| (k, o, v));
