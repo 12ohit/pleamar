@@ -988,6 +988,28 @@ scene Avatar {
 }
 ```
 
+**A canvas the logic draws on: `canvas "hero", W, H`** instead of `file`. A
+picture that starts empty and that the logic paints pixel by pixel, from
+memory (the `canvas` table, §10: `canvas.new`, `canvas.set`, `canvas.line`,
+`canvas.fill`…). What it shows is the **sheet**: every frame side by side in one
+row, each the layers of that frame laid over each other. As with `pixels`, each
+pixel stays a sharp square, and `W, H` is the size it is drawn at, a whole number
+of times the canvas's own (a canvas of 4 frames of 16 × 16 is 64 × 16 and is
+declared at 256 × 64). `cell:` picks one frame, as with any sheet. Until the
+logic makes it with `canvas.new` (or `canvas.load`), the image is empty. A change
+costs no file and no PNG: the pixels go from the logic to the card as they are, and
+many changes in one turn of the logic are one redraw. The name is the
+canvas's (letters, digits, `_` and `-`), and it belongs to the whole program: pick one
+no other scene uses.
+
+```plm
+scene Sketch {
+    surface { size: 280, 100 }
+    image hero = canvas "hero", 256, 64      // 4 frames of 16 × 16, each pixel 4 × 4
+    image hero { at: 12, 18; size: 256, 64 }
+}
+```
+
 **Live: `stream "cam"`** (0.15) instead of `file`, or a text that says
 `stream:cam`. A live source: frames another program sends —a browser's
 screencast, a camera, a video a helper decodes— painted as they come, without

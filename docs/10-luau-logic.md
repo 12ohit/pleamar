@@ -531,6 +531,64 @@ It also names the other scenes beside it whole, as its `.plm` does:
 own logic wrote or emitted them), and `emit("Bar.ping")` tells Bar. Writing
 another's is an error: tell its owner with an event.
 
+## Pixel canvases: `canvas`
+
+A picture the logic draws on, pixel by pixel. The scene declares it —`image hero = canvas "hero", 256, 64`, see *Pixel art* in the language reference— and the logic makes it and paints it through the global table `canvas`. What is seen is the **sheet**: every frame side by side, each pixel a sharp square. Nothing is written to a file until you ask, and no PNG is made or read to show a change: calls are cheap enough to draw a stroke as the mouse moves, and the many a turn makes are one redraw.
+
+`name` is the canvas's name. `x` and `y` count from 0 at the top left; frames and layers count from 1, as Luau does. A colour is `"#rgb"`, `"#rgba"`, `"#rrggbb"` or `"#rrggbbaa"`; transparent is `"#0000"`, or `nil` where a colour is optional.
+
+| call | what it does |
+|---|---|
+| `canvas.new(name, w, h [, frames])` | Makes it, or makes it again: all transparent, one layer, frame 1 and layer 1 current. At most 512 × 512 a frame and 64 frames |
+| `canvas.size(name)` | `w, h, frames, layers` (`nil` if there is none) |
+| `canvas.frame(name [, k])`, `canvas.layer(name [, k])` | The current frame or layer: sets it if given, and answers it |
+| `canvas.add_frame(name [, copy_of])` | A frame at the end, empty or a copy of another; answers its number |
+| `canvas.remove_frame(name, k)`, `canvas.move_frame(name, k, to)` | |
+| `canvas.add_layer(name)`, `canvas.remove_layer(name, k)` | A layer over all the others (its number is answered); one layer always stays |
+| `canvas.show_layer(name, k, shown)` | Hidden layers are neither drawn nor saved |
+| `canvas.set(name, x, y, color)` | One pixel of the current frame and layer; `nil` or `"#0000"` erases it |
+| `canvas.get(name, x, y [, all])` | The pixel of the current layer as `"#rrggbbaa"`; with `all`, what the frame shows there; `nil` off the canvas |
+| `canvas.line(name, x0, y0, x1, y1, color)` | Both ends are drawn |
+| `canvas.rect(name, x, y, w, h, color [, filled])` | |
+| `canvas.fill(name, x, y, color)` | Fills what touches that pixel by its sides and has exactly its colour |
+| `canvas.clear(name [, color])` | The current layer of the current frame |
+| `canvas.mark(name)` | Keeps an undo point: all the canvas, frames and layers. Up to 100 |
+| `canvas.undo(name)`, `canvas.redo(name)` | `true` if there was one |
+| `canvas.save(name, path [, "sheet" \| "frame"])` | Writes a PNG of the sheet (the default, and a `name.json` beside it: `{"w", "h", "frames", "fps"}`) or of the current frame. Answers the path |
+| `canvas.load(name, path_or_png [, frames])` | Reads a PNG as a sheet of `frames` across (or what its `.json` says, or 1), one layer. What it is given can be the bytes of a PNG |
+| `canvas.png(name [, "sheet" \| "frame"])` | The bytes of that PNG, to send somewhere |
+
+A path is relative to the scene's folder, or a full path inside it: not outside, and no `..`. `canvas.save` needs `services: "files.write"` in the scene's `permissions`, and `canvas.load` from a file `services: "files"`; drawing needs nothing. A saved PNG holds the visible layers already laid flat, so it is the same file `pixels "hero.png"` plays: `cell: floor(time * 6), 4`.
+
+To draw by hand, a zone over the picture says where the mouse is, and the logic joins the points with a line. The scene (`k` is how many screen pixels a canvas pixel is: 4 here):
+
+```plm
+scene Paint {
+    surface { size: 200, 120 }
+    event paint(x, y) ->
+    event lift
+    image hero = canvas "hero", 160, 160
+    image hero { at: 20, 0; size: 160, 160 }
+    zone box pad { from: 20, 0; size: 160, 160; cursor: crosshair }
+    on press pad { emit paint(floor(local.x / 4), floor(local.y / 4)) }
+    on drag pad { emit paint(floor(local.x / 4), floor(local.y / 4)) }
+    on release pad { emit lift }
+}
+```
+
+and the logic:
+
+```lua
+canvas.new("hero", 40, 40)
+local lx, ly
+on("paint", function(p)
+    if lx == nil then canvas.mark("hero") end        -- one undo point for each stroke
+    canvas.line("hero", lx or p.x, ly or p.y, p.x, p.y, "#e04040")
+    lx, ly = p.x, p.y
+end)
+on("lift", function() lx, ly = nil, nil end)         -- the scene tells when the mouse is let go
+```
+
 ## Permissions
 
 The sandbox closes off `io` and `os`; what stays open to the system is `run`, `spawn` and the services, and **each scene declares which ones it uses**, in its `.plm`:

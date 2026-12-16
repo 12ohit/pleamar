@@ -57,8 +57,11 @@ mod language;
 mod logic;
 #[cfg(feature = "luau")]
 mod logic_luau;
+#[cfg(feature = "luau")]
+mod logic_canvas;
 mod permissions;
 mod picture;
+mod pixel;
 mod stream;
 mod html;
 mod microphone;

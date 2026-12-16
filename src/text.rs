@@ -1222,6 +1222,19 @@ impl Typesetter {
         if name.starts_with("thumbnails:") || name.starts_with("capture:") {
             return self.load_frame(name, size, self.live_px(size), into);
         }
+        // `image hero = canvas "hero", 256, 64`: the pixels the logic draws, straight from memory (`crate::pixel`):
+        // the sheet of its frames, each pixel a sharp square.
+        if let Some(key) = name.strip_prefix("canvas:") {
+            let (w, h, raw) = crate::pixel::sheet(key)?;
+            let (px, _) = self.image_px(None, size, LIVE_BUDGET);
+            let slot = match into {
+                Some(s) if s.page == 0 && (s.width, s.height) == px => s,
+                _ => self.reserve_live(px.0, px.1)?,
+            };
+            let rgba = fit_decoded(image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, raw)?), px, true);
+            self.upload(slot, rgba);
+            return Some(slot);
+        }
         // `image me = data "me"`: the bytes the logic handed over, from memory.
         // Room first, then the decoding: with no room the picture is not drawn yet (a rebuild
         // will), and decoding it then was tens of milliseconds for nothing.
@@ -1665,6 +1678,8 @@ pub struct Texts {
     live_version: HashMap<(String, (u32, u32)), String>,
     /// The last thing each live image showed, while the new one arrives.
     last_live: HashMap<usize, AtlasSlot>,
+    /// The live images of the scene that say a canvas (`canvas:name`): pixel art, drawn as sharp squares.
+    canvases: HashSet<usize>,
     pub pending_upload: Vec<(AtlasSlot, Vec<u8>)>,
     /// The letters' atlas's (one byte a pixel), and the rows of each atlas the card has to have.
     pub pending_masks: Vec<(AtlasSlot, Vec<u8>)>,
@@ -1888,7 +1903,7 @@ impl Texts {
     }
 
     fn new(to_workshop: Sender<Job>) -> Self {
-        Texts { to_workshop, layouts: HashMap::new(), came: 0, came_before: 0, layouts_full: LAYOUTS_KEPT, requested: HashMap::new(), asked: 0, last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: InUse::default(), recording: None, layouts_made: 0, unrecorded: Vec::new(), exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), needed: HashSet::new(), ahead: HashSet::new(), delivered: false, over: false }
+        Texts { to_workshop, layouts: HashMap::new(), came: 0, came_before: 0, layouts_full: LAYOUTS_KEPT, requested: HashMap::new(), asked: 0, last: HashMap::new(), images: Vec::new(), animations: Vec::new(), sources: Vec::new(), live: HashMap::new(), live_requested: HashSet::new(), live_version: HashMap::new(), last_live: HashMap::new(), canvases: HashSet::new(), pending_upload: Vec::new(), pending_masks: Vec::new(), used: 1, mask_used: 1, pending_fit: Vec::new(), pending_pictures: Vec::new(), dropped_pictures: Vec::new(), pictures: HashSet::new(), unseen: HashMap::new(), generation: 0, scale: 1.0, working: InUse::default(), recording: None, layouts_made: 0, unrecorded: Vec::new(), exhausted: false, rebuilding: false, too_large: None, height: ATLAS_SIZE, most: ATLAS_SIZE, boxed: HashMap::new(), sheets: HashMap::new(), arrived: Arrived::default(), needed: HashSet::new(), ahead: HashSet::new(), delivered: false, over: false }
     }
 
     pub fn scale(&self) -> f32 {
@@ -1932,7 +1947,12 @@ impl Texts {
     /// Whether that image is pixel art (`pixels "…"`): drawn bigger, each of
     /// its pixels stays a square.
     pub fn is_pixel_art(&self, k: usize) -> bool {
-        matches!(self.sources.get(k), Some((ImageSource::Pixels(_), _)))
+        match self.sources.get(k) {
+            Some((ImageSource::Pixels(_), _)) => true,
+            // A canvas the logic draws on (`canvas:` is what its text says: see `image`).
+            Some((ImageSource::Live(_), _)) => self.canvases.contains(&k),
+            _ => false,
+        }
     }
 
     /// New scene or new scale: new atlas. What came before stops being valid, and
@@ -2444,6 +2464,11 @@ impl Texts {
             return self.images.get(k).copied().flatten();
         };
         let (name, size) = (texts.get(t.0 as usize).filter(|n| !n.is_empty())?.clone(), *size);
+        if name.starts_with("canvas:") {
+            self.canvases.insert(k);
+        } else if !self.canvases.is_empty() {
+            self.canvases.remove(&k);
+        }
         self.live_image(k, &name, size)
     }
 

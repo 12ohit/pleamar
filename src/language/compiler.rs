@@ -4256,6 +4256,24 @@ impl<'a> Compiler<'a> {
                             }
                         };
                         ImageSource::Live(t)
+                    } else if c.word("canvas") {
+                        // `canvas "hero", 256, 64`: a pixel canvas the logic draws on (`canvas.new` and the rest
+                        // of the `canvas` table), painted from memory. Underneath, a live text, `·canvas.hero`, that
+                        // the logic sets to `canvas:hero?version` at each change.
+                        let key = c.string()?;
+                        if !crate::pixel::valid_name(&key) {
+                            return c.error(format!("a canvas's name is letters, digits, _ and -, up to 64: \"{key}\" is not one"));
+                        }
+                        let full = format!("·canvas.{key}");
+                        let t = match self.texts.get(&full) {
+                            Some(t) => *t,
+                            None => {
+                                let t = self.e.live_text(interned(&full), &format!("canvas:{key}?0"));
+                                self.texts.insert(full, t);
+                                t
+                            }
+                        };
+                        ImageSource::Live(t)
                     } else if c.word("stream") {
                         // `stream "cam"` (0.15): a live source's frames (`stream.open` in the logic).
                         // Underneath, a live text that says `stream:cam`, and the facts the render
@@ -4306,7 +4324,7 @@ impl<'a> Compiler<'a> {
                             None => return self.unknown(&c, "no text", &t, self.texts.keys().collect()),
                         }
                     } else {
-                        return c.error("an image is `icon \"name\"`, `file \"path\"`, `pixels \"path\"`, `data \"name\"`, `stream \"name\"`, `from some_text` or `html from some_text`");
+                        return c.error("an image is `icon \"name\"`, `file \"path\"`, `pixels \"path\"`, `data \"name\"`, `canvas \"name\"`, `stream \"name\"`, `from some_text` or `html from some_text`");
                     };
                     let (w, h) = if matches!(source, ImageSource::Html(..)) {
                         c.expect_end()?;

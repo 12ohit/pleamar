@@ -121,6 +121,31 @@ declare sound: {
 	load: (file: string) -> (),
 	volume: (v: number) -> (),
 }
+
+declare canvas: {
+	new: (name: string, w: number, h: number, frames: number?) -> (),
+	size: (name: string) -> (number?, number?, number?, number?),
+	frame: (name: string, k: number?) -> number,
+	layer: (name: string, k: number?) -> number,
+	add_frame: (name: string, copy_of: number?) -> number,
+	remove_frame: (name: string, k: number) -> (),
+	move_frame: (name: string, k: number, to: number) -> (),
+	add_layer: (name: string) -> number,
+	remove_layer: (name: string, k: number) -> (),
+	show_layer: (name: string, k: number, shown: boolean) -> (),
+	set: (name: string, x: number, y: number, color: string?) -> (),
+	get: (name: string, x: number, y: number, all: boolean?) -> string?,
+	line: (name: string, x0: number, y0: number, x1: number, y1: number, color: string?) -> (),
+	rect: (name: string, x: number, y: number, w: number, h: number, color: string?, filled: boolean?) -> (),
+	fill: (name: string, x: number, y: number, color: string?) -> (),
+	clear: (name: string, color: string?) -> (),
+	mark: (name: string) -> (),
+	undo: (name: string) -> boolean,
+	redo: (name: string) -> boolean,
+	save: (name: string, path: string, what: ("sheet" | "frame")?) -> string,
+	load: (name: string, path_or_png: string, frames: number?) -> (),
+	png: (name: string, what: ("sheet" | "frame")?) -> string,
+}
 "#;
 
 fn lua_name(s: &str) -> bool {

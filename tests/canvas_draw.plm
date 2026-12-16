@@ -1,0 +1,13 @@
+// expect: ok
+language 0.15
+// A pixel canvas the logic draws on (tests/canvas_draw.rs): four frames of 10 × 10 drawn at 160 × 40 (each
+// pixel a square of 4), and `copy`, made from the first one's PNG, under it.
+scene CanvasDraw {
+    surface { size: 200, 100 }
+    event draw ->
+    box { from: 0, 0; size: 200, 100; color: #202020 }
+    image hero = canvas "hero", 160, 40
+    image hero { at: 20, 8; size: 160, 40 }
+    image copy = canvas "copy", 160, 40
+    image copy { at: 20, 54; size: 160, 40 }
+}
