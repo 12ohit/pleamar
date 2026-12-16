@@ -2350,6 +2350,26 @@ pub struct Effects {
     /// One of the scene's own shaders, over what the group holds: it reads it
     /// with `inside(s, at)` and returns what is seen instead.
     pub shader: Option<GroupShader>,
+    /// `pixel: 2, outline #1c1a1d, levels 6`: what it holds drawn as pixel art in its own
+    /// coordinates, and that picture moved, turned and scaled whole (`PixelArt`).
+    pub pixel: Option<Box<PixelArt>>,
+}
+
+/// `pixel: cell, outline color, levels n` on a group: what it holds is painted, in the
+/// group's own coordinates (before its own transform and its ancestors'), into a small
+/// picture of `size:` divided by `cell` texels; each texel is filled or empty, never half; and
+/// that picture is drawn with the group's whole transform, each texel a sharp square.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct PixelArt {
+    /// Local units per texel.
+    pub cell: Expr,
+    /// The group's `size:`: the box the texels cover, from its 0, 0.
+    pub size: Point,
+    /// A ring one texel wide round what is filled, outside it.
+    pub outline: Option<Color>,
+    /// Levels per colour channel (2 or more); none, the colours as they are.
+    pub levels: Option<Expr>,
 }
 
 /// `shader: rain, 0.8, open`: which one, its numbers, and the time if it reads it.

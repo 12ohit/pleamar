@@ -110,6 +110,9 @@ pub struct DrawList {
     pub views: Vec<[f32; 4]>,
     clips_warned: bool,
     effects_warned: bool,
+    /// Inside a `pixel:` group, while it is walked: how many clips were open outside it, and
+    /// the box of its texels, in its own units (`element`).
+    pixel_inside: Option<(usize, [f32; 4])>,
     /// The seconds the render has been running, and when each event last
     /// happened (−1: never): what the particles are worked out from.
     pub clock: f32,
@@ -741,6 +744,9 @@ impl PreviousFrame {
             && self.stops.len() == d.stops.len()
             && self.elements.len() == d.elements.len()
             && self.offscreen_groups == d.offscreen_groups;
+        // What a `pixel:` group holds is not where it is drawn: its own units, painted into its
+        // picture. Its changes are its element's (whose number is what it holds), never its own boxes.
+        let inner = pixel_spans(&d.offscreen_groups, &d.elements);
         if known {
             let same_stops = c.stops.is_empty();
             // A shape changes if its numbers change, or if it is a path and the points have changed.
@@ -753,7 +759,7 @@ impl PreviousFrame {
             for m in &c.moved {
                 moved[m.elements.start / PER_ELEMENT..m.elements.end / PER_ELEMENT].fill(true);
                 shape_changed[m.shapes.start / PER_SHAPE..m.shapes.end / PER_SHAPE].fill(true);
-                if m.bounds[2] > m.bounds[0] && m.bounds[3] > m.bounds[1] {
+                if m.bounds[2] > m.bounds[0] && m.bounds[3] > m.bounds[1] && !in_spans(&inner, m.elements.start / PER_ELEMENT) {
                     rects.push(m.bounds);
                     self.changed_of.push((m.elements.start / PER_ELEMENT) as u32);
                 }
@@ -774,7 +780,7 @@ impl PreviousFrame {
             }
             let changed = |k: f32| k >= 0.0 && shape_changed.get(k as usize).copied().unwrap_or(true);
             let mut look = |k: usize, change: bool| {
-                if moved.get(k) == Some(&true) {
+                if moved.get(k) == Some(&true) || in_spans(&inner, k) {
                     return;
                 }
                 let (a, b) = (&self.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT], &d.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT]);
@@ -818,7 +824,7 @@ impl PreviousFrame {
             join_near(rects, &mut self.changed_of, pieces);
         }
         if spliced {
-            self.spliced_rects(d, c, rects);
+            self.spliced_rects(d, c, rects, &inner);
         }
         // Only what differs is copied: the rest is the same already.
         fn take(old: &mut Vec<f32>, new: &[f32], runs: &[Range<usize>]) {
@@ -850,7 +856,7 @@ impl PreviousFrame {
     /// What `changed_rects` says when there are more elements, or fewer, and the drawing knows which
     /// pieces were made again (`Changes::remade`): where what is not the same in each was and is, and
     /// the boxes of what moved.
-    fn spliced_rects(&mut self, d: &DrawList, c: &Changes, rects: &mut Vec<[f32; 4]>) {
+    fn spliced_rects(&mut self, d: &DrawList, c: &Changes, rects: &mut Vec<[f32; 4]>, inner: &[Range<u32>]) {
         // Past these, what differs in a piece is one box before and one now.
         const FEW: usize = 8;
         let mut push = |b: [f32; 4]| {
@@ -858,11 +864,15 @@ impl PreviousFrame {
                 rects.push(b);
             }
         };
-        c.moved.iter().for_each(|m| push(m.bounds));
+        c.moved.iter().filter(|m| !in_spans(inner, m.elements.start / PER_ELEMENT)).for_each(|m| push(m.bounds));
         let (shapes, elements) = (&self.shapes, &self.elements);
         let was = |k: usize| &elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT];
         let is = |k: usize| &d.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT];
-        let bounds = |e: &[f32]| [e[4], e[5], e[6], e[7]];
+        // (What a `pixel:` group holds, before and now, has no box of the scene's: see `changed_rects`.)
+        let inner_was = pixel_spans(&self.offscreen_groups, elements);
+        let no_box = [0.0f32; 4];
+        let was_box = |k: usize| if in_spans(&inner_was, k) { no_box } else { let e = was(k); [e[4], e[5], e[6], e[7]] };
+        let is_box = |k: usize| if in_spans(inner, k) { no_box } else { let e = is(k); [e[4], e[5], e[6], e[7]] };
         for (before, now) in c.remade.iter().flatten() {
             let (mut a, mut b) = (before.start..before.end.min(elements.len() / PER_ELEMENT), now.clone());
             while !a.is_empty() && !b.is_empty() && same_element(was(a.start), is(b.start), shapes, &d.shapes) {
@@ -875,15 +885,15 @@ impl PreviousFrame {
                 let differ: Vec<(usize, usize)> = a.clone().zip(b.clone()).filter(|(i, j)| !same_element(was(*i), is(*j), shapes, &d.shapes)).collect();
                 if differ.len() <= FEW {
                     for (i, j) in differ {
-                        push(bounds(was(i)));
-                        push(bounds(is(j)));
+                        push(was_box(i));
+                        push(is_box(j));
                     }
                     continue;
                 }
             }
             let all = |of: &mut dyn Iterator<Item = [f32; 4]>| of.filter(|b| b[2] > b[0] && b[3] > b[1]).fold(None, |r, b| Some(union(r, b)));
-            all(&mut a.map(|k| bounds(was(k)))).into_iter().for_each(&mut push);
-            all(&mut b.map(|k| bounds(is(k)))).into_iter().for_each(&mut push);
+            all(&mut a.map(was_box)).into_iter().for_each(&mut push);
+            all(&mut b.map(is_box)).into_iter().for_each(&mut push);
         }
         // (Under which glass each is, nobody says: what came before it in the list may be gone.)
         self.changed_of.resize(rects.len(), 0);
@@ -1755,6 +1765,66 @@ struct Fx {
     affine: Affine,
     /// A shader of the scene's over what it holds: its number, its eight numbers, the time.
     shader: Option<(u32, [f32; 8], f32)>,
+    /// `pixel:`: what it holds is painted apart, in its own coordinates (see `PixelFx`).
+    pixel: Option<PixelFx>,
+}
+
+/// A group drawn as pixel art (`pixel:`), as this frame says. What it holds is made with no
+/// transform but its own children's —in the group's own units— and painted, on the card, into
+/// a picture of `texels`, one texel every `cell` units (`Gpu::pixel_prepare`); the group is that
+/// picture, drawn with the group's whole transform (`affine` of its `Fx`), each texel a sharp
+/// square, one more all round for the outline.
+#[derive(Clone, Copy, PartialEq)]
+struct PixelFx {
+    cell: f32,
+    texels: (u32, u32),
+    outline: Option<[f32; 3]>,
+    /// Levels per channel, 0 none.
+    levels: f32,
+    /// How many clips were open outside it: what is inside is cut only by its own.
+    clip_floor: usize,
+}
+
+/// The most texels a side of a `pixel:` group has: more is not pixel art.
+const PIXEL_MOST: f32 = 1024.0;
+/// The picture number of a `pixel:` group's element (`picture_marks`): below the workshop's
+/// own and the documents' and live sources' (`html::PAGE_BASE`, `stream::PAGE_BASE`); which
+/// picture it is, the element says (`pixel_key_of`).
+pub const PIXEL_PAGE: u32 = 0x00C0_0000;
+/// In `glass3.w` of a `pixel:` group's element, which no picture uses: it is one.
+const PIXEL_MARK: f32 = 7.0;
+
+/// Whether an element is the one that draws a `pixel:` group.
+fn is_pixel_art(e: &[f32]) -> bool {
+    e[0] == 1.0 && e[59] == PIXEL_MARK
+}
+
+/// Which picture of the `pixel:` cache an element draws: what its group held, in a number
+/// (`DrawList::pixel_key`), kept in four slots of sixteen bits.
+fn pixel_key_of(e: &[f32]) -> u64 {
+    (0..4).fold(0u64, |k, i| k | ((e[52 + i] as u64 & 0xffff) << (16 * i)))
+}
+
+/// The spans of the `pixel:` groups of a list: what each holds, never painted where it is but
+/// into its picture. Sorted, as the groups are.
+fn pixel_spans(groups: &[(Range<u32>, usize)], elements: &[f32]) -> Vec<Range<u32>> {
+    groups
+        .iter()
+        .filter(|(span, _)| elements.get(span.end as usize * PER_ELEMENT..(span.end as usize + 1) * PER_ELEMENT).is_some_and(is_pixel_art))
+        .map(|(span, _)| span.clone())
+        .collect()
+}
+
+/// The box of a `pixel:` group's texels, in its own units: what is made outside it is not seen.
+fn pixel_frame(p: &PixelFx) -> [f32; 4] {
+    [0.0, 0.0, p.texels.0 as f32 * p.cell, p.texels.1 as f32 * p.cell]
+}
+
+/// Whether element `k` is inside one of these spans.
+fn in_spans(spans: &[Range<u32>], k: usize) -> bool {
+    let k = k as u32;
+    let at = spans.partition_point(|r| r.end <= k);
+    spans.get(at).is_some_and(|r| r.contains(&k))
 }
 
 struct OpenBody {
@@ -2376,10 +2446,16 @@ impl DrawList {
     /// The boxes (in the scene's plane) where these pictures of their own are drawn now: what a
     /// live source's new frame changes, and nothing else.
     pub fn picture_boxes(&self, pages: &[u32]) -> Vec<[f32; 4]> {
+        // One inside a `pixel:` group changes the group's picture: where that is drawn.
+        let inner = pixel_spans(&self.offscreen_groups, &self.elements);
         self.picture_marks
             .iter()
             .filter(|(_, page)| pages.contains(page))
-            .filter_map(|(at, _)| self.elements.get(*at as usize * PER_ELEMENT + 4..*at as usize * PER_ELEMENT + 8))
+            .map(|(at, _)| match inner.iter().find(|r| r.contains(at)) {
+                Some(r) => r.end,
+                None => *at,
+            })
+            .filter_map(|at| self.elements.get(at as usize * PER_ELEMENT + 4..at as usize * PER_ELEMENT + 8))
             .map(|e| [e[0] - 1.0, e[1] - 1.0, e[2] + 1.0, e[3] + 1.0])
             .collect()
     }
@@ -4465,15 +4541,79 @@ impl DrawList {
         self.pilot = Some(pilot);
     }
 
+    /// What a `pixel:` group holds, in a number: its elements, the shapes, points and stops they
+    /// are made of —not where those are in their lists, which moves with anything before them— and
+    /// how it is made into pixels. The same number, the same picture: the card paints it again only
+    /// when it changes (`Gpu::pixel_prepare`), and copies of it —a face in every row— share one.
+    fn pixel_key(&self, elements: impl Iterator<Item = usize>, stops: &[f32], p: &PixelFx) -> u64 {
+        let mut h = Fnv(0xcbf29ce484222325);
+        h.f(p.cell);
+        h.u(p.texels.0 as u64 | ((p.texels.1 as u64) << 32));
+        match p.outline {
+            Some(o) => o.iter().for_each(|v| h.f(*v)),
+            None => h.u(u64::MAX),
+        }
+        h.f(p.levels);
+        let shape = |h: &mut Fnv, k: usize| {
+            let Some(s) = self.shapes.get(k * PER_SHAPE..(k + 1) * PER_SHAPE) else { return h.u(u64::MAX - 1) };
+            let path = s[0] == 4.0;
+            // (Not its tile table, which follows from the shapes, nor where its points start.)
+            for (j, v) in s.iter().enumerate().filter(|(j, _)| *j != 3 && !(path && *j == 8)) {
+                h.u(j as u64);
+                h.f(*v);
+            }
+            if path {
+                let (from, n) = (s[8].max(0.0) as usize * 2, s[10].max(0.0) as usize * 2);
+                if let Some(points) = self.points.get(from..from + n) {
+                    points.iter().for_each(|v| h.f(*v));
+                }
+            }
+        };
+        for k in elements {
+            let Some(e) = self.elements.get(k * PER_ELEMENT..(k + 1) * PER_ELEMENT) else { continue };
+            let body = e[0] == 0.0;
+            let gradient = body && e[15] > 0.5;
+            h.u(0xe1e);
+            for (j, v) in e.iter().enumerate() {
+                if !((body && j == 1) || (gradient && j == 36) || (32..36).contains(&j)) {
+                    h.f(*v);
+                }
+            }
+            if body {
+                for s in e[1] as usize..e[1] as usize + e[2].max(0.0) as usize {
+                    shape(&mut h, s);
+                }
+            }
+            for (j, r) in e[32..36].iter().enumerate().filter(|(_, r)| **r >= 0.0) {
+                h.u(0xc11 + j as u64);
+                shape(&mut h, *r as usize);
+            }
+            if gradient {
+                let (from, n) = (e[36].max(0.0) as usize * 4, e[37].max(0.0) as usize * 4);
+                if let Some(s) = stops.get(from..from + n) {
+                    s.iter().for_each(|v| h.f(*v));
+                }
+            }
+        }
+        h.0
+    }
+
     fn element(&mut self, kind: f32, bounds: [f32; 4], clips: &[(usize, [f32; 4])], fill: impl FnOnce(&mut [f32])) {
-        // What does not fall on the surface nor on any open popup does not exist.
-        let frame = element_frame(bounds, self.size, &self.views);
+        // What does not fall on the surface nor on any open popup does not exist. Inside a
+        // `pixel:` group, what falls outside its texels; and only its own clips cut it.
+        let (frame, clips) = match self.pixel_inside {
+            Some((floor, frame)) => (frame, &clips[floor.min(clips.len())..]),
+            None => (element_frame(bounds, self.size, &self.views), clips),
+        };
         let mut c = [bounds[0].max(frame[0]), bounds[1].max(frame[1]), bounds[2].min(frame[2]), bounds[3].min(frame[3])];
         for (_, r) in clips {
             c = [c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[2]), c[3].min(r[3])];
         }
         let source = self.placing.next.take();
         if c[2] <= c[0] || c[3] <= c[1] {
+            // (Lost outside a `pixel:` group's texels, not the surface's: what `Placing` knows of
+            // being lost is the surface's, so that piece is made again rather than placed again.)
+            self.placing.fixed |= self.pixel_inside.is_some();
             let on_pixels = match source {
                 Some(Source::Glyph(..)) => true,
                 Some(Source::Flat(..) | Source::Body(_)) => self.placing.shapes.last().is_some_and(|s| s.1 != u32::MAX),
@@ -5185,6 +5325,11 @@ impl DrawList {
         let &Walk { instrs, c, texts, field, plan, copying } = w;
         let (asleep, sequence, closes, emitters_before) = (&plan.asleep, &plan.sequence, &plan.closes, &plan.emitters_before);
         let Under { transforms, clips, groups: opacity_groups } = under;
+        // Started inside a `pixel:` group (a piece of it made again alone): what it makes is its.
+        self.pixel_inside = opacity_groups.iter().rev().find_map(|g| match g {
+            OpacityGroup::Layer { fx: Some(Fx { pixel: Some(p), .. }), .. } => Some((p.clip_floor, pixel_frame(p))),
+            _ => None,
+        });
         let mut placed_stops: Vec<f32> = std::mem::take(&mut self.stops);
         // A text's effects, waiting for the text they belong to.
         let mut text_fx: Option<&TextFx> = None;
@@ -5276,6 +5421,7 @@ impl DrawList {
                     if !whole {
                         // Loose instructions that now lead into a stretch they jumped over.
                         self.stops = placed_stops;
+                        self.pixel_inside = None;
                         return None;
                     }
                     if let Some(o) = open_loose.take() {
@@ -5505,8 +5651,14 @@ impl DrawList {
                 texts_named(i, tip, &mut named);
             }
             let hidden = opacity_groups.iter().any(|g| matches!(g, OpacityGroup::Hidden));
-            // What multiplies each element: the groups that have no layer of their own.
-            let mult: f32 = opacity_groups.iter().map(|g| if let OpacityGroup::Multiply(a) = g { *a } else { 1.0 }).product();
+            // What multiplies each element: the groups that have no layer of their own. Inside a
+            // `pixel:` group, only those inside it: the rest weigh the picture it becomes, not what
+            // it holds (a fade outside would empty its texels below half).
+            let own_groups = match self.pixel_inside {
+                Some(_) => &opacity_groups[opacity_groups.iter().rposition(|g| matches!(g, OpacityGroup::Layer { fx: Some(Fx { pixel: Some(_), .. }), .. })).map_or(0, |k| k + 1)..],
+                None => &opacity_groups[..],
+            };
+            let mult: f32 = own_groups.iter().map(|g| if let OpacityGroup::Multiply(a) = g { *a } else { 1.0 }).product();
             // And what the groups with a layer of their own take away when they
             // blend it: a glass fading inside one is seen that much less (its
             // blur region kept for the whole fade, #39).
@@ -5555,6 +5707,41 @@ impl DrawList {
                             continue;
                         }
                     }
+                    // `pixel:`: what it holds is made in its own units —no transform but its
+                    // children's, no clip but its own, no opacity from outside— and becomes a
+                    // picture of its own (`Gpu::pixel_prepare`), whatever the number of layers.
+                    if let Some(px) = fx.pixel.as_deref() {
+                        let inside_layer = opacity_groups.iter().any(|g| matches!(g, OpacityGroup::Layer { .. }));
+                        let cell = px.cell.eval(c);
+                        let cell = if cell.is_finite() { cell.max(0.05) } else { 1.0 };
+                        let (w, h) = (px.size.0.eval(c), px.size.1.eval(c));
+                        let p = (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then(|| PixelFx {
+                            cell,
+                            texels: ((w / cell).ceil().clamp(1.0, PIXEL_MOST) as u32, (h / cell).ceil().clamp(1.0, PIXEL_MOST) as u32),
+                            outline: px.outline.as_ref().map(&color),
+                            levels: px.levels.as_ref().map_or(0.0, |e| e.eval(c).round().clamp(0.0, 256.0)),
+                            clip_floor: clips.len(),
+                        });
+                        let g = match p {
+                            _ if a <= 0.001 => OpacityGroup::Hidden,
+                            None => OpacityGroup::Hidden,
+                            // (Inside a layer —the compiler does not let it— it is drawn as it is.)
+                            Some(_) if inside_layer => OpacityGroup::Multiply(a),
+                            Some(p) => {
+                                let fx = Fx { blur: 0.0, glow: (0.0, 0.0, None), tone: [1.0, 1.0, 1.0, 0.0], mask: (0.0, [0.0; 4]), mode: 0, affine, shader: None, pixel: Some(p) };
+                                transforms.push(Affine::IDENTITY);
+                                // (What is inside does not move with what is outside: never placed again by it.)
+                                self.placing.fixed = true;
+                                self.pixel_inside = Some((p.clip_floor, pixel_frame(&p)));
+                                OpacityGroup::Layer { alpha: a, index: self.offscreen_groups.len(), first_element: self.element_count(), fx: Some(fx) }
+                            }
+                        };
+                        if let OpacityGroup::Layer { first_element, .. } = g {
+                            self.offscreen_groups.push((first_element as u32..first_element as u32, 0));
+                        }
+                        opacity_groups.push(g);
+                        continue;
+                    }
                     let inside_layer = opacity_groups.iter().any(|g| matches!(g, OpacityGroup::Layer { .. }));
                     let full = self.offscreen_groups.len() >= MAX_LAYERS;
                     if full && !std::mem::replace(&mut self.effects_warned, true) {
@@ -5595,6 +5782,7 @@ impl DrawList {
                             mode: fx.mode,
                             affine,
                             shader,
+                            pixel: None,
                         };
                         // Effects that, right now, do nothing —a window with the
                         // keyboard at full colour, a glow that has gone out— need
@@ -5724,6 +5912,35 @@ impl DrawList {
                         };
                         self.asides.blends |= index < layers_before;
                         self.offscreen_groups[index].0 = first_element as u32..end_there as u32;
+                        // A `pixel:` group: back to the transform and the clips outside it, and the
+                        // picture of what it held drawn whole, with the group's transform.
+                        if let Some((f, p)) = fx.and_then(|f| Some((f, f.pixel?))) {
+                            transforms.pop();
+                            self.pixel_inside = None;
+                            self.placing.fixed = true;
+                            if outside.is_empty() && own.is_empty() {
+                                continue;
+                            }
+                            let key = self.pixel_key(outside.chain(own), &placed_stops, &p);
+                            let outer: f32 = opacity_groups.iter().map(|g| if let OpacityGroup::Multiply(a) = g { *a } else { 1.0 }).product();
+                            let (tw, th) = (p.texels.0 as f32 + 2.0, p.texels.1 as f32 + 2.0);
+                            let at = self.element_count();
+                            self.sprite([-p.cell, -p.cell, tw * p.cell, th * p.cell], [0.0, 0.0, tw, th], alpha * outer, None, false, true, f.affine, clips);
+                            if self.element_count() > at {
+                                let e = &mut self.elements[at * PER_ELEMENT..(at + 1) * PER_ELEMENT];
+                                e[1] = 1.0;
+                                for i in 0..4 {
+                                    e[52 + i] = ((key >> (16 * i)) & 0xffff) as f32;
+                                }
+                                (e[56], e[57], e[58], e[59]) = (tw, th, p.levels, PIXEL_MARK);
+                                // (A picture is tinted only with `header.z`: these say its outline.)
+                                if let Some(o) = p.outline {
+                                    e[8..12].copy_from_slice(&[o[0], o[1], o[2], 1.0]);
+                                }
+                                self.picture_marks.push((at as u32, PIXEL_PAGE));
+                            }
+                            continue;
+                        }
                         // The group's box is the union of those inside.
                         let bounds = outside.chain(own).fold(None, |u, k| {
                             let e = &self.elements[k * PER_ELEMENT + 4..k * PER_ELEMENT + 8];
@@ -5820,7 +6037,8 @@ impl DrawList {
                         self.check_clipping(shape_only);
                     }
                     // A visible glass asks for what is behind to be blurred, following its silhouette.
-                    let v = glass_spec.as_ref().map_or(0.0, |v| v.amount.eval(c));
+                    // (Inside a `pixel:` group there is nothing behind to bend: no glass.)
+                    let v = glass_spec.as_ref().filter(|_| self.pixel_inside.is_none()).map_or(0.0, |v| v.amount.eval(c));
                     let lens = glass_spec.as_ref().is_some_and(|v| v.lens.is_true(c));
                     self.asides.glass |= v > 0.0;
                     if v * a * layered > GLASS_VISIBLE {
@@ -5889,7 +6107,7 @@ impl DrawList {
                     let raw = (p.stroke > 0.0 && p.kind != 4).then_some(p);
                     let p = crisp_stroke(p, tip_scale);
                     let Some(b) = p.bounds() else { continue };
-                    let v = glass_spec.as_ref().map_or(0.0, |v| v.amount.eval(c).clamp(0.0, 1.0));
+                    let v = glass_spec.as_ref().filter(|_| self.pixel_inside.is_none()).map_or(0.0, |v| v.amount.eval(c).clamp(0.0, 1.0));
                     let lens = glass_spec.as_ref().is_some_and(|v| v.lens.is_true(c));
                     self.asides.glass |= v > 0.0;
                     if v * a * layered > GLASS_VISIBLE {
@@ -6774,6 +6992,7 @@ impl DrawList {
             self.named = named;
         }
         self.stops = placed_stops;
+        self.pixel_inside = None;
         Some((next, closed))
     }
 }
@@ -7152,7 +7371,110 @@ pub struct Gpu {
     /// paints them as colour into it (`crate::stream`).
     stream_planes: std::collections::HashMap<u32, crate::stream::Planes>,
     stream_yuv: Option<crate::stream::YuvPass>,
+    /// The pictures of the `pixel:` groups, by what each holds (`DrawList::pixel_key`).
+    pixel: std::cell::RefCell<PixelCache>,
+    /// Counted each time the scene's groups are made again (`rebind`): a `pixel:` picture's is remade with them.
+    scene_epoch: u64,
+    /// How many times each picture of its own was written: a `pixel:` group holding one is painted again.
+    picture_versions: std::collections::HashMap<u32, u64>,
 }
+
+/// The `pixel:` groups' pictures (`Gpu::pixel_prepare`): each painted once for what its group
+/// holds and kept while it is drawn, so a group whose insides do not change costs one textured
+/// quad a frame, however its outside moves; and the same insides in many places, one picture.
+#[derive(Default)]
+struct PixelCache {
+    entries: std::collections::HashMap<u64, PixelPicture>,
+    /// What each `pixel:` element of the list being painted shows (by element), worked out before painting.
+    drawn: std::collections::HashMap<u32, u64>,
+    /// Counted at each painting: when each picture was last drawn.
+    paints: u64,
+    /// What turns what the group holds, painted at `PIXEL_SAMPLES` the texels, into texels.
+    resolve: Option<wgpu::RenderPipeline>,
+    /// Where what the group holds is painted first, as big as the biggest asked for.
+    raw: Option<(wgpu::Texture, wgpu::TextureView)>,
+    /// How many pictures were painted, for `PLEAMAR_PIXEL_LOG`.
+    painted: u64,
+}
+
+struct PixelPicture {
+    view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+    epoch: u64,
+    used: u64,
+    bytes: usize,
+}
+
+/// Samples a side for each texel when what a `pixel:` group holds is painted: whether a texel is
+/// filled is how much of it the group covers (half or more), and its colour is the one most of its
+/// samples agree on, so two colours meeting inside one texel never make a third (`PIXEL_RESOLVE`).
+const PIXEL_SAMPLES: u32 = 4;
+/// What the kept pictures may take before the ones drawn longest ago go.
+const PIXEL_KEPT_BYTES: usize = 48 << 20;
+/// A picture not drawn for this many paintings goes.
+const PIXEL_KEPT_PAINTS: u64 = 600;
+
+const PIXEL_RESOLVE: &str = "
+struct P { a: vec4<f32>, o: vec4<f32> };   // samples, texels x, texels y, levels · outline rgb, on
+@group(0) @binding(0) var raw: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> p: P;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let q = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(q * 2.0 - 1.0, 0.0, 1.0);
+}
+// How much of texel t the group covers (outside its texels, nothing).
+fn covered(t: vec2<i32>) -> f32 {
+    let n = i32(p.a.x);
+    if (t.x < 0 || t.y < 0 || t.x >= i32(p.a.y) || t.y >= i32(p.a.z)) { return 0.0; }
+    var sum = 0.0;
+    for (var y = 0; y < n; y++) {
+        for (var x = 0; x < n; x++) { sum += textureLoad(raw, t * n + vec2<i32>(x, y), 0).a; }
+    }
+    return sum / f32(n * n);
+}
+@fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    // One texel more all round, for the outline.
+    let t = vec2<i32>(floor(at.xy)) - vec2<i32>(1, 1);
+    let n = i32(p.a.x);
+    if (covered(t) >= 0.5) {
+        // Its colour: the one most of its samples agree on (a flat colour's are all the same;
+        // where an edge crosses it, the samples cut by the edge are mixes no other agrees with),
+        // nearest its centre on a tie. Only the solid samples vote, if there are any.
+        var solid = 0.5;
+        for (var i = 0; i < n * n; i++) {
+            if (textureLoad(raw, t * n + vec2<i32>(i % n, i / n), 0).a >= 0.95) { solid = 0.95; }
+        }
+        let mid = (f32(n) - 1.0) * 0.5;
+        var best = -1.0;
+        var rgb = vec3<f32>(0.0);
+        for (var i = 0; i < n * n; i++) {
+            let si = textureLoad(raw, t * n + vec2<i32>(i % n, i / n), 0);
+            if (si.a < solid) { continue; }
+            let ci = si.rgb / si.a;
+            var agree = 0.0;
+            for (var j = 0; j < n * n; j++) {
+                let sj = textureLoad(raw, t * n + vec2<i32>(j % n, j / n), 0);
+                if (sj.a >= solid) {
+                    let d = abs(ci - sj.rgb / sj.a);
+                    if (max(d.x, max(d.y, d.z)) <= 0.06) { agree += 1.0; }
+                }
+            }
+            let score = agree * 64.0 - length(vec2<f32>(f32(i % n), f32(i / n)) - vec2<f32>(mid));
+            if (score > best) { best = score; rgb = ci; }
+        }
+        if (p.a.w >= 2.0) {
+            let k = p.a.w - 1.0;
+            rgb = floor(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * k + 0.5) / k;
+        }
+        return vec4<f32>(rgb, 1.0);
+    }
+    if (p.o.w > 0.5) {
+        let side = max(max(covered(t + vec2<i32>(1, 0)), covered(t - vec2<i32>(1, 0))), max(covered(t + vec2<i32>(0, 1)), covered(t - vec2<i32>(0, 1))));
+        if (side >= 0.5) { return vec4<f32>(p.o.rgb, 1.0); }
+    }
+    return vec4<f32>(0.0);
+}
+";
 
 /// The card the compositor paints with, by its PCI address (`0000:01:00.0`), if
 /// it has said (see `compositor_card`).
@@ -7899,7 +8221,7 @@ impl Gpu {
         }).create_view(&Default::default());
         let no_backdrop_group = Self::build_backdrop_group(&device, &pipeline, &nothing, &nothing, &sampler);
         #[allow(unused_mut)]
-        let mut g = Gpu { _gl_instance: gl_instance, effects_off, lens, blur, blur_sampler, blur_values: crate::blur::DEFAULT_VALUES, no_backdrop_group, can_copy, own_frames: Default::default(), adapter, device, queue, format, alpha, non_blocking, pipeline, late, veil: [veil_cut, veil_add], erase, soften, pipeline_layout, user_code: wants.code.clone(), lens_image: Default::default(), built_for_image: wants.picture, built_for_glass: wants.glass, lens_epoch: 0, shapes_buffer, elements_buffer, points_buffer, stops_buffer, atlas, atlas_view, glyphs, glyphs_view, windows, windows_view, windows_dims: (1, 1, 1), #[cfg(target_os = "linux")] dmabufs: Default::default(), #[cfg(target_os = "linux")] copies: Default::default(), #[cfg(target_os = "linux")] yuv: None, #[cfg(target_os = "linux")] thumbs: Default::default(), #[cfg(target_os = "linux")] fit: None, #[cfg(target_os = "linux")] hash: None, #[cfg(target_os = "linux")] summer: None, last_submission: Default::default(), render_modifiers: Vec::new(), sampler, backdrop_sampler, capacity: (INITIAL_SHAPES * PER_SHAPE, INITIAL_ELEMENTS * PER_ELEMENT, INITIAL_POINTS, INITIAL_STOPS), limit, limit_warned: false, store_new: [true; 4], low: Default::default(), scene_group, no_layers_group, no_picture_view, pictures: Default::default(), stream_planes: Default::default(), stream_yuv: None };
+        let mut g = Gpu { _gl_instance: gl_instance, effects_off, lens, blur, blur_sampler, blur_values: crate::blur::DEFAULT_VALUES, no_backdrop_group, can_copy, own_frames: Default::default(), adapter, device, queue, format, alpha, non_blocking, pipeline, late, veil: [veil_cut, veil_add], erase, soften, pipeline_layout, user_code: wants.code.clone(), lens_image: Default::default(), built_for_image: wants.picture, built_for_glass: wants.glass, lens_epoch: 0, shapes_buffer, elements_buffer, points_buffer, stops_buffer, atlas, atlas_view, glyphs, glyphs_view, windows, windows_view, windows_dims: (1, 1, 1), #[cfg(target_os = "linux")] dmabufs: Default::default(), #[cfg(target_os = "linux")] copies: Default::default(), #[cfg(target_os = "linux")] yuv: None, #[cfg(target_os = "linux")] thumbs: Default::default(), #[cfg(target_os = "linux")] fit: None, #[cfg(target_os = "linux")] hash: None, #[cfg(target_os = "linux")] summer: None, last_submission: Default::default(), render_modifiers: Vec::new(), sampler, backdrop_sampler, capacity: (INITIAL_SHAPES * PER_SHAPE, INITIAL_ELEMENTS * PER_ELEMENT, INITIAL_POINTS, INITIAL_STOPS), limit, limit_warned: false, store_new: [true; 4], low: Default::default(), scene_group, no_layers_group, no_picture_view, pictures: Default::default(), stream_planes: Default::default(), stream_yuv: None, pixel: Default::default(), scene_epoch: 0, picture_versions: Default::default() };
         #[cfg(target_os = "linux")]
         if first.is_none() {
             g.render_modifiers = g.bgra_modifiers(ash::vk::FormatFeatureFlags::COLOR_ATTACHMENT);
@@ -9114,6 +9436,7 @@ impl Gpu {
     /// The scene's group, and one for each picture of its own: remade
     /// whenever something they bind is.
     fn rebind(&mut self) {
+        self.scene_epoch += 1;
         let group = |picture: &wgpu::TextureView| Self::build_scene_group(&self.device, &self.pipeline, &self.shapes_buffer, &self.elements_buffer, &self.points_buffer, &self.stops_buffer, &self.atlas_view, &self.glyphs_view, &self.sampler, &self.windows_view, picture);
         self.scene_group = group(&self.no_picture_view);
         let groups: Vec<(u32, wgpu::BindGroup)> = self.pictures.iter().map(|(page, (_, view, _))| (*page, group(view))).collect();
@@ -9146,6 +9469,7 @@ impl Gpu {
             self.pictures.remove(&page);
         }
         for (page, (w, h), rgba) in pending.drain(..) {
+            *self.picture_versions.entry(page).or_default() += 1;
             if self.pictures.get(&page).is_none_or(|(t, ..)| (t.width(), t.height()) != (w, h)) {
                 let (t, v) = Self::picture_texture(&self.device, (w, h));
                 let g = Self::build_scene_group(&self.device, &self.pipeline, &self.shapes_buffer, &self.elements_buffer, &self.points_buffer, &self.stops_buffer, &self.atlas_view, &self.glyphs_view, &self.sampler, &self.windows_view, &v);
@@ -9198,6 +9522,7 @@ impl Gpu {
                 let g = Self::build_scene_group(&self.device, &self.pipeline, &self.shapes_buffer, &self.elements_buffer, &self.points_buffer, &self.stops_buffer, &self.atlas_view, &self.glyphs_view, &self.sampler, &self.windows_view, &v);
                 self.pictures.insert(page, (t, v, g));
             }
+            *self.picture_versions.entry(page).or_default() += 1;
             match &f.pixels {
                 Pixels::Rgba(px) | Pixels::Bgra(px) => {
                     self.stream_planes.remove(&page);
@@ -9306,6 +9631,199 @@ impl Gpu {
     /// knows what each of them holds, and only what changed since that one was
     /// last painted is painted again; a swapchain's are unknown, and are painted whole.
     /// `of`: the element each of those boxes is of, for as many as are known (`PreviousFrame::changed_of`).
+    /// The pictures of the `pixel:` groups this list draws in `view` that are not painted yet:
+    /// what each group holds, painted in its own units at `PIXEL_SAMPLES` × `PIXEL_SAMPLES` samples
+    /// a texel with the elements' own pipeline, then made into texels (filled or empty, the colour
+    /// most of it has, the outline, the levels: `PIXEL_RESOLVE`). One already painted for the same
+    /// insides is drawn again as it is: a group that only moves, turns or fades paints nothing here.
+    fn pixel_prepare(&self, encoder: &mut wgpu::CommandEncoder, d: &DrawList, marks: &[(u32, Draw)], base: &[f32], view: [f32; 4]) {
+        let mut cache = self.pixel.borrow_mut();
+        cache.drawn.clear();
+        if !d.picture_marks.iter().any(|m| m.1 == PIXEL_PAGE) {
+            return;
+        }
+        cache.paints += 1;
+        let paints = cache.paints;
+        let uploaded = (self.capacity.1 / PER_ELEMENT) as u32;
+        let log = std::env::var_os("PLEAMAR_PIXEL_LOG").is_some();
+        for (span, _) in &d.offscreen_groups {
+            let k = span.end as usize;
+            let Some(e) = d.elements.get(k * PER_ELEMENT..(k + 1) * PER_ELEMENT).filter(|e| is_pixel_art(e)) else { continue };
+            if !(e[4] < view[2] && e[6] > view[0] && e[5] < view[3] && e[7] > view[1]) || span.end > uploaded {
+                continue;
+            }
+            // What it holds, and the pictures of their own among it as they are written now.
+            let mut key = pixel_key_of(e);
+            for (_, page) in d.picture_marks.iter().filter(|(at, page)| span.contains(at) && *page != PIXEL_PAGE) {
+                let v = self.picture_versions.get(page).copied().unwrap_or(0);
+                key = (key ^ (*page as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ v.rotate_left(17)).wrapping_mul(0xff51afd7ed558ccd);
+            }
+            cache.drawn.insert(span.end, key);
+            let epoch = self.scene_epoch;
+            if let Some(p) = cache.entries.get_mut(&key) {
+                p.used = paints;
+                if p.epoch != epoch {
+                    p.group = Self::build_scene_group(&self.device, &self.pipeline, &self.shapes_buffer, &self.elements_buffer, &self.points_buffer, &self.stops_buffer, &self.atlas_view, &self.glyphs_view, &self.sampler, &self.windows_view, &p.view);
+                    p.epoch = epoch;
+                }
+                continue;
+            }
+            let (w, h) = (e[56] as u32, e[57] as u32);
+            let (tw, th) = (w.saturating_sub(2).max(1), h.saturating_sub(2).max(1));
+            // (A card's textures go up to 8192 a side at least, but the samples need not.)
+            let n = (4096 / tw.max(th)).clamp(1, PIXEL_SAMPLES);
+            let (rw, rh) = (tw * n, th * n);
+            if cache.raw.as_ref().is_none_or(|(t, _)| t.width() < rw || t.height() < rh) {
+                let (ow, oh) = cache.raw.as_ref().map_or((0, 0), |(t, _)| (t.width(), t.height()));
+                let t = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("pixel art, sampled"),
+                    size: wgpu::Extent3d { width: rw.max(ow), height: rh.max(oh), depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let v = t.create_view(&Default::default());
+                cache.raw = Some((t, v));
+            }
+            // A surface as big as its texels, in its units, from its 0, 0, at `n` real pixels a texel.
+            let cell = (e[38] / w as f32).max(1e-4);
+            let mut u = base.to_vec();
+            (u[0], u[1], u[3], u[4], u[7]) = (tw as f32 * cell, th as f32 * cell, n as f32 / cell, 0.0, 0.0);
+            u[128] = 0.0;
+            u[136..140].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
+            u[140..144].copy_from_slice(&[0.0; 4]);
+            u[144..148].copy_from_slice(&[1.0, 1.0, 0.0, 0.0]);
+            let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("pixel art, its surface"), size: (u.len() * 4) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            self.queue.write_buffer(&uniforms, 0, bytemuck::cast_slice(&u));
+            let surface = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.pipeline.get_bind_group_layout(2),
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+            });
+            {
+                let raw = &cache.raw.as_ref().expect("made above").1;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pixel art"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: raw,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_viewport(0.0, 0.0, rw as f32, rh as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, rw, rh);
+                pass.set_bind_group(0, &self.scene_group, &[]);
+                pass.set_bind_group(1, &self.no_layers_group, &[]);
+                pass.set_bind_group(2, &surface, &[]);
+                pass.set_bind_group(3, &self.no_backdrop_group, &[]);
+                pass.set_pipeline(&self.pipeline);
+                for (range, how) in draws_of(d, std::slice::from_ref(span), uploaded, marks, None, false) {
+                    match how {
+                        Draw::Glass | Draw::Plain | Draw::Veiled => pass.draw(0..6, range),
+                        Draw::Picture(page) => {
+                            if let Some((.., group)) = self.pictures.get(&page) {
+                                pass.set_bind_group(0, group, &[]);
+                                pass.draw(0..6, range);
+                                pass.set_bind_group(0, &self.scene_group, &[]);
+                            }
+                        }
+                        Draw::Particles(count) => {
+                            if let Some([particles, ..]) = self.late.get() {
+                                pass.set_pipeline(particles);
+                                pass.draw(0..6, range.start * PARTICLE_SLOTS..range.start * PARTICLE_SLOTS + count);
+                                pass.set_pipeline(&self.pipeline);
+                            }
+                        }
+                        // (Nothing inside blends another way: the compiler lets no effect in.)
+                        Draw::Blend(_) => {}
+                    }
+                }
+            }
+            // Into texels.
+            if cache.resolve.is_none() {
+                let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("pixel art"), source: wgpu::ShaderSource::Wgsl(PIXEL_RESOLVE.into()) });
+                cache.resolve = Some(self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("pixel art"),
+                    layout: None,
+                    vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                }));
+            }
+            let outline = [e[8], e[9], e[10], e[11]];
+            let params: [f32; 8] = [n as f32, tw as f32, th as f32, e[58], outline[0], outline[1], outline[2], outline[3]];
+            let params_buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("pixel art, how"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            self.queue.write_buffer(&params_buffer, 0, bytemuck::cast_slice(&params));
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pixel art"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            {
+                let resolve = cache.resolve.as_ref().expect("made above");
+                let raw = &cache.raw.as_ref().expect("made above").1;
+                let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &resolve.get_bind_group_layout(0),
+                    entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(raw) }, wgpu::BindGroupEntry { binding: 1, resource: params_buffer.as_entire_binding() }],
+                });
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pixel art, texels"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(resolve);
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let group = Self::build_scene_group(&self.device, &self.pipeline, &self.shapes_buffer, &self.elements_buffer, &self.points_buffer, &self.stops_buffer, &self.atlas_view, &self.glyphs_view, &self.sampler, &self.windows_view, &view);
+            cache.painted += 1;
+            if log {
+                println!("pixel · painted {tw}×{th} texels ({} in all)", cache.painted);
+            }
+            cache.entries.insert(key, PixelPicture { view, group, epoch, used: paints, bytes: (w * h * 4) as usize });
+        }
+        // Those not drawn for a while go; and past what they may take, those drawn longest ago.
+        cache.entries.retain(|_, p| p.used + PIXEL_KEPT_PAINTS > paints);
+        let mut bytes: usize = cache.entries.values().map(|p| p.bytes).sum();
+        while bytes > PIXEL_KEPT_BYTES {
+            let Some((&key, p)) = cache.entries.iter().filter(|(_, p)| p.used < paints).min_by_key(|(_, p)| p.used) else { break };
+            bytes -= p.bytes;
+            cache.entries.remove(&key);
+        }
+    }
+
     pub fn paint(&self, l: &mut Sheet, d: &DrawList, uniforms: &[f32], request_frame: bool, damage: Option<&[[f32; 4]]>, of: &[u32]) -> bool {
         // Closed (`open:` false), it shows nothing, and keeps nothing for when it
         // opens: its canvas, its glass's, its layers. Where the platform can, it
@@ -9337,7 +9855,8 @@ impl Gpu {
         // What blends the layer takes up the union of what is inside, so if
         // that does not touch the view, the layer is not read.
         let v = l.view.bounds();
-        let needed = d.offscreen_groups.iter().filter(|(t, _)| d.touches_view(t, v)).map(|(_, c)| *c as u32 + 1).max().unwrap_or(0);
+        // (A `pixel:` group needs none: it has a picture of its own, and nothing blends it.)
+        let needed = d.offscreen_groups.iter().filter(|(t, _)| d.blends(t) && d.touches_view(t, v)).map(|(_, c)| *c as u32 + 1).max().unwrap_or(0);
         let full_repaint = std::env::var_os("PLEAMAR_FULL_REPAINT").is_some();
         // (`PLEAMAR_FULL_REPAINT=1`: as big as the surface, to compare.)
         let box_of_layers = if full_repaint { [0, 0, l.px.0, l.px.1] } else { layers_box(d, v, l.scale, l.px) };
@@ -9659,6 +10178,8 @@ impl Gpu {
         marks.extend(d.picture_marks.iter().map(|&(at, page)| (at, Draw::Picture(page))));
         marks.extend(veils.iter().map(|&at| (at, Draw::Veiled)));
         marks.sort_by_key(|m| m.0);
+        // The `pixel:` groups' pictures that are not painted yet, painted first.
+        self.pixel_prepare(&mut encoder, d, &marks, &u, l.view.bounds());
         // (`PLEAMAR_FULL_REPAINT=1`: all with the glass's pipeline, and all of the list, to compare.)
         let plain = self.late.plain.get().filter(|_| !full_repaint);
         let in_view = l.view.bounds();
@@ -9738,6 +10259,15 @@ impl Gpu {
                         set = Some(&self.pipeline);
                     }
                     // A picture of its own, with its texture bound.
+                    // A `pixel:` group's, the one of what it holds now (`pixel_prepare`).
+                    Draw::Picture(PIXEL_PAGE) => {
+                        let group = self.pixel.borrow().drawn.get(&range.start).and_then(|key| self.pixel.borrow().entries.get(key).map(|p| p.group.clone()));
+                        if let Some(group) = group {
+                            pass.set_bind_group(0, &group, &[]);
+                            pass.draw(0..6, range);
+                            pass.set_bind_group(0, &self.scene_group, &[]);
+                        }
+                    }
                     Draw::Picture(page) => {
                         if let Some((.., group)) = self.pictures.get(&page) {
                             pass.set_bind_group(0, group, &[]);

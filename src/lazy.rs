@@ -926,6 +926,7 @@ impl<'a> ProtoReloc<'a> {
                 }),
                 mode: x.mode,
                 shader: x.shader.as_ref().map(|s| GroupShader { shader: self.shader(s.shader), values: self.exprs(&s.values), time: self.opt(&s.time), on: self.opt(&s.on) }),
+                pixel: x.pixel.as_ref().map(|p| Box::new(PixelArt { cell: self.expr(&p.cell), size: self.point(&p.size), outline: self.opt_color(&p.outline), levels: self.opt(&p.levels) })),
             })),
             Instr::Fade(e) => Instr::Fade(self.expr(e)),
             Instr::Solid { shape, color, alpha, glass_spec } => Instr::Solid {
@@ -1945,6 +1946,12 @@ impl IdCollector {
                     }
                     self.opt(&s.time);
                     self.opt(&s.on);
+                }
+                if let Some(p) = &x.pixel {
+                    self.expr(&p.cell);
+                    self.point(&p.size);
+                    self.opt_color(&p.outline);
+                    self.opt(&p.levels);
                 }
             }
             Instr::Fade(e) => self.expr(e),

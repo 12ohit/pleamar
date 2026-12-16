@@ -1,0 +1,23 @@
+// expect: ok
+language 0.16
+// Groups drawn as pixel art in their own coordinates (tests/pixel_group.rs).
+// Left: 4 × 4 texels, each 16 px on screen, turned 30° and still: one red texel with a green outline.
+// Middle: a still face whose parent spins: painted once. Right: one whose insides move: painted again.
+scene PixelGroup {
+    surface { size: 300, 120 }
+    prop turn = 0
+    wave turn = 1.0 at 3
+    prop slide = 0
+    wave slide = 1.0 at 4
+    box { from: 0, 0; size: 300, 120; color: #202020 }
+    group { move: 60, 60; pivot: 0, 0; rotate: 30deg; scale: 16
+        group { move: -2, -2; size: 4, 4; pixel: 1, outline #00ff00
+            box { at: 1.5, 1.5; size: 1, 1; color: #ff0000 } } }
+    group { move: 150, 60; pivot: 0, 0; rotate: turn * 40deg; scale: 6
+        group { move: -2.5, -2.5; size: 5, 5; pixel: 1, levels 4
+            ellipse { at: 2.5, 2.5; radius: 2; color: #e0a43a }
+            box { at: 2.5, 2.5; size: 1, 1; color: #1c1a1d } } }
+    group { move: 240, 60; pivot: 0, 0; scale: 6
+        group { move: -3, -3; size: 6, 6; pixel: 1, outline #1c1a1d
+            box { at: 3 + slide * 1.5, 3; size: 2, 2; color: #5fd0d8 } } }
+}

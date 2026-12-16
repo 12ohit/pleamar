@@ -3,20 +3,20 @@
 **What this note is.** The complete, exact description of what the language accepts. [The language — the guide](09-language-v0.md) is the guide —read straight through, with the reason behind each thing—; this is where a doubt gets looked up. It comes from the compiler (`src/language/`), not from memory, and **it cannot fall behind without `./run-tests.sh` saying so**: its whole examples compile, and its vocabulary (§17) is compared against the one the compiler consults.
 
 ```sh
-pleamar --version                  # pleamar 0.9.0-exp.7 · language 0.15
+pleamar --version                  # pleamar 0.9.0-exp.7 · language 0.16
 pleamar --check scene.plm      # reads it, with whatever it imports; says whether it is fine, exits
 ./run-tests.sh                        # tests/*.plm, examples/*.plm and the examples in this note
 ```
 
 ## 1. Version
 
-The language has a number of its own, apart from the program's: **0.15**. The first changes when something already written stops being valid; the second, when something is added. A file can say which one it needs, on its first line:
+The language has a number of its own, apart from the program's: **0.16**. The first changes when something already written stops being valid; the second, when something is added. A file can say which one it needs, on its first line:
 
 ```
 language 0.1
 ```
 
-If it asks for a different first number, or a second one higher than the program understands, it is an error on load —`this file asks for language 0.99, and this pleamar understands 0.15`— and not a half-built scene. A file that asks for 0.1 is still read by 0.15: what 0.2 added —a group's own `shader:`, workspaces, `pick`, `import … as`, `drag.over`— and what 0.3 added —what a zone tells an agent: `label:`, `agent:`, `role:`, `value:`, `checked:`, `selected:`—, what 0.4 added —a sheet of pictures' `cell:` and `pixels` for pixel art—, and what 0.5 added —a list that sticks to its end (`stick: end`), a child placed on its own across its layout (`place:`), a text as wide as what it says (`tight: true`), a `lines:` that changes, `motion.reduced` and `color.scheme`, a `launch` with holes, a `text` chosen with `if`, and `hover`/`away` over several zones—, and what 0.6 added —a quote inside a text (`\"`), a block opened on the line after its header, and a `let` that is a colour chosen with `pick` or `if`—, what 0.7 added —a terminal drawn by the scene (`terminal`, §10.4)—, what 0.8 added —a window put aside, on no workspace (`send win(k) aside`)—, what 0.9 added —a zone that yields to what is below it (`yields: true`)—, what 0.10 added —the programs' widgets drawn by the scene (`windows … desk N`)—, what 0.11 added —installed libraries, `import "lib:name/file" version "1.2"` (§5.1)—, what 0.12 added —a window with a frame of its own that minimizes, maximizes and restores itself and knows it (`minimize self`, `self.maximized`, §10.5) and `on double`—, what 0.13 added —a surface drawn bigger or smaller, letters and all (`zoom:`)—, what 0.14 added —a group walked by its letters (`hints`, §13.1)—, and what 0.15 added —a live picture declared as one, `image cam = stream "cam"`, with what the scene reads of it (`stream.cam.live`…), and `hosts:` in `permissions`— it simply does not use. Without that line, it is read with whatever is there. While the first is 0, nothing is promised: this is a language still being made.
+If it asks for a different first number, or a second one higher than the program understands, it is an error on load —`this file asks for language 0.99, and this pleamar understands 0.16`— and not a half-built scene. A file that asks for 0.1 is still read by 0.16: what 0.2 added —a group's own `shader:`, workspaces, `pick`, `import … as`, `drag.over`— and what 0.3 added —what a zone tells an agent: `label:`, `agent:`, `role:`, `value:`, `checked:`, `selected:`—, what 0.4 added —a sheet of pictures' `cell:` and `pixels` for pixel art—, and what 0.5 added —a list that sticks to its end (`stick: end`), a child placed on its own across its layout (`place:`), a text as wide as what it says (`tight: true`), a `lines:` that changes, `motion.reduced` and `color.scheme`, a `launch` with holes, a `text` chosen with `if`, and `hover`/`away` over several zones—, and what 0.6 added —a quote inside a text (`\"`), a block opened on the line after its header, and a `let` that is a colour chosen with `pick` or `if`—, what 0.7 added —a terminal drawn by the scene (`terminal`, §10.4)—, what 0.8 added —a window put aside, on no workspace (`send win(k) aside`)—, what 0.9 added —a zone that yields to what is below it (`yields: true`)—, what 0.10 added —the programs' widgets drawn by the scene (`windows … desk N`)—, what 0.11 added —installed libraries, `import "lib:name/file" version "1.2"` (§5.1)—, what 0.12 added —a window with a frame of its own that minimizes, maximizes and restores itself and knows it (`minimize self`, `self.maximized`, §10.5) and `on double`—, what 0.13 added —a surface drawn bigger or smaller, letters and all (`zoom:`)—, what 0.14 added —a group walked by its letters (`hints`, §13.1)—, and what 0.15 added —a live picture declared as one, `image cam = stream "cam"`, with what the scene reads of it (`stream.cam.live`…), and `hosts:` in `permissions`—, and what 0.16 added —a picture the logic draws pixel by pixel (`image … = canvas`) and a group drawn as pixel art in its own coordinates (`pixel:`, §8.2)— it simply does not use. Without that line, it is read with whatever is there. While the first is 0, nothing is promised: this is a language still being made.
 
 ## 2. What it guarantees
 
@@ -1503,6 +1503,7 @@ scene Effects {
 | `mask: x1, y1 to x2, y2` | whole at the first point, gone at the second, along that line |
 | `mask: radial x, y radius r` · `… radius r1 to r2` | whole at the centre (or up to `r1`), gone at `r` (or `r2`) |
 | `shader: rain, a, b, …` | one of the scene's own shaders (§8.1) **over what the group holds**: it reads it with `inside(s, at)` and what it returns is seen instead. Its box is the group's, the numbers after the name are `s.a` and `s.b`, and `s.time` runs if it reads it. That is how a window becomes wet glass: drops that bend what the program shows. **`shader: rain, wet while raining`**: only while that holds; the rest of the time the group is painted as if it had none, and without a pass of its own if nothing else asks for one —a shader whose numbers at rest give back what the group holds still costs that pass, the size of the group, every frame—. It goes before the other effects (a `saturation:` greys what the shader returns); `blur` and `glow` read the group as it was. It cannot call `behind` |
+| `pixel: 2, outline #1c1a1d, levels 6` | drawn as pixel art in its own coordinates, and moved as one picture: see below |
 | `mode: add` · `mode: screen` · `mode: multiply` | how it blends with what is under it, as one thing. `add` **adds light**: what it holds brightens whatever is under it, also the desktop behind the surface. `screen` lightens —never past white, never darker—; over nothing it is simply itself. `multiply` darkens what **the scene** painted under it, tinting it; the desktop behind the surface is not in pleamar's hands, so over nothing it paints nothing (rather than black). `mode: normal` is the default |
 
 All of them are expressions, so they animate like anything else: `blur: 8 * (1
@@ -1517,6 +1518,59 @@ Two groups with effects cannot go **one inside the other** —only the outer one
 would get them, and so it is an error—; side by side, as many as needed. A group
 with only `opacity` around one with effects is fine: it fades each thing inside
 instead of the whole, and the effects keep their layer.
+
+**Pixel art that moves smoothly: `pixel:`** (0.16). A group drawn as pixel art in
+**its own coordinates**: what it holds is painted, before its own transform and its
+ancestors', into a small picture of one texel every `cell` units over its `size:`
+box; each texel is **filled or empty**, never half (filled where what it holds
+covers half of it or more, with the colour that covers most of it, so two colours
+meeting inside a texel never make a third); and that picture is drawn with the group's
+whole transform, each texel a sharp square. So a part that moves, turns, scales or
+bobs moves as one rigid block of pixels, a fraction of a pixel at a time, instead
+of being cut into pixels again on the screen's grid every frame (which is what a
+pixelating `shader:` does, and why it crawls when turned).
+
+```plm
+language 0.16
+scene Goggles {
+    surface { size: 200, 120 }
+    prop t = 0
+    wave t = 1.0 at 0.5
+    group { move: 100, 60 + 4 * t; rotate: 8deg * t; pivot: 16, 16; scale: 3
+        group { size: 32, 32; pixel: 1, outline #1c1a1d, levels 6
+            ellipse { at: 10, 16; radius: 7; color: #e0a43a }
+            ellipse { at: 22, 16; radius: 7; color: #5fd0d8 } } }
+}
+```
+
+| | |
+| --- | --- |
+| `pixel: cell` | one texel every `cell` units of the group's own (2: a 64 × 64 group is 32 × 32 texels, whatever it is scaled by on screen). The group needs its `size: w, h`, from its 0, 0: what falls outside it is cut |
+| `…, outline color` | a ring one texel wide round what is filled, outside it (on the four sides of each texel, not the corners), in that colour |
+| `…, levels n` | each colour channel cut to `n` levels (2 or more): fewer colours. Without it, the colours as they are |
+
+What it costs: the picture is painted again only when **what the group holds**
+changes —an eye blinking inside it—; anything outside it, its own `move:`,
+`rotate:`, `scale:` and `opacity:` included, only moves the picture, and a group
+whose insides stay still costs one textured square a frame. Copies with the same
+insides (the same face in every row of a list) share one picture. On screen
+each texel is one colour inside and blends with the next only across the one
+screen pixel where they meet, so it stays sharp at any scale and any fraction of
+a pixel, turned or not; at a scale that is not a whole number of screen pixels a
+texel, some texels are a pixel wider than others only at that seam, never
+blurred. Drawn smaller than one screen pixel a texel (a 64-texel face at 40 ×
+40), it is as sharp as the screen allows. The texels are at most 1024 a side.
+
+What goes with it: `opacity:` (it fades the whole picture, and a fading group
+round it fades the picture too, never what is inside: a texel never empties
+because something outside fades) and its transform. Not on the same group as
+`blur`, `glow`, `saturation`, `brightness`, `contrast`, `hue`, `mask`, `mode` or
+`shader` —an error that says so—; and like any group with effects, no group with
+effects (nor another `pixel:`) inside it nor round it. Inside, everything else
+works as usual, each in its own units: shapes, bodies, gradients, texts, pictures
+(a picture of its own redraws the group when it is written), clips of its own,
+components, `repeat` and `for`. A clip round the group cuts the picture on the
+screen. Glass inside it is drawn without glass: there is nothing behind it to bend.
 
 ### 8.3. Particles
 
@@ -2560,7 +2614,7 @@ scene Reference3 {
 This is the output of `pleamar --grammar`, copied. It is not a second list: these are the same tables (`src/language/vocabulary.rs`) the compiler consults to accept or reject a word. `./run-tests.sh` compares this block with what the program prints —if somebody adds a word and does not write it down here, it fails— and it also checks that **every word appears in some test**.
 
 ```vocabulary
-language: 0.15
+language: 0.16
 statements: surface permissions model service spring prop pose fact event text image figure font shader blur lens particles measure let zone body ellipse box arc line path input clip group popup component children repeat for row column grid pages space between layer on every blink wave spin follow look gesture posture translations windows window terminal hints live mount share
 library: share let spring component permissions fact text model service event image figure font shader prop pose gesture posture layer translations
 mounts: value
@@ -2584,7 +2638,7 @@ properties.figure: at size scale rotate pivot color opacity blend stroke show gr
 properties.shader: at size corner opacity show values colors grow place
 properties.particles: at area count life speed direction spread gravity drag size colors opacity shape emit burst show
 properties.input: at width lines height send mentions paste size weight color opacity family placeholder selection secret passive show label agent
-properties.group: pivot rotate scale move opacity size show z grow span blur glow saturation brightness contrast hue mask mode shader place
+properties.group: pivot rotate scale move opacity size show z grow span blur glow saturation brightness contrast hue mask mode shader pixel place
 properties.popup: at size open keyboard parent
 properties.children: move
 properties.grid: at columns gap width row show opacity

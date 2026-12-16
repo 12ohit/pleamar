@@ -492,7 +492,7 @@ impl<'a> Compiler<'a> {
             untranslated: _, props: _, facts: _, signals: _, texts: _, images: _, figures: _, shaders: _, models: _, measurements: _, gestures: _, zones: _, zones_twice: _,
             lets: _, let_lines: _, scene_let_lines: _, twice_noted: _, loose_lets: _, groups: _, colors: _, springs: _, candidates: _, zparents, next_zparent: _,
             zblock, rules: _, errors: _, declared: _, noting: _, scratch: _, resolved_name: _, symbols, used: _, current_class, scopes, components: _, copies: _,
-            let_props: _, copy_props: _, later_copy, twins: _, bound: _, bound_twins: _, effects_depth, in_slot, last_size, imposed_measure, pending_keyboard: _, prop_sites: _, under,
+            let_props: _, copy_props: _, later_copy, twins: _, bound: _, bound_twins: _, effects_depth, in_pixel: _, in_slot, last_size, imposed_measure, pending_keyboard: _, prop_sites: _, under,
             image_sites: _, arrays: _, elements: _, hoisted: _, in_hoisted, hoisting, top: _, rows: _, inner_cut: _, fold_scope, turns: _, folds: _, page_defs: _,
             page_of_file: _, page_names: _, page_parts: _, page_reach: _, open_pages: _, page_def_of: _, next_page: _, stamps: _, lazy: _, mounts: _, bound_by_read: _,
         } = self;
@@ -1613,6 +1613,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
                 }),
                 mode: x.mode,
                 shader: x.shader.as_ref().map(|s| GroupShader { shader: s.shader, values: self.exprs(&s.values), time: self.opt(&s.time), on: self.opt(&s.on) }),
+                pixel: x.pixel.as_ref().map(|p| Box::new(PixelArt { cell: self.expr(&p.cell), size: self.point(&p.size), outline: self.opt_color(&p.outline), levels: self.opt(&p.levels) })),
             })),
             Instr::Fade(e) => Instr::Fade(self.expr(e)),
             Instr::Solid { shape, color, alpha, glass_spec } => Instr::Solid {

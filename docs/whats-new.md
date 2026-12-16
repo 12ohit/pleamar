@@ -2,6 +2,15 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
+- **Language 0.16: pixel art that moves smoothly, `pixel:`.** A group with `pixel: 2, outline
+  #1c1a1d, levels 6` is drawn as pixel art in its own coordinates —each texel filled or empty,
+  with the colour that covers most of it, an optional outline and fewer colours— and that
+  picture is moved, turned and scaled whole with the group: parts of an avatar bob and turn as
+  rigid blocks of pixels a fraction of a pixel at a time, instead of crawling as a pixelating
+  shader does. Painted again only when what the group holds changes; the same insides in many
+  rows share one picture. And a picture the logic draws pixel by pixel (`image … = canvas`).
+  Reference, 8.2.
+
 - **A document inside a scene: `image mail = html from body`.** An HTML document —a received
   e-mail with its tables and pictures, a page of help, a rich notification— drawn by the scene as
   a page of the web would draw it, with no JavaScript, no forms, and **nothing from the network**

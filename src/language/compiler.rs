@@ -802,6 +802,8 @@ struct Compiler<'a> {
     bound_twins: std::collections::HashMap<u32, usize>,
     /// How many groups with effects are open around what is being read.
     effects_depth: usize,
+    /// Inside a group with `pixel:` (see `group_body`): only to say so when another effect is put in it.
+    in_pixel: bool,
     /// Inside a `row` or a `column`, a child does not say where it goes: it goes to its slot.
     in_slot: bool,
     /// How much room the last thing painted took, for whoever is sharing out slots.
@@ -1005,7 +1007,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
             other => unreachable!("'{other}' is in the vocabulary, but it has no stiffness or damping"),
         })).collect(),
         under: Vec::new(), candidates: Vec::new(), zparents: vec![0], next_zparent: 1, zblock: None, rules: Vec::new(), errors: Vec::new(), declared: Vec::new(), symbols, noting: Default::default(), scratch: Default::default(), resolved_name: Default::default(), used: Default::default(), current_class: String::new(),
-        scrolls: Vec::new(), row_scrolls: Default::default(), pending_surfaces: Vec::new(), pending_levels: Vec::new(), pending_reserves: Vec::new(), pending_zooms: Vec::new(), pending_margins: Vec::new(), pending_keyboards: Vec::new(), pending_rates: Vec::new(), hover_mentions: Default::default(), declaring_zone: false, zone_springs: Vec::new(), zone_springs_named: Default::default(), pending_anchors: Vec::new(), pending_screens: Vec::new(), files, dirs, strict_files, libraries, brought_scenes, event_fields: Default::default(), boundary_of: Default::default(), permissions_of: Default::default(), pass: 0, next_origin: 0.0, values: Default::default(), ambiguous: Default::default(), instance_children: Vec::new(), from_library: Default::default(), unrequested: Default::default(), unwatched: Default::default(), hiding_noted: Default::default(), extra_noted: Default::default(), in_letters: Default::default(), in_cursor: Default::default(), scopes: Vec::new(), components: Default::default(), copies: 0, let_props: Default::default(), copy_props: Default::default(), later_copy: false, twins: Default::default(), bound: Vec::new(), bound_by_read: Default::default(), bound_twins: Default::default(), effects_depth: 0, in_slot: false, last_size: None, imposed_measure: None, pending_keyboard: None, prop_sites: Default::default(), arrays: Default::default(), elements: Default::default(), hoisted: Default::default(), in_hoisted: 0, hoisting: None, top: &[], rows: Default::default(), inner_cut: Vec::new(), fold_scope: None, turns: Default::default(), folds: Default::default(), image_sites: Default::default(), type_index: Default::default(),
+        scrolls: Vec::new(), row_scrolls: Default::default(), pending_surfaces: Vec::new(), pending_levels: Vec::new(), pending_reserves: Vec::new(), pending_zooms: Vec::new(), pending_margins: Vec::new(), pending_keyboards: Vec::new(), pending_rates: Vec::new(), hover_mentions: Default::default(), declaring_zone: false, zone_springs: Vec::new(), zone_springs_named: Default::default(), pending_anchors: Vec::new(), pending_screens: Vec::new(), files, dirs, strict_files, libraries, brought_scenes, event_fields: Default::default(), boundary_of: Default::default(), permissions_of: Default::default(), pass: 0, next_origin: 0.0, values: Default::default(), ambiguous: Default::default(), instance_children: Vec::new(), from_library: Default::default(), unrequested: Default::default(), unwatched: Default::default(), hiding_noted: Default::default(), extra_noted: Default::default(), in_letters: Default::default(), in_cursor: Default::default(), scopes: Vec::new(), components: Default::default(), copies: 0, let_props: Default::default(), copy_props: Default::default(), later_copy: false, twins: Default::default(), bound: Vec::new(), bound_by_read: Default::default(), bound_twins: Default::default(), effects_depth: 0, in_pixel: false, in_slot: false, last_size: None, imposed_measure: None, pending_keyboard: None, prop_sites: Default::default(), arrays: Default::default(), elements: Default::default(), hoisted: Default::default(), in_hoisted: 0, hoisting: None, top: &[], rows: Default::default(), inner_cut: Vec::new(), fold_scope: None, turns: Default::default(), folds: Default::default(), image_sites: Default::default(), type_index: Default::default(),
         page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_def_of: Default::default(), next_page: None, stamps: Default::default(), lazy: Default::default(), mounts: Default::default(),
     };
     // Two facts that always exist: what the surface really measures. The
@@ -4959,7 +4961,7 @@ impl<'a> Compiler<'a> {
             (Some(v), o) => Some(o.map_or(v.clone(), |o| o * v.clone())),
             (None, o) => o,
         };
-        let effects = self.group_effects(n, &mut p, &opacity)?;
+        let effects = self.group_effects(n, &mut p, &opacity, &size)?;
         // With no effects, whether it is seen goes first and how it moves
         // after: a hidden group is jumped over whole when drawing, its
         // transform included (a window manager's empty slots, each with its
@@ -4977,14 +4979,20 @@ impl<'a> Compiler<'a> {
         }
         if let Some(fx) = &effects {
             if self.effects_depth > 0 {
+                if fx.pixel.is_some() || self.in_pixel {
+                    return Err(CompileError::at(n.line, n.col, "a group with `pixel:` holds no group with effects or `pixel:`, nor goes inside one: it is drawn apart, in its own coordinates. Put them side by side"));
+                }
                 return Err(CompileError::at(n.line, n.col, "a group with effects inside another group with effects: only the outer one would get them. Put the effects on one of the two, or side by side"));
             }
             self.e.paint(Instr::Effect(Box::new(fx.clone())));
         }
+        let was_in_pixel = self.in_pixel;
+        self.in_pixel |= effects.as_ref().is_some_and(|fx| fx.pixel.is_some());
         self.effects_depth += effects.is_some() as usize;
         let from = self.candidates.len();
         self.group(body.iter());
         self.effects_depth -= effects.is_some() as usize;
+        self.in_pixel = was_in_pixel;
         // What is not seen does not stop anyone's click, whether it went away with `show:` or
         // with an opacity that reaches zero. Inside a stack that already happened with
         // `show:`; a `group` not doing it was a trap for the faces: the
@@ -5019,8 +5027,8 @@ impl<'a> Compiler<'a> {
 
     /// `blur`, `glow`, `saturation`, `brightness`, `contrast`, `hue`, `mask` and
     /// `mode` of a group: what is done to what it holds when blending it.
-    fn group_effects(&mut self, n: &Node, p: &mut HashMap<&str, Cur>, opacity: &Option<Expr>) -> R<Option<Effects>> {
-        let words = ["blur", "glow", "saturation", "brightness", "contrast", "hue", "mask", "mode", "shader"];
+    fn group_effects(&mut self, n: &Node, p: &mut HashMap<&str, Cur>, opacity: &Option<Expr>, size: &Option<Point>) -> R<Option<Effects>> {
+        let words = ["blur", "glow", "saturation", "brightness", "contrast", "hue", "mask", "mode", "shader", "pixel"];
         if !words.iter().any(|w| p.contains_key(*w)) {
             return Ok(None);
         }
@@ -5096,8 +5104,34 @@ impl<'a> Compiler<'a> {
             }
             None => None,
         };
+        // `pixel: 2` · `pixel: 2, outline #1c1a1d` · `pixel: 2, outline #1c1a1d, levels 6`: drawn as
+        // pixel art in its own coordinates, over its `size:`.
+        let pixel = match p.get_mut("pixel") {
+            Some(c) => {
+                let cell = self.expr(c)?;
+                let (mut outline, mut levels) = (None, None);
+                while c.sym(",") {
+                    if c.word("outline") {
+                        outline = Some(self.color(c)?);
+                    } else if c.word("levels") {
+                        levels = Some(self.expr(c)?);
+                    } else {
+                        return c.error("after `pixel: cell`, `outline` and a colour, or `levels` and how many per colour: `pixel: 2, outline #1c1a1d, levels 6`");
+                    }
+                }
+                let Some(size) = size.clone() else {
+                    return Err(CompileError::at(n.line, n.col, "`pixel:` draws the group's box as pixels: give the group its `size: w, h` (in its own units, from its 0, 0)"));
+                };
+                let other = [("blur", blur.is_some()), ("glow", glow.is_some()), ("saturation", saturation.is_some()), ("brightness", brightness.is_some()), ("contrast", contrast.is_some()), ("hue", hue.is_some()), ("mask", mask.is_some()), ("mode", mode != 0), ("shader", shader.is_some())];
+                if let Some((word, _)) = other.iter().find(|(_, on)| *on) {
+                    return Err(CompileError::at(n.line, n.col, format!("`pixel:` and `{word}:` on one group: not in this version. A group with `pixel:` is drawn apart, as one picture; give it only `opacity:` and its transform")));
+                }
+                Some(Box::new(PixelArt { cell, size, outline, levels }))
+            }
+            None => None,
+        };
         let _ = n;
-        Ok(Some(Effects { alpha: opacity.clone().unwrap_or(Expr::K(1.0)), blur, glow, saturation, brightness, contrast, hue, mask, mode, shader }))
+        Ok(Some(Effects { alpha: opacity.clone().unwrap_or(Expr::K(1.0)), blur, glow, saturation, brightness, contrast, hue, mask, mode, shader, pixel }))
     }
 
     /// How much room a named stack takes is known when it finishes drawing, but it
