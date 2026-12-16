@@ -357,7 +357,7 @@ mod make {
     /// `file:` ones (which is what a relative path becomes). `http:`, `https:` and anything else is
     /// refused: a picture, a style sheet or a font that is not here does not load, and a tracking
     /// pixel is never fetched.
-    struct Local;
+    pub(super) struct Local;
 
     impl NetProvider for Local {
         fn fetch(&self, _doc: usize, request: Request, handler: Box<dyn NetHandler>) {
@@ -425,6 +425,11 @@ mod make {
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let folder = path.parent().map(Path::to_owned).unwrap_or_default();
         Ok((String::from_utf8_lossy(&bytes).into_owned(), folder))
+    }
+
+    #[cfg(test)]
+    pub(super) fn made(fonts: &FontContext, job: &Job) -> Result<Made, String> {
+        make(fonts, job)
     }
 
     fn make(fonts: &FontContext, job: &Job) -> Result<Made, String> {
@@ -502,5 +507,56 @@ mod make {
             top += rows;
         }
         Ok(Made { view: View { width, height, scale, cut, strips, links }, pixels })
+    }
+}
+
+#[cfg(all(test, feature = "html"))]
+mod tests {
+    use super::make::*;
+    use super::*;
+    use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request, Url};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts what a document's pictures, styles and fonts got: served or refused.
+    struct Answer(Arc<AtomicUsize>, Arc<AtomicUsize>);
+    impl NetHandler for Answer {
+        fn bytes(self: Box<Self>, _: String, _: Bytes) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn error(self: Box<Self>, _: String, _: String) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Nothing from the network is ever fetched: `http:`, `https:` and the rest are refused, `data:` is served.
+    #[test]
+    fn the_network_is_refused_and_data_is_served() {
+        let (served, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        for url in ["https://tracker.example.invalid/pixel.gif", "http://tracker.example.invalid/a.css", "ftp://example.invalid/f", "data:image/gif;base64,R0lGODlhAQABAAAAACw="] {
+            let handler = Box::new(Answer(served.clone(), refused.clone()));
+            Local.fetch(0, Request::get(Url::parse(url).unwrap()), handler);
+        }
+        assert_eq!((served.load(Ordering::SeqCst), refused.load(Ordering::SeqCst)), (1, 3));
+    }
+
+    /// A document laid out at a width has a height, strips of pixels and the places of its links, and a
+    /// longer one is cut where it says.
+    #[test]
+    fn a_document_has_a_height_strips_and_links() {
+        let fonts = blitz_dom::FontContext::default();
+        let job = |text: &str, width: u32| Job { key: Key { source: Source { text: hash(text.as_bytes()), dir: 0 }, width, scale: 1.0f32.to_bits() }, text: text.to_owned(), dir: std::path::PathBuf::new() };
+        let html = "<body style='margin:0'><a href='https://example.invalid/x' style='display:block;height:30px'>one</a><p><a href='#in'>no</a></p><div style='height:5000px'></div></body>";
+        let one = made(&fonts, &job(html, 200)).expect("a document is made");
+        assert_eq!(one.view.width, 200);
+        assert!(one.view.height >= 5030 && !one.view.cut, "its height is the document's: {}", one.view.height);
+        assert_eq!(one.view.strips.len(), 2, "5 000 rows are two strips of at most {STRIP_ROWS}");
+        assert!(one.pixels.iter().all(|(_, (w, h), px)| px.len() == (*w * *h * 4) as usize));
+        assert_eq!(one.view.links.len(), 1, "one link: the one to the outside, not `#in`");
+        assert_eq!(&*one.view.links[0].href, "https://example.invalid/x");
+        assert_eq!(one.view.links[0].rect, [0.0, 0.0, 200.0, 30.0]);
+        // Taller than eight strips: cut.
+        let tall = "<body style='margin:0'><div style='height:40000px'></div></body>";
+        let tall = made(&fonts, &job(tall, 100)).expect("a tall document is made");
+        assert!(tall.view.cut && tall.view.height == STRIP_ROWS * MOST_STRIPS && tall.view.strips.len() == MOST_STRIPS as usize);
     }
 }

@@ -28,12 +28,12 @@ scene HtmlMail {
     let shown = if(all > 0.5, m.height, min(m.height, 420))
 
     box { from: 0, 0; size: 460, 560; color: #e9ecef }
-    box { from: 14, 14; size: 432, shown + 28; radius: 10; color: #ffffff }
+    box { from: 14, 14; size: 432, shown + 28; corner: 10; color: #ffffff }
     image mail { at: 22, 22; size: 416, shown; measure: m }
     // (The card is cut where `shown` says: `size:`'s height is how much is seen, 0 is all of it.)
 
     text "see all" { at: 22, 14 + shown + 38; size: 13; color: #1d6fd0; show: m.height > 420 and all < 0.5 }
-    zone more { at: 14, 14 + shown + 30; size: 120, 28; cursor: hand; active: m.height > 420 and all < 0.5 }
+    zone box more { from: 14, 14 + shown + 30; size: 120, 28; cursor: pointer; active: m.height > 420 and all < 0.5 }
     on press more { all = 1 }
 
     text "links opened by the scene: {opened}" { at: 14, 530; size: 12; color: #495057 }
