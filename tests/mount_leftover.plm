@@ -1,0 +1,24 @@
+// expect: ok
+language 0.14
+// A card mounted by an expression (`mount if(…) of {…}`) inside a `for`, inside a column with `view:`, inside
+// a clip and a group shown while a spring is up, all in a part that is `include`d `while` it is open (as
+// ola's «Needs you» panel): folded, the card must go with the panel, not stay drawn at the window's corner
+// (tests/mount_leftover.rs).
+scene MountLeftover {
+    surface { size: 320, 240 }
+    fact open = false
+    model cards max 3 { lk: number; card: number; text: text }
+    model one max 1 { on: bool }
+    event step ->
+    prop o = 0 ~280ms
+    follow o = if(open, 1, 0)
+    box { from: 0, 0; size: 320, 240; color: #0b0e12 }
+    text "open {o, 2} · one {one.count, 0}" { at: 10, 226; anchor: left center; size: 9; color: #88ccff }
+    // (The scene walks the records itself, as ola does: a model only the page walks is not filled, and the page draws nothing.)
+    column { at: 10, 205
+        for m in cards key m.lk { group { size: 100, 12
+            text "card {m.lk, 0}" { at: 0, 6; anchor: left center; size: 9; color: #88ccff }
+        } }
+    }
+    include "units/mount_leftover_dock.plm" while o > 0.001 or open
+}

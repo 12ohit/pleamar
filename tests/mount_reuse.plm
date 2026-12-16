@@ -1,0 +1,20 @@
+// expect: ok
+language 0.14
+// Units mounted while they show, shown and hidden again: the second time a unit's block comes from the free
+// list (tests/mount_reuse.rs). One fades by a number the host shares (`lc_in`, ola's launcher), the other by a
+// spring of its own: each must be as it was the first time, whole, once it has settled.
+scene MountReuse {
+    surface { size: 320, 140 }
+    fact open = false
+    event step ->
+    prop lc_in = 0 ~180ms
+    follow lc_in = if(open, 1, 0)
+    share "units/mount_reuse_shared.plm"
+    box { from: 0, 0; size: 320, 140; color: #0b0e12 }
+    column { at: 10, 40
+        group { size: 140, 60; show: lc_in > 0.01 or open;  mount "units/mount_reuse_unit.plm" Host() while open }
+    }
+    column { at: 170, 40
+        group { size: 140, 60; show: open;  mount "units/mount_reuse_unit.plm" Own() while open }
+    }
+}
