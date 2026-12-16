@@ -1,0 +1,18 @@
+// Two units of ../mount_reuse.plm: one fades by what the host shares, one by its own spring.
+library Mr {
+    share "mount_reuse_shared.plm"
+    component Host() {
+        size: 140, 60
+        group { opacity: lc_in; size: 140, 60
+            box { from: 0, 0; size: 140, 60; corner: 6; color: #ee3322 }
+        }
+    }
+    component Own() {
+        size: 140, 60
+        prop fade = 0 ~300ms
+        follow fade = 1
+        group { opacity: fade; size: 140, 60
+            box { from: 0, 0; size: 140, 60; corner: 6; color: #22cc55 }
+        }
+    }
+}

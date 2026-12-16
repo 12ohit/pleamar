@@ -458,6 +458,14 @@ impl SlotBlock {
     }
 }
 
+/// The ranges of the scene's lists that instances hold (`LazyRuntime::held_in`).
+#[derive(Default)]
+pub struct Held {
+    pub instrs: Vec<Range<usize>>,
+    pub behaviors: Vec<Range<usize>>,
+    pub rules: Vec<Range<usize>>,
+}
+
 /// A freshly stamped (relocated) instance of a prototype, ready to write into a `SlotBlock`.
 pub struct Stamped {
     pub instrs: Vec<Instr>,
@@ -3093,6 +3101,30 @@ impl LazyRuntime {
 
     pub fn has_tail_parts(&self, scene: &Scene) -> bool {
         !scene.lazy.is_empty() && (scene.instrs.len() > scene.lazy.base_instrs || self.slots.iter().any(|s| s.block.is_some()))
+    }
+
+    /// What the attached instances whose site is inside `away` (ranges of the scene's instructions: a
+    /// page asleep, a surface closed) hold of the scene's lists. An instance's instructions are in the
+    /// tail, outside the ranges that its site is inside of, so what sleeps by its range alone would
+    /// leave them drawn (at the corner of the window: its group's move, clip and opacity asleep, the unit
+    /// not), its zones alive and its rules going.
+    pub fn held_in(&self, scene: &Scene, away: &[Range<usize>]) -> Held {
+        let mut held = Held::default();
+        if away.is_empty() || !self.active() {
+            return held;
+        }
+        let inside = |k: usize| away.iter().any(|r| r.contains(&k));
+        for (i, st) in self.slots.iter().enumerate() {
+            if st.block.is_none() || st.parent.is_some() || !inside(scene.lazy.slots[i].at_instr) {
+                continue;
+            }
+            for b in self.all_inside(i).into_iter().chain([i]).filter_map(|k| self.slots[k].block.as_ref()) {
+                if !b.instrs.is_empty() { held.instrs.push(b.instrs.clone()); }
+                if !b.behaviors.is_empty() { held.behaviors.push(b.behaviors.clone()); }
+                if !b.rules.is_empty() { held.rules.push(b.rules.clone()); }
+            }
+        }
+        held
     }
 
     /// Rebuilds detached hole ranges and spliced behavior/rule orders after an attach or detach.

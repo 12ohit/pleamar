@@ -1,0 +1,3 @@
+shared {
+    number lc_in
+}

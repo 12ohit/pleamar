@@ -1,0 +1,8 @@
+// A card of ../mount_leftover.plm: the unit its row says, mounted by an expression (as ola's chat/cards.plm).
+part Cards {
+    mount if(m.card < 7, 4, if(m.card < 12, 7, 12)) of {
+        4: "mount_leftover_card.plm" Card(m_text: m.text) as c_four
+        7: "mount_leftover_card.plm" Card(m_text: m.text) as c_seven
+        12: "mount_leftover_card.plm" Card(m_text: m.text) as c_ask
+    } while m.card > 0 and m.card < 20
+}

@@ -1,0 +1,10 @@
+// The card unit of ../mount_leftover.plm: a bright box, so a frame says whether it is drawn.
+library Lo {
+    component Card(m_text: text) {
+        size: 280, 60
+        group { size: 280, 60
+            box { from: 0, 0; size: 280, 60; corner: 6; color: #ee3322 }
+            text m_text { at: 10, 30; anchor: left center; size: 12; color: #ffffff }
+        }
+    }
+}

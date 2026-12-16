@@ -1,0 +1,20 @@
+// The panel of ../mount_leftover.plm: a clip, a group shown while `o` is up, a list with `view:`, a loop of
+// one and the cards, each in its row.
+part Dock {
+    group { show: o > 0.01
+        body { color: #1b2330;  box { from: 10, 20; size: 300, 190; corner: 10 } }
+        clip box { from: 10, 20; size: 300, 190 }
+        column lst { at: 10, 20; view: 300, 190; padding: 4; gap: 4
+            for w in one { column { gap: 4
+                for m in cards key m.lk {
+                    column { gap: 4; padding: 3
+                        group { size: 290, 14
+                            text "line {m.lk, 0}" { at: 0, 7; anchor: left center; size: 9; color: #ffffff }
+                        }
+                        column { show: m.card > 3 and m.card < 16;  include "mount_leftover_cards.plm" }
+                    }
+                }
+            } }
+        }
+    }
+}
