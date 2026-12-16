@@ -1,0 +1,19 @@
+// expect: ok
+language 0.12
+// An html image declared and drawn inside a component used by a keyed `for` (a row that is made once
+// and stamped for the others): each row has its own document, and its own `measure`
+// (tests/html_element.rs films it, with two mails of different heights from html-in-rows.luau).
+scene HtmlInRows {
+    surface { size: 440, 560 }
+    model mails max 8 { id: number; body: text }
+    component Mail(body: text, w: number) {
+        size: w, page.height
+        measure page
+        image doc = html from body
+        image doc { at: 0, 0; size: w, 0; measure: page }
+    }
+    box { from: 0, 0; size: 440, 560; color: #e9ecef }
+    column list { at: 20, 20; view: 440, 500
+        for r in mails key r.id { Mail(r.body, 400) }
+    }
+}

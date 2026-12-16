@@ -407,6 +407,10 @@ impl<'a> Compiler<'a> {
             o.errors.truncate(at_errors);
             o.props.0.retain(|_, p| (p.0 as usize) < at_props);
             o.facts.0.retain(|_, f| (f.0 as usize) < at_facts);
+            // The images the prototype declared are gone from `e.images`: their names (and the site that says "read
+            // again, same image") must go too, or the row read again is handed an id that is no image.
+            o.images.0.retain(|_, i| (i.0 as usize) < at_images);
+            o.image_sites.0.retain(|_, (_, i)| (i.0 as usize) < at_images);
             o.measurements.0.retain(|_, (a, _)| (a.0 as usize) < at_props);
             o.twins.0.retain(|_, p| (p.0 as usize) < at_props);
             for list in o.let_props.0.values_mut() {

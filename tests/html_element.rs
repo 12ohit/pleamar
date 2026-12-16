@@ -14,7 +14,7 @@ fn has_card() -> bool {
 
 /// Films `scene` with the given mouse script and returns what `--record names` printed, a row of values per frame.
 fn film(scene: &str, mouse: &str, seconds: &str, names: &str) -> (Vec<Vec<String>>, Vec<PathBuf>) {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("html-element-{}", std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("html-element-{}-{}", std::process::id(), Path::new(scene).file_stem().unwrap().to_string_lossy()));
     let home = dir.join("home");
     for d in [".config", ".cache", ".local/share", ".local/state", "run"] {
         std::fs::create_dir_all(home.join(d)).unwrap();
@@ -69,6 +69,39 @@ fn a_document_is_drawn_measured_and_its_links_are_pressed() {
     let img = image::open(frames.last().unwrap()).unwrap().to_rgb8();
     let s = img.width() as f32 / 400.0;
     let p = img.get_pixel((50.0 * s) as u32, (20.0 * s) as u32);
-    let _ = std::fs::remove_dir_all(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("html-element-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("html-element-{}-html-element", std::process::id())));
     assert!(p[0] < 40 && (p[1] as i32 - 0x88).abs() < 24 && p[2] > 220, "the document is painted in the scene: {p:?}");
+}
+
+/// An html image declared and drawn inside a component of a keyed `for` (a row that is made once and stamped):
+/// its prototype is refused for declaring an image, and the rows are read as before. Rolling the prototype back
+/// used to leave the image's name and its site pointing at the id it dropped, and the row read again took that id
+/// for no image at all: «`measure:` is for an image that is a document».
+#[test]
+fn an_html_image_in_a_keyed_row_checks() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("html-in-rows-check-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/html-in-rows.plm");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_pleamar"));
+    c.env_clear().env("HOME", &dir).env("XDG_CACHE_HOME", dir.join("cache")).env("PLEAMAR_NO_SKILL_REFRESH", "1").arg("--check").arg(&scene);
+    let done = c.output().expect("pleamar runs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(done.status.success(), "the scene did not check: {}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn each_row_of_a_keyed_list_has_its_own_document_and_measure() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // Two mails (tests/html-in-rows.luau): one line, and five blocks. Their measures are `page` of each copy of `Mail`.
+    let (rows, _) = film("tests/html-in-rows.plm", "0,0@100", "3", "page#r0#Mail2.height,page#r1#Mail3.height");
+    let _ = std::fs::remove_dir_all(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("html-element-{}-html-in-rows", std::process::id())));
+    let last = rows.last().expect("--record printed its rows");
+    let (a, b): (f32, f32) = (last[1].trim().parse().unwrap(), last[2].trim().parse().unwrap());
+    assert!(a > 0.0 && b > 0.0, "each row read its own document's height: {last:?}");
+    assert!((a - b).abs() > 50.0, "the two rows are as tall as their own documents, not the same: {a} and {b}");
+    assert!(b > a, "the second mail (five blocks) is taller than the first (one line): {a} and {b}");
 }
