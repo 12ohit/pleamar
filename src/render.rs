@@ -2947,7 +2947,7 @@ pub fn run(
         if acting.is_some() || !acts.is_empty() || !reader_acts.is_empty() || hint_pick.is_some() {
             let c = Ctx { props: &props, facts: &facts, seen: None };
             let mut absent: Vec<std::ops::Range<usize>> = scene.spans.iter().filter(|t| scene.surfaces.get(t.surface).is_some_and(|s| s.instance > 0) && !sheets.iter().any(|l| l.view.surface == t.surface)).map(|t| t.instrs.clone()).chain(scene.pages_asleep(c).into_iter().map(|p| p.instrs.clone())).collect();
-            absent.extend(lazy_rt.held_in(&scene, &absent).instrs);
+            absent.extend(lazy_rt.held_in(&scene, &absent, c).instrs);
             let gone = |at: usize| draw.hidden.get(at).copied().unwrap_or(false) || absent.iter().any(|r| r.contains(&at));
             let rank = z_memo.as_ref().and_then(|(_, a)| a.as_ref()).map(|a| a.zone_rank.clone());
             let sight = crate::agent::Sight {
@@ -3294,7 +3294,7 @@ pub fn run(
                 // What is not there: another monitor's copy that is not shown, and a page asleep
                 // (`include … while`), whose zones a hand cannot reach either.
                 let mut absent: Vec<std::ops::Range<usize>> = scene.spans.iter().filter(|t| scene.surfaces.get(t.surface).is_some_and(|s| s.instance > 0) && !sheets.iter().any(|l| l.view.surface == t.surface)).map(|t| t.instrs.clone()).chain(scene.pages_asleep(c).into_iter().map(|p| p.instrs.clone())).collect();
-                absent.extend(lazy_rt.held_in(&scene, &absent).instrs);
+                absent.extend(lazy_rt.held_in(&scene, &absent, c).instrs);
                 let (live, bounds) = ZoneMemo::fresh(&scene, c, &draw.hidden, &absent);
                 //  What a hand would land on: a zone under another that is drawn over it is not offered
                 //  (see `walkable_live`).
@@ -3845,7 +3845,7 @@ pub fn run(
         let pages_asleep: Vec<&crate::scene::Page> = scene.pages_asleep(Ctx { props: &props, facts: &facts, seen: None });
         let away: Vec<std::ops::Range<usize>> = absent_spans.iter().map(|t| t.instrs.clone()).chain(pages_asleep.iter().map(|p| p.instrs.clone())).collect();
         // (With the instances of units and rows whose site is in what is not there: their lists are in the tail.)
-        let held = lazy_rt.held_in(&scene, &away);
+        let held = lazy_rt.held_in(&scene, &away, Ctx { props: &props, facts: &facts, seen: None });
         gaps(&mut absent, away.iter().chain(&held.instrs).chain(&lazy_rt.detached_instrs).cloned());
         // Nor do their `follow`s follow: nothing of theirs is seen. When the
         // monitor comes, they catch up with what changed meanwhile.
@@ -4693,7 +4693,7 @@ pub fn run(
         let pages_asleep: Vec<&crate::scene::Page> = scene.pages_asleep(Ctx { props: &props, facts: &facts, seen: None });
         let mut hidden_ranges: Vec<_> = asleep.iter().map(|t| t.instrs.clone()).chain(pages_asleep.iter().map(|p| p.instrs.clone())).collect();
         // (And the instances of units and rows whose site is in them: they are in the tail, outside those ranges.)
-        let held = lazy_rt.held_in(&scene, &hidden_ranges);
+        let held = lazy_rt.held_in(&scene, &hidden_ranges, Ctx { props: &props, facts: &facts, seen: None });
         hidden_ranges.extend(held.instrs.iter().cloned());
         let rule_asleep = |k: usize| asleep.iter().any(|t| t.rules.contains(&k)) || pages_asleep.iter().any(|t| t.rules.contains(&k)) || held.rules.iter().any(|r| r.contains(&k)) || lazy_rt.detached_rules.iter().any(|r| r.contains(&k));
         // (The meter: whose is what this round, worked out again when an instance came or went.)

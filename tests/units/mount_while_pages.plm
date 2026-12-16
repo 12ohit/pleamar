@@ -1,0 +1,11 @@
+// The two pages of ../mount_while.plm.
+library MwPages {
+    component Red() {
+        size: 140, 60
+        box { from: 0, 0; size: 140, 60; corner: 6; color: #ee3322 }
+    }
+    component Green() {
+        size: 140, 60
+        box { from: 0, 0; size: 140, 60; corner: 6; color: #22cc55 }
+    }
+}

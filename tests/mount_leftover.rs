@@ -12,6 +12,10 @@
 //! again (their blocks come from the free list): each fades in whole, by a number the host shares and by a
 //! spring of its own.
 //!
+//! `mount_while.plm`: two pages mounted at the same place, each `while` its tab is chosen, no `show:` around
+//! them (ola's settings). The page chosen away stayed attached for its grace and was drawn: over the next page
+//! (the engines' page over the account's) and over nothing (all the pieces «lo construido» showed, over the chat).
+//!
 //! Films: `cargo test --release --test mount_leftover -- --ignored --test-threads=1`.
 
 use std::path::{Path, PathBuf};
@@ -86,7 +90,7 @@ fn card(f: &image::RgbaImage) -> (usize, Option<(u32, u32, u32, u32)>) {
 
 #[test]
 fn the_files_check() {
-    for f in ["mount_leftover.plm", "mount_reuse.plm"] {
+    for f in ["mount_leftover.plm", "mount_reuse.plm", "mount_while.plm"] {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mount-leftover-check-{}", std::process::id()));
         let home = dir.join("home");
         for d in [".config", ".cache", ".local/share", ".local/state", "run"] {
@@ -157,4 +161,26 @@ fn a_unit_shown_again_from_the_free_list_is_whole() {
     for k in at(2.5)..at(3.4) {
         assert!(red(k)[0] < 60 && green(k)[1] < 60, "frame {k}: still drawn when shut: {:?} {:?}", red(k), green(k));
     }
+}
+
+/// A page mounted `while` its tab is chosen is not drawn once another is: not over the page chosen next, and
+/// not over nothing, during the grace it stays attached for.
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_page_chosen_away_is_not_drawn_while_it_waits_to_be_let_go() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // Red from the start; green at 0.5 s; red again at 1.5 s; no tab at 2.5 s. All inside the grace (30 s).
+    let (said, f) = film("mount_while.plm", "emit:step@500 emit:step@1500 emit:step@2500", "3.5");
+    assert!(said.lines().any(|l| l.contains("lazy   · attach") && l.contains("instance pg_green")), "green was never attached: {said}");
+    assert!(!said.contains("lazy   · detach"), "a page was let go inside its grace: the film shows nothing: {said}");
+    let at = |s: f32| (s * FPS as f32) as usize;
+    let px = |k: usize| *f[k].get_pixel(80, 70);
+    let (red, green, none) = (|p: image::Rgba<u8>| p[0] > 200 && p[1] < 80, |p: image::Rgba<u8>| p[1] > 190 && p[0] < 60, |p: image::Rgba<u8>| p[0] < 30 && p[1] < 30);
+    assert!(red(px(at(0.3))), "red is not drawn first: {:?}", px(at(0.3)));
+    for k in at(0.8)..at(1.4) { assert!(green(px(k)), "frame {k}: green chosen, {:?} drawn", px(k)); }
+    for k in at(1.8)..at(2.4) { assert!(red(px(k)), "frame {k}: red chosen again, {:?} drawn (green over it)", px(k)); }
+    for k in at(2.8)..f.len() { assert!(none(px(k)), "frame {k}: no tab chosen, {:?} drawn", px(k)); }
 }

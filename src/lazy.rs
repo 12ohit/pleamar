@@ -3108,14 +3108,25 @@ impl LazyRuntime {
     /// tail, outside the ranges that its site is inside of, so what sleeps by its range alone would
     /// leave them drawn (at the corner of the window: its group's move, clip and opacity asleep, the unit
     /// not), its zones alive and its rules going.
-    pub fn held_in(&self, scene: &Scene, away: &[Range<usize>]) -> Held {
+    ///
+    /// And a mounted unit whose `while` no longer holds: it stays attached until it is let go (a grace
+    /// time, so that coming back is instant), and until then it is not there either. Drawn meanwhile,
+    /// a page of ola's settings stayed painted over the next one chosen, and the pieces «lo construido»
+    /// had shown stayed over everything.
+    pub fn held_in(&self, scene: &Scene, away: &[Range<usize>], c: crate::scene::Ctx) -> Held {
         let mut held = Held::default();
-        if away.is_empty() || !self.active() {
+        if !self.active() {
             return held;
         }
         let inside = |k: usize| away.iter().any(|r| r.contains(&k));
         for (i, st) in self.slots.iter().enumerate() {
-            if st.block.is_none() || st.parent.is_some() || !inside(scene.lazy.slots[i].at_instr) {
+            if st.block.is_none() {
+                continue;
+            }
+            let slot = &scene.lazy.slots[i];
+            let site_away = st.parent.is_none() && inside(slot.at_instr);
+            let let_go = slot.instance.is_some() && !slot.part && !slot.when.is_true(c);
+            if !site_away && !let_go {
                 continue;
             }
             for b in self.all_inside(i).into_iter().chain([i]).filter_map(|k| self.slots[k].block.as_ref()) {
