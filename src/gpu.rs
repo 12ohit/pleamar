@@ -7170,6 +7170,17 @@ fn card_error(e: wgpu::Error) {
         other if CARD_FULL.load(std::sync::atomic::Ordering::Relaxed) && left_invalid(&other) => {
             eprintln!("render · what the card had no memory for is not used: {other}")
         }
+        // In a browser, a panic ends the module and the page stays frozen for good: a frame the
+        // card refused is said (the page's log hears it) and the next one is tried, as it may draw.
+        #[cfg(target_arch = "wasm32")]
+        other => {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                // (as an error: the page keeps those in its log)
+                web_sys::console::error_1(&format!("render · the card refused what it was given (the frame is lost, the next one is tried): {other}").into());
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         other => panic!("wgpu error: {other}"),
     }
 }
@@ -9465,10 +9476,16 @@ impl Gpu {
         // Where the layers start on the surface.
         let layer_at = [l.layer_at.0 as f32, l.layer_at.1 as f32];
         u[140..142].copy_from_slice(&layer_at);
+        u[144..148].copy_from_slice(&[1.0, 1.0, 0.0, 0.0]);
         self.queue.write_buffer(&l.uniforms, 0, bytemuck::cast_slice(&u));
         if l.layers > 0 {
             // Painting on one of them, that is where what is painted starts.
             u[142..144].copy_from_slice(&layer_at);
+            // ... and the surface's clip space placed on it: its piece, at the layer's own size.
+            let (sw, sh) = (l.px.0.max(1) as f32, l.px.1.max(1) as f32);
+            let (lw, lh) = (l.layer_px.0.max(1) as f32, l.layer_px.1.max(1) as f32);
+            let (kx, ky) = (sw / lw, sh / lh);
+            u[144..148].copy_from_slice(&[kx, ky, kx - 1.0 - 2.0 * layer_at[0] / lw, 1.0 - ky + 2.0 * layer_at[1] / lh]);
             self.queue.write_buffer(&l.layer_uniforms.0, 0, bytemuck::cast_slice(&u));
         }
         // With `PLEAMAR_TIMING=1`, how much goes into asking for the screen's
@@ -9671,8 +9688,8 @@ impl Gpu {
             });
             if on_layer {
                 // As it would be painted on the surface, to the same pixels: the layer holds a piece of it.
+                // (its piece placed by the uniforms' `fit`: a viewport may not reach outside its target)
                 let (at, px) = (l.layer_at, l.layer_px);
-                pass.set_viewport(-(at.0 as f32), -(at.1 as f32), l.px.0 as f32, l.px.1 as f32, 0.0, 1.0);
                 if let Some([x, y, w, h]) = scissor {
                     let (x0, y0) = (x.saturating_sub(at.0).min(px.0 - 1), y.saturating_sub(at.1).min(px.1 - 1));
                     let (x1, y1) = ((x + w).saturating_sub(at.0).min(px.0), (y + h).saturating_sub(at.1).min(px.1));
@@ -10442,7 +10459,7 @@ impl Sheet {
 }
 
 /// Header, frame history and, at the end, the lens: whether there is a background to show.
-pub const N_UNIFORMS: usize = 8 + 120 + 4 + 4 + 4 + 4;
+pub const N_UNIFORMS: usize = 8 + 120 + 4 + 4 + 4 + 4 + 4;
 
 /// The rect each instruction is clipped to —the intersection of the clips open
 /// where it starts— or `None` where nothing clips. What falls outside is not drawn, so a

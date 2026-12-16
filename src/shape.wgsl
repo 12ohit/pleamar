@@ -19,7 +19,15 @@ struct U {
     ripple: vec4<f32>,   // where it was last pressed (x, y), seconds since, and whether it still runs
     behind: vec4<f32>,   // where what is behind the glass is held, in real pixels: x, y, width, height (see `behind_at`)
     layered: vec4<f32>,  // where the groups' layers start on the surface, in real pixels · where what is being painted does (zero, but on a layer)
+    fit: vec4<f32>,      // from the surface's clip space to the target's: scale xy, then shift zw (1, 1, 0, 0 but on a layer)
 };
+
+// A point of the surface's clip space, in the target's: a layer holds only a piece of the surface,
+// and the viewport may not reach outside its target (WebGPU; Safari holds to it), so the piece is
+// placed here rather than with a viewport as big as the surface.
+fn fitted(p: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(p * u.fit.xy + u.fit.zw, 0.0, 1.0);
+}
 
 // Where a point of the surface (real pixels) is in what is behind the glass: a
 // capture covers the whole surface, but what the scene painted under its glass
@@ -301,7 +309,7 @@ fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VertexO
     if (u32(elements[i].header.x) == PARTICLES) { p = c.xy; }
     var s: VertexOut;
     let q = p - u.hud.xw;
-    s.pos = vec4<f32>(q.x / u.header.x * 2.0 - 1.0, 1.0 - q.y / u.header.y * 2.0, 0.0, 1.0);
+    s.pos = fitted(vec2<f32>(q.x / u.header.x * 2.0 - 1.0, 1.0 - q.y / u.header.y * 2.0));
     s.element = i;
     return s;
 }
@@ -1286,7 +1294,7 @@ fn vs_particle(@builtin(vertex_index) v: u32, @builtin(instance_index) instance:
     let d = local - el.t1.xy;
     let world = vec2<f32>(el.t0.w * d.x - el.t0.y * d.y, -el.t0.z * d.x + el.t0.x * d.y) / det;
     let screen = world - u.hud.xw;
-    out.pos = vec4<f32>(screen.x / u.header.x * 2.0 - 1.0, 1.0 - screen.y / u.header.y * 2.0, 0.0, 1.0);
+    out.pos = fitted(vec2<f32>(screen.x / u.header.x * 2.0 - 1.0, 1.0 - screen.y / u.header.y * 2.0));
     out.quad = q * (extent + vec2<f32>(pad)) ;
     out.color = vec4<f32>(mix(el.color0.rgb, el.color1.rgb, t), alpha);
     out.world = world;
