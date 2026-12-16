@@ -119,6 +119,7 @@ text "Dismiss"  { at: x, y; anchor: center }
 text number(volume * 100, 0, " %") { … }                     // a number out of an expression: decimals and what goes after
 
 image fox { at: x, y; size: w, h; opacity: e; tint: #9ed6bd }   // tint: for symbolic icons
+image mail { at: x, y; size: w, 0; measure: m }                 // an `html` image: w wide, as tall as it comes out (m.height)
 
 group {                                 // the tree: transforms, blends and clips its children
     pivot: x, y;  rotate: e;  scale: s | sx, sy;  move: dx, dy
@@ -340,6 +341,22 @@ image icon.$i = from pic.$i, 24, 24       // and the image is whatever that text
 ```
 
 When the text changes, the workshop looks for the new image on its own thread and the renderer keeps showing the previous one until it arrives. An empty text is no image.
+
+## A document drawn inside the scene
+
+```
+text  body = "pieces/mail.html"               // a path to a .html file, or the HTML itself (it starts with <)
+image mail = html from body                   // a document: no size, it is as wide as it is drawn
+measure m
+image mail { at: 22, 22; size: 416, 0; measure: m }   // 416 wide, as tall as it comes out: `m.height`
+```
+
+An e-mail as it came, with its tables and its pictures, a page of help, a rich notification: HTML
+and CSS, drawn like a page of the web but with no JavaScript, no forms and no navigation. It is
+laid out and painted on a thread of its own, at the card's pixels (sharp at any scale), and
+`m.height` is 0 until it is ready. A press on its links reaches the scene as a markdown text's does
+(`on("link", …)`). **Nothing is fetched from the network**: only `data:` and local files are served.
+Reference, 8, *A document*. Example: `examples/html-mail.plm`.
 
 ## Orders from outside
 

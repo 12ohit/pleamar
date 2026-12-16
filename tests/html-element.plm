@@ -1,0 +1,17 @@
+// expect: ok
+language 0.12
+// An html image (`image NAME = html from TEXT`, src/html.rs): laid out off the frame thread, drawn at the
+// card's pixels, its height read through `measure`, and a press on its links told as a markdown text's
+// (tests/html_element.rs films it: `m.height` is read, two links are pressed, the picture from the
+// network is not fetched).
+scene HtmlElement {
+    surface { size: 400, 300 }
+    text body = "<html><body style='margin:0;font:16px sans-serif'><a href='https://example.invalid/block' style='display:block;width:380px;height:40px;background:#0088ff;color:#fff'>block link</a><p style='margin:0;padding-top:20px'><a href='https://example.invalid/inline'>inline link here</a> and the rest</p><img src='https://tracker.example.invalid/pixel.gif' width='1' height='1'><p style='margin:0'><a href='#inside'>inside the page</a> <a href='javascript:alert(1)'>a script</a></p></body></html>"
+    image page = html from body
+    measure m
+    event link
+    fact links = 0
+    box { from: 0, 0; size: 400, 300; color: #202428 }
+    image page { at: 10, 10; size: 380, 0; measure: m }
+    on link { links = links + 1 }
+}

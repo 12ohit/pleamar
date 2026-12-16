@@ -2804,6 +2804,10 @@ pub enum ImageSource {
     /// Whatever a live text says: the name of an icon, or a path if it starts
     /// with `/`. It is how the logic chooses an image: by changing that text.
     Live(TextId),
+    /// An HTML document, laid out and painted off the frame thread (`image mail = html from body`,
+    /// src/html.rs): the text says a path to a `.html` file, or is the HTML itself if it starts with
+    /// `<`. The folder is the one of the file that declares it, where a relative path starts.
+    Html(TextId, std::path::PathBuf),
 }
 
 pub fn color(r: f32, g: f32, b: f32) -> Color {
@@ -2889,6 +2893,9 @@ pub enum Instr {
     /// columns and rows the sheet has—.
     /// `fit`: 0 stretched to its box, 1 whole inside it, 2 cut to cover it (`IMAGE_FITS`).
     Image { image: ImageId, target: Box<(Expr, Expr, Expr, Expr)>, alpha: Expr, tint: Option<Box<Color>>, cell: Option<Box<(Expr, Expr, Expr)>>, fit: u8 },
+    /// An image that is an HTML document (`image mail = html from body`, src/html.rs): drawn at
+    /// the device's pixels, in strips, its height read back through `measure`.
+    Html(Box<HtmlInstr>),
     /// Another program's window, from the compositor inside the scene
     /// (`windows`): what it last drew, stretched over `target` (x, y, width,
     /// height). `ask` is the size it is told to have; while the box travels on
@@ -2959,10 +2966,24 @@ impl std::fmt::Debug for Instr {
                 .field("paste_to_logic", &x.paste_to_logic)
                 .finish(),
             Instr::Image { image, target, alpha, tint, cell, fit } => f.debug_struct("Image").field("image", image).field("target", target).field("alpha", alpha).field("tint", tint).field("cell", cell).field("fit", fit).finish(),
+            Instr::Html(h) => f.debug_tuple("Html").field(h).finish(),
             Instr::Window { slot, target, alpha, ask, maximized } => f.debug_struct("Window").field("slot", slot).field("target", target).field("alpha", alpha).field("ask", ask).field("maximized", maximized).finish(),
             Instr::Terminal(t) => f.debug_tuple("Terminal").field(t).finish(),
         }
     }
+}
+
+/// `Instr::Html`'s, boxed: see there. `target` is where it is (x, y), how wide the document is laid
+/// out (width) and how much of it is seen (height; 0 is all of it). `measure` is what the render
+/// leaves of the document: its width, its height (what is painted of it) and 1 in the third if it
+/// was cut for being taller than what is painted.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct HtmlInstr {
+    pub image: ImageId,
+    pub target: (Expr, Expr, Expr, Expr),
+    pub alpha: Expr,
+    pub measure: Option<(PropId, PropId, PropId)>,
 }
 
 /// `Instr::Shader`'s, boxed: see there.

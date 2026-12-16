@@ -1138,7 +1138,7 @@ mod part {
             Instr::Opacity(None) => CLOSES | SHOWS,
             Instr::Transform(None) | Instr::Clip(None) | Instr::Fill { .. } => CLOSES,
             Instr::Particles(_) => EMITTER,
-            Instr::Text { .. } | Instr::Field(_) | Instr::Image { .. } | Instr::Terminal(_) => NAMES,
+            Instr::Text { .. } | Instr::Field(_) | Instr::Image { .. } | Instr::Html(_) | Instr::Terminal(_) => NAMES,
             _ => 0,
         }
     }
@@ -1807,6 +1807,7 @@ fn texts_named(i: &Instr, tip: &Texts, out: &mut Vec<u32>) {
             out.extend(style.family_from.map(|t| t.0));
         }
         Instr::Image { image, .. } => out.extend(tip.image_text(image.0 as usize)),
+        Instr::Html(h) => out.extend(tip.image_text(h.image.0 as usize)),
         Instr::Terminal(t) => {
             for c in [&t.folder, &t.env].into_iter().flatten() {
                 content(c, out);
@@ -5974,6 +5975,68 @@ impl DrawList {
                     if slot.page > 0 && self.element_count() > at {
                         self.elements[at * PER_ELEMENT + 1] = slot.page as f32;
                         self.picture_marks.push((at as u32, slot.page));
+                    }
+                }
+                // A document (`image mail = html from body`): laid out and painted off this thread, at the
+                // width it is drawn at and the card's own pixels, in strips (`crate::html`). Until it is
+                // ready it measures 0 and shows nothing; while another width is made, the one before stays.
+                Instr::Html(h) => {
+                    let HtmlInstr { image, target, alpha, measure } = &**h;
+                    let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
+                    let d = [target.0.eval(c), target.1.eval(c), target.2.eval(c), target.3.eval(c)];
+                    self.placing.sized = true;
+                    let Some((t, dir)) = tip.html_source(image.0 as usize) else { continue };
+                    let source = texts.get(t as usize).map_or("", |s| s.as_str());
+                    let s = tip_scale;
+                    let Some(view) = crate::html::view(source, dir, (d[2].max(1.0) * s).round() as u32, s) else { continue };
+                    let vs = view.scale.max(0.01);
+                    if let Some((w, h, cut)) = measure {
+                        self.measurements.push((*w, view.width as f32 / vs));
+                        self.measurements.push((*h, view.height as f32 / vs));
+                        self.measurements.push((*cut, view.cut as u8 as f32));
+                    }
+                    if a <= 0.001 {
+                        continue;
+                    }
+                    // How much of it is seen: all, or as much as the height says.
+                    let seen = if d[3] > 0.0 { ((d[3] * s).round().max(0.0) as u32).min(view.height) } else { view.height };
+                    // The corner on a whole pixel of the card, and each strip as many pixels as it has.
+                    let (x0, y0) = on_pixels((d[0], d[1]), affine, s);
+                    let width = view.width as f32 / vs;
+                    for strip in &view.strips {
+                        if strip.top >= seen {
+                            break;
+                        }
+                        let rows = strip.height.min(seen - strip.top);
+                        let rect = [x0, y0 + strip.top as f32 / vs, width, rows as f32 / vs];
+                        let at = self.element_count();
+                        self.sprite(rect, [0.0, 0.0, view.width as f32, rows as f32], a, None, false, false, affine, clips);
+                        if self.element_count() > at {
+                            self.elements[at * PER_ELEMENT + 1] = strip.page as f32;
+                            self.picture_marks.push((at as u32, strip.page));
+                        }
+                    }
+                    // Its links, where they are, for a press on them: as a markdown text's (`on("link", …)`).
+                    if !view.links.is_empty() {
+                        let limit = clips.iter().map(|k| k.1).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+                        let top = y0 + seen as f32 / vs;
+                        for link in &view.links {
+                            let own = [x0 + link.rect[0], y0 + link.rect[1], x0 + link.rect[2], (y0 + link.rect[3]).min(top)];
+                            if own[3] <= own[1] {
+                                continue;
+                            }
+                            let mut r = affine.bounds(own);
+                            let whole = r;
+                            if let Some(l) = limit {
+                                r = [r[0].max(l[0]), r[1].max(l[1]), r[2].min(l[2]), r[3].min(l[3])];
+                            }
+                            if r[2] > r[0] && r[3] > r[1] {
+                                self.links.push(PlacedLink { rect: r, href: link.href.clone() });
+                                self.placing.links.push((self.placing.here(Source::Dest(0.0, false)), own));
+                            } else {
+                                self.placing.lose(whole, clips, true);
+                            }
+                        }
                     }
                 }
                 Instr::Window { slot, target, alpha, ask, .. } => {

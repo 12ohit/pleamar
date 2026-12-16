@@ -1552,6 +1552,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
     fn image_source(&mut self, s: &ImageSource) -> ImageSource {
         match s {
             ImageSource::Live(t) => ImageSource::Live(self.text(*t)),
+            ImageSource::Html(t, dir) => ImageSource::Html(self.text(*t), dir.clone()),
             other => other.clone(),
         }
     }
@@ -1665,6 +1666,12 @@ impl<'c, 'a> Reloc<'c, 'a> {
                 cell: cell.as_ref().map(|c| Box::new((self.expr(&c.0), self.expr(&c.1), self.expr(&c.2)))),
                 fit: *fit,
             },
+            Instr::Html(h) => Instr::Html(Box::new(HtmlInstr {
+                image: self.image(h.image),
+                target: (self.expr(&h.target.0), self.expr(&h.target.1), self.expr(&h.target.2), self.expr(&h.target.3)),
+                alpha: self.expr(&h.alpha),
+                measure: h.measure.map(|(a, b, c)| (self.prop(a), self.prop(b), self.prop(c))),
+            })),
             Instr::Window { .. } => {
                 self.fail("a window in a row".to_owned());
                 i.clone()

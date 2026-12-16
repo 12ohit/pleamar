@@ -911,6 +911,7 @@ pub fn run(
     let mut nest_changed: Vec<usize> = Vec::new();
     // The live sources (`stream:`) the drawing held last round, by their pictures' numbers.
     let mut streams_drawn: Vec<u32> = Vec::new();
+    let mut documents_drawn: Vec<u32> = Vec::new();
     // What of the program captures now —camera, screen, microphone—: pleamar's own pilot light
     // is drawn over the scene while any is (`gpu::Pilot`).
     let mut capturing_now = [false; 3];
@@ -2719,6 +2720,14 @@ pub fn run(
         // in time for this round's rules.
         let streams = if gpu.is_some() { crate::stream::take() } else { Default::default() };
         if streams.reshaped {
+            compose_memo = None;
+            draw.forget_kept();
+            previous.forget();
+        }
+        // The documents made meanwhile (`image mail = html from body`, src/html.rs): their strips are
+        // uploaded below, before what draws them is shown, and what they measure is drawn again.
+        let mut documents = if gpu.is_some() { crate::html::take() } else { Default::default() };
+        if documents.reshaped {
             compose_memo = None;
             draw.forget_kept();
             previous.forget();
@@ -7221,13 +7230,14 @@ pub fn run(
             previous.forget();
         }
         // (What is written to the card waits in memory for the next thing submitted to it.)
-        let mut wrote = !letters.pending_upload.is_empty() || !letters.pending_masks.is_empty() || !letters.pending_pictures.is_empty() || !streams.is_empty();
+        let mut wrote = !letters.pending_upload.is_empty() || !letters.pending_masks.is_empty() || !letters.pending_pictures.is_empty() || !streams.is_empty() || !documents.is_empty();
         let (rows, letter_rows) = letters.rows_used();
         g.fit_atlas(rows);
         g.fit_glyphs(letter_rows);
         g.upload_atlas(&mut letters.pending_upload);
         g.upload_glyphs(&mut letters.pending_masks);
         g.upload_pictures(&mut letters.pending_pictures, &mut letters.dropped_pictures);
+        g.upload_pictures(&mut documents.uploads, &mut documents.dropped);
         let streams_shown = if streams.is_empty() { Vec::new() } else { g.upload_streams(streams) };
         #[cfg(target_os = "linux")]
         g.fit_thumbnails(&mut letters.pending_fit);
@@ -7306,6 +7316,12 @@ pub fn run(
             }
         }
         // Which sources the drawing holds: one not drawn is not decoded until it is again.
+        // And which documents' strips: one that is not drawn may be let go when too many are kept.
+        let drawn_documents: Vec<u32> = draw.picture_marks.iter().map(|m| m.1).filter(|p| crate::html::is_page(*p)).collect();
+        if drawn_documents != documents_drawn {
+            crate::html::note_drawn(&drawn_documents);
+            documents_drawn = drawn_documents;
+        }
         let drawn_streams: Vec<u32> = draw.picture_marks.iter().map(|m| m.1).filter(|p| *p > crate::stream::PAGE_BASE).collect();
         if drawn_streams != streams_drawn {
             crate::stream::note_drawn(&drawn_streams);

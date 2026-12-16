@@ -971,6 +971,12 @@ impl<'a> ProtoReloc<'a> {
                 cell: cell.as_ref().map(|c| Box::new((self.expr(&c.0), self.expr(&c.1), self.expr(&c.2)))),
                 fit: *fit,
             },
+            Instr::Html(h) => Instr::Html(Box::new(HtmlInstr {
+                image: self.image(h.image),
+                target: (self.expr(&h.target.0), self.expr(&h.target.1), self.expr(&h.target.2), self.expr(&h.target.3)),
+                alpha: self.expr(&h.alpha),
+                measure: h.measure.map(|(a, b, c)| (self.prop(a), self.prop(b), self.prop(c))),
+            })),
             Instr::Window { .. } | Instr::Terminal(_) => i.clone(),
         }
     }
@@ -2000,6 +2006,19 @@ impl IdCollector {
                     self.expr(&c.0);
                     self.expr(&c.1);
                     self.expr(&c.2);
+                }
+            }
+            Instr::Html(h) => {
+                self.images.insert(h.image.0);
+                self.expr(&h.target.0);
+                self.expr(&h.target.1);
+                self.expr(&h.target.2);
+                self.expr(&h.target.3);
+                self.expr(&h.alpha);
+                if let Some((a, b, c)) = h.measure {
+                    self.props.insert(a.0);
+                    self.props.insert(b.0);
+                    self.props.insert(c.0);
                 }
             }
             Instr::Window { .. } | Instr::Terminal(_) => {}

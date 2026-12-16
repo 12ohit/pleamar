@@ -60,6 +60,7 @@ mod logic_luau;
 mod permissions;
 mod picture;
 mod stream;
+mod html;
 mod microphone;
 mod platform;
 mod laps;
@@ -284,6 +285,7 @@ pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
             I::Text { .. } => "Text",
             I::Field { .. } => "Field",
             I::Image { .. } => "Image",
+            I::Html(_) => "Html",
             I::Window { .. } => "Window",
             I::Terminal(_) => "Terminal",
         };

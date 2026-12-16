@@ -1,0 +1,506 @@
+//! `image NAME = html from TEXT`: an HTML document drawn inside a scene (a received e-mail as it
+//! came, a page of help, a rich notification), made by Blitz without JavaScript.
+//!
+//! The frame thread never lays a document out nor paints it. What it does, when the drawing meets
+//! the element (`gpu.rs`, `Instr::Html`), is ask `view` for the document the text says, at the
+//! width it is drawn at (in the card's pixels) and the scale of its monitor. That is one entry of a
+//! cache keyed by those three things; the first time, the answer is «not yet» and a job goes to
+//! this module's thread, which reads the document, lays it out, paints it on the CPU into strips
+//! (a card's textures are at most 8192 pixels a side: here, 4096 rows each, at most eight) and
+//! finds where its links are. The render takes what was made at the start of a round (`take`),
+//! uploads each strip as a texture of its own (`GpuTarget::upload_pictures`) and draws it 1:1, so
+//! it is as sharp as the card is, at any scale.
+//!
+//! Nothing here reaches the network, ever: the address of each picture, style sheet or font a
+//! document asks for is looked at, and only `data:` and `file:` (and the relative paths that make)
+//! are served; the rest is refused, so a tracking pixel is never loaded. There is no script, no
+//! form and no navigation: a press on a link is told to the scene, as a markdown text's is.
+//!
+//! Built with the `html` cargo feature; without it `view` always says «not yet» and the first
+//! document drawn says why, once.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// How many rows of pixels one texture of a document has at most, and how many textures one
+/// document may take: past `STRIP_ROWS * MOST_STRIPS` rows (32 768) a document is cut, which
+/// `NAME.cut` tells.
+#[cfg_attr(not(feature = "html"), allow(dead_code))]
+pub const STRIP_ROWS: u32 = 4096;
+#[cfg_attr(not(feature = "html"), allow(dead_code))]
+pub const MOST_STRIPS: u32 = 8;
+/// The widest a document is laid out, in the card's pixels: what a texture takes.
+pub const MOST_WIDTH: u32 = 8192;
+/// Where the documents' textures are numbered among the pictures of their own (`AtlasSlot::page`):
+/// above the workshop's, which count from 1, and below the live sources' (`stream::PAGE_BASE`).
+pub const PAGE_BASE: u32 = 0x00D0_0000;
+const PAGE_END: u32 = 0x00EF_FFFF;
+/// What the textures of the documents not drawn now may take before the oldest are let go.
+const KEPT_BYTES: usize = 160 << 20;
+/// A document that could not be made is tried again when it is drawn after this long.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// One texture of a document: where its first row is in the document, and how many rows it has.
+#[derive(Debug, Clone, Copy)]
+pub struct Strip {
+    pub page: u32,
+    pub top: u32,
+    pub height: u32,
+}
+
+/// A link of the document where it is, in CSS pixels from its top left corner, and what it says.
+#[derive(Debug, Clone)]
+pub struct Link {
+    pub rect: [f32; 4],
+    pub href: Arc<str>,
+}
+
+/// A document made: as many pixels as the card has, at the scale it was made for.
+#[derive(Debug)]
+pub struct View {
+    /// Pixels across, and down (what is painted: at most `STRIP_ROWS * MOST_STRIPS`).
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    /// It was taller than what is painted.
+    pub cut: bool,
+    pub strips: Vec<Strip>,
+    pub links: Vec<Link>,
+}
+
+/// What `take` hands the render: the textures to upload, those to let go, and whether a document
+/// appeared or went (the drawing is then made again, since sizes and strips changed).
+#[derive(Default)]
+pub struct Taken {
+    pub uploads: Vec<(u32, (u32, u32), Vec<u8>)>,
+    pub dropped: Vec<u32>,
+    pub reshaped: bool,
+}
+
+impl Taken {
+    pub fn is_empty(&self) -> bool {
+        self.uploads.is_empty() && self.dropped.is_empty()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Source {
+    text: (u64, u64),
+    dir: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Key {
+    source: Source,
+    width: u32,
+    scale: u32,
+}
+
+enum State {
+    Making,
+    Ready(Arc<View>),
+    Failed(Instant),
+}
+
+struct Entry {
+    state: State,
+    /// The last round it was asked for in.
+    used: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Registry {
+    entries: HashMap<Key, Entry>,
+    /// Of each source, the newest of its documents that is ready: what is shown while another width is made.
+    latest: HashMap<Source, Key>,
+    /// What the thread has made, until the render takes it.
+    done: Vec<Done>,
+    gone: Vec<u32>,
+    /// The pages the drawing holds now (`note_drawn`): never let go.
+    drawn: HashSet<u32>,
+    next_page: u32,
+    round: u64,
+    #[cfg_attr(not(feature = "html"), allow(dead_code))]
+    jobs: Option<std::sync::mpsc::Sender<Job>>,
+    #[cfg_attr(feature = "html", allow(dead_code))]
+    said_off: bool,
+}
+
+struct Done {
+    key: Key,
+    made: Result<Made, String>,
+}
+
+struct Made {
+    view: View,
+    pixels: Vec<(u32, (u32, u32), Vec<u8>)>,
+}
+
+#[cfg_attr(not(feature = "html"), allow(dead_code))]
+struct Job {
+    key: Key,
+    text: String,
+    dir: std::path::PathBuf,
+}
+
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    REGISTRY.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A quick hash of a whole text, in two lanes: it is made every time the element is drawn.
+fn hash(text: &[u8]) -> (u64, u64) {
+    let (mut a, mut b) = (0x243f_6a88_85a3_08d3_u64 ^ text.len() as u64, 0x1319_8a2e_0370_7344_u64);
+    let mut words = text.chunks_exact(8);
+    for w in &mut words {
+        let w = u64::from_le_bytes(w.try_into().unwrap_or_default());
+        a = (a.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        b = (b.rotate_left(29) ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    for &x in words.remainder() {
+        a = (a.rotate_left(5) ^ x as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        b = (b.rotate_left(29) ^ x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    (a ^ (a >> 32), b ^ (b >> 29))
+}
+
+/// The document `text` says (a path to a `.html` file, relative to `dir`; or the HTML itself, if it
+/// starts with `<`), laid out `width` pixels wide at `scale`, if it is made. `None` while it is being
+/// made (the first time, or after the text or the width changed) and when it cannot be. Meanwhile
+/// the one made for another width of the same text, if there is one, is the answer: it stays
+/// where it was until the new one is there. Never waits.
+pub fn view(text: &str, dir: &Path, width: u32, scale: f32) -> Option<Arc<View>> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let width = width.clamp(1, MOST_WIDTH);
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let source = Source { text: hash(text.as_bytes()), dir: hash(dir.as_os_str().as_encoded_bytes()).0 };
+    let key = Key { source: source.clone(), width, scale: scale.to_bits() };
+    let mut guard = registry();
+    let r = &mut *guard;
+    let round = r.round;
+    enum Next {
+        Ready(Arc<View>),
+        Wait,
+        Failed,
+        Start,
+    }
+    let next = match r.entries.get_mut(&key) {
+        Some(e) => {
+            e.used = round;
+            match &e.state {
+                State::Ready(v) => Next::Ready(v.clone()),
+                State::Making => Next::Wait,
+                State::Failed(at) if at.elapsed() < RETRY => Next::Failed,
+                State::Failed(_) => {
+                    e.state = State::Making;
+                    Next::Start
+                }
+            }
+        }
+        None => {
+            r.entries.insert(key.clone(), Entry { state: State::Making, used: round, bytes: 0 });
+            Next::Start
+        }
+    };
+    match next {
+        Next::Ready(v) => {
+            r.latest.insert(source, key);
+            return Some(v);
+        }
+        Next::Failed => return None,
+        Next::Start => start(r, key, text, dir),
+        Next::Wait => {}
+    }
+    let k = r.latest.get(&source)?.clone();
+    match &r.entries.get(&k)?.state {
+        State::Ready(v) => Some(v.clone()),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "html")]
+fn start(r: &mut Registry, key: Key, text: &str, dir: &Path) {
+    let jobs = r.jobs.get_or_insert_with(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new().name("pleamar-html".into()).spawn(move || make::work(rx));
+        if let Err(e) = spawned {
+            eprintln!("html   · the thread that makes documents could not start: {e}");
+        }
+        tx
+    });
+    let _ = jobs.send(Job { key, text: text.to_owned(), dir: dir.to_owned() });
+}
+
+#[cfg(not(feature = "html"))]
+fn start(r: &mut Registry, key: Key, _text: &str, _dir: &Path) {
+    if !std::mem::replace(&mut r.said_off, true) {
+        eprintln!("html   · this build of pleamar has no HTML element (built without the `html` feature): the document is not drawn");
+    }
+    if let Some(e) = r.entries.get_mut(&key) {
+        e.state = State::Failed(Instant::now() + Duration::from_secs(3600));
+    }
+}
+
+/// What the thread made is the render's, at the start of a round: it is the entries' now, and its
+/// textures are to be uploaded before the drawing that uses them is shown. Textures of documents
+/// not drawn that are over what is kept are let go, the oldest first.
+pub fn take() -> Taken {
+    let Some(reg) = REGISTRY.get() else { return Taken::default() };
+    let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+    let r = &mut *guard;
+    r.round += 1;
+    let mut taken = Taken::default();
+    for d in std::mem::take(&mut r.done) {
+        let Some(e) = r.entries.get_mut(&d.key) else {
+            // Nobody asks for it any more (let go while it was made).
+            if let Ok(m) = d.made {
+                r.gone.extend(m.view.strips.iter().map(|s| s.page));
+            }
+            continue;
+        };
+        match d.made {
+            Ok(m) => {
+                e.bytes = m.pixels.iter().map(|p| p.2.len()).sum();
+                e.state = State::Ready(Arc::new(m.view));
+                taken.uploads.extend(m.pixels);
+                taken.reshaped = true;
+            }
+            Err(why) => {
+                eprintln!("html   · a document could not be made: {why}");
+                e.state = State::Failed(Instant::now());
+            }
+        }
+    }
+    // Over what is kept: the oldest of those not drawn go.
+    let mut total: usize = r.entries.values().map(|e| e.bytes).sum();
+    if total > KEPT_BYTES {
+        let mut old: Vec<(u64, Key)> = r
+            .entries
+            .iter()
+            .filter(|(_, e)| matches!(e.state, State::Ready(_)))
+            .filter(|(_, e)| match &e.state {
+                State::Ready(v) => !v.strips.iter().any(|s| r.drawn.contains(&s.page)),
+                _ => false,
+            })
+            .map(|(k, e)| (e.used, k.clone()))
+            .collect();
+        old.sort_by_key(|o| o.0);
+        for (_, k) in old {
+            if total <= KEPT_BYTES {
+                break;
+            }
+            if let Some(e) = r.entries.remove(&k) {
+                total -= e.bytes;
+                if let State::Ready(v) = e.state {
+                    r.gone.extend(v.strips.iter().map(|s| s.page));
+                }
+                if r.latest.get(&k.source) == Some(&k) {
+                    r.latest.remove(&k.source);
+                }
+                taken.reshaped = true;
+            }
+        }
+    }
+    taken.dropped = std::mem::take(&mut r.gone);
+    taken
+}
+
+/// The pages the drawing holds now: a document with none of them in it may be let go when the
+/// textures kept are too many.
+pub fn note_drawn(pages: &[u32]) {
+    if let Some(reg) = REGISTRY.get() {
+        reg.lock().unwrap_or_else(|e| e.into_inner()).drawn = pages.iter().copied().collect();
+    }
+}
+
+/// The pages the drawing may name that are a document's.
+pub fn is_page(page: u32) -> bool {
+    (PAGE_BASE..=PAGE_END).contains(&page)
+}
+
+/// The next free number for a texture: wrapping, past those that are still in use.
+#[cfg_attr(not(feature = "html"), allow(dead_code))]
+fn page(r: &mut Registry) -> u32 {
+    loop {
+        let p = if r.next_page < PAGE_BASE || r.next_page >= PAGE_END { PAGE_BASE } else { r.next_page + 1 };
+        r.next_page = p;
+        let used = r.entries.values().any(|e| matches!(&e.state, State::Ready(v) if v.strips.iter().any(|s| s.page == p)));
+        if !used {
+            return p;
+        }
+    }
+}
+
+#[cfg(feature = "html")]
+mod make {
+    use super::*;
+    use anyrender::{AntiAliasing, PaintScene as _, render_to_buffer};
+    use anyrender_vello_cpu::VelloCpuImageRenderer;
+    use blitz_dom::{DocumentConfig, FontContext, Point, local_name, util::Color};
+    use blitz_html::HtmlDocument;
+    use blitz_paint::paint_scene;
+    use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request, Url};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+    use peniko::Fill;
+    use peniko::kurbo::Rect;
+
+    /// The most a file a document names may weigh.
+    const MOST_FILE: u64 = 48 << 20;
+
+    /// Serves what is in the document or on this machine and refuses the rest: `data:` addresses and
+    /// `file:` ones (which is what a relative path becomes). `http:`, `https:` and anything else is
+    /// refused: a picture, a style sheet or a font that is not here does not load, and a tracking
+    /// pixel is never fetched.
+    struct Local;
+
+    impl NetProvider for Local {
+        fn fetch(&self, _doc: usize, request: Request, handler: Box<dyn NetHandler>) {
+            let url = request.url;
+            match url.scheme() {
+                "data" => match data_url::DataUrl::process(url.as_str()).ok().and_then(|d| d.decode_to_vec().ok()) {
+                    Some((bytes, _)) => handler.bytes(url.to_string(), Bytes::from(bytes)),
+                    None => handler.error(url.to_string(), "a data: address that is not one".into()),
+                },
+                "file" => {
+                    let read = url.to_file_path().ok().filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MOST_FILE)).and_then(|p| std::fs::read(p).ok());
+                    match read {
+                        Some(b) => handler.bytes(url.to_string(), Bytes::from(b)),
+                        None => handler.error(url.to_string(), "that file is not here".into()),
+                    }
+                }
+                _ => handler.error(url.to_string(), "pleamar's documents reach no network: only data: and file: are served".into()),
+            }
+        }
+    }
+
+    pub fn work(rx: std::sync::mpsc::Receiver<Job>) {
+        // The fonts of the system are looked for once, for every document.
+        let fonts = FontContext::default();
+        while let Ok(job) = rx.recv() {
+            // Only the newest of what is waiting for the same text matters: the older widths are skipped
+            // when a newer one is behind them (a window being stretched asks for many).
+            let mut job = job;
+            while let Ok(next) = rx.try_recv() {
+                if next.key.source == job.key.source && next.key.scale == job.key.scale {
+                    let skipped = std::mem::replace(&mut job, next);
+                    let mut r = registry();
+                    r.entries.remove(&skipped.key);
+                } else {
+                    run(&fonts, std::mem::replace(&mut job, next));
+                }
+            }
+            run(&fonts, job);
+        }
+    }
+
+    fn run(fonts: &FontContext, job: Job) {
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(fonts, &job))).unwrap_or_else(|_| Err("the document made the layout fail".to_owned()));
+        registry().done.push(Done { key: job.key, made });
+        // The render is woken for a round, in which it takes it.
+        crate::stream::wake_render();
+    }
+
+    /// The document's HTML and the folder its relative paths start at.
+    fn read(text: &str, dir: &Path) -> Result<(String, std::path::PathBuf), String> {
+        let t = text.trim_start();
+        if t.starts_with('<') {
+            return Ok((text.to_owned(), dir.to_owned()));
+        }
+        let written = t.trim();
+        let path = match written.strip_prefix("file://") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => std::path::PathBuf::from(written),
+        };
+        let path = if path.is_relative() { dir.join(path) } else { path };
+        let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.len() > MOST_FILE {
+            return Err(format!("{}: too big for a document", path.display()));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let folder = path.parent().map(Path::to_owned).unwrap_or_default();
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), folder))
+    }
+
+    fn make(fonts: &FontContext, job: &Job) -> Result<Made, String> {
+        let scale = f32::from_bits(job.key.scale);
+        let width = job.key.width;
+        let (html, folder) = read(&job.text, &job.dir)?;
+        let base = Url::from_directory_path(&folder).ok().map(|u| u.to_string());
+        let mut doc = HtmlDocument::from_html(
+            &html,
+            DocumentConfig {
+                base_url: base,
+                net_provider: Some(Arc::new(Local)),
+                font_ctx: Some(fonts.clone()),
+                viewport: Some(Viewport::new(width, (800.0 * scale) as u32, scale, ColorScheme::Light)),
+                ..Default::default()
+            },
+        );
+        // Laid out, then again once what is local (pictures, styles, fonts) has arrived.
+        for _ in 0..3 {
+            doc.resolve_at_time_origin();
+        }
+        let content = doc.root_element().final_layout().size.height.max(1.0);
+        let full = (content * scale).ceil().max(1.0) as u32;
+        let most = STRIP_ROWS * MOST_STRIPS;
+        let (height, cut) = if full > most { (most, true) } else { (full, false) };
+        let mut links = Vec::new();
+        doc.visit(|_, node| {
+            let Some(e) = node.element_data() else { return };
+            if e.name.local != local_name!("a") {
+                return;
+            }
+            let Some(href) = e.attr(local_name!("href")).map(str::trim) else { return };
+            // A document is not navigated: what points inside it, or runs a script, is not a link.
+            if href.is_empty() || href.starts_with('#') || href.len() >= 11 && href[..11].eq_ignore_ascii_case("javascript:") {
+                return;
+            }
+            let href: Arc<str> = href.into();
+            let mut add = |l: f32, t: f32, r: f32, b: f32| {
+                if r > l && b > t {
+                    links.push(Link { rect: [l, t, r, b], href: href.clone() });
+                }
+            };
+            // Part of a line of text has no box of its own: one for each line it is on.
+            match (node.inline_fragment_boxes(), node.inline_root_ancestor()) {
+                (Some(boxes), Some(root)) => {
+                    let o = root.absolute_position(0.0, 0.0);
+                    for b in boxes {
+                        add(o.x + b.left, o.y + b.top, o.x + b.right, o.y + b.bottom);
+                    }
+                }
+                _ => {
+                    let (o, s) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+                    add(o.x, o.y, o.x + s.width, o.y + s.height);
+                }
+            }
+        });
+        // Each strip: the document scrolled to it, painted over white (as a page of the web is).
+        let mut pixels = Vec::new();
+        let mut strips = Vec::new();
+        let mut top = 0;
+        while top < height {
+            let rows = STRIP_ROWS.min(height - top);
+            doc.set_viewport_scroll(Point { x: 0.0, y: top as f64 / scale as f64 });
+            let rgba = render_to_buffer::<VelloCpuImageRenderer, _>(
+                |scene| {
+                    scene.fill(Fill::NonZero, Default::default(), Color::WHITE, Default::default(), &Rect::new(0.0, 0.0, width as f64, rows as f64), AntiAliasing::Enabled);
+                    paint_scene(scene, &mut doc, scale as f64, width, rows, 0, 0);
+                },
+                width,
+                rows,
+            );
+            let page = page(&mut registry());
+            strips.push(Strip { page, top, height: rows });
+            pixels.push((page, (width, rows), rgba));
+            top += rows;
+        }
+        Ok(Made { view: View { width, height, scale, cut, strips, links }, pixels })
+    }
+}

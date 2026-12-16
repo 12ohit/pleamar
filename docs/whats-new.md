@@ -2,6 +2,16 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
+- **A document inside a scene: `image mail = html from body`.** An HTML document —a received
+  e-mail with its tables and pictures, a page of help, a rich notification— drawn by the scene as
+  a page of the web would draw it, with no JavaScript, no forms, and **nothing from the network**
+  (only `data:` and local files are served: a tracking pixel is never fetched). It is laid out and
+  painted on a thread of its own with Blitz, cached by (text, width, scale), and drawn at the card's
+  own pixels, in strips so a long one fits the textures; the scene reads its height with
+  `measure: m` (`m.height`, 0 until ready; `m.cut` if it was taller than what is painted) and a
+  press on its links reaches it as a markdown text's does (`on("link", …)`). A cargo feature,
+  `html`, on by default; without it the element draws nothing. Reference, 8; `examples/html-mail.plm`.
+
 - **0.9 (experimental): pleamar makes, measures and paints only what shows.**
   - *Rows.* The rows of a long `for` in a list that scrolls are instances of one
     row compiled once, and only those near the view are made. What a row hides

@@ -46,6 +46,17 @@ wgpu = "30"
 # The terminals a scene holds (`terminal`): the emulator Alacritty and Zed use —the
 # escape codes, the grid, its history, selecting—, with its pty on Linux, macOS and Windows.
 alacritty_terminal = "0.26"
+# `html`: a document drawn inside a scene (Blitz, no JavaScript, no network), made off the frame
+# thread with its CPU painter. Only behind the `html` feature (src/html.rs).
+blitz-dom = { version = "=0.3.0-beta.7", default-features = false, features = ["woff", "system-fonts"], optional = true }
+blitz-html = { version = "=0.3.0-beta.7", default-features = false, optional = true }
+blitz-paint = { version = "=0.3.0-beta.7", default-features = false, optional = true }
+blitz-traits = { version = "=0.3.0-beta.7", default-features = false, optional = true }
+anyrender = { version = "0.16.0", optional = true }
+anyrender_vello_cpu = { version = "0.20.0", optional = true }
+peniko = { version = "0.6.0", optional = true }
+# The `data:` addresses a document's pictures may be.
+data-url = { version = "0.3.1", optional = true }
 # The heap: mimalloc, which gives back to the system what a scene let go of (glibc kept +529 MB
 # after each reload of a large scene, +80 with another allocator). Linux, Windows (gnu and msvc), macOS.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
@@ -112,12 +123,15 @@ features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com
 # sources. It is a feature so that the core can be checked against other
 # systems even without a cross compiler here. See portable.sh.
 [features]
-default = ["luau", "accessibility", "mimalloc"]
+default = ["luau", "accessibility", "mimalloc", "html"]
 # Screen readers (AT-SPI on Linux, through AccessKit): nothing is built nor sent until one asks. See docs/13-screen-readers.md.
 accessibility = ["dep:accesskit", "dep:accesskit_unix"]
 luau = ["dep:mlua"]
 # Counts every allocation, for `PLEAMAR_MEMORY=1` to say how much the heap holds (pleamar#153): to measure, not to ship.
 alloc-report = []
+# The `html` element (docs/11-language-reference.md): Blitz lays a document out and paints it, on the CPU, off the
+# frame thread. Off, the scene is still accepted and the element draws nothing (and says so once). Not for wasm32.
+html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-paint", "dep:blitz-traits", "dep:anyrender", "dep:anyrender_vello_cpu", "dep:peniko", "dep:data-url"]
 # The heap is mimalloc's (`alloc_report`): off, the system's (a program that links pleamar and has an allocator of its own turns it off).
 mimalloc = ["dep:mimalloc"]
 # The heap counters (examples scene-memory, allocation-profile) bring an allocator of their own,

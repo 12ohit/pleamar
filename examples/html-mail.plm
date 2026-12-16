@@ -1,0 +1,41 @@
+// A document inside a scene: an e-mail as it came, with its table, its picture and its links,
+// drawn by `image mail = html from body` (the same word, `image`, with an HTML source).
+//
+// The text says a path to a `.html` file (relative to this file), or is the HTML itself if it starts
+// with `<`. It is laid out as wide as `size:` says and as tall as it comes out, off the frame
+// thread, and drawn at the card's own pixels: as sharp at scale 2 as at 1. `measure: m` lets the
+// scene read `m.height` (0 until it is ready) to size its card, and `m.cut` (1 if it was taller
+// than what is painted). A press on a link of it is `on("link")`/`event link`, as a markdown
+// text's; the pointer is a hand over one.
+//
+// Nothing here touches the network: the picture the mail asks of `tracker.example.invalid` is
+// refused, only `data:` addresses and local files are served. No JavaScript, no forms.
+//
+// `pleamar --scene examples/html-mail.plm`
+language 0.12
+
+scene HtmlMail {
+    surface { size: 460, 560; kind: window; title: "pleamar · a mail" }
+
+    text body = "pieces/mail.html"
+    image mail = html from body
+    measure m
+
+    event link
+    fact opened = 0
+    // The card is as tall as the mail, up to 420: the rest is behind «see all».
+    fact all = 0
+    let shown = if(all > 0.5, m.height, min(m.height, 420))
+
+    box { from: 0, 0; size: 460, 560; color: #e9ecef }
+    box { from: 14, 14; size: 432, shown + 28; radius: 10; color: #ffffff }
+    image mail { at: 22, 22; size: 416, shown; measure: m }
+    // (The card is cut where `shown` says: `size:`'s height is how much is seen, 0 is all of it.)
+
+    text "see all" { at: 22, 14 + shown + 38; size: 13; color: #1d6fd0; show: m.height > 420 and all < 0.5 }
+    zone more { at: 14, 14 + shown + 30; size: 120, 28; cursor: hand; active: m.height > 420 and all < 0.5 }
+    on press more { all = 1 }
+
+    text "links opened by the scene: {opened}" { at: 14, 530; size: 12; color: #495057 }
+    on link { opened = opened + 1 }
+}

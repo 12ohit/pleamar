@@ -4292,13 +4292,31 @@ impl<'a> Compiler<'a> {
                             Some(t) => ImageSource::Live(*t),
                             None => return self.unknown(&c, "no text", &t, self.texts.keys().collect()),
                         }
+                    } else if c.word("html") {
+                        // `html from body`: a document, as a page of the web would show it (no JavaScript,
+                        // nothing from the network), whose text says a path to a `.html` file or is the HTML
+                        // itself. Where it is as wide as the drawing says, and as tall as it comes out: no size here.
+                        if !c.word("from") {
+                            return c.error("an html image comes from a text: `image mail = html from body`");
+                        }
+                        let t = self.global(&c.id("the name of a text")?);
+                        let dir = self.dirs.get(n.line / super::PER_FILE).cloned().unwrap_or_default();
+                        match self.texts.get(&t) {
+                            Some(t) => ImageSource::Html(*t, dir),
+                            None => return self.unknown(&c, "no text", &t, self.texts.keys().collect()),
+                        }
                     } else {
-                        return c.error("an image is `icon \"name\"`, `file \"path\"`, `pixels \"path\"`, `data \"name\"`, `stream \"name\"` or `from some_text`");
+                        return c.error("an image is `icon \"name\"`, `file \"path\"`, `pixels \"path\"`, `data \"name\"`, `stream \"name\"`, `from some_text` or `html from some_text`");
                     };
-                    c.expect_sym(",")?;
-                    let w = c.num()?;
-                    c.expect_sym(",")?;
-                    let h = c.num()?;
+                    let (w, h) = if matches!(source, ImageSource::Html(..)) {
+                        c.expect_end()?;
+                        (0.0, 0.0)
+                    } else {
+                        c.expect_sym(",")?;
+                        let w = c.num()?;
+                        c.expect_sym(",")?;
+                        (w, c.num()?)
+                    };
                     // Read again from the same line (a `repeat` inside a surface per
                     // monitor), it is the same image, not one more to load.
                     let site = (n.line, n.col);
@@ -6548,6 +6566,7 @@ impl<'a> Compiler<'a> {
             return self.unknown(&c, "no image", &name, self.images.keys().collect());
         };
         let mut p = self.properties(n, vocab::properties("image"))?;
+        let html = matches!(self.e.images.get(image.0 as usize), Some((ImageSource::Html(..), _)));
         let in_slot = std::mem::take(&mut self.in_slot);
         let missing = |q: &str| CompileError::at(n.line, n.col, format!("this image is missing '{q}'"));
         let (x, y) = match p.get_mut("at") {
@@ -6566,6 +6585,47 @@ impl<'a> Compiler<'a> {
             Some(c) => alpha * self.expr(c)?.clamp(0.0, 1.0),
             None => alpha,
         };
+        // A document (`image mail = html from body`): `size: width, height` is how wide it is laid out and how
+        // much of it is seen (0, all of it), and `measure:` is where the render says what it came out as.
+        if html {
+            for no in ["tint", "cell", "fit"] {
+                if let Some(c) = p.get_mut(no) {
+                    return c.error(format!("an html image has no `{no}`: it is a document, drawn as it is laid out"));
+                }
+            }
+            let measure = match p.get_mut("measure") {
+                Some(c) => {
+                    let name = self.global(&c.id("the name of a measure")?);
+                    match self.measurements.get(&name).copied() {
+                        // Its third reading, `NAME.cut`: whether the document was taller than what is painted.
+                        Some((mw, mh)) => {
+                            let cut = match self.props.get(&format!("{name}.cut")) {
+                                Some(k) => *k,
+                                None => {
+                                    let k = self.e.prop(interned(&format!("{name}.cut")), 0.0);
+                                    self.props.insert(format!("{name}.cut"), k);
+                                    k
+                                }
+                            };
+                            Some((mw, mh, cut))
+                        }
+                        None => return self.unknown(c, "no measure", &name, self.measurements.keys().collect()),
+                    }
+                }
+                None => None,
+            };
+            // Inside a layout it takes the room it measured: what it is laid out at, wide, and as tall as it
+            // came out, or as the height says if that is less.
+            if let Some((_, mh, _)) = measure {
+                let seen = Expr::Mix(Kid::from(mh.e()), Kid::from(h.clone().min(mh.e())), Kid::from(Expr::Gt(Kid::from(h.clone()), Kid::from(Expr::K(0.0)))));
+                self.last_size = Some((w.clone(), seen));
+            }
+            self.e.paint(Instr::Html(Box::new(HtmlInstr { image, target: (x, y, w, h), alpha, measure })));
+            return Ok(());
+        }
+        if let Some(c) = p.get_mut("measure") {
+            return c.error("`measure:` is for an image that is a document (`image mail = html from body`): a picture is as big as its `size:`");
+        }
         let tint = match p.get_mut("tint") {
             Some(c) => Some(self.color(c)?),
             None => None,

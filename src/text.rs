@@ -1154,6 +1154,11 @@ impl Typesetter {
                         animations.push(None);
                         return None;
                     }
+                    // A document is made by its own workshop (`crate::html`), when it is drawn.
+                    ImageSource::Html(..) => {
+                        animations.push(None);
+                        return None;
+                    }
                 };
                 let (big_px, big) = self.image_px(path.as_deref(), *size, u64::MAX);
                 let px = fit_side(big_px);
@@ -2414,7 +2419,16 @@ impl Texts {
     /// The text image number `k` of the scene is drawn from (`source:` a text), if it is.
     pub fn image_text(&self, k: usize) -> Option<u32> {
         match self.sources.get(k) {
-            Some((ImageSource::Live(t), _)) => Some(t.0),
+            Some((ImageSource::Live(t) | ImageSource::Html(t, _), _)) => Some(t.0),
+            _ => None,
+        }
+    }
+
+    /// The text a document image (`image mail = html from body`) is made from, and the folder its
+    /// relative paths start at.
+    pub fn html_source(&self, k: usize) -> Option<(u32, &std::path::Path)> {
+        match self.sources.get(k) {
+            Some((ImageSource::Html(t, dir), _)) => Some((t.0, dir.as_path())),
             _ => None,
         }
     }

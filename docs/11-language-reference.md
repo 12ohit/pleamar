@@ -68,7 +68,8 @@ property     = ( "prop" | "pose" ) name "=" number [ "~" spring_ref ] ;
 fact         = "fact" name [ ":" ( "number" | "bool" | enum ) ] "=" ( number | "true" | "false" | name ) ;
 event        = "event" name [ "(" [ name { "," name } ] ")" ] [ "->" ] ;
 live_text    = "text" name "=" text ;
-image_decl   = "image" name "=" ( "icon" text | "file" text | "pixels" text | "data" text | "stream" text | "from" name ) "," number "," number ;
+image_decl   = "image" name "=" ( ( "icon" text | "file" text | "pixels" text | "data" text | "stream" text | "from" name ) "," number "," number
+                                | "html" "from" name ) ;                    (* a document: no size, it is as wide as it is drawn *)
 figure_decl  = "figure" name "=" "file" text ;                                  (* an svg, by its layers *)
 shader_decl  = "shader" name "=" "file" text ;                                  (* WGSL with `fn shade(s: Shader) -> vec4<f32>`: §8.1 *)
 measure      = "measure" name ;
@@ -1003,6 +1004,70 @@ render as it changes and never once per frame: **`stream.cam.width`**,
 **`stream.cam.fps`** (as they arrive, whole), **`stream.cam.live`** (it has a
 frame and its feed goes on), **`stream.cam.ended`** and **`stream.cam.error`**
 (the last three true or false). A source's name is letters, digits and `_`.
+
+**A document: `html from body`** (0.9) instead of the sizes: `image mail = html from body`
+is an HTML document, drawn inside the scene as a page of the web would draw it —a
+received e-mail with its tables, a page of help, a rich notification—, **with no JavaScript,
+no form and no navigation, and nothing from the network**. The text `body` says what it is:
+**a path to a `.html` file**, absolute or relative to the file that declares the image, or,
+when it starts with `<`, **the HTML itself**. The relative addresses inside the document
+(`<img src="logo.png">`, `url(…)` in its styles, `@font-face`) start at the folder of its file;
+a document that is given as HTML has no folder of its own, so there they start at the folder of
+the scene file (and a `<base href="file:///…/">` or a `data:` address says it otherwise). It is
+read as it is written (UTF-8) and its pictures are PNG, JPEG, GIF (its first frame) and WebP;
+an SVG is not drawn. Changing the text makes another document; the file is read when the text
+is first seen: to show a changed file, say it under another name (`mail-2.html`).
+
+```
+text body = "pieces/mail.html"
+image mail = html from body
+measure m
+
+image mail { at: 22, 22; size: 416, 0; measure: m }          // 416 wide, as tall as it comes out
+box { from: 14, 14; size: 432, m.height + 16; radius: 10; color: #ffffff }
+```
+
+Drawn, `size: width, height` is **how wide the document is laid out** and **how much of it
+is seen**: `0` is all of it (what a card that grows wants), a number cuts it there from the top
+(`size: 416, 240`, with a «see all» of the scene's own). It is not stretched: it is laid out at
+that width and drawn pixel for pixel, as sharp at scale 2 as at 1. A width that changes (a window
+stretched, a phone beside a desktop) lays it out again: it keeps showing the one it had until the
+new one is ready, and no frame waits for it. Laying out, painting and finding the links happen
+on a thread of their own and are kept by (text, width, scale): the same mail in two chats, or a
+list scrolled back to it, costs nothing the second time. What an image takes —`opacity:`, `show:`,
+`at:`, a `group`'s moves and clips, a `for` and a `repeat`— it takes. `tint:`, `cell:` and `fit:`
+are not for it. Nothing is drawn until it is ready, and a document that cannot be read
+(no such file, a path that is not one) is said once on the terminal and draws nothing.
+
+**What the scene reads of it: `measure:`.** `measure: m` (a `measure m` declared like a text's)
+is filled with **`m.width`** and **`m.height`** —the document's size in the scene's units
+(`0` until it is ready; inside a `column` or `row` the document takes that room)— and **`m.cut`**,
+1 if the document was taller than what is painted: a document is painted in strips of 4096
+pixels of the card, at most eight, so **up to 32 768 pixels tall** (16 384 units at scale 2);
+beyond that it is cut there and `m.height` is where. A scene sizes its card with `m.height`,
+or shows only the first part and offers the rest:
+`size: 416, if(all, 0, min(m.height, 420))`.
+
+**Links.** A press on a link of the document, one of its `<a href="…">`, goes to the scene
+as a press on a link of a markdown text does: the logic hears `on("link", function(href) … end)`
+with the address as the document wrote it, and a scene that declares `event link` runs its
+rules (`on link { … }`); the press goes no further. The pointer is a hand over one. Where the
+link goes is for the scene to decide —ola asks before it opens anything—: pleamar opens
+nothing. Links to a place inside the document (`href="#top"`) and `javascript:` ones are not
+links. A link on a picture, or a button made of one (`display: inline-block`), counts too.
+
+**The network is never reached.** The address of every picture, style sheet and font that
+a document names is looked at, and only **`data:`** and **`file:`** (what a relative path
+becomes) are served: `http:` and `https:` are refused, so a picture from a server does not load
+(an empty box is left) and a tracking pixel is never fetched, whatever the permissions of the
+scene are. The way to show remote pictures is the scene's own, when the person asks for them:
+its logic downloads them, saves them in a folder and hands over the HTML written again to
+point at the files.
+
+**Without the `html` feature** (pleamar built with `--no-default-features`, as the wasm32
+target is) the declaration and the element are accepted and check as they always do, the
+document draws nothing, `measure` stays 0, and the first one drawn says so on the terminal:
+the scene is the same, only blank where the document goes.
 
 **A camera or a monitor** is a live source too, opened by the logic with
 `stream.open("cam", { camera = true })` or `{ screen = "DP-1" }` (see [the
@@ -2474,7 +2539,7 @@ properties.line: from to width
 properties.path: at size
 properties.body: color gradient rim light shadow border glass lens shine refraction dispersion dome ripple frost smoke milk tint vivid mirror highlight opacity show
 properties.text: at anchor width size weight color opacity lines align line_height family measure show grow gradient outline shadow letter_move letter_opacity letter_scale selectable selection markdown link code quote heading strike images code_block paragraph list_indent place tight
-properties.image: at size opacity tint cell fit show grow place
+properties.image: at size opacity tint cell fit show grow place measure
 properties.window: at size ask opacity show maximized
 properties.terminal: at size family font_size line_height colors cursor selection command folder env run opacity show label agent place grow
 properties.hints: keys roles except wait max

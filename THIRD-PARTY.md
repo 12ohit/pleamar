@@ -11,6 +11,14 @@ Two crates offer a copyleft licence **as one of several options**, so the
 permissive one is the one taken: `r-efi` (MIT, taken) and `self_cell` (Apache-2.0,
 taken). Neither reaches this code either way.
 
+**The `html` feature** (on by default; the `html` element, `image NAME = html from TEXT`) brings Blitz and
+Mozilla's CSS engine with it (about 250 more crates, all pure Rust, unmodified). Most are MIT or
+Apache-2.0, but the CSS crates are **MPL-2.0** (`stylo` and its `stylo_*` siblings, `selectors`,
+`cssparser`, `cssparser-macros`, `app_units`, `dtoa-short`, `to_shmem`, `to_shmem_derive`, `uluru`): a
+file-level copyleft that asks that the source of *those files* stays available (it is, at crates.io and
+in `Cargo.lock`) and does not reach pleamar's own code. A build with `--no-default-features` (or without
+`html`) has none of them. The table below is the inventory without that feature.
+
 301 crates, by licence:
 
 | Licence | Crates |
