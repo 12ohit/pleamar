@@ -1359,53 +1359,53 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         }
     }
     // `zoom: ui_zoom`: read at the end, when every fact is known; every copy of the surface has it.
+    // `zoom:`, `reserve: … while`, `margin:` and `rate: … while` are read once per copy of a
+    // `screens: each`, in its scope, as `open:` and `keyboard:` are. Read once outside any
+    // scope, `$screen` was nothing ("there is nothing called 'mon.$screen.busy'") and
+    // `screen.*` was the first copy's on every monitor.
     for (which, tokens, (l, col)) in std::mem::take(&mut o.pending_zooms) {
-        o.scopes.clear();
-        let mut c = Cur::new(tokens, l, col);
-        match o.expr(&mut c) {
-            Ok(e) => {
-                if let Some(z) = e.literal_value().filter(|z| !(z.is_finite() && *z > 0.0)) {
+        match o.per_copy(which, tokens, (l, col), |o, c| o.expr(c)) {
+            Ok(read) => {
+                if let Some(z) = read.first().and_then(|(_, e)| e.literal_value()).filter(|z| !(z.is_finite() && *z > 0.0)) {
                     o.errors.push(CompileError::at(l, col, format!("a zoom is how much bigger it is drawn, above 0 (1 is as it is): not {z}")));
                     continue;
                 }
-                let owner = o.e.surfaces[which].name.clone();
-                for s in o.e.surfaces.iter_mut().filter(|s| s.name == owner) {
-                    s.zoom = Some(e.clone());
+                for (k, e) in read {
+                    o.e.surfaces[k].zoom = Some(e);
                 }
             }
             Err(f) => o.errors.push(f),
         }
     }
     for (which, tokens, (l, col)) in std::mem::take(&mut o.pending_reserves) {
-        o.scopes.clear();
-        let mut c = Cur::new(tokens, l, col);
-        match o.expr(&mut c) {
-            Ok(e) => {
-                let owner = o.e.surfaces[which].name.clone();
-                for s in o.e.surfaces.iter_mut().filter(|s| s.name == owner) {
-                    s.reserve_while = Some(e.clone());
+        match o.per_copy(which, tokens, (l, col), |o, c| o.expr(c)) {
+            Ok(read) => {
+                for (k, e) in read {
+                    o.e.surfaces[k].reserve_while = Some(e);
                 }
             }
             Err(f) => o.errors.push(f),
         }
     }
     for (which, tokens, (l, col)) in std::mem::take(&mut o.pending_margins) {
-        o.scopes.clear();
-        let mut c = Cur::new(tokens, l, col);
-        let mut sides = [Expr::K(0.0), Expr::K(0.0), Expr::K(0.0), Expr::K(0.0)];
-        let mut read = || -> R<()> {
+        let read = o.per_copy(which, tokens, (l, col), |o, c| {
+            let mut sides = [Expr::K(0.0), Expr::K(0.0), Expr::K(0.0), Expr::K(0.0)];
             for k in 0..4 {
-                sides[k] = o.expr(&mut c)?;
+                sides[k] = o.expr(c)?;
                 if k < 3 && !c.sym(",") {
                     break;
                 }
             }
-            c.expect_end()
+            c.expect_end()?;
+            Ok(sides)
+        });
+        let read = match read {
+            Ok(read) => read,
+            Err(f) => {
+                o.errors.push(f);
+                continue;
+            }
         };
-        if let Err(f) = read() {
-            o.errors.push(f);
-            continue;
-        }
         if o.e.surfaces[which].window.is_some() || o.e.surfaces[which].lock_screen {
             o.push_error(CompileError::at(l, col, "a `margin:` that changes is a panel's: a window is placed by the compositor, and a lock covers the monitor"));
             continue;
@@ -1414,31 +1414,29 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         let facts: Vec<f32> = o.e.facts.iter().map(|f| f.1).collect();
         let props: Vec<crate::scene::Animated> = o.e.props.iter().map(|(_, x, s)| crate::scene::Animated::at(*x, *s)).collect();
         let ctx = crate::scene::Ctx { props: &props, facts: &facts, seen: None };
-        let born = [0, 1, 2, 3].map(|k| sides[k].eval(ctx).round() as i32);
-        let changes = sides.iter().any(|e| {
-            let (mut p, mut f) = (Vec::new(), Vec::new());
-            e.inputs(&mut p, &mut f);
-            !p.is_empty() || !f.is_empty()
-        });
-        let owner = o.e.surfaces[which].name.clone();
-        for s in o.e.surfaces.iter_mut().filter(|s| s.name == owner) {
+        for (k, sides) in read {
+            let born = [0, 1, 2, 3].map(|j| sides[j].eval(ctx).round() as i32);
+            let changes = sides.iter().any(|e| {
+                let (mut p, mut f) = (Vec::new(), Vec::new());
+                e.inputs(&mut p, &mut f);
+                !p.is_empty() || !f.is_empty()
+            });
+            let s = &mut o.e.surfaces[k];
             s.margin = born;
-            s.margin_from = changes.then(|| Box::new(sides.clone()));
+            s.margin_from = changes.then(|| Box::new(sides));
         }
     }
     for (which, step, low, tokens, (l, col)) in std::mem::take(&mut o.pending_rates) {
-        o.scopes.clear();
-        let mut c = Cur::new(tokens, l, col);
-        match o.expr(&mut c) {
-            Ok(e) => {
-                let owner = o.e.surfaces[which].name.clone();
-                for s in o.e.surfaces.iter_mut().filter(|s| s.name == owner) {
+        match o.per_copy(which, tokens, (l, col), |o, c| o.expr(c)) {
+            Ok(read) => {
+                for (k, e) in read {
+                    let s = &mut o.e.surfaces[k];
                     // By its step, so that a surface read twice —a copy per monitor— ends
                     // up with the steps it was written with, and not with them doubled.
                     if step < s.rate_while.len() {
-                        s.rate_while[step] = (low, e.clone());
+                        s.rate_while[step] = (low, e);
                     } else {
-                        s.rate_while.push((low, e.clone()));
+                        s.rate_while.push((low, e));
                     }
                 }
             }
@@ -7568,6 +7566,42 @@ impl<'a> Compiler<'a> {
             env.alias.insert(format!("screen.{part}"), full_name);
         }
         env
+    }
+
+    /// A surface's value written once and read at the end, for each of its copies: in
+    /// a copy of a `screens: each`, in its scope (`$screen` and `screen.*` are ITS
+    /// monitor's); anywhere else, once and outside any scope, as before. The first
+    /// error ends it, so it is said once and not once per copy.
+    fn per_copy<T: Clone>(&mut self, which: usize, tokens: &'a [Token], (l, col): (usize, usize), read: impl Fn(&mut Self, &mut Cur<'a>) -> R<T>) -> R<Vec<(usize, T)>> {
+        self.scopes.clear();
+        let owner = self.e.surfaces[which].name.clone();
+        let copies: Vec<(usize, Option<usize>)> = self.e.surfaces.iter().enumerate()
+            .filter(|(_, s)| s.name == owner)
+            .map(|(k, s)| (k, matches!(s.screens, Screens::Number(_)).then_some(s.instance)))
+            .collect();
+        let mut shared: Option<T> = None;
+        let mut out = Vec::with_capacity(copies.len());
+        for (k, instance) in copies {
+            let value = match (instance, &shared) {
+                (Some(i), _) => {
+                    self.scopes.push(Rc::new(self.screen_scope(i)));
+                    let mut c = Cur::new(tokens, l, col);
+                    let v = read(self, &mut c);
+                    drop(c);
+                    self.scopes.pop();
+                    v?
+                }
+                (None, Some(v)) => v.clone(),
+                (None, None) => {
+                    let mut c = Cur::new(tokens, l, col);
+                    let v = read(self, &mut c)?;
+                    shared = Some(v.clone());
+                    v
+                }
+            };
+            out.push((k, value));
+        }
+        Ok(out)
     }
 
     /// Inside a `screens: each` surface: what holds for that copy.

@@ -1,0 +1,16 @@
+// expect: ok
+// A surface on every monitor (`screens: each`, named) whose `rate: … while`, `reserve: … while`,
+// `zoom:` and `margin:` read what is that copy's: `mon.$screen.busy` and `screen.index`.
+// Read once for all the copies, `$screen` was nothing ("there is nothing called
+// 'mon.$screen.busy'") and `screen.index` was the first copy's on every monitor.
+scene Bars {
+    model mon max 4 { busy: number = 0 }
+    surface bar {
+        size: full, 40; anchor: top; screens: each
+        rate: 120, 30 while mon.$screen.busy == 0
+        reserve: 40 while mon.$screen.busy == 1
+        zoom: 1 + screen.index
+        margin: screen.index * 10, 0, 0, 0
+        box edge { at: 0, 0; size: 10, 10; color: #303030 }
+    }
+}
