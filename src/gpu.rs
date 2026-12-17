@@ -6513,7 +6513,10 @@ impl DrawList {
                     }
                     if let Some(m) = &m {
                         let s = tip_scale;
-                        let (tx, ty) = (((x0 - scroll) * s).round() / s, ((y0 - scroll_y) * s).round() / s);
+                        // With a block caret in an empty field, what is expected of it starts after the block
+                        // (the block sits where the first letter will go, not over the first letter of the hint).
+                        let ph_dx = if empty && mine.is_some() && caret_look.as_ref().is_some_and(|k| k.block) { (style.px * 0.55).round() + (style.px * 0.3).round().max(2.0) } else { 0.0 };
+                        let (tx, ty) = (((x0 - scroll + ph_dx) * s).round() / s, ((y0 - scroll_y) * s).round() / s);
                         for g in &m.glyphs {
                             let d = [tx + g.rect[0], ty + g.rect[1], g.rect[2], g.rect[3]];
                             self.sprite(d, g.uv, if empty { a * 0.4 } else { a }, if g.colored { None } else { Some(crate::text::colour_of(g, &paints, rgb)) }, true, false, affine, clips);
