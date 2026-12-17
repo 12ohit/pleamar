@@ -856,6 +856,9 @@ struct Compiler<'a> {
     page_reach: std::cell::RefCell<Vec<CompileError>>,
     /// The pages being read (pass 2): which one in `e.pages`, and where its lists stood.
     open_pages: Vec<OpenPage>,
+    /// Where each page's copies counter goes on (`page_copies_base`): a page read again in
+    /// another copy per monitor goes on from where its last reading ended.
+    page_copies: std::collections::HashMap<usize, usize>,
     /// Each page's `include` mark by where it is in the tree: its number in `page_defs`.
     page_def_of: HashMap<*const Node, usize>,
     /// The page whose mark is read next (`group`): its number, whether it can be left out of a
@@ -876,6 +879,16 @@ struct OpenPage {
     behaviors: usize,
     rules: usize,
     clips: usize,
+    /// The copies counter outside the page, given back at its end (`page_copies`).
+    outer_copies: Option<usize>,
+}
+
+/// Where the copies counter of each page starts (#195): far past the scene's own, and each
+/// page in its own stretch, so a page made or left out does not move the names of the copies
+/// read after it, and its own are never the names of another copy.
+fn page_copies_base(def: usize) -> usize {
+    let span: usize = if usize::BITS >= 64 { 1 << 32 } else { 1 << 20 };
+    usize::MAX / 4 + (def % 1024) * span
 }
 
 /// A name the scene declares, with its location: what the editor needs to
@@ -1006,7 +1019,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         })).collect(),
         under: Vec::new(), candidates: Vec::new(), zparents: vec![0], next_zparent: 1, zblock: None, rules: Vec::new(), errors: Vec::new(), declared: Vec::new(), symbols, noting: Default::default(), scratch: Default::default(), resolved_name: Default::default(), used: Default::default(), current_class: String::new(),
         scrolls: Vec::new(), row_scrolls: Default::default(), pending_surfaces: Vec::new(), pending_levels: Vec::new(), pending_reserves: Vec::new(), pending_zooms: Vec::new(), pending_margins: Vec::new(), pending_keyboards: Vec::new(), pending_rates: Vec::new(), hover_mentions: Default::default(), declaring_zone: false, zone_springs: Vec::new(), zone_springs_named: Default::default(), pending_anchors: Vec::new(), pending_screens: Vec::new(), files, dirs, strict_files, libraries, brought_scenes, event_fields: Default::default(), boundary_of: Default::default(), permissions_of: Default::default(), pass: 0, next_origin: 0.0, values: Default::default(), ambiguous: Default::default(), instance_children: Vec::new(), from_library: Default::default(), unrequested: Default::default(), unwatched: Default::default(), hiding_noted: Default::default(), extra_noted: Default::default(), in_letters: Default::default(), in_cursor: Default::default(), scopes: Vec::new(), components: Default::default(), copies: 0, let_props: Default::default(), copy_props: Default::default(), later_copy: false, twins: Default::default(), bound: Vec::new(), bound_by_read: Default::default(), bound_twins: Default::default(), effects_depth: 0, in_slot: false, last_size: None, imposed_measure: None, pending_keyboard: None, prop_sites: Default::default(), arrays: Default::default(), elements: Default::default(), hoisted: Default::default(), in_hoisted: 0, hoisting: None, top: &[], rows: Default::default(), inner_cut: Vec::new(), fold_scope: None, turns: Default::default(), folds: Default::default(), image_sites: Default::default(), type_index: Default::default(),
-        page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_def_of: Default::default(), next_page: None, stamps: Default::default(), lazy: Default::default(), mounts: Default::default(),
+        page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_copies: Default::default(), page_def_of: Default::default(), next_page: None, stamps: Default::default(), lazy: Default::default(), mounts: Default::default(),
     };
     // Two facts that always exist: what the surface really measures. The
     // render sets them when the compositor configures it.
@@ -2058,6 +2071,11 @@ impl<'a> Compiler<'a> {
         }
         if n.head.len() == 1 {
             let Some(open) = self.open_pages.pop() else { return };
+            if let Some(outer) = open.outer_copies {
+                let def = self.e.pages[open.k].def as usize;
+                self.page_copies.insert(def, self.copies);
+                self.copies = outer;
+            }
             // A loose `clip` holds until the end of the page, not beyond it: what is
             // asleep is jumped over whole.
             for _ in open.clips..*clips {
@@ -2103,7 +2121,15 @@ impl<'a> Compiler<'a> {
         self.page_edge();
         let (def, leavable, out) = self.next_page.take().unwrap_or_else(|| (self.page_def_of.get(&(n as *const Node)).copied().unwrap_or(usize::MAX), false, false));
         self.e.pages.push(crate::scene::Page { file, when, keep, instrs: 0..0, behaviors: 0..0, rules: 0..0, def: def as u32, leavable, out });
-        self.open_pages.push(OpenPage { k: self.e.pages.len() - 1, instrs: self.e.instrs.len(), behaviors: self.e.behaviors.len(), rules: self.rules.len(), clips: *clips });
+        // A page not inside another one names its copies in its own stretch of the counter (#195):
+        // the copies after it are named the same whether it is made or left out, and a reading
+        // with it carries none of their state into it (its props start at their written values).
+        let outer_copies = (def != usize::MAX && self.open_pages.is_empty()).then(|| {
+            let outer = self.copies;
+            self.copies = *self.page_copies.entry(def).or_insert_with(|| page_copies_base(def));
+            outer
+        });
+        self.open_pages.push(OpenPage { k: self.e.pages.len() - 1, instrs: self.e.instrs.len(), behaviors: self.e.behaviors.len(), rules: self.rules.len(), clips: *clips, outer_copies });
     }
 
     /// An instruction that does nothing (a transform that moves nothing, and its end) at
