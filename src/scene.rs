@@ -2952,18 +2952,21 @@ impl std::fmt::Debug for Instr {
             Instr::Effect(e) => f.debug_tuple("Effect").field(e).finish(),
             Instr::Fade(e) => f.debug_tuple("Fade").field(e).finish(),
             Instr::Solid { shape, color, alpha, glass_spec } => f.debug_struct("Solid").field("shape", shape).field("color", color).field("alpha", alpha).field("glass_spec", glass_spec).finish(),
-            Instr::Shader(s) => f
-                .debug_struct("Shader")
-                .field("shader", &s.shader)
-                .field("target", &s.target)
-                .field("corner", &s.corner)
-                .field("alpha", &s.alpha)
+            Instr::Shader(s) => {
+                let mut d = f.debug_struct("Shader");
+                d.field("shader", &s.shader).field("target", &s.target).field("corner", &s.corner);
+                // Only when it has them: a fingerprint of a scene from before `steps:` stays the same.
+                if !matches!(s.steps, Expr::K(v) if v == 0.0) {
+                    d.field("steps", &s.steps);
+                }
+                d.field("alpha", &s.alpha)
                 .field("values", &s.values)
                 .field("colors", &s.colors)
                 .field("time", &s.time)
                 .field("pointer", &s.pointer)
                 .field("behind", &s.behind)
-                .finish(),
+                .finish()
+            }
             Instr::Text { content, at, anchor, width, style, alpha, measure } => {
                 f.debug_struct("Text").field("content", content).field("at", at).field("anchor", anchor).field("width", width).field("style", style).field("alpha", alpha).field("measure", measure).finish()
             }
@@ -2984,6 +2987,8 @@ impl std::fmt::Debug for Instr {
                 .field("send", &x.send)
                 .field("mentions", &x.mentions)
                 .field("paste_to_logic", &x.paste_to_logic)
+                // (Only when it has one: a fingerprint from before `caret:` stays the same.)
+                .field("caret", x.caret.as_ref().map_or(&"" as &dyn std::fmt::Debug, |k| k as &dyn std::fmt::Debug))
                 .finish(),
             Instr::Image { image, target, alpha, tint, cell, fit } => f.debug_struct("Image").field("image", image).field("target", target).field("alpha", alpha).field("tint", tint).field("cell", cell).field("fit", fit).finish(),
             Instr::Html(h) => f.debug_tuple("Html").field(h).finish(),
@@ -3013,6 +3018,8 @@ pub struct ShaderInstr {
     pub shader: u32,
     pub target: (Expr, Expr, Expr, Expr),
     pub corner: Expr,
+    /// `steps:`: its corners a pixel staircase of that many units a step (0, smooth).
+    pub steps: Expr,
     pub alpha: Expr,
     pub values: Vec<Expr>,
     pub colors: Vec<Color>,
@@ -3040,6 +3047,17 @@ pub struct FieldInstr {
     pub send: Expr,
     pub mentions: Option<Box<(Color, Option<Color>)>>,
     pub paste_to_logic: bool,
+    /// `caret:`, when it is not the plain thin one in the text's colour.
+    pub caret: Option<Box<Caret>>,
+}
+
+/// An input's `caret: block, #f5c542`: a solid block one letter wide (or the thin line), and its
+/// colour (none: the text's).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct Caret {
+    pub block: bool,
+    pub color: Option<Color>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]

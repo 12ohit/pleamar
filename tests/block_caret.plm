@@ -1,0 +1,11 @@
+// expect: ok
+language 0.17
+// `caret: block`: the cursor a solid block one letter wide, blinking on and off (tests/stepped_corners.rs).
+scene BlockCaret {
+    surface { size: 240, 60; keyboard: on_demand }
+    box { from: 0, 0; size: 240, 60; color: #202020 }
+    text q = ""
+    input q { at: 16, 16; width: 200; size: 16; color: #f5f7f5; caret: block, #ffcc00 }
+    text r = ""
+    input r { at: 16, 40; width: 200; size: 12; color: #f5f7f5; caret: bar }
+}

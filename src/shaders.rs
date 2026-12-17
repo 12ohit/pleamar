@@ -285,9 +285,9 @@ pub fn generate(shaders: &[UserShader]) -> String {
     s.color2 = el.color1;
     s.layer = -1;
     // Its box, with its corners: what is outside it is not painted.
+    // With `steps:` (uv.y), its corners a staircase.
     let corner = min(el.uv.x, min(s.size.x, s.size.y) * 0.5);
-    let q = abs(s.pos - s.size * 0.5) - s.size * 0.5 + vec2<f32>(corner);
-    let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - corner;
+    let d = box_distance(s.pos - s.size * 0.5, s.size * 0.5, corner, el.uv.y);
     let c = user_pick(u32(el.header.y), s);
     let a = clamp(c.a, 0.0, 1.0) * coverage(d);
     return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);

@@ -2,6 +2,15 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
+- **Language 0.17: a pixel look everywhere, `steps:` and `caret: block`.** `steps: 2` on
+  anything with `corner:` —a box, a row or column's fill, border and clip, a shader— draws its
+  rounded corners as a pixel staircase of 2 of its own units a step: crisp, every pixel in or
+  out, the outline following the steps, scaled and turned with the shape, and live, so one
+  theme value switches an app between smooth and stepped (`steps: 0` is the smooth corner of
+  always). And an input's `caret: block` (with an optional colour, `caret: block, #5fd0d8`) is
+  a solid block one letter wide that blinks on and off. With `pixel:` groups and `pixels`
+  pictures, a whole interface can look like pixel art: Recipes, *A pixel look*. Reference, 8.2.
+
 - **Language 0.16: pixel art that moves smoothly, `pixel:`.** A group with `pixel: 2, outline
   #1c1a1d, levels 6` is drawn as pixel art in its own coordinates —each texel filled or empty,
   with the colour that covers most of it, an optional outline and fewer colours— and that

@@ -179,7 +179,7 @@ pub fn scene_parts_bytes(s: &mut scene::Scene) -> Vec<(String, f64, f64)> {
                 Shape::Rect { center, half_size, radius } => out.extend([&center.0, &center.1, &half_size.0, &half_size.1, radius]),
                 Shape::Arc { center, radius, opening, thickness } => out.extend([&center.0, &center.1, radius, opening, thickness]),
                 Shape::Segment { from, to, thickness } => out.extend([&from.0, &from.1, &to.0, &to.1, thickness]),
-                Shape::Rotated(s, e) | Shape::Stroke(s, e) => {
+                Shape::Rotated(s, e) | Shape::Stroke(s, e) | Shape::Stepped(s, e) => {
                     out.push(e);
                     shape_exprs(s, out)
                 }

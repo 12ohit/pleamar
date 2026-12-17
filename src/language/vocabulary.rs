@@ -27,7 +27,7 @@ pub const PROPERTIES: &[(&str, &[&str])] = &[
     ("blur", &["passes", "values", "reach"]),
     ("shape", &["rotate", "stroke", "color", "opacity", "blend", "glass", "lens", "shine", "refraction", "dispersion", "dome", "ripple", "frost", "smoke", "milk", "tint", "vivid", "mirror", "highlight", "active", "show", "cursor", "carries", "carry_icon", "grow", "label", "agent", "role", "value", "checked", "selected", "handle", "yields", "place"]),
     ("ellipse", &["at", "radius", "scale"]),
-    ("box", &["at", "from", "size", "corner"]),
+    ("box", &["at", "from", "size", "corner", "steps"]),
     ("arc", &["at", "radius", "span", "width"]),
     ("line", &["from", "to", "width"]),
     ("path", &["at", "size"]),
@@ -38,14 +38,14 @@ pub const PROPERTIES: &[(&str, &[&str])] = &[
     ("terminal", &["at", "size", "family", "font_size", "line_height", "colors", "cursor", "selection", "command", "folder", "env", "run", "opacity", "show", "label", "agent", "place", "grow"]),
     ("hints", &["keys", "roles", "except", "wait", "max"]),
     ("figure", &["at", "size", "scale", "rotate", "pivot", "color", "opacity", "blend", "stroke", "show", "grow", "place"]),
-    ("shader", &["at", "size", "corner", "opacity", "show", "values", "colors", "grow", "place"]),
+    ("shader", &["at", "size", "corner", "steps", "opacity", "show", "values", "colors", "grow", "place"]),
     ("particles", &["at", "area", "count", "life", "speed", "direction", "spread", "gravity", "drag", "size", "colors", "opacity", "shape", "emit", "burst", "show"]),
-    ("input", &["at", "width", "lines", "height", "send", "mentions", "paste", "size", "weight", "color", "opacity", "family", "placeholder", "selection", "secret", "passive", "show", "label", "agent"]),
+    ("input", &["at", "width", "lines", "height", "send", "mentions", "paste", "size", "weight", "color", "opacity", "family", "placeholder", "selection", "caret", "secret", "passive", "show", "label", "agent"]),
     ("group", &["pivot", "rotate", "scale", "move", "opacity", "size", "show", "z", "grow", "span", "blur", "glow", "saturation", "brightness", "contrast", "hue", "mask", "mode", "shader", "pixel", "place"]),
     ("popup", &["at", "size", "open", "keyboard", "parent"]),
     ("children", &["move"]),
     ("grid", &["at", "columns", "gap", "width", "row", "show", "opacity"]),
-    ("layout", &["at", "anchor", "gap", "padding", "align", "fill", "border", "glass", "lens", "shine", "refraction", "dispersion", "dome", "ripple", "frost", "smoke", "milk", "tint", "vivid", "mirror", "highlight", "corner", "show", "opacity", "cursor", "view", "step", "stick", "keep", "inertia", "content", "wrap", "size", "grow", "place"]),
+    ("layout", &["at", "anchor", "gap", "padding", "align", "fill", "border", "glass", "lens", "shine", "refraction", "dispersion", "dome", "ripple", "frost", "smoke", "milk", "tint", "vivid", "mirror", "highlight", "corner", "steps", "show", "opacity", "cursor", "view", "step", "stick", "keep", "inertia", "content", "wrap", "size", "grow", "place"]),
 ];
 
 pub const FUNCTIONS: &[&str] = &["min", "max", "abs", "floor", "ceil", "sin", "cos", "clamp", "smooth", "mix", "if", "vel", "sqrt", "pow", "fract", "mod", "sign", "round", "exp", "log", "tan", "atan2", "length", "noise", "random", "pick", "rgb"];

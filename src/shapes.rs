@@ -105,6 +105,9 @@ pub enum Shape {
     Rotated(Box<Shape>, Kid),
     /// Only the outline: a circle becomes a ring.
     Stroke(Box<Shape>, Kid),
+    /// `steps: S` on a rounded box: its corners drawn as a staircase of S units a step
+    /// (`FlatShape::steps`). On anything else it changes nothing.
+    Stepped(Box<Shape>, Kid),
     /// A broken or curved line. Closed it is a polygon, and gets filled; open,
     /// a line with thickness. The points are flattened here and the shader
     /// measures against them, so it comes out with the same signed distance as
@@ -159,6 +162,13 @@ impl Shape {
     }
     pub fn stroke(self, thickness: impl Into<Expr>) -> Shape {
         Shape::Stroke(Box::new(self), Kid::new(thickness.into()))
+    }
+    /// With `steps:`, or as it is when there is none.
+    pub fn stepped(self, steps: Option<Expr>) -> Shape {
+        match steps {
+            Some(s) => Shape::Stepped(Box::new(self), Kid::new(s)),
+            None => self,
+        }
     }
 
     /// The same as `flatten`, but leaving the points of the paths in `pts`
@@ -239,6 +249,7 @@ impl Shape {
                     ex: ps.len() as f32,
                     ey: *closed as u8 as f32,
                     stroke: 0.0,
+                    steps: 0.0,
                     affine: Affine::IDENTITY,
                 }
             }
@@ -252,12 +263,17 @@ impl Shape {
                 p.stroke = thickness.eval(c).max(0.0);
                 p
             }
+            Shape::Stepped(f, steps) => {
+                let mut p = f.flatten_into(c, pts);
+                p.set_steps(steps.eval(c));
+                p
+            }
             other => other.flatten(c),
         }
     }
 
     pub fn flatten(&self, c: Ctx) -> FlatShape {
-        let mut p = FlatShape { kind: 0, cx: 0.0, cy: 0.0, mx: 0.0, my: 0.0, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine: Affine::IDENTITY };
+        let mut p = FlatShape { kind: 0, cx: 0.0, cy: 0.0, mx: 0.0, my: 0.0, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, steps: 0.0, affine: Affine::IDENTITY };
         match self {
             Shape::Ellipse { center, radius, scale } => {
                 (p.cx, p.cy) = (center.0.eval(c), center.1.eval(c));
@@ -290,6 +306,10 @@ impl Shape {
             Shape::Stroke(f, thickness) => {
                 p = f.flatten(c);
                 p.stroke = thickness.eval(c).max(0.0);
+            }
+            Shape::Stepped(f, steps) => {
+                p = f.flatten(c);
+                p.set_steps(steps.eval(c));
             }
             // With nowhere to leave the points, a path is its box: that is good
             // enough for the mouse, and the GPU always gets it through `flatten_into`.
@@ -326,8 +346,48 @@ pub struct FlatShape {
     pub ex: f32,
     pub ey: f32,
     pub stroke: f32,
+    /// A box's `steps:`: its rounded corners drawn as a staircase of this many of its own units a
+    /// step, and its distance measured square (the largest of the two axes), so an outline of it is
+    /// a band of whole steps too. 0, the smooth corners. Only boxes (kind 1) have it.
+    pub steps: f32,
     /// What is inherited from the group and its parents, already multiplied.
     pub affine: Affine,
+}
+
+/// How far in from a box's edge column `i` of a stepped corner starts being filled: a cell
+/// of `s` by `s`, counted from the corner, is filled when its middle is inside the rounding of
+/// radius `r`. The same in `step_depth` of the shader.
+pub fn step_depth(i: f32, r: f32, s: f32) -> f32 {
+    let cx = (i + 0.5) * s;
+    if cx >= r {
+        return 0.0;
+    }
+    let k = r - cx;
+    let dy = (r * r - k * k).max(0.0).sqrt();
+    ((r - dy) / s - 0.5).ceil().max(0.0) * s
+}
+
+/// The distance to a box of half size `(mx, my)` whose corners of radius `r` are a staircase
+/// of `s` a step, measured square: the largest of the two axes (what `stepped_box` in the
+/// shader measures). The filled part is, in each corner, the union of the quadrants that start
+/// at each column and its depth; what is not filled can only shrink towards the corner, so
+/// from any point the nearest edge, measured square, is along the diagonal: the column where
+/// that diagonal meets the rounding, and its neighbours, say it.
+pub fn stepped_box(px: f32, py: f32, mx: f32, my: f32, r: f32, s: f32) -> f32 {
+    // How far in from each edge (negative, outside).
+    let (ux, uy) = (mx - px.abs(), my - py.abs());
+    // Where the diagonal through the point meets the rounding (in from the side).
+    let c = ux - uy;
+    let x = if c.abs() >= r { c.max(0.0) } else { r + (c - (2.0 * r * r - c * c).max(0.0).sqrt()) * 0.5 };
+    let i0 = (x / s).floor().max(0.0);
+    let mut d = f32::MAX;
+    for k in [-1.0, 0.0, 1.0] {
+        let i = i0 + k;
+        if i >= 0.0 {
+            d = d.min((i * s - ux).max(step_depth(i, r, s) - uy));
+        }
+    }
+    d
 }
 
 fn rotate_point(x: f32, y: f32, pivot: (f32, f32), angle: f32) -> (f32, f32) {
@@ -350,11 +410,14 @@ impl FlatShape {
         let (x, y) = self.affine.inverse().apply(x, y);
         let (x, y) = rotate_point(x, y, (self.cx, self.cy), self.rotation);
         let (px, py) = (x - self.cx, y - self.cy);
-        let mut d = match self.kind {
+        let d = match self.kind {
             0 => ((px / self.ex).hypot(py / self.ey) - self.radius) * self.ex.min(self.ey),
             1 => {
                 if self.mx < 0.5 || self.my < 0.5 {
                     return f32::MAX;
+                }
+                if self.steps > 0.0 {
+                    return self.with_stroke(stepped_box(px, py, self.mx, self.my, self.radius, self.steps)) * self.affine.factor();
                 }
                 let (qx, qy) = (px.abs() - self.mx + self.radius, py.abs() - self.my + self.radius);
                 qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - self.radius
@@ -395,13 +458,24 @@ impl FlatShape {
                 }
             }
         };
-        if self.stroke > 0.0 {
-            // What is already a line (arc, segment, open path) only gets thicker;
-            // what encloses something stays as its outline.
-            let line = self.kind == 2 || self.kind == 3 || (self.kind == 4 && self.ey <= 0.5);
-            d = if line { d - self.stroke * 0.5 } else { d.abs() - self.stroke * 0.5 };
-        }
+        let d = self.with_stroke(d);
         d * self.affine.factor()
+    }
+
+    /// The distance made the outline's when it has `stroke:`.
+    fn with_stroke(&self, d: f32) -> f32 {
+        if self.stroke <= 0.0 {
+            return d;
+        }
+        // What is already a line (arc, segment, open path) only gets thicker;
+        // what encloses something stays as its outline.
+        let line = self.kind == 2 || self.kind == 3 || (self.kind == 4 && self.ey <= 0.5);
+        if line { d - self.stroke * 0.5 } else { d.abs() - self.stroke * 0.5 }
+    }
+
+    /// `steps:` only means something on a box; never below 0.
+    pub fn set_steps(&mut self, steps: f32) {
+        self.steps = if self.kind == 1 && steps.is_finite() { steps.max(0.0) } else { 0.0 };
     }
 
     /// To clip with an inward margin.
@@ -446,11 +520,17 @@ impl FlatShape {
 
     /// The shape `encode` wrote there, in that group.
     pub fn decode(s: &[f32], affine: Affine) -> FlatShape {
-        FlatShape { kind: s[0] as u8, stroke: s[2], cx: s[4], cy: s[5], mx: s[6], my: s[7], radius: s[8], rotation: s[9], ex: s[10], ey: s[11], affine }
+        // A box keeps its `steps:` where the others keep their scale (it has none).
+        let (ex, ey, steps) = if s[0] as u8 == 1 { (1.0, 1.0, s[10]) } else { (s[10], s[11], 0.0) };
+        FlatShape { kind: s[0] as u8, stroke: s[2], cx: s[4], cy: s[5], mx: s[6], my: s[7], radius: s[8], rotation: s[9], ex, ey, steps, affine }
     }
 
     pub fn encode(&self, blend: f32, s: &mut [f32]) {
-        let (c2, c3) = if self.kind == 2 { (self.ex, 0.0) } else { (self.ex, self.ey) };
+        let (c2, c3) = match self.kind {
+            1 => (self.steps, 0.0),
+            2 => (self.ex, 0.0),
+            _ => (self.ex, self.ey),
+        };
         s[..12].copy_from_slice(&[
             self.kind as f32, blend, self.stroke, 0.0,
             self.cx, self.cy, self.mx, self.my,

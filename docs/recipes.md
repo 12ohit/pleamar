@@ -23,6 +23,7 @@ whole scene and compiles: `./run-tests.sh` checks them.
 - [A window that draws its own frame](#a-window-that-draws-its-own-frame)
 - [A submenu](#a-submenu)
 - [A shell of several scenes](#a-shell-of-several-scenes)
+- [A pixel look](#a-pixel-look)
 
 ## A list of thousands
 
@@ -787,3 +788,47 @@ scene Notices {
 From the logic it is the same: `bar.luau` writes `fact.unread`, and
 `notices.luau` reads `fact["Bar.unread"]` and calls `emit("Bar.landed", { id = 7, x = 0 })`.
 Calima runs its shell and its notices this way.
+
+## A pixel look
+
+Three things together make an interface look like pixel art and still move
+smoothly: **`steps:`** turns every rounded corner into a staircase (cards, chips,
+fields, borders), **`pixel:`** draws a group —an avatar, an icon— as texels in
+its own coordinates, and **`pixels`** pictures keep a sprite's pixels sharp at any
+size. One fact, `pixel_look`, switches the corners between smooth and stepped
+for the whole scene while it runs; the caret of the field goes with it.
+
+```plm
+language 0.17
+scene PixelChat {
+    surface { size: 360, 220; keyboard: on_demand }
+    fact pixel_look = true
+    let step = if(pixel_look, 2, 0)
+    image hero = pixels "hero.png", 16, 16
+    box { from: 0, 0; size: 360, 220; color: #1c1a1d }
+    // An avatar: shapes drawn as 2-unit texels, bobbing as one rigid block.
+    prop bob = 0
+    wave bob = 1.0 at 0.6
+    group { move: 20, 20 + 2 * bob; pivot: 0, 0; scale: 2
+        group { size: 24, 24; pixel: 2, outline #0e0d10, levels 5
+            ellipse { at: 12, 12; radius: 10; color: #e0a43a }
+            box { at: 8, 10; size: 3, 4; color: #1c1a1d }
+            box { at: 16, 10; size: 3, 4; color: #1c1a1d } } }
+    // A sprite, sharp at three times its size.
+    image hero { at: 300, 20; size: 48, 48 }
+    // A message card with stepped corners and a stepped border.
+    column { at: 90, 24; padding: 10; fill: #2f5a50; corner: 8; steps: step; border: 2, #0e0d10
+        text "hi! ready?" { size: 14; color: #f5f7f5 } }
+    // The field: stepped, with a block caret.
+    box { from: 16, 170; size: 328, 34; corner: 8; steps: step; color: #2a2730 }
+    text draft = ""
+    input draft { at: 28, 179; width: 304; size: 15; color: #f5f7f5; caret: block, #5fd0d8 }
+    box toggle { at: 336, 120; size: 24, 24; corner: 6; steps: step; color: #e0a43a; cursor: pointer }
+    on press toggle { toggle pixel_look }
+}
+```
+
+`steps:` is measured in the shape's own units, like `pixel:`'s cell: under a
+group with `scale: 2`, `steps: 2` is four screen pixels a step, and the steps
+turn with the group. Keep both on whole numbers of screen pixels (a step of 2 at
+scale 1, of 1 at scale 2…) and every edge lands on the pixel grid.

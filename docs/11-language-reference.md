@@ -3,20 +3,20 @@
 **What this note is.** The complete, exact description of what the language accepts. [The language — the guide](09-language-v0.md) is the guide —read straight through, with the reason behind each thing—; this is where a doubt gets looked up. It comes from the compiler (`src/language/`), not from memory, and **it cannot fall behind without `./run-tests.sh` saying so**: its whole examples compile, and its vocabulary (§17) is compared against the one the compiler consults.
 
 ```sh
-pleamar --version                  # pleamar 0.9.0-exp.7 · language 0.16
+pleamar --version                  # pleamar 0.9.0-exp.7 · language 0.17
 pleamar --check scene.plm      # reads it, with whatever it imports; says whether it is fine, exits
 ./run-tests.sh                        # tests/*.plm, examples/*.plm and the examples in this note
 ```
 
 ## 1. Version
 
-The language has a number of its own, apart from the program's: **0.16**. The first changes when something already written stops being valid; the second, when something is added. A file can say which one it needs, on its first line:
+The language has a number of its own, apart from the program's: **0.17**. The first changes when something already written stops being valid; the second, when something is added. A file can say which one it needs, on its first line:
 
 ```
 language 0.1
 ```
 
-If it asks for a different first number, or a second one higher than the program understands, it is an error on load —`this file asks for language 0.99, and this pleamar understands 0.16`— and not a half-built scene. A file that asks for 0.1 is still read by 0.16: what 0.2 added —a group's own `shader:`, workspaces, `pick`, `import … as`, `drag.over`— and what 0.3 added —what a zone tells an agent: `label:`, `agent:`, `role:`, `value:`, `checked:`, `selected:`—, what 0.4 added —a sheet of pictures' `cell:` and `pixels` for pixel art—, and what 0.5 added —a list that sticks to its end (`stick: end`), a child placed on its own across its layout (`place:`), a text as wide as what it says (`tight: true`), a `lines:` that changes, `motion.reduced` and `color.scheme`, a `launch` with holes, a `text` chosen with `if`, and `hover`/`away` over several zones—, and what 0.6 added —a quote inside a text (`\"`), a block opened on the line after its header, and a `let` that is a colour chosen with `pick` or `if`—, what 0.7 added —a terminal drawn by the scene (`terminal`, §10.4)—, what 0.8 added —a window put aside, on no workspace (`send win(k) aside`)—, what 0.9 added —a zone that yields to what is below it (`yields: true`)—, what 0.10 added —the programs' widgets drawn by the scene (`windows … desk N`)—, what 0.11 added —installed libraries, `import "lib:name/file" version "1.2"` (§5.1)—, what 0.12 added —a window with a frame of its own that minimizes, maximizes and restores itself and knows it (`minimize self`, `self.maximized`, §10.5) and `on double`—, what 0.13 added —a surface drawn bigger or smaller, letters and all (`zoom:`)—, what 0.14 added —a group walked by its letters (`hints`, §13.1)—, and what 0.15 added —a live picture declared as one, `image cam = stream "cam"`, with what the scene reads of it (`stream.cam.live`…), and `hosts:` in `permissions`—, and what 0.16 added —a picture the logic draws pixel by pixel (`image … = canvas`) and a group drawn as pixel art in its own coordinates (`pixel:`, §8.2)— it simply does not use. Without that line, it is read with whatever is there. While the first is 0, nothing is promised: this is a language still being made.
+If it asks for a different first number, or a second one higher than the program understands, it is an error on load —`this file asks for language 0.99, and this pleamar understands 0.17`— and not a half-built scene. A file that asks for 0.1 is still read by 0.17: what 0.2 added —a group's own `shader:`, workspaces, `pick`, `import … as`, `drag.over`— and what 0.3 added —what a zone tells an agent: `label:`, `agent:`, `role:`, `value:`, `checked:`, `selected:`—, what 0.4 added —a sheet of pictures' `cell:` and `pixels` for pixel art—, and what 0.5 added —a list that sticks to its end (`stick: end`), a child placed on its own across its layout (`place:`), a text as wide as what it says (`tight: true`), a `lines:` that changes, `motion.reduced` and `color.scheme`, a `launch` with holes, a `text` chosen with `if`, and `hover`/`away` over several zones—, and what 0.6 added —a quote inside a text (`\"`), a block opened on the line after its header, and a `let` that is a colour chosen with `pick` or `if`—, what 0.7 added —a terminal drawn by the scene (`terminal`, §10.4)—, what 0.8 added —a window put aside, on no workspace (`send win(k) aside`)—, what 0.9 added —a zone that yields to what is below it (`yields: true`)—, what 0.10 added —the programs' widgets drawn by the scene (`windows … desk N`)—, what 0.11 added —installed libraries, `import "lib:name/file" version "1.2"` (§5.1)—, what 0.12 added —a window with a frame of its own that minimizes, maximizes and restores itself and knows it (`minimize self`, `self.maximized`, §10.5) and `on double`—, what 0.13 added —a surface drawn bigger or smaller, letters and all (`zoom:`)—, what 0.14 added —a group walked by its letters (`hints`, §13.1)—, and what 0.15 added —a live picture declared as one, `image cam = stream "cam"`, with what the scene reads of it (`stream.cam.live`…), and `hosts:` in `permissions`—, what 0.16 added —a picture the logic draws pixel by pixel (`image … = canvas`) and a group drawn as pixel art in its own coordinates (`pixel:`, §8.2)—, and what 0.17 added —rounded corners drawn as a pixel staircase (`steps:`) and a block caret in an input (`caret: block`), §8.2— it simply does not use. Without that line, it is read with whatever is there. While the first is 0, nothing is promised: this is a language still being made.
 
 ## 2. What it guarantees
 
@@ -765,7 +765,7 @@ Each element accepts these properties and no others; another one is an error, wi
 | Element | Properties |
 | --- | --- |
 | `ellipse` | `at` · `radius` · `scale: sx, sy` |
-| `box` | `at: cx, cy` or `from: x, y` · `size: w, h` · `corner` |
+| `box` | `at: cx, cy` or `from: x, y` · `size: w, h` · `corner` · `steps` (its corners a pixel staircase: §8.2, *Pixel corners*) |
 | `arc` (like "∩") | `at` · `radius` · `span` (the whole angle it covers) · `width`. It opens **upwards and symmetrically**; a progress ring is `span: p * 360deg` with `rotate: p * 180deg` |
 | `line` | `from` · `to` · `width` |
 | `path` | `at` (what its points hang from) · `size: w, h` (what it takes up in a layout), and inside it its steps: `move x, y` (once, the first one) · `line x, y` · `curve x, y via cx, cy` · `close`. Closed, it is filled; open, or with `stroke`, it is a line |
@@ -774,12 +774,12 @@ Each element accepts these properties and no others; another one is an error, wi
 | `text` | `at` · `anchor` · `width` · `lines` · `size` · `weight` · `color` · `opacity` · `align:` `left` `center` `right` · `line_height` · `family` · `measure` · `show` · and its effects: `gradient` · `outline` · `shadow` · `letter_move` · `letter_opacity` · `letter_scale` (§8.4) · `selectable` · `selection` · `markdown` |
 | `image` | `at` (its **top-left corner**, not its centre: it is a rectangle of pixels, not a shape) · `size` · `opacity` · `tint` · `cell: which, columns, rows` (one picture of a sheet: below) · `fit: fill`, `contain` or `cover` (below) · `show` |
 | `particles` | `at` · `area` · `count` · `life` · `speed` · `direction` · `spread` · `gravity` · `drag` · `size` · `colors` · `opacity` · `shape` · `emit` or `burst` · `show`: §8.3 |
-| `shader` | `at` (its top left corner) · `size: w, h` · `corner` · `opacity` · `show` · `values: a, b, …` (up to eight numbers, any expression) · `colors: c1, c2` (up to two). What it is and how it is written: §8.1 |
+| `shader` | `at` (its top left corner) · `size: w, h` · `corner` · `steps` · `opacity` · `show` · `values: a, b, …` (up to eight numbers, any expression) · `colors: c1, c2` (up to two). What it is and how it is written: §8.1 |
 | `figure` | `at` (where the piece's centre goes) · `size: w, h` or `scale:` (without either, one unit of the svg is one pixel) · `pivot: x, y` (in the svg's units, from its centre: the point it **turns** around, which does not move it) · `rotate` · `color` (instead of the one in the file) · `opacity` · `blend` · `stroke` · `show` |
-| `input` | `at` · `width` · `lines` · `height` · `send` · `mentions` · `paste` · `size` · `weight` · `color` · `opacity` · `family` · `placeholder` · `selection` · `secret` · `passive` · `show` · `label` · `agent` |
+| `input` | `at` · `width` · `lines` · `height` · `send` · `mentions` · `paste` · `size` · `weight` · `color` · `opacity` · `family` · `placeholder` · `selection` · `caret:` `bar` or `block`, and a colour (§8.2, *A block caret*) · `secret` · `passive` · `show` · `label` · `agent` |
 | `group` | `pivot` · `rotate` · `scale: s` or `sx, sy` · `move: dx, dy` · `opacity` (they melt as a single thing) · `size` (for whoever lays it out) · `show` · `z` (see below) · and its **effects**: `blur` · `glow` · `saturation` · `brightness` · `contrast` · `hue` · `mask` · `mode` (§8.2) |
 | `popup` | `at` (inside the surface) · `size` · `open:` a fact · `keyboard: true` (it takes the keyboard when it opens —its fields can be typed into, the arrows reach the scene's `on key` rules— and Escape closes it) · `parent: menu` (it opens out of that popup —a submenu—, its `at` inside it, only while that one is open, and closes with it; the parent is written above it) |
-| `row` `column` | `at` · `anchor` · `gap` · `padding` · `align:` `start` `center` `end` · `fill` · `corner` · `opacity` · `cursor` · `show` · `size: w, h` · `view: w, h` · `step` · `content` · `wrap: n` |
+| `row` `column` | `at` · `anchor` · `gap` · `padding` · `align:` `start` `center` `end` · `fill` · `corner` · `steps` · `opacity` · `cursor` · `show` · `size: w, h` · `view: w, h` · `step` · `content` · `wrap: n` |
 | `grid` | `at` · `columns` · `width` · `gap` · `row` (the height of every row) · `show` · `opacity`; and on its children, `span`. What it is: below |
 
 `anchor` of a text: `left` `center` `right` and `top` `center` `bottom`, one or both (`anchor: left center`). Of a layout: `left` `center` `right` and `top` `middle` `bottom` —with no anchor, `at` is its top left corner—. `cursor:` `default` `pointer` `text` `grab` `grabbing`, and for stretching and carrying `ew_resize` `ns_resize` `nwse_resize` `nesw_resize` `move`, `not_allowed`, `crosshair`; and any other standard one, with `_` between its words (`help`, `progress`, `wait`, `context_menu`, `zoom_in`, `col_resize`…: the cursor-shape protocol's list). Or **one that changes while it runs**: an expression in which each cursor's name is that cursor, `cursor: if(held, grabbing, grab)` or `cursor: pick(tool, pointer, text, wait)`. It is read while the zone is dragged too —the cursor of a drag is the pressed zone's, wherever the mouse goes—, so a hand can close for as long as it holds something. Inside a `cursor:` a bare cursor name is the cursor before anything of the scene's (`pointer.x` is still the mouse), and an `if` takes one or the other, never a blend: halfway, the nearer one.
@@ -1573,6 +1573,48 @@ works as usual, each in its own units: shapes, bodies, gradients, texts, picture
 (a picture of its own redraws the group when it is written), clips of its own,
 components, `repeat` and `for`. A clip round the group cuts the picture on the
 screen. Glass inside it is drawn without glass: there is nothing behind it to bend.
+
+**Pixel corners: `steps:`** (0.17). On anything that has `corner:` —a `box`, a
+`row` or `column` (its `fill:`, its `border:`, what its `view:` cuts and its zone)
+and a `shader`—, `steps: s` draws the rounded corners as a **staircase of `s` units
+a step**, in the shape's own units, so it scales and turns rigidly with it: in each
+corner, a cell of `s` by `s` counted from the corner is filled when its middle is
+inside the rounding `corner:` would draw. Every edge is straight, so on whole
+pixels every pixel is in or out, none half covered (turned, its straight edges are
+smoothed as any edge is). Its outline (`stroke:`, a layout's `border:`) follows
+the same steps, a band of whole steps with square corners: a stepped box measures
+its distance square, the larger of the two axes, which also makes its glow and
+shadow square. A `clip` made of a stepped box cuts with the steps. `steps: 0`, the
+default, is the smooth rounding of always. It is an expression, read while it
+runs: one theme value switches a whole app between smooth and stepped. It costs
+a few operations more in the shader for each pixel of the box, nothing else.
+
+```plm
+language 0.17
+scene Chip {
+    surface { size: 200, 80 }
+    let pixel_look = 1
+    box { from: 20, 20; size: 120, 40; corner: 10; steps: 2 * pixel_look; color: #e0a43a }
+    box { from: 20, 20; size: 120, 40; corner: 10; steps: 2 * pixel_look; stroke: 2; color: #1c1a1d }
+}
+```
+
+**A block caret: `caret: block`** (0.17). An `input` with `caret: block` draws its
+cursor as a solid block one letter wide —the cell of the letter after it; at the
+end of the text, as wide as the letter before; with nothing written, a little
+over half the size— and as tall as the line, blinking **on and off**, never
+fading (as the thin one does). `caret: bar` is the thin line, the default. A
+colour after it is the caret's own, `caret: block, #f5c542`; without one, the
+text's. The letter under the block is covered by it; the text keeps its own font.
+
+```plm
+language 0.17
+scene Prompt {
+    surface { size: 300, 50; keyboard: on_demand }
+    text cmd = ""
+    input cmd { at: 12, 14; width: 276; size: 16; family: "monospace"; color: #e8e6e3; caret: block, #5fd0d8 }
+}
+```
 
 ### 8.3. Particles
 
@@ -2616,7 +2658,7 @@ scene Reference3 {
 This is the output of `pleamar --grammar`, copied. It is not a second list: these are the same tables (`src/language/vocabulary.rs`) the compiler consults to accept or reject a word. `./run-tests.sh` compares this block with what the program prints —if somebody adds a word and does not write it down here, it fails— and it also checks that **every word appears in some test**.
 
 ```vocabulary
-language: 0.16
+language: 0.17
 statements: surface permissions model service spring prop pose fact event text image figure font shader blur lens particles measure let zone body ellipse box arc line path input clip group popup component children repeat for row column grid pages space between layer on every blink wave spin follow look gesture posture translations windows window terminal hints live mount share
 library: share let spring component permissions fact text model service event image figure font shader prop pose gesture posture layer translations
 mounts: value
@@ -2626,7 +2668,7 @@ properties.permissions: run services env hosts
 properties.blur: passes values reach
 properties.shape: rotate stroke color opacity blend glass lens shine refraction dispersion dome ripple frost smoke milk tint vivid mirror highlight active show cursor carries carry_icon grow label agent role value checked selected handle yields place
 properties.ellipse: at radius scale
-properties.box: at from size corner
+properties.box: at from size corner steps
 properties.arc: at radius span width
 properties.line: from to width
 properties.path: at size
@@ -2637,14 +2679,14 @@ properties.window: at size ask opacity show maximized
 properties.terminal: at size family font_size line_height colors cursor selection command folder env run opacity show label agent place grow
 properties.hints: keys roles except wait max
 properties.figure: at size scale rotate pivot color opacity blend stroke show grow place
-properties.shader: at size corner opacity show values colors grow place
+properties.shader: at size corner steps opacity show values colors grow place
 properties.particles: at area count life speed direction spread gravity drag size colors opacity shape emit burst show
-properties.input: at width lines height send mentions paste size weight color opacity family placeholder selection secret passive show label agent
+properties.input: at width lines height send mentions paste size weight color opacity family placeholder selection caret secret passive show label agent
 properties.group: pivot rotate scale move opacity size show z grow span blur glow saturation brightness contrast hue mask mode shader pixel place
 properties.popup: at size open keyboard parent
 properties.children: move
 properties.grid: at columns gap width row show opacity
-properties.layout: at anchor gap padding align fill border glass lens shine refraction dispersion dome ripple frost smoke milk tint vivid mirror highlight corner show opacity cursor view step stick keep inertia content wrap size grow place
+properties.layout: at anchor gap padding align fill border glass lens shine refraction dispersion dome ripple frost smoke milk tint vivid mirror highlight corner steps show opacity cursor view step stick keep inertia content wrap size grow place
 functions: min max abs floor ceil sin cos clamp smooth mix if vel sqrt pow fract mod sign round exp log tan atan2 length noise random pick rgb
 text_functions: upper lower
 triggers: press double release scroll pinch drag hold enter leave hover away idle key keyup submit focus blur drop carry change still

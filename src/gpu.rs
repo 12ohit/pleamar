@@ -2092,7 +2092,8 @@ fn holds(s: &[f32], b: [f32; 4]) -> bool {
     const PAST: f32 = 2.0;
     let (kind, stroke, cx, cy, mx, my, radius, turn) = (s[0], s[2], s[4], s[5], s[6], s[7], s[8], s[9]);
     let (t0, t1) = (&s[12..16], &s[16..20]);
-    if kind != 1.0 || stroke > 0.0 || mx < 0.5 || my < 0.5 || turn != 0.0 || t0[1] != 0.0 || t0[2] != 0.0 {
+    // (A stepped box, `s[10]`, is left to the shader: its steps go out past the rounding.)
+    if kind != 1.0 || stroke > 0.0 || mx < 0.5 || my < 0.5 || turn != 0.0 || t0[1] != 0.0 || t0[2] != 0.0 || s[10] > 0.0 {
         return false;
     }
     let far = |from: f32, to: f32, k: f32, t: f32, c: f32| (from * k + t - c).abs().max((to * k + t - c).abs());
@@ -2107,7 +2108,8 @@ fn holds(s: &[f32], b: [f32; 4]) -> bool {
 /// shape's own units, and so in the plane's), so its four corners say it.
 fn deep_in_hole(s: &[f32], r: [f32; 4], reach: f32) -> bool {
     let (kind, stroke, cx, cy, mx, my, radius, rotation, ex, ey, factor) = (s[0] as u32, s[2], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[18]);
-    if factor <= 1e-4 {
+    // A stepped box (its steps in `ex`) is measured otherwise: said nothing about.
+    if factor <= 1e-4 || (kind == 1 && ex > 0.0) {
         return false;
     }
     let need = -(stroke * 0.5 + reach / factor);
@@ -2160,7 +2162,7 @@ fn neck_key(flats: &[crate::shapes::FlatShape], blends: &[f32]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for (p, k) in flats.iter().zip(blends) {
         h.write_u8(p.kind);
-        for v in [p.cx, p.cy, p.mx, p.my, p.radius, p.rotation, p.ex, p.ey, p.stroke, p.affine.m[0], p.affine.m[1], p.affine.m[2], p.affine.m[3], p.affine.t[0], p.affine.t[1], *k] {
+        for v in [p.cx, p.cy, p.mx, p.my, p.radius, p.rotation, p.ex, p.ey, p.stroke, p.steps, p.affine.m[0], p.affine.m[1], p.affine.m[2], p.affine.m[3], p.affine.t[0], p.affine.t[1], *k] {
             h.write_u32(v.to_bits());
         }
     }
@@ -2250,7 +2252,8 @@ fn strips_of(p: &crate::shapes::FlatShape, points: &[f32]) -> Vec<[f32; 4]> {
     // each row has a formula, and there is no need to search for it. It is what
     // makes a card that grows as it opens not cost a millisecond per frame.
     let m = p.affine.m;
-    if (p.kind == 0 || p.kind == 1) && p.rotation == 0.0 && p.stroke == 0.0 && m[1] == 0.0 && m[2] == 0.0 && m[0] > 0.0 && m[3] > 0.0 {
+    // (A stepped box is searched for: its steps are not the rounding's formula.)
+    if (p.kind == 0 || p.kind == 1) && p.steps == 0.0 && p.rotation == 0.0 && p.stroke == 0.0 && m[1] == 0.0 && m[2] == 0.0 && m[0] > 0.0 && m[3] > 0.0 {
         let (sx, sy) = (m[0], m[3]);
         // Half height and, for each height from the centre, half width: in local.
         let (half_height, half_width): (f32, Box<dyn Fn(f32) -> f32>) = if p.kind == 1 {
@@ -2333,7 +2336,7 @@ fn strips_of(p: &crate::shapes::FlatShape, points: &[f32]) -> Vec<[f32; 4]> {
 /// `strips_of`. Any other shape is `None`, and is searched for by `strips_of`.
 fn rows_on_pixels(p: &crate::shapes::FlatShape, ox: f32, oy: f32) -> Option<Vec<[f32; 4]>> {
     let m = p.affine.m;
-    if !((p.kind == 0 || p.kind == 1) && p.rotation == 0.0 && p.stroke == 0.0 && m[1] == 0.0 && m[2] == 0.0 && m[0] > 0.0 && m[3] > 0.0) {
+    if !((p.kind == 0 || p.kind == 1) && p.steps == 0.0 && p.rotation == 0.0 && p.stroke == 0.0 && m[1] == 0.0 && m[2] == 0.0 && m[0] > 0.0 && m[3] > 0.0) {
         return None;
     }
     let (sx, sy) = (m[0], m[3]);
@@ -3860,7 +3863,7 @@ impl DrawList {
         let cursor_rgb = t.cursor.as_ref().map(|k| [k[0].eval(c), k[1].eval(c), k[2].eval(c)]);
         let selection_rgb = t.selection.as_ref().map(|k| [k[0].eval(c), k[1].eval(c), k[2].eval(c)]);
         // Clipped to its box: a line wider than it (while it is resized) is not seen past it.
-        let rect = crate::shapes::FlatShape { kind: 1, cx: x0 + w * 0.5, cy: y0 + h * 0.5, mx: w * 0.5, my: h * 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine };
+        let rect = crate::shapes::FlatShape { kind: 1, cx: x0 + w * 0.5, cy: y0 + h * 0.5, mx: w * 0.5, my: h * 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, steps: 0.0, affine };
         let limit = rect.bounds().unwrap_or([0.0; 4]);
         let kf = self.push_shape(rect, 0.0);
         clips.push((kf, limit));
@@ -4107,8 +4110,8 @@ impl DrawList {
                         let (lx, ty) = (snap(mx - light * 0.5), snap(my - light * 0.5));
                         let (ex, ey) = (lx + light * 0.5, ty + light * 0.5);
                         let (bx, by) = (if right { ex } else { ex - cw * 2.0 }, if down { ey } else { ey - ch * 2.0 });
-                        let shape = crate::shapes::FlatShape { kind: 1, cx: bx + cw, cy: by + ch, mx: cw, my: ch, radius: r, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: light, affine };
-                        let cell = crate::shapes::FlatShape { kind: 1, cx: x + cw * 0.5, cy: y + ch * 0.5, mx: cw * 0.5, my: ch * 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine };
+                        let shape = crate::shapes::FlatShape { kind: 1, cx: bx + cw, cy: by + ch, mx: cw, my: ch, radius: r, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: light, steps: 0.0, affine };
+                        let cell = crate::shapes::FlatShape { kind: 1, cx: x + cw * 0.5, cy: y + ch * 0.5, mx: cw * 0.5, my: ch * 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, steps: 0.0, affine };
                         let limit = cell.bounds().unwrap_or([0.0; 4]);
                         let kc = self.push_shape(cell, 0.0);
                         clips.push((kc, limit));
@@ -4133,7 +4136,7 @@ impl DrawList {
 
     /// A plain rectangle of a colour (a terminal's cell backgrounds, its cursor, an underline).
     fn flat_rect(&mut self, r: [f32; 4], rgb: [f32; 3], alpha: f32, affine: Affine, clips: &[(usize, [f32; 4])]) {
-        let shape = crate::shapes::FlatShape { kind: 1, cx: r[0] + r[2] * 0.5, cy: r[1] + r[3] * 0.5, mx: r[2] * 0.5, my: r[3] * 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine };
+        let shape = crate::shapes::FlatShape { kind: 1, cx: r[0] + r[2] * 0.5, cy: r[1] + r[3] * 0.5, mx: r[2] * 0.5, my: r[3] * 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, steps: 0.0, affine };
         let (kf, b) = (self.push_shape(shape, 0.0), shape.bounds().unwrap_or([0.0; 4]));
         self.element(0.0, b, clips, |e| {
             affine.encode(&mut e[44..52]);
@@ -4151,7 +4154,7 @@ impl DrawList {
             let tall = b[3] - b[1];
             let thick = (tall * 0.06).clamp(1.0, 3.0);
             let (cx, cy) = (at.0 + (b[0] + b[2]) * 0.5, at.1 + b[1] + tall * 0.55);
-            let rect = crate::shapes::FlatShape { kind: 1, cx, cy, mx: (b[2] - b[0]) * 0.5, my: thick * 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine };
+            let rect = crate::shapes::FlatShape { kind: 1, cx, cy, mx: (b[2] - b[0]) * 0.5, my: thick * 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, steps: 0.0, affine };
             let (k, bounds) = (self.push_shape(rect, 0.0), rect.bounds().unwrap_or([0.0; 4]));
             self.placing.next = Some(Source::Flat(0.0, 0.0, false));
             self.element(0.0, bounds, clips, |e| {
@@ -4342,7 +4345,7 @@ impl DrawList {
                 (0, &[])
             };
             let radius = if p.kind == 4 { 0.0 } else { at_origin.radius };
-            let key = [at_origin.kind as f32, at_origin.mx, at_origin.my, radius, at_origin.rotation, at_origin.ex, at_origin.ey, at_origin.stroke, at_origin.affine.m[0], at_origin.affine.m[1], at_origin.affine.m[2], at_origin.affine.m[3]].map(f32::to_bits);
+            let key = [at_origin.kind as f32, at_origin.mx, at_origin.my, radius, at_origin.rotation, if at_origin.kind == 1 { at_origin.steps } else { at_origin.ex }, at_origin.ey, at_origin.stroke, at_origin.affine.m[0], at_origin.affine.m[1], at_origin.affine.m[2], at_origin.affine.m[3]].map(f32::to_bits);
             let strips = {
                 let cached = self.glass_cache.entry((key, points_key)).or_insert_with(|| (strips_of(&at_origin, points), false));
                 cached.1 = true;
@@ -6315,7 +6318,7 @@ impl DrawList {
                     }
                 }
                 Instr::Shader(s) => {
-                    let ShaderInstr { shader, target, corner, alpha, values, colors, time, pointer, behind } = &**s;
+                    let ShaderInstr { shader, target, corner, steps, alpha, values, colors, time, pointer, behind } = &**s;
                     let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     if a <= 0.001 {
                         continue;
@@ -6337,6 +6340,8 @@ impl DrawList {
                     let (px, py) = pointer.as_deref().map_or((-1e6, -1e6), |(x, y)| (x.eval(c), y.eval(c)));
                     let over = (px >= d[0] && px <= d[0] + d[2] && py >= d[1] && py <= d[1] + d[3]) as u8 as f32;
                     let corner = corner.eval(c).max(0.0);
+                    let steps = steps.eval(c);
+                    let steps = if steps.is_finite() { steps.max(0.0) } else { 0.0 };
                     let emitted_before = self.elements.len();
                     self.placing.next = Some(Source::Dest(0.0, false));
                     self.element(3.0, [b[0] - 1.0, b[1] - 1.0, b[2] + 1.0, b[3] + 1.0], clips, |e| {
@@ -6355,6 +6360,7 @@ impl DrawList {
                         e[24..28].copy_from_slice(&[t, px, py, over]);
                         e[36..40].copy_from_slice(&d);
                         e[40] = corner;
+                        e[41] = steps;
                     });
                     // Its clock goes on only if it is really painted: one that falls on no
                     // surface —in a `screens: each` copy with no monitor, whose `show:`
@@ -6364,7 +6370,7 @@ impl DrawList {
                     }
                 }
                 Instr::Field(f) => {
-                    let FieldInstr { text, zone, at, width, style, alpha, placeholder, selection, secret, passive, lines, height, send, mentions, paste_to_logic } = &**f;
+                    let FieldInstr { text, zone, at, width, style, alpha, placeholder, selection, secret, passive, lines, height, send, mentions, paste_to_logic, caret: caret_look } = &**f;
                     // Several lines (`lines:`, `height:`): it wraps at its width and scrolls down.
                     let multi = *lines > 1 || height.is_some();
                     let k = text.0 as usize;
@@ -6438,7 +6444,7 @@ impl DrawList {
                         continue;
                     }
                     // Clipped to its box: what does not fit is not seen.
-                    let mut rect = crate::shapes::FlatShape { kind: 1, cx: x0 + w * 0.5, cy: y0 + box_h * 0.5, mx: w * 0.5, my: box_h * 0.5 + 2.0, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine };
+                    let mut rect = crate::shapes::FlatShape { kind: 1, cx: x0 + w * 0.5, cy: y0 + box_h * 0.5, mx: w * 0.5, my: box_h * 0.5 + 2.0, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, steps: 0.0, affine };
                     let limit = rect.bounds().unwrap_or([0.0; 4]);
                     let kf = self.push_shape(rect, 0.0);
                     clips.push((kf, limit));
@@ -6534,7 +6540,27 @@ impl DrawList {
                     }
                     if let Some(v) = mine.filter(|v| v.visible) {
                         let (cx, top, bottom) = caret_xy(v);
-                        rect = crate::shapes::FlatShape { cx: x0 - scroll + cx + 0.5, cy: y0 - scroll_y + (top + bottom) * 0.5, mx: 0.8, my: (bottom - top) * 0.5 - 1.0, ..rect };
+                        let rgb = caret_look.as_ref().and_then(|k| k.color.as_ref()).map_or(rgb, &color);
+                        rect = if caret_look.as_ref().is_some_and(|k| k.block) {
+                            // `caret: block`: the cell of the letter after it, solid. At the end of
+                            // the text (or of a line), as wide as the letter before it was; with
+                            // nothing written, a little over half the size.
+                            let b = caret_byte(v);
+                            let place = |b: usize| if multi { caret_at(b) } else { (x_at_byte(b), 0.0, h) };
+                            let next = real.get(b..).and_then(|t| t.chars().next()).filter(|ch| *ch != '\n');
+                            let prev = real.get(..b).and_then(|t| t.chars().next_back()).filter(|ch| *ch != '\n');
+                            let across = |from: usize, to: usize| {
+                                let (a, z) = (place(from), place(to));
+                                (a.1 == z.1 && !empty).then(|| (z.0 - a.0).abs()).filter(|w| *w >= 1.0)
+                            };
+                            let cell = next.and_then(|ch| across(b, b + ch.len_utf8())).or_else(|| prev.and_then(|ch| across(b - ch.len_utf8(), b))).unwrap_or(style.px * 0.55);
+                            // On whole pixels of the field's own, so it is a crisp block, none of it half.
+                            let (l, t) = ((x0 - scroll + cx).round(), (y0 - scroll_y + top + 1.0).round());
+                            let (r, b) = ((x0 - scroll + cx + cell).round().max(l + 1.0), (y0 - scroll_y + bottom - 1.0).round().max(t + 1.0));
+                            crate::shapes::FlatShape { cx: (l + r) * 0.5, cy: (t + b) * 0.5, mx: (r - l) * 0.5, my: (b - t) * 0.5, ..rect }
+                        } else {
+                            crate::shapes::FlatShape { cx: x0 - scroll + cx + 0.5, cy: y0 - scroll_y + (top + bottom) * 0.5, mx: 0.8, my: (bottom - top) * 0.5 - 1.0, ..rect }
+                        };
                         let (kf, b) = (self.push_shape(rect, 0.0), rect.bounds().unwrap_or([0.0; 4]));
                         self.element(0.0, [b[0] - 1.0, b[1], b[2] + 1.0, b[3]], clips, |e| {
                             affine.encode(&mut e[44..52]);
@@ -6704,7 +6730,7 @@ impl DrawList {
                             // From its head's top (not above it: the line before is the text's), a little past its last line.
                             let (top, bottom, head_bottom) = (head.top, last.bottom + 4.0, head.bottom + 1.0);
                             let pad = 8.0;
-                            let plate = |cy: f32, my: f32, stroke: f32| crate::shapes::FlatShape { kind: 1, cx: x0 + w * 0.5, cy, mx: w * 0.5 + pad, my, radius: 8.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke, affine };
+                            let plate = |cy: f32, my: f32, stroke: f32| crate::shapes::FlatShape { kind: 1, cx: x0 + w * 0.5, cy, mx: w * 0.5 + pad, my, radius: 8.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke, steps: 0.0, affine };
                             for (shape, rgb, alpha) in [
                                 (plate((top + bottom) * 0.5 + y0, (bottom - top) * 0.5, 0.0), fill, 1.0),
                                 (crate::shapes::FlatShape { radius: 0.0, ..plate((top + head_bottom) * 0.5 + y0, (head_bottom - top) * 0.5, 0.0) }, [1.0, 1.0, 1.0], 0.05),
@@ -6728,8 +6754,8 @@ impl DrawList {
                         let ink = style.markdown_color(2).map_or(rgb, &color);
                         for t in &m.tables {
                             let (Some(&l), Some(&r), Some(&top), Some(&bottom)) = (t.cols.first(), t.cols.last(), t.rows.first(), t.rows.last()) else { continue };
-                            let plate = |stroke: f32| crate::shapes::FlatShape { kind: 1, cx: x0 + (l + r) * 0.5, cy: y0 + (top + bottom) * 0.5, mx: (r - l) * 0.5, my: (bottom - top) * 0.5, radius: 6.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke, affine };
-                            let rule = |at: f32| crate::shapes::FlatShape { kind: 1, cx: x0 + (l + r) * 0.5, cy: y0 + at, mx: (r - l) * 0.5 - 0.5, my: 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine };
+                            let plate = |stroke: f32| crate::shapes::FlatShape { kind: 1, cx: x0 + (l + r) * 0.5, cy: y0 + (top + bottom) * 0.5, mx: (r - l) * 0.5, my: (bottom - top) * 0.5, radius: 6.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke, steps: 0.0, affine };
+                            let rule = |at: f32| crate::shapes::FlatShape { kind: 1, cx: x0 + (l + r) * 0.5, cy: y0 + at, mx: (r - l) * 0.5 - 0.5, my: 0.5, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, steps: 0.0, affine };
                             let mut shapes = vec![(plate(0.0), 0.05), (plate(1.0), 0.32)];
                             for (k, at) in t.rows.iter().enumerate().skip(1).take(t.rows.len().saturating_sub(2)) {
                                 shapes.push((rule(*at), if k == 1 && t.head { 0.4 } else { 0.18 }));
@@ -6777,7 +6803,7 @@ impl DrawList {
                         if let Some((_, from, to)) = self.selected.filter(|k| k.0 == idx) {
                             let sel = color(sel);
                             for b in m.spans(from.min(to), to.max(from)) {
-                                let rect = crate::shapes::FlatShape { kind: 1, cx: x0 + (b[0] + b[2]) * 0.5, cy: y0 + (b[1] + b[3]) * 0.5, mx: (b[2] - b[0]) * 0.5, my: (b[3] - b[1]) * 0.5, radius: 2.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine };
+                                let rect = crate::shapes::FlatShape { kind: 1, cx: x0 + (b[0] + b[2]) * 0.5, cy: y0 + (b[1] + b[3]) * 0.5, mx: (b[2] - b[0]) * 0.5, my: (b[3] - b[1]) * 0.5, radius: 2.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, steps: 0.0, affine };
                                 let (kf, bounds) = (self.push_shape(rect, 0.0), rect.bounds().unwrap_or([0.0; 4]));
                                 plain = false;
                                 self.placing.next = Some(Source::Flat(0.0, 0.0, false));
@@ -11229,7 +11255,7 @@ mod tests {
     fn the_neck_where_two_shapes_melt_is_asked_to_be_blurred() {
         // The scene of the issue, on a 1000 × 600 surface: a strip along the bottom edge, a panel of
         // 360 × 236 with corners of 20 that melts into it by 26.
-        let boxed = |cx: f32, cy: f32, hx: f32, hy: f32, r: f32| FlatShape { kind: 1, cx, cy, mx: hx, my: hy, radius: r, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, affine: Affine::IDENTITY };
+        let boxed = |cx: f32, cy: f32, hx: f32, hy: f32, r: f32| FlatShape { kind: 1, cx, cy, mx: hx, my: hy, radius: r, rotation: 0.0, ex: 1.0, ey: 1.0, stroke: 0.0, steps: 0.0, affine: Affine::IDENTITY };
         let flats = [boxed(500.0, 600.0, 500.0, 8.0, 0.0), boxed(500.0, 510.0, 180.0, 118.0, 20.0)];
         let necks = blend_necks(&flats, &[0.0, 26.0]);
         assert!(!necks.is_empty(), "the join has strips");
@@ -11266,7 +11292,7 @@ mod tests {
     fn a_glass_paths_strips_are_kept_by_its_points() {
         let mut d = DrawList::default();
         let stroke = [0.0f32, 0.0, 60.0, 40.0, 20.0, 110.0, 50.0, 120.0];
-        let path = |first: usize, cx: f32| FlatShape { kind: 4, cx, cy: 80.0, mx: 0.0, my: 0.0, radius: (first / 2) as f32, rotation: 0.0, ex: 4.0, ey: 0.0, stroke: 14.0, affine: Affine::IDENTITY };
+        let path = |first: usize, cx: f32| FlatShape { kind: 4, cx, cy: 80.0, mx: 0.0, my: 0.0, radius: (first / 2) as f32, rotation: 0.0, ex: 4.0, ey: 0.0, stroke: 14.0, steps: 0.0, affine: Affine::IDENTITY };
         d.points.extend_from_slice(&stroke);
         d.request_glass(&[path(0, 40.0)], &[], &[], false);
         let first: Vec<[f32; 4]> = d.glass_regions.iter().map(|r| r.0).collect();
@@ -11298,7 +11324,7 @@ mod tests {
     }
 
     fn flat(kind: u8, mx: f32, my: f32, radius: f32, ex: f32, ey: f32, scale: f32) -> FlatShape {
-        FlatShape { kind, cx: 0.0, cy: 0.0, mx, my, radius, rotation: 0.0, ex, ey, stroke: 0.0, affine: Affine { m: [scale, 0.0, 0.0, scale], t: [0.0, 0.0] } }
+        FlatShape { kind, cx: 0.0, cy: 0.0, mx, my, radius, rotation: 0.0, ex, ey, stroke: 0.0, steps: 0.0, affine: Affine { m: [scale, 0.0, 0.0, scale], t: [0.0, 0.0] } }
     }
 
     /// The blur's rows never reach outside the shape, wherever it sits between pixels, and they leave
@@ -11573,7 +11599,7 @@ mod crisp_tests {
     use crate::shapes::{Affine, FlatShape};
 
     fn shape(kind: u8, cx: f32, cy: f32, mx: f32, my: f32, stroke: f32) -> FlatShape {
-        FlatShape { kind, cx, cy, mx, my, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke, affine: Affine::IDENTITY }
+        FlatShape { kind, cx, cy, mx, my, radius: 0.0, rotation: 0.0, ex: 1.0, ey: 1.0, stroke, steps: 0.0, affine: Affine::IDENTITY }
     }
 
     /// A 1 px border of a box at whole pixels goes half a pixel in, onto one
@@ -11891,7 +11917,7 @@ mod changes_tests {
     fn a_clip_is_dropped_only_where_it_cuts_nothing() {
         let clip = |radius: f32, scale: f32, turn: f32| {
             let mut d = DrawList::default();
-            let p = crate::shapes::FlatShape { kind: 1, cx: 100.0, cy: 100.0, mx: 50.0, my: 40.0, radius, rotation: turn, ex: 1.0, ey: 1.0, stroke: 0.0, affine: Affine { m: [scale, 0.0, 0.0, scale], t: [0.0, 0.0] } };
+            let p = crate::shapes::FlatShape { kind: 1, cx: 100.0, cy: 100.0, mx: 50.0, my: 40.0, radius, rotation: turn, ex: 1.0, ey: 1.0, stroke: 0.0, steps: 0.0, affine: Affine { m: [scale, 0.0, 0.0, scale], t: [0.0, 0.0] } };
             d.push_shape(p, 0.0);
             d.shapes
         };

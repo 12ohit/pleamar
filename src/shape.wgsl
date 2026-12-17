@@ -39,7 +39,7 @@ fn behind_at(p: vec2<f32>) -> vec2<f32> {
 struct Shape {
     a: vec4<f32>,      // kind, blend, stroke (0 = filled), -
     b: vec4<f32>,      // centre x, y · half width, half height (segment: vector to the other end)
-    c: vec4<f32>,      // radius, rotation, scale x, scale y (arc: radius, rotation, half aperture, -; path: first point, rotation, how many, closed)
+    c: vec4<f32>,      // radius, rotation, scale x, scale y (box: radius, rotation, steps, -; arc: radius, rotation, half aperture, -; path: first point, rotation, how many, closed)
     t0: vec4<f32>,     // what is inherited, already inverted: from screen to local (2×2 matrix)…
     t1: vec4<f32>,     // …its translation, and how much it stretches distances
 };
@@ -411,6 +411,43 @@ fn rounded_rect(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+// `steps:` on a box: how far in from the edge column `i` of a stepped corner starts being
+// filled. A cell of `s` by `s`, counted from the corner, is filled when its middle is inside
+// the rounding of radius `r` (`step_depth` in shapes.rs says the same).
+fn step_depth(i: f32, r: f32, s: f32) -> f32 {
+    let cx = (i + 0.5) * s;
+    if (cx >= r) { return 0.0; }
+    let k = r - cx;
+    let dy = sqrt(max(r * r - k * k, 0.0));
+    return max(ceil((r - dy) / s - 0.5), 0.0) * s;
+}
+
+// A box whose corners of radius `r` are a staircase of `s` a step, measured square (the
+// largest of the two axes): its edges are all straight, so on whole pixels every pixel is
+// in or out, and an outline is a band of whole steps. What is filled is, in each corner,
+// the union of the quadrants starting at each column and its depth; the nearest edge,
+// measured square, is along the diagonal, so the column where that diagonal meets the
+// rounding and its two neighbours say it (`stepped_box` in shapes.rs, checked against all).
+fn stepped_box(p: vec2<f32>, half: vec2<f32>, r: f32, s: f32) -> f32 {
+    let u = half - abs(p);
+    let c = u.x - u.y;
+    var x = max(c, 0.0);
+    if (abs(c) < r) { x = r + (c - sqrt(max(2.0 * r * r - c * c, 0.0))) * 0.5; }
+    let i0 = max(floor(x / s), 0.0);
+    var d = FAR;
+    for (var k = -1.0; k <= 1.0; k += 1.0) {
+        let i = i0 + k;
+        if (i >= 0.0) { d = min(d, max(i * s - u.x, step_depth(i, r, s) - u.y)); }
+    }
+    return d;
+}
+
+// A box, smooth or stepped.
+fn box_distance(p: vec2<f32>, half: vec2<f32>, r: f32, steps: f32) -> f32 {
+    if (steps > 0.0) { return stepped_box(p, half, r, steps); }
+    return rounded_rect(p, half, r);
+}
+
 // How much a letter's coverage is firmed up, by how light the letter is:
 // nothing for dark text, all of it (1) for white. See the text's arm in `fs`.
 fn text_contrast(lum: f32) -> f32 {
@@ -487,7 +524,7 @@ fn shape_distance(k: u32, point: vec2<f32>) -> f32 {
             d = (length(p / e) - f.c.x) * min(e.x, e.y);
         }
         case RECT: {
-            if (f.b.z >= 0.5 && f.b.w >= 0.5) { d = rounded_rect(p, f.b.zw, f.c.x); }
+            if (f.b.z >= 0.5 && f.b.w >= 0.5) { d = box_distance(p, f.b.zw, f.c.x, f.c.z); }
         }
         case ARC: {
             // An arc like "∩", open as much as the half aperture says.

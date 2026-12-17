@@ -1423,6 +1423,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
             Shape::Segment { from, to, thickness } => Shape::Segment { from: self.kid_point(from), to: self.kid_point(to), thickness: self.kid(thickness) },
             Shape::Rotated(s, a) => Shape::Rotated(Box::new(self.shape(s)), self.kid(a)),
             Shape::Stroke(s, w) => Shape::Stroke(Box::new(self.shape(s)), self.kid(w)),
+            Shape::Stepped(s, n) => Shape::Stepped(Box::new(self.shape(s)), self.kid(n)),
             Shape::Path { origin, steps, closed, starts_on_first } => Shape::Path { origin: self.kid_point(origin), steps: steps.iter().map(|x| self.step(x)).collect(), closed: *closed, starts_on_first: *starts_on_first },
         }
     }
@@ -1626,6 +1627,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
                 shader: s.shader,
                 target: (self.expr(&s.target.0), self.expr(&s.target.1), self.expr(&s.target.2), self.expr(&s.target.3)),
                 corner: self.expr(&s.corner),
+                steps: self.expr(&s.steps),
                 alpha: self.expr(&s.alpha),
                 values: self.exprs(&s.values),
                 colors: s.colors.iter().map(|c| self.color(c)).collect(),
@@ -1658,6 +1660,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
                 send: self.expr(&f.send),
                 mentions: f.mentions.as_ref().map(|m| Box::new((self.color(&m.0), self.opt_color(&m.1)))),
                 paste_to_logic: f.paste_to_logic,
+                caret: f.caret.as_ref().map(|k| Box::new(Caret { block: k.block, color: self.opt_color(&k.color) })),
             })),
             Instr::Image { image, target, alpha, tint, cell, fit } => Instr::Image {
                 image: self.image(*image),

@@ -3588,6 +3588,8 @@ impl<'a> Compiler<'a> {
             (None, a) => a,
         };
         let (radius, corner, span, width) = (one(self, "radius")?, one(self, "corner")?, one(self, "span")?, one(self, "width")?);
+        // `steps: 2`: a box's rounded corners as a pixel staircase of 2 of its units a step.
+        let steps = one(self, "steps")?;
         let mut two = |o: &Compiler, k: &str| -> R<Option<Point>> {
             match p.get_mut(k) {
                 Some(c) => {
@@ -3728,7 +3730,7 @@ impl<'a> Compiler<'a> {
                     (None, Some((x, y))) => (x + w.clone() * 0.5, y + h.clone() * 0.5),
                     _ => return Err(CompileError::at(n.line, n.col, "a box is placed with 'at' (its centre) or with 'from' (its corner), one of the two")),
                 };
-                Shape::rect(center, (w * 0.5, h * 0.5), corner.unwrap_or(Expr::K(0.0)))
+                Shape::rect(center, (w * 0.5, h * 0.5), corner.unwrap_or(Expr::K(0.0))).stepped(steps)
             }
             // `path { move 0, 0; line 20, 10; curve 40, 0 via 32, 10; close }`
             "path" => {
@@ -6447,6 +6449,21 @@ impl<'a> Compiler<'a> {
         if secret && mentions.is_some() {
             return Err(CompileError::at(n.line, n.col, "a `secret` field shows no mentions"));
         }
+        // `caret: block`: the cursor a solid block the width of the letter it is before, blinking
+        // on and off; `caret: bar` (the default), the thin line. A colour after it is the caret's
+        // own (`caret: block, #f5c542`); without one, the text's.
+        let caret = match p.get_mut("caret") {
+            Some(c) => {
+                let block = match c.one_of(&["bar", "block"], "how the cursor is drawn")?.as_str() {
+                    "block" => true,
+                    _ => false,
+                };
+                let color = if c.sym(",") { Some(self.color(c)?) } else { None };
+                c.expect_end()?;
+                (block || color.is_some()).then(|| Box::new(Caret { block, color }))
+            }
+            None => None,
+        };
         let line = style.px * style.line_height;
         let height: Expr = height_of.clone().unwrap_or(Expr::K(line * lines as f32));
         // Its zone: pressing it focuses it, and over it the cursor is the typing one.
@@ -6473,7 +6490,7 @@ impl<'a> Compiler<'a> {
             active: None, visible: shown, under: self.under.clone(), forced: true, cursor: Cursor::Text, cursor_when: None, carries: None, carry_icon: None, label, reach, within: None, told: None, handle: None, yields: None,
         });
         self.last_size = Some((width.clone(), height));
-        self.e.paint(Instr::Field(Box::new(FieldInstr { text, zone: interned(&zone), at, width, style: style.kept_once(), alpha, placeholder: Box::new(placeholder), selection: Box::new(selection), secret, passive, lines, height: height_of, send, mentions: mentions.map(Box::new), paste_to_logic })));
+        self.e.paint(Instr::Field(Box::new(FieldInstr { text, zone: interned(&zone), at, width, style: style.kept_once(), alpha, placeholder: Box::new(placeholder), selection: Box::new(selection), secret, passive, lines, height: height_of, send, mentions: mentions.map(Box::new), paste_to_logic, caret })));
         Ok(())
     }
 
@@ -6784,6 +6801,10 @@ impl<'a> Compiler<'a> {
             Some(c) => self.expr(c)?,
             None => Expr::K(0.0),
         };
+        let steps = match p.get_mut("steps") {
+            Some(c) => self.expr(c)?,
+            None => Expr::K(0.0),
+        };
         let alpha = match p.get_mut("opacity") {
             Some(c) => self.expr(c)?,
             None => Expr::K(1.0),
@@ -6825,7 +6846,7 @@ impl<'a> Compiler<'a> {
         // a surface of its own, or in a monitor's copy, reads it as the rules do.
         let here = |n: &str| self.scopes.iter().rev().find_map(|e| e.exprs.get(n)).cloned().unwrap_or_else(|| self.facts[n].e());
         let pointer = u.pointer.then(|| (here("pointer.x"), here("pointer.y")));
-        self.e.paint(Instr::Shader(Box::new(ShaderInstr { shader: k, target: (x, y, w, h), corner, alpha, values, colors, time, pointer: pointer.map(Box::new), behind: u.behind })));
+        self.e.paint(Instr::Shader(Box::new(ShaderInstr { shader: k, target: (x, y, w, h), corner, steps, alpha, values, colors, time, pointer: pointer.map(Box::new), behind: u.behind })));
         Ok(())
     }
 
@@ -8590,6 +8611,11 @@ impl<'a> Compiler<'a> {
             }
         };
         let (gap, padding, corner) = (one(self, "gap", 0.0)?, one(self, "padding", 0.0)?, one(self, "corner", 0.0)?);
+        // `steps: 2`: its rounded corners (fill, border, what `view:` cuts, its zone) as a pixel staircase.
+        let steps = match p.get_mut("steps") {
+            Some(c) => Some(self.expr(c)?),
+            None => None,
+        };
         let zone_corner = corner.clone();
         let align_factor = match p.get_mut("align") {
             Some(c) => match c.one_of(vocab::STACK_ALIGNS, "the alignment of a layout")?.as_str() {
@@ -8880,7 +8906,7 @@ impl<'a> Compiler<'a> {
                 }
                 None => self.e.prop_with(interned(&self.counted("·scroll")), 0.0, spring.unwrap_or(Spring::QUICK)),
             };
-            let bounds = Shape::rect((vw.clone() * 0.5, vh.clone() * 0.5), (vw.clone() * 0.5, vh.clone() * 0.5), corner.clone());
+            let bounds = Shape::rect((vw.clone() * 0.5, vh.clone() * 0.5), (vw.clone() * 0.5, vh.clone() * 0.5), corner.clone()).stepped(steps.clone());
             self.e.paint(Instr::Clip(Some(Box::new((bounds, 0.0)))));
             let scroll = Expr::K(0.0) - prop.e();
             let translate = if is_row { (scroll, Expr::K(0.0)) } else { (Expr::K(0.0), scroll) };
@@ -9521,7 +9547,7 @@ impl<'a> Compiler<'a> {
         let size = given_size.clone().or_else(|| view.clone()).unwrap_or_else(|| content.clone());
 
         if let (Some(k), Some((w, color, alpha))) = (border_slot, border) {
-            let rect = Shape::rect((size.0.clone() * 0.5, size.1.clone() * 0.5), (size.0.clone() * 0.5, size.1.clone() * 0.5), corner.clone());
+            let rect = Shape::rect((size.0.clone() * 0.5, size.1.clone() * 0.5), (size.0.clone() * 0.5, size.1.clone() * 0.5), corner.clone()).stepped(steps.clone());
             // A stroke of 0 is the whole shape filled (`FlatShape::stroke`): `border: 0, #fff` painted
             // the layout white. A border of 0 (or less) is no border.
             let alpha = match &w {
@@ -9533,7 +9559,7 @@ impl<'a> Compiler<'a> {
         }
         if let (Some(k), Some(color)) = (background_slot, fill) {
             self.e.instrs[k] = Instr::Solid {
-                shape: Box::new(Shape::rect((size.0.clone() * 0.5, size.1.clone() * 0.5), (size.0.clone() * 0.5, size.1.clone() * 0.5), corner)),
+                shape: Box::new(Shape::rect((size.0.clone() * 0.5, size.1.clone() * 0.5), (size.0.clone() * 0.5, size.1.clone() * 0.5), corner).stepped(steps.clone())),
                 color: color,
                 alpha: Kid::from(fill_alpha),
                 glass_spec: fill_glass.map(Box::new),
@@ -9574,7 +9600,7 @@ impl<'a> Compiler<'a> {
             if let Instr::Transform(Some(t)) = &self.e.instrs[instr_base] {
                 under.push(t.clone());
             }
-            let bounds = Shape::rect((size.0.clone() * 0.5, size.1.clone() * 0.5), (size.0.clone() * 0.5, size.1.clone() * 0.5), zone_corner);
+            let bounds = Shape::rect((size.0.clone() * 0.5, size.1.clone() * 0.5), (size.0.clone() * 0.5, size.1.clone() * 0.5), zone_corner).stepped(steps.clone());
             self.candidates.insert(base_candidates, Candidate { line: n.line, name: name.clone(), at: instr_base, zblock: self.zblock, shape: bounds, active: None, visible: None, under, forced: scroller.is_some(), cursor: stack_cursor, cursor_when: stack_cursor_when, carries: None, carry_icon: None, label: None, reach: Reach::Any, within: None, told: None, handle: None, yields: None });
             // A hidden stack does not catch the mouse: neither its children nor IT, which with
             // `view:` has a zone of its own —the one for the wheel and dragging— the

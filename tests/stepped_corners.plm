@@ -1,0 +1,19 @@
+// expect: ok
+language 0.17
+// Boxes with `steps:`: rounded corners drawn as a pixel staircase (tests/stepped_corners.rs).
+// Top: stepped at 1× (its steps from a prop), `steps: 0`, and the same box with no `steps:`.
+// Bottom: a stepped outline, and a stepped box under a group that turns it 90° and doubles it.
+scene SteppedCorners {
+    surface { size: 200, 130 }
+    prop st = 2
+    box { from: 0, 0; size: 200, 130; color: #202020 }
+    box { from: 10, 10; size: 40, 30; corner: 8; steps: st; color: #ff0000 }
+    box { from: 60, 10; size: 40, 30; corner: 8; steps: 0; color: #ff0000 }
+    box { from: 110, 10; size: 40, 30; corner: 8; color: #ff0000 }
+    box { from: 10, 60; size: 40, 30; corner: 8; steps: 2; stroke: 2; color: #00ff00 }
+    group { move: 150, 60; pivot: 0, 0; rotate: 90deg; scale: 2
+        box { from: 0, 0; size: 30, 20; corner: 6; steps: 2; color: #4060e0 } }
+    // A layout's fill and border and a shader take it too.
+    column { at: 160, 10; fill: #e0a43a; corner: 6; steps: 2; border: 1, #1c1a1d; padding: 4
+        box { size: 20, 12; color: #e0a43a } }
+}
