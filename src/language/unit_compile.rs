@@ -95,7 +95,17 @@ fn declared_tree(path: &Path, entries: &[tree::Entry], k: usize) -> Result<Decla
             "fact" => d.facts.push(name),
             "model" => d.models.push(name),
             "event" => d.events.push(name),
-            "image" => d.images.push(name),
+            "image" => {
+                // `image x = canvas "hero", W, H`: the live text under it (`·canvas.hero`, see the
+                // compiler) is the interface's, so each mount has its own (`SITE.·canvas.hero`), the
+                // one its logic draws on (`logic_canvas`).
+                if matches!(n.head.get(2).map(|t| &t.kind), Some(TokenKind::Sym("="))) && word(n.head.get(3)) == Some("canvas") {
+                    if let Some(TokenKind::Str(key)) = n.head.get(4).map(|t| &t.kind) {
+                        d.texts.push(format!("·canvas.{key}"));
+                    }
+                }
+                d.images.push(name)
+            }
             "prop" | "pose" => d.props.push((name, n.line, n.col)),
             "gesture" => d.moving.push(("gesture", name, n.line, n.col)),
             "layer" => d.moving.push(("layer", name, n.line, n.col)),

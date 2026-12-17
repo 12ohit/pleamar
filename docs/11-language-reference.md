@@ -1000,7 +1000,9 @@ logic makes it with `canvas.new` (or `canvas.load`), the image is empty. A chang
 costs no file and no PNG: the pixels go from the logic to the card as they are, and
 many changes in one turn of the logic are one redraw. The name is the
 canvas's (letters, digits, `_` and `-`), and it belongs to the whole program: pick one
-no other scene uses.
+no other scene uses. A library's canvas (declared before its components) is its own
+logic's, under that logic's name (a mount's `as NAME`): two pieces can both call theirs
+`"sheet"` (§10, *Pixel canvases*).
 
 ```plm
 scene Sketch {

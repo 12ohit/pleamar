@@ -8,8 +8,9 @@ The highlights of each line of releases; every release, with what changed, is in
   picture is moved, turned and scaled whole with the group: parts of an avatar bob and turn as
   rigid blocks of pixels a fraction of a pixel at a time, instead of crawling as a pixelating
   shader does. Painted again only when what the group holds changes; the same insides in many
-  rows share one picture. And a picture the logic draws pixel by pixel (`image … = canvas`).
-  Reference, 8.2.
+  rows share one picture. And a picture the logic draws pixel by pixel (`image … = canvas`),
+  also a library's or a unit's own logic (a piece's), on canvases that are its own and saved only
+  in its own folder. Reference, 8.2.
 
 - **A document inside a scene: `image mail = html from body`.** An HTML document —a received
   e-mail with its tables and pictures, a page of help, a rich notification— drawn by the scene as

@@ -142,7 +142,7 @@ declare canvas: {
 	mark: (name: string) -> (),
 	undo: (name: string) -> boolean,
 	redo: (name: string) -> boolean,
-	save: (name: string, path: string, what: ("sheet" | "frame")?) -> string,
+	save: (name: string, path: string, what: ("sheet" | "frame")?, fps: number?) -> string,
 	load: (name: string, path_or_png: string, frames: number?) -> (),
 	png: (name: string, what: ("sheet" | "frame")?) -> string,
 }

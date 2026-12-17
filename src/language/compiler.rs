@@ -4261,16 +4261,29 @@ impl<'a> Compiler<'a> {
                     } else if c.word("canvas") {
                         // `canvas "hero", 256, 64`: a pixel canvas the logic draws on (`canvas.new` and the rest
                         // of the `canvas` table), painted from memory. Underneath, a live text, `·canvas.hero`, that
-                        // the logic sets to `canvas:hero?version` at each change.
+                        // the logic sets to `canvas:hero?version` at each change. One a library declares is its
+                        // logic's own, under its name as the rest of its boundary (`Pad.·canvas.hero`, the canvas
+                        // `Pad.hero`: `logic_canvas`), and so is one of a scene brought in; a unit's is its
+                        // interface (`unit_compile::declared_tree`), under each mount's name.
                         let key = c.string()?;
                         if !crate::pixel::valid_name(&key) {
                             return c.error(format!("a canvas's name is letters, digits, _ and -, up to 64: \"{key}\" is not one"));
                         }
-                        let full = format!("·canvas.{key}");
+                        let file = n.line / super::PER_FILE;
+                        let owner = self
+                            .libraries
+                            .iter()
+                            .find(|b| b.file == file && file > 0)
+                            .map(|b| b.name.clone())
+                            .or_else(|| self.brought_scenes.iter().find(|b| file > 0 && b.files.contains(&file)).map(|b| b.name.clone()));
+                        let (full, value) = match &owner {
+                            Some(o) => (format!("{o}.·canvas.{key}"), format!("canvas:{o}.{key}?0")),
+                            None => (format!("·canvas.{key}"), format!("canvas:{key}?0")),
+                        };
                         let t = match self.texts.get(&full) {
                             Some(t) => *t,
                             None => {
-                                let t = self.e.live_text(interned(&full), &format!("canvas:{key}?0"));
+                                let t = self.e.live_text(interned(&full), &value);
                                 self.texts.insert(full, t);
                                 t
                             }

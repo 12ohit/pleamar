@@ -1865,6 +1865,9 @@ pub fn run(
                         }
                         texts[i] = value;
                     }
+                    // A canvas the logic keeps only to save (a sheet no image shows) is
+                    // still told when it changes: nothing is wrong, nothing to say.
+                    None if name.contains("·canvas.") => {}
                     None => eprintln!("render · I don't know the text '{name}'"),
                 },
                 ToRender::UnitsLoaded => unit_loader.take(&mut scene, &mut lazy_rt),

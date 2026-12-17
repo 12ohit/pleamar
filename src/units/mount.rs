@@ -253,7 +253,12 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
         };
         let to = match (name.strip_prefix("iface."), name.strip_prefix("param.")) {
             (Some(bare), _) => given(&site_texts, bare).or_else(|| names.texts.get(at_site(bare).as_str()).copied()).or_else(|| {
-                let v = unit.iface.text_values.iter().find(|(n, _)| n == bare).map(|(_, v)| v.clone()).or_else(|| unit.iface.texts.iter().any(|n| n == bare).then(String::new));
+                let v = match bare.strip_prefix("·canvas.") {
+                    // A canvas of the unit's is this mount's own: the one its logic (named as the
+                    // site) draws on, `SITE.hero` (`logic_canvas`), not the library's.
+                    Some(key) if unit.iface.texts.iter().any(|n| n == bare) => Some(format!("canvas:{}.{key}?0", site.name)),
+                    _ => unit.iface.text_values.iter().find(|(n, _)| n == bare).map(|(_, v)| v.clone()).or_else(|| unit.iface.texts.iter().any(|n| n == bare).then(String::new)),
+                };
                 made(bare, v, &mut new_texts)
             }),
             (_, Some(bare)) => given(&site_texts, bare).or_else(|| names.texts.get(at_site(bare).as_str()).copied()).or_else(|| {
@@ -388,6 +393,30 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
     // What this site makes: its texts, facts and signals.
     for (n, v) in new_texts {
         scene.texts.push((intern(&n), v));
+    }
+    // An image of its own that shows a text of its interface (a canvas, `image x = canvas "hero"`, whose
+    // logic is this site's) is this site's: the unit's images are made once per scene, with the first
+    // site's texts, and another site of the same unit (the same file, or a copy of it: the same key)
+    // would show the first one's canvas. It gets an image showing its own text (rows of one site share it).
+    for (k, (_, source, size)) in unit.own_images.iter().enumerate() {
+        let ImageSource::Live(t) = source else { continue };
+        if (t.0 as usize) < unit.own_texts.len() {
+            continue;
+        }
+        let Ok(at) = row_texts.binary_search_by_key(&t.0, |&(a, _)| a) else { continue };
+        let mine = TextId(row_texts[at].1);
+        let shows = |i: usize, scene: &Scene| scene.images.get(i).is_some_and(|(s, z)| matches!(s, ImageSource::Live(x) if *x == mine) && z == size);
+        let Some(slot) = row_images.iter_mut().find(|(a, b)| *a == k as u32 && *b == own_image_at + k as u32) else { continue };
+        if shows(slot.1 as usize, scene) {
+            continue;
+        }
+        slot.1 = match (0..scene.images.len()).find(|i| shows(*i, scene)) {
+            Some(i) => i as u32,
+            None => {
+                scene.images.push((ImageSource::Live(mine), *size));
+                scene.images.len() as u32 - 1
+            }
+        };
     }
     let l = &mut scene.lazy;
     let made_facts = new_facts.len();

@@ -554,11 +554,13 @@ A picture the logic draws on, pixel by pixel. The scene declares it —`image he
 | `canvas.clear(name [, color])` | The current layer of the current frame |
 | `canvas.mark(name)` | Keeps an undo point: all the canvas, frames and layers. Up to 100 |
 | `canvas.undo(name)`, `canvas.redo(name)` | `true` if there was one |
-| `canvas.save(name, path [, "sheet" \| "frame"])` | Writes a PNG of the sheet (the default, and a `name.json` beside it: `{"w", "h", "frames", "fps"}`) or of the current frame. Answers the path |
+| `canvas.save(name, path [, "sheet" \| "frame" [, fps]])` | Writes a PNG of the sheet (the default, and a `name.json` beside it: `{"w", "h", "frames", "fps"}`, its fps the one given, or the one already there, or 6) or of the current frame. Answers the path |
 | `canvas.load(name, path_or_png [, frames])` | Reads a PNG as a sheet of `frames` across (or what its `.json` says, or 1), one layer. What it is given can be the bytes of a PNG |
 | `canvas.png(name [, "sheet" \| "frame"])` | The bytes of that PNG, to send somewhere |
 
-A path is relative to the scene's folder, or a full path inside it: not outside, and no `..`. `canvas.save` needs `services: "files.write"` in the scene's `permissions`, and `canvas.load` from a file `services: "files"`; drawing needs nothing. A saved PNG holds the visible layers already laid flat, so it is the same file `pixels "hero.png"` plays: `cell: floor(time * 6), 4`.
+A path is relative to the scene's folder, or a full path inside it: not outside, no `..`, and not out of it through a link. `canvas.save` needs `services: "files.write"` in the scene's `permissions`, and `canvas.load` from a file `services: "files"`; drawing needs nothing.
+
+**A library's or a unit's own logic** (a plugin: `pieces/sketch/sketch.luau` beside `sketch.plm`) has the `canvas` table too, and what it draws is its own. The canvases its library declares (`image pic = canvas "sheet", 256, 64` before its components) are the ones its logic names, under the logic's name: a mounted unit's `"sheet"` is `NAME.sheet` for `mount … as NAME`, an imported library's is `Sketch.sheet`, so two pieces that both say `"sheet"` (or the scene and a piece) never draw on each other's. Its files are in its own folder only: a path from there down (`"art/hero.png"`), never a whole path, no `..`, not through a link that leads out. It needs no permission for that —nobody's `permissions` cover a piece—, and in exchange it saves only `.png` files (and the `.json` beside a sheet), never its own `.plm` or `.luau`; `--no-permissions` leaves it reading, not writing. In a browser there are no files: `save` and loading from a path fail with an error the logic can catch (`pcall`), and `canvas.png` and `canvas.load` with a PNG's bytes still work. A library a unit imports, with a logic of its own, cannot have canvases yet. A saved PNG holds the visible layers already laid flat, so it is the same file `pixels "hero.png"` plays: `cell: floor(time * 6), 4`.
 
 To draw by hand, a zone over the picture says where the mouse is, and the logic joins the points with a line. The scene (`k` is how many screen pixels a canvas pixel is: 4 here):
 

@@ -1533,15 +1533,21 @@ impl LuauScript {
         })?)?;
         g.set("sound", sound)?;
 
-        // Pixel canvases the logic draws on, for `image hero = canvas "hero", W, H`. Saving needs
-        // `services: "files.write"` and loading a file `services: "files"`; a path is in the scene's folder.
+        // Pixel canvases the logic draws on, for `image hero = canvas "hero", W, H`. A scene's (and a
+        // scene brought in's): saving needs `services: "files.write"` and loading a file `services:
+        // "files"`; a path is in its folder. A library's or a unit's (a piece's), which nobody's
+        // `permissions` cover: its canvases are its own, and it reads and writes its PNGs only in its
+        // own folder, with no permission (not with `--no-permissions`, which leaves it reading).
         let canvas_folder: std::path::PathBuf = std::path::Path::new(&self.logic).parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
+        let own_folder = self.prefix.is_some() && !self.brought();
+        let scope = crate::logic_canvas::Scope { folder: canvas_folder, owner: self.prefix.clone(), own_folder };
         let canvas_c = self.c.clone();
-        g.set("canvas", crate::logic_canvas::table(&lua, &self.tx, canvas_folder, move |writing| {
-            if writing {
-                check_service_permission(&canvas_c, "files.write", true)
-            } else {
-                check_service_permission(&canvas_c, "files", false)
+        g.set("canvas", crate::logic_canvas::table(&lua, &self.tx, scope, move |writing| {
+            match (own_folder, writing) {
+                (true, true) if crate::permissions::none() => Err(mlua::Error::runtime("canvas: nothing is written with --no-permissions")),
+                (true, _) => Ok(()),
+                (false, true) => check_service_permission(&canvas_c, "files.write", true),
+                (false, false) => check_service_permission(&canvas_c, "files", false),
             }
         })?)?;
 
