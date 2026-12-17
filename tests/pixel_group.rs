@@ -141,3 +141,82 @@ fn texels_turn_rigid_have_an_outline_and_are_painted_only_when_they_change() {
     }
     assert!(seen[0] > 100 && seen[1] > 400 && seen[2] > 400, "too few points looked at: {seen:?}");
 }
+
+/// Pixel-art pictures inside a `pixel:` group —a canvas the logic draws, a `pixels` PNG— keep their
+/// exact colours: the group's picture is painted at several samples a texel, and a sharp image read
+/// there must give each sample its own texel, never a blend of it with the next (a red line that
+/// came out half orange, a dark frame turned brown).
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn pixel_art_inside_a_pixel_group_keeps_its_colours() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    let dir = home("pixel-images");
+    let home = dir.join("home");
+    let frames = dir.join("frames");
+    let scene = dir.join("scene");
+    std::fs::create_dir_all(&frames).unwrap();
+    std::fs::create_dir_all(&scene).unwrap();
+    // Every texel a colour none of its four neighbours has.
+    const COLOURS: [[u8; 3]; 5] = [[0x1c, 0x1b, 0x20], [0xe0, 0x40, 0x60], [0xe0, 0xa4, 0x3a], [0x40, 0x60, 0xe0], [0x40, 0xc0, 0x60]];
+    let colour = |x: u32, y: u32| COLOURS[((x * 3 + y) % 5) as usize];
+    let png = image::RgbaImage::from_fn(8, 8, |x, y| {
+        let c = colour(x, y);
+        image::Rgba([c[0], c[1], c[2], 255])
+    });
+    png.save(scene.join("p.png")).unwrap();
+    std::fs::write(
+        scene.join("images.plm"),
+        "language 0.16\nscene PixelImages {\n    surface { size: 200, 100 }\n    box { from: 0, 0; size: 200, 100; color: #202020 }\n    image t = canvas \"pixel-images-t\", 8, 8\n    image p = pixels \"p.png\", 8, 8\n    group { move: 20, 20; pivot: 0, 0; scale: 8\n        group { size: 8, 8; pixel: 1\n            image t { at: 0, 0; size: 8, 8 } } }\n    group { move: 110, 20; pivot: 0, 0; scale: 8\n        group { size: 8, 8; pixel: 1\n            image p { at: 0, 0; size: 8, 8 } } }\n}\n",
+    )
+    .unwrap();
+    let hex = |c: [u8; 3]| format!("\"#{:02x}{:02x}{:02x}\"", c[0], c[1], c[2]);
+    let list = COLOURS.iter().map(|c| hex(*c)).collect::<Vec<_>>().join(", ");
+    std::fs::write(
+        scene.join("images.luau"),
+        format!("local c = {{{list}}}\ncanvas.new(\"pixel-images-t\", 8, 8)\nfor y = 0, 7 do\n    for x = 0, 7 do\n        canvas.set(\"pixel-images-t\", x, y, c[(x * 3 + y) % 5 + 1])\n    end\nend\n"),
+    )
+    .unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_pleamar"));
+    c.env_clear();
+    for keep in ["PATH", "LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "LIBGL_ALWAYS_SOFTWARE", "WGPU_BACKEND", "WGPU_ADAPTER_NAME"] {
+        if let Some(v) = std::env::var_os(keep) {
+            c.env(keep, v);
+        }
+    }
+    c.env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("PLEAMAR_SOCKETS", home.join("run"))
+        .env("PLEAMAR_NO_SKILL_REFRESH", "1")
+        .env("PLEAMAR_SCENE_CACHE", "off")
+        .env("PLEAMAR_READ_AHEAD", "off");
+    c.arg("--scene").arg(scene.join("images.plm")).arg("--film").arg(&frames).args(["--no-hud", "--seconds", "1", "--fps", "10"]);
+    let done = c.output().expect("pleamar runs");
+    let (out, err) = (String::from_utf8_lossy(&done.stdout).into_owned(), String::from_utf8_lossy(&done.stderr).into_owned());
+    let mut names: Vec<PathBuf> = std::fs::read_dir(&frames).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+    names.sort();
+    let last = names.last().map(|p| image::open(p).unwrap().to_rgba8());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(done.status.success(), "the film failed:\nstdout: {out}\nstderr: {err}");
+    let last = last.expect("a frame");
+    // Each texel is a square of 8: the middle of each (two pixels in from its edges) is its colour.
+    for (left, what) in [(20u32, "canvas"), (110, "pixels")] {
+        for ty in 0..8u32 {
+            for tx in 0..8u32 {
+                let want = colour(tx, ty);
+                for (dx, dy) in [(2u32, 2u32), (5, 2), (2, 5), (5, 5), (4, 4)] {
+                    let (x, y) = (left + tx * 8 + dx, 20 + ty * 8 + dy);
+                    let p = last.get_pixel(x, y).0;
+                    let near = p[..3].iter().zip(want).all(|(a, b)| (*a as i32 - b as i32).abs() <= 2);
+                    assert!(near, "{what}: texel ({tx}, {ty}) at ({x}, {y}) is {p:?}, wanted {want:?}");
+                }
+            }
+        }
+    }
+}

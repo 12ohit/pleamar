@@ -322,11 +322,15 @@ fn to_local(p: vec2<f32>, t0: vec4<f32>, t1: vec4<f32>) -> vec2<f32> {
 /// pixels the same texel, and only across the one screen pixel where two of
 /// them meet are they blended —sharp at any size, and even at sizes that are
 /// not a whole number of times its own—. How many texels a screen pixel spans
-/// comes from the element's box and its transform: derivatives are not to be
-/// had in a branch that differs from element to element.
+/// comes from the element's box, its transform and the surface's scale (the
+/// transform's units are logical pixels; a real one is `1 / header.w` of them):
+/// derivatives are not to be had in a branch that differs from element to element.
+/// (Without the scale, where it is far from 1 —a `pixel:` group's picture is painted
+/// at several real pixels a unit— a texel was blended with the next across a whole
+/// logical pixel: the colours of the picture came out mixed.)
 fn sharp_texel(el: Element, at: vec2<f32>) -> vec2<f32> {
     let per_local = abs(el.uv.zw - el.uv.xy) / max(el.dest.zw, vec2<f32>(0.0001));
-    let per_px = max(per_local * vec2<f32>(length(el.t0.xz), length(el.t0.yw)), vec2<f32>(0.0001));
+    let per_px = max(per_local * vec2<f32>(length(el.t0.xz), length(el.t0.yw)) / max(u.header.w, 0.0001), vec2<f32>(0.0001));
     let p = at - 0.5;
     let i = floor(p);
     let g = clamp((p - i - 0.5) / per_px + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
