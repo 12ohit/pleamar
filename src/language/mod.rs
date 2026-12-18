@@ -659,6 +659,43 @@ pub struct Diagnostic {
 pub use compiler::Symbol;
 pub use compiler::LIVE_PREFIX;
 
+thread_local! {
+    /// The names a reading on this thread was given where a colour goes and that are none
+    /// (`color: mention_ink`), for `unseen_colours`.
+    static UNSEEN_COLOURS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Told by the compiler: `name` stands where a colour goes and is no colour it knows.
+pub(crate) fn note_unseen_colour(name: &str) {
+    UNSEEN_COLOURS.with(|u| {
+        let mut u = u.borrow_mut();
+        if !u.iter().any(|x| x == name) {
+            u.push(name.to_owned());
+        }
+    });
+}
+
+/// Forgets those of the readings so far on this thread.
+pub fn forget_unseen_colours() {
+    UNSEEN_COLOURS.with(|u| u.borrow_mut().clear());
+}
+
+/// The names of the readings since `forget_unseen_colours` that were no colour where one goes.
+pub fn unseen_colours() -> Vec<String> {
+    UNSEEN_COLOURS.with(|u| u.borrow().clone())
+}
+
+/// How many times a scene was read (compiled) on this thread: what a test counts to see that
+/// a mistake is said after one reading and not after three.
+/// (Of the thread: tests run side by side.)
+pub fn reads() -> usize {
+    READS.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `live values`: what a scene's changed files ask of it, when it is only colours. Each file is
 /// compared with its text as it was compiled, token by token; everything has to be the same but
 /// colours, and each colour that changed has to be one the scene reads as its facts (`Scene::live`).
@@ -859,6 +896,27 @@ pub fn declares_anywhere(path: &str, name: &str) -> bool {
     walk(&rest, base)
 }
 
+/// Whether the scene at `path` could give `name` a meaning anywhere, for a name found where a
+/// colour goes: it is declared (`let name = …`, a component's parameter, a typed argument) or
+/// it is written as the name of a property or of a head of something, under any `for`, `show:`
+/// or page left out of a reading. Looser than `declares_anywhere` on purpose: a name counted here
+/// only keeps the readings again that could have found it. `true` when it cannot be read.
+pub fn could_be_declared(path: &str, name: &str) -> bool {
+    let base = name.split(['.', '#']).next().unwrap_or(name);
+    let Ok((_, rest)) = load_entries(path, Vec::new()) else { return true };
+    fn walk(entries: &[tree::Entry], base: &str) -> bool {
+        entries.iter().any(|e| match e {
+            tree::Entry::Prop { name, .. } => name.split(['.', '#']).next().unwrap_or(name) == base,
+            tree::Entry::Node(n) => {
+                declares_name(n, base)
+                    || n.head.iter().skip(1).any(|t| matches!(&t.kind, tokens::TokenKind::Id(x) if x.split(['.', '#']).next().unwrap_or(x) == base))
+                    || n.body.as_deref().is_some_and(|b| walk(b, base))
+            }
+        })
+    }
+    walk(&rest, base)
+}
+
 /// The name a statement declares, if it declares one, for `declares_anywhere`. Generous on
 /// purpose: a name counted here only saves a reading the work of looking for it.
 fn declares_name(n: &tree::Node, base: &str) -> bool {
@@ -883,6 +941,7 @@ fn declares_name(n: &tree::Node, base: &str) -> bool {
 
 /// The scene at `path`, read and compiled once: `load_entries` and then the compiler.
 fn read_once(path: &str, unsaved: Vec<(PathBuf, String)>, wanted: bool) -> (Result<(Scene, Vec<PathBuf>), (Vec<CompileError>, Vec<(PathBuf, String)>)>, Vec<compiler::Symbol>) {
+    READS.with(|r| r.set(r.get() + 1));
     let mut symbols = Vec::new();
     let (mut l, rest) = match load_entries(path, unsaved) {
         Ok(x) => x,

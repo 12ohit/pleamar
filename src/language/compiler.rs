@@ -3531,7 +3531,14 @@ impl<'a> Compiler<'a> {
                 let [b0, b1, b2] = b;
                 Ok([b0.mix(a0, cond.clone()), b1.mix(a1, cond.clone()), b2.mix(a2, cond)])
             }
-            _ => c.error("expected a colour here: #151616, the name of one, mix(#a, #b, how much), if(condition, #a, #b) or rgb(r, g, b)"),
+            _ => {
+                // Which name stood there, for the reading that decides whether to read again
+                // (`scenes::from_file::read_file`): the message is the same.
+                if let Some(TokenKind::Id(n)) = c.peek() {
+                    super::note_unseen_colour(n);
+                }
+                c.error("expected a colour here: #151616, the name of one, mix(#a, #b, how much), if(condition, #a, #b) or rgb(r, g, b)")
+            }
         }
     }
 

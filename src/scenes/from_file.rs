@@ -216,11 +216,24 @@ fn missing_name(m: &str) -> Option<&str> {
     m.split(" called '").nth(1).and_then(|x| x.split('\'').next()).filter(|n| !n.is_empty())
 }
 
+/// Whether every mistake a reading says is a colour that is none (`expected a colour here`), and
+/// the compiler named each: said by the count that ends the message (`one error`, `3 errors`).
+fn only_unseen_colours(m: &str) -> bool {
+    let told = m.matches("expected a colour here").count();
+    let said = match m.lines().last() {
+        Some("one error") => 1,
+        Some(last) => last.strip_suffix(" errors").and_then(|n| n.parse::<usize>().ok()).unwrap_or(0),
+        None => 0,
+    };
+    told > 0 && told == said && !crate::language::unseen_colours().is_empty()
+}
+
 /// A reading of the scene at `path` whose big lists make the rows they have reached
 /// (`language::rows`): the scene says which, and where to read it again with more.
 /// If it does not read so —something names a row not made yet— it is read with all of them,
 /// from then on.
 fn read_file(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
+    crate::language::forget_unseen_colours();
     let (mut r, mut cut) = crate::language::rows::reading(path, || crate::language::read_file(path));
     // A name that no file of the scene declares cannot be in a row, a branch or a page left out of
     // this reading: reading it again with more of them would only say the same, later (with all the
@@ -228,6 +241,15 @@ fn read_file(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
     if let Err(m) = &r
         && let Some(name) = missing_name(m)
         && !crate::language::declares_anywhere(path, name)
+    {
+        return Err(m.clone());
+    }
+    // The same for a colour: every mistake is a name where a colour goes that nothing of the scene
+    // gives a meaning (`color: mention_ink`). Reading it again with every branch and then every row
+    // only said the same, three times as slow and with the rows of every list in memory.
+    if let Err(m) = &r
+        && only_unseen_colours(m)
+        && !crate::language::unseen_colours().iter().any(|n| crate::language::could_be_declared(path, n))
     {
         return Err(m.clone());
     }
@@ -2610,6 +2632,47 @@ scene Headed {
         // (Still noted, all of them made: so that they can be let go.)
         assert!(grown.rows.cut.iter().all(|r| r.made == r.capacity));
         assert!(compiled(&grown) == compiled(&all), "read with all its rows, the scene is not the one read as before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A colour no file gives a meaning to, in a row of a big list, is said after one reading: not
+    /// read again with every branch and every row (three times as slow, the rows of every list in
+    /// memory), as a name that nothing declares already was. The message is the same.
+    #[test]
+    fn an_unknown_colour_in_a_row_is_said_after_one_reading() {
+        crate::lazy::ROWS_OFF.with(|o| o.set(true));
+        let dir = std::env::temp_dir().join(format!("pleamar-colour-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = |colour: &str| {
+            format!(
+                "scene Rows {{
+    surface {{ size: 320, 320 }}
+    let ink = #ffffff
+    model said max 64 {{ id: number; on: bool; text: text }}
+    column chat {{ at: 10, 10; view: 300, 300; gap: 4
+        for m in said key m.id {{
+            column bub {{ padding: 8; fill: #33405a
+                text m.text {{ width: 280; size: 12; color: {colour} }}
+                box mark {{ size: 10, 10; show: m.on; color: ink }}
+            }}
+        }}
+    }}
+}}
+"
+            )
+        };
+        let (bad, good) = (dir.join("bad.plm"), dir.join("good.plm"));
+        std::fs::write(&bad, scene("nope_ink")).unwrap();
+        std::fs::write(&good, scene("ink")).unwrap();
+        let (bad, good) = (bad.to_str().unwrap().to_owned(), good.to_str().unwrap().to_owned());
+        let before = crate::language::reads();
+        let said = super::read_file(&bad).err().expect("an unknown colour does not read");
+        assert_eq!(crate::language::reads() - before, 1, "an unknown colour was read again: {said}");
+        assert!(said.contains("expected a colour here") && said.contains("nope_ink") && said.contains("bad.plm:8:"), "{said}");
+        assert!(said.ends_with("one error"), "{said}");
+        // The scene that has it reads, and its colour declared in a row's branch is a name that could be.
+        assert!(super::read_file(&good).is_ok());
+        assert!(crate::language::could_be_declared(&bad, "ink") && !crate::language::could_be_declared(&bad, "nope_ink"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
