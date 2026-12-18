@@ -347,6 +347,7 @@ When the text changes, the workshop looks for the new image on its own thread an
 ```
 text  body = "pieces/mail.html"               // a path to a .html file, or the HTML itself (it starts with <)
 image mail = html from body                   // a document: no size, it is as wide as it is drawn
+image note = html from body transparent       // the same without the white paper: what is behind shows
 measure m
 image mail { at: 22, 22; size: 416, 0; measure: m }   // 416 wide, as tall as it comes out: `m.height`
 ```

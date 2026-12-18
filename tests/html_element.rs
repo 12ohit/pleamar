@@ -47,6 +47,27 @@ fn film(scene: &str, mouse: &str, seconds: &str, names: &str) -> (Vec<Vec<String
     (rows, names)
 }
 
+/// `image note = html from body transparent` checks; any other word after the text is an error that says so.
+#[test]
+fn a_transparent_html_image_checks_and_another_word_does_not() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("html-transparent-check-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/html-transparent.plm");
+    let check = |file: &Path| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pleamar"));
+        c.env_clear().env("HOME", &dir).env("XDG_CACHE_HOME", dir.join("cache")).env("PLEAMAR_NO_SKILL_REFRESH", "1").arg("--check").arg(file);
+        c.output().expect("pleamar runs")
+    };
+    let ok = check(&scene);
+    assert!(ok.status.success(), "the scene did not check: {}{}", String::from_utf8_lossy(&ok.stdout), String::from_utf8_lossy(&ok.stderr));
+    let bad = dir.join("bad.plm");
+    std::fs::write(&bad, std::fs::read_to_string(&scene).unwrap().replace("html from body transparent", "html from body opaque")).unwrap();
+    let no = check(&bad);
+    let said = format!("{}{}", String::from_utf8_lossy(&no.stdout), String::from_utf8_lossy(&no.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!no.status.success() && said.contains("may say `transparent`"), "a wrong word was not refused: {said}");
+}
+
 #[test]
 #[ignore = "films with a graphics card; run with --ignored"]
 fn a_document_is_drawn_measured_and_its_links_are_pressed() {

@@ -1,0 +1,14 @@
+// expect: ok
+language 0.17
+scene HtmlClear {
+    surface { size: 420, 200 }
+    text body = "<body style='margin:0;font:700 26px sans-serif;color:#102030'><p style='margin:6px'>Paper?</p><div style='margin:6px;width:150px;height:40px;background:rgba(255,255,255,0.5);border-radius:10px'>half</div></body>"
+    image paper = html from body
+    image clear = html from body transparent
+    box { from: 0, 0; size: 420, 200; color: #d8402a }
+    box { from: 0, 100; size: 420, 100; color: #1c7a4a }
+    image paper { at: 10, 10; size: 190, 0 }
+    image clear { at: 220, 10; size: 190, 0 }
+    image paper { at: 10, 110; size: 190, 0 }
+    image clear { at: 220, 110; size: 190, 0 }
+}

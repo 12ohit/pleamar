@@ -10,6 +10,8 @@ The highlights of each line of releases; every release, with what changed, is in
   always). And an input's `caret: block` (with an optional colour, `caret: block, #5fd0d8`) is
   a solid block one letter wide that blinks on and off. With `pixel:` groups and `pixels`
   pictures, a whole interface can look like pixel art: Recipes, *A pixel look*. Reference, 8.2.
+  And `image note = html from body transparent`: a document painted without its white paper,
+  so what is behind it (the card, the theme, a picture) shows through. Reference, 8.
 
 - **Language 0.16: pixel art that moves smoothly, `pixel:`.** A group with `pixel: 2, outline
   #1c1a1d, levels 6` is drawn as pixel art in its own coordinates —each texel filled or empty,

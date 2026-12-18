@@ -2439,16 +2439,16 @@ impl Texts {
     /// The text image number `k` of the scene is drawn from (`source:` a text), if it is.
     pub fn image_text(&self, k: usize) -> Option<u32> {
         match self.sources.get(k) {
-            Some((ImageSource::Live(t) | ImageSource::Html(t, _), _)) => Some(t.0),
+            Some((ImageSource::Live(t) | ImageSource::Html(t, _, _), _)) => Some(t.0),
             _ => None,
         }
     }
 
     /// The text a document image (`image mail = html from body`) is made from, and the folder its
-    /// relative paths start at.
-    pub fn html_source(&self, k: usize) -> Option<(u32, &std::path::Path)> {
+    /// relative paths start at, and whether it is painted over nothing (`transparent`) and not white.
+    pub fn html_source(&self, k: usize) -> Option<(u32, &std::path::Path, bool)> {
         match self.sources.get(k) {
-            Some((ImageSource::Html(t, dir), _)) => Some((t.0, dir.as_path())),
+            Some((ImageSource::Html(t, dir, clear), _)) => Some((t.0, dir.as_path(), *clear)),
             _ => None,
         }
     }

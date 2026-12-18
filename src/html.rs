@@ -96,6 +96,8 @@ struct Key {
     source: Source,
     width: u32,
     scale: u32,
+    /// Painted over nothing (`html from body transparent`), not over white: the same text drawn both ways is two documents.
+    clear: bool,
 }
 
 enum State {
@@ -173,14 +175,14 @@ fn hash(text: &[u8]) -> (u64, u64) {
 /// made (the first time, or after the text or the width changed) and when it cannot be. Meanwhile
 /// the one made for another width of the same text, if there is one, is the answer: it stays
 /// where it was until the new one is there. Never waits.
-pub fn view(text: &str, dir: &Path, width: u32, scale: f32) -> Option<Arc<View>> {
+pub fn view(text: &str, dir: &Path, clear: bool, width: u32, scale: f32) -> Option<Arc<View>> {
     if text.trim().is_empty() {
         return None;
     }
     let width = width.clamp(1, MOST_WIDTH);
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let source = Source { text: hash(text.as_bytes()), dir: hash(dir.as_os_str().as_encoded_bytes()).0 };
-    let key = Key { source: source.clone(), width, scale: scale.to_bits() };
+    let key = Key { source: source.clone(), width, scale: scale.to_bits(), clear };
     let mut guard = registry();
     let r = &mut *guard;
     let round = r.round;
@@ -387,7 +389,7 @@ mod make {
             // when a newer one is behind them (a window being stretched asks for many).
             let mut job = job;
             while let Ok(next) = rx.try_recv() {
-                if next.key.source == job.key.source && next.key.scale == job.key.scale {
+                if next.key.source == job.key.source && next.key.scale == job.key.scale && next.key.clear == job.key.clear {
                     let skipped = std::mem::replace(&mut job, next);
                     let mut r = registry();
                     r.entries.remove(&skipped.key);
@@ -486,7 +488,10 @@ mod make {
                 }
             }
         });
-        // Each strip: the document scrolled to it, painted over white (as a page of the web is).
+        // Each strip: the document scrolled to it, painted over white (as a page of the web is) or, if it
+        // is `transparent`, over nothing. The buffer comes out premultiplied, which is how the picture
+        // shader takes it, so what is half see-through blends with what is behind with no dark edge.
+        let clear = job.key.clear;
         let mut pixels = Vec::new();
         let mut strips = Vec::new();
         let mut top = 0;
@@ -495,7 +500,9 @@ mod make {
             doc.set_viewport_scroll(Point { x: 0.0, y: top as f64 / scale as f64 });
             let rgba = render_to_buffer::<VelloCpuImageRenderer, _>(
                 |scene| {
-                    scene.fill(Fill::NonZero, Default::default(), Color::WHITE, Default::default(), &Rect::new(0.0, 0.0, width as f64, rows as f64), AntiAliasing::Enabled);
+                    if !clear {
+                        scene.fill(Fill::NonZero, Default::default(), Color::WHITE, Default::default(), &Rect::new(0.0, 0.0, width as f64, rows as f64), AntiAliasing::Enabled);
+                    }
                     paint_scene(scene, &mut doc, scale as f64, width, rows, 0, 0);
                 },
                 width,
@@ -544,7 +551,7 @@ mod tests {
     #[test]
     fn a_document_has_a_height_strips_and_links() {
         let fonts = blitz_dom::FontContext::default();
-        let job = |text: &str, width: u32| Job { key: Key { source: Source { text: hash(text.as_bytes()), dir: 0 }, width, scale: 1.0f32.to_bits() }, text: text.to_owned(), dir: std::path::PathBuf::new() };
+        let job = |text: &str, width: u32| Job { key: Key { source: Source { text: hash(text.as_bytes()), dir: 0 }, width, scale: 1.0f32.to_bits(), clear: false }, text: text.to_owned(), dir: std::path::PathBuf::new() };
         let html = "<body style='margin:0'><a href='https://example.invalid/x' style='display:block;height:30px'>one</a><p><a href='#in'>no</a></p><div style='height:5000px'></div></body>";
         let one = made(&fonts, &job(html, 200)).expect("a document is made");
         assert_eq!(one.view.width, 200);
@@ -558,5 +565,36 @@ mod tests {
         let tall = "<body style='margin:0'><div style='height:40000px'></div></body>";
         let tall = made(&fonts, &job(tall, 100)).expect("a tall document is made");
         assert!(tall.view.cut && tall.view.height == STRIP_ROWS * MOST_STRIPS && tall.view.strips.len() == MOST_STRIPS as usize);
+    }
+
+    /// `html from body transparent`: painted over nothing, so an empty area has no alpha and the text is
+    /// opaque; without the word it is over white. A half see-through pixel comes out premultiplied (the
+    /// colour no brighter than its alpha), which is how the picture shader blends it: no dark edge.
+    #[test]
+    fn a_transparent_document_has_no_paper() {
+        let fonts = blitz_dom::FontContext::default();
+        let job = |clear: bool| Job {
+            key: Key { source: Source { text: hash(PAGE.as_bytes()), dir: 0 }, width: 120, scale: 1.0f32.to_bits(), clear },
+            text: PAGE.to_owned(),
+            dir: std::path::PathBuf::new(),
+        };
+        const PAGE: &str = "<body style='margin:0'><div style='width:40px;height:20px;background:#ff0000'></div><div style='width:40px;height:20px;background:rgba(0,0,255,0.5)'></div></body>";
+        let at = |m: &Made, x: u32, y: u32| {
+            let (_, (w, _), px) = &m.pixels[0];
+            let o = ((y * *w + x) * 4) as usize;
+            [px[o], px[o + 1], px[o + 2], px[o + 3]]
+        };
+        let clear = made(&fonts, &job(true)).expect("a transparent document is made");
+        let paper = made(&fonts, &job(false)).expect("a document is made");
+        assert_eq!(at(&clear, 100, 5)[3], 0, "an empty area has no alpha");
+        assert_eq!(at(&clear, 100, 30)[3], 0);
+        assert_eq!(at(&clear, 10, 5), [255, 0, 0, 255], "an opaque colour is itself");
+        let half = at(&clear, 10, 30);
+        assert!((120..=135).contains(&half[3]), "half see-through: {half:?}");
+        assert!(half[0] <= half[3] && half[1] <= half[3] && half[2] <= half[3] && half[2] >= half[3] - 2, "premultiplied, not straight: {half:?}");
+        assert_eq!(at(&paper, 100, 5), [255, 255, 255, 255], "without the word it is over white");
+        assert_eq!(at(&paper, 10, 5), [255, 0, 0, 255]);
+        // The same text drawn both ways is two documents.
+        assert_ne!(job(true).key, job(false).key);
     }
 }

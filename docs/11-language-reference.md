@@ -1063,6 +1063,15 @@ list scrolled back to it, costs nothing the second time. What an image takes —
 are not for it. Nothing is drawn until it is ready, and a document that cannot be read
 (no such file, a path that is not one) is said once on the terminal and draws nothing.
 
+**Without the white paper: `html from body transparent`.** A document is painted over white, as
+a page of the web is. With the word `transparent` after the text, `image note = html from body
+transparent`, it is painted over nothing: where the document sets no background its area has no
+colour and what is behind it shows —the card, the theme, a picture—, and what it half covers
+(a soft shadow, an anti-aliased edge, a `rgba()` background) blends with what is behind it
+without a dark edge. For a piece of the scene's own that must look like part of it (a
+note, a rich label); a received mail keeps the paper, as it was written for it. The same text
+drawn both ways is two documents. Any other word after the text is an error.
+
 **What the scene reads of it: `measure:`.** `measure: m` (a `measure m` declared like a text's)
 is filled with **`m.width`** and **`m.height`** —the document's size in the scene's units
 (`0` until it is ready; inside a `column` or `row` the document takes that room)— and **`m.cut`**,

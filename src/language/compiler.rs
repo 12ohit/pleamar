@@ -4336,8 +4336,15 @@ impl<'a> Compiler<'a> {
                         }
                         let t = self.global(&c.id("the name of a text")?);
                         let dir = self.dirs.get(n.line / super::PER_FILE).cloned().unwrap_or_default();
+                        // `html from body transparent`: no white paper under it, what is behind the document shows.
+                        let clear = !c.at_end() && {
+                            if !c.word("transparent") {
+                                return c.error("after the text an html image may say `transparent` (no white paper under the document): `image note = html from body transparent`");
+                            }
+                            true
+                        };
                         match self.texts.get(&t) {
-                            Some(t) => ImageSource::Html(*t, dir),
+                            Some(t) => ImageSource::Html(*t, dir, clear),
                             None => return self.unknown(&c, "no text", &t, self.texts.keys().collect()),
                         }
                     } else {

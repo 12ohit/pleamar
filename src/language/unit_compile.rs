@@ -844,7 +844,7 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     let image_name = |i: u32| state.images.iter().find(|(_, k)| *k == i).map(|(n, _)| n.clone()).unwrap_or_default();
     // An image that shows what a text says reads that text.
     for &i in &ids.images.clone() {
-        if let Some((ImageSource::Live(t) | ImageSource::Html(t, _), _)) = scene.images.get(i as usize) {
+        if let Some((ImageSource::Live(t) | ImageSource::Html(t, _, _), _)) = scene.images.get(i as usize) {
             ids.texts.insert(t.0);
         }
     }
@@ -1025,7 +1025,7 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
     }
     // An image that shows a text: that text as the unit has it.
     for (_, source, _) in &mut own_images {
-        if let ImageSource::Live(t) | ImageSource::Html(t, _) = source {
+        if let ImageSource::Live(t) | ImageSource::Html(t, _, _) = source {
             if let Some(&(_, to)) = r.texts.iter().find(|(from, _)| *from == t.0) {
                 *t = TextId(to);
             }

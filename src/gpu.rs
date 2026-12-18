@@ -6206,10 +6206,10 @@ impl DrawList {
                     let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     let d = [target.0.eval(c), target.1.eval(c), target.2.eval(c), target.3.eval(c)];
                     self.placing.sized = true;
-                    let Some((t, dir)) = tip.html_source(image.0 as usize) else { continue };
+                    let Some((t, dir, clear)) = tip.html_source(image.0 as usize) else { continue };
                     let source = texts.get(t as usize).map_or("", |s| s.as_str());
                     let s = tip_scale;
-                    let Some(view) = crate::html::view(source, dir, (d[2].max(1.0) * s).round() as u32, s) else { continue };
+                    let Some(view) = crate::html::view(source, dir, clear, (d[2].max(1.0) * s).round() as u32, s) else { continue };
                     let vs = view.scale.max(0.01);
                     if let Some((w, h, cut)) = measure {
                         self.measurements.push((*w, view.width as f32 / vs));

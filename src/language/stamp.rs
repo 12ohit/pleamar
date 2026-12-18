@@ -1553,7 +1553,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
     fn image_source(&mut self, s: &ImageSource) -> ImageSource {
         match s {
             ImageSource::Live(t) => ImageSource::Live(self.text(*t)),
-            ImageSource::Html(t, dir) => ImageSource::Html(self.text(*t), dir.clone()),
+            ImageSource::Html(t, dir, clear) => ImageSource::Html(self.text(*t), dir.clone(), *clear),
             other => other.clone(),
         }
     }

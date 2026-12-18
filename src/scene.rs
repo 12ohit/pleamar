@@ -2826,8 +2826,9 @@ pub enum ImageSource {
     Live(TextId),
     /// An HTML document, laid out and painted off the frame thread (`image mail = html from body`,
     /// src/html.rs): the text says a path to a `.html` file, or is the HTML itself if it starts with
-    /// `<`. The folder is the one of the file that declares it, where a relative path starts.
-    Html(TextId, std::path::PathBuf),
+    /// `<`. The folder is the one of the file that declares it, where a relative path starts. The
+    /// last is `transparent` (`html from body transparent`): painted over nothing, not over white.
+    Html(TextId, std::path::PathBuf, bool),
 }
 
 pub fn color(r: f32, g: f32, b: f32) -> Color {
