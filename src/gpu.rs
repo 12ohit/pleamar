@@ -1861,6 +1861,10 @@ fn texts_named(i: &Instr, tip: &Texts, out: &mut Vec<u32>) {
                 Piece::Live(t, _) => out.push(t.0),
                 Piece::Pick(_, ts, _) => out.extend(ts.iter().map(|t| t.0)),
                 Piece::Optional(inner) | Piece::Span(inner) => pieces_named(inner, out),
+                Piece::Same(a, b) => {
+                    pieces_named(a, out);
+                    pieces_named(b, out);
+                }
                 Piece::Literal(_) | Piece::Number(..) | Piece::TimeSpan(_) | Piece::Name(..) | Piece::Empty => {}
             }
         }

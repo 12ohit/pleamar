@@ -2558,6 +2558,10 @@ pub enum Piece {
     Empty,
     /// `{win[i].title}`: the live text at that place among these; outside them, none.
     Pick(Expr, Vec<TextId>, LetterCase),
+    /// Two texts compared (`title != ""`, `r.day == "Mon"`): writes a letter when both come out the
+    /// same and nothing when they differ. The compiler puts it in a hidden measured text, and the
+    /// comparison reads its width: so it follows the texts wherever they live (a unit, a row).
+    Same(Vec<Piece>, Vec<Piece>),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -2611,6 +2615,14 @@ impl Piece {
                         LetterCase::AsIs => out.push_str(s),
                         LetterCase::Upper => out.push_str(&s.to_uppercase()),
                         LetterCase::Lower => out.push_str(&s.to_lowercase()),
+                    }
+                }
+                Piece::Same(a, b) => {
+                    let (mut x, mut y) = (String::new(), String::new());
+                    Piece::write_into(a, c, texts, &mut x);
+                    Piece::write_into(b, c, texts, &mut y);
+                    if x == y {
+                        out.push('M');
                     }
                 }
                 Piece::Optional(inner) => {

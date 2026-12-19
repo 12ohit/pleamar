@@ -755,6 +755,14 @@ struct Compiler<'a> {
     /// of it. Whether it is an enum is asked right after (`enum_between`, for every operand of a
     /// sum, a product and a comparison): this way the name is not worked out a second time.
     noting: std::cell::Cell<Option<(usize, usize)>>,
+    /// Two texts compared (`title != ""`): found before the declaration that has them is read
+    /// (`text_comparisons`), by where its left side starts. What the comparison reads, the width of
+    /// a hidden text that writes a letter when both come out the same; where the right side ends;
+    /// and whether it was `==`.
+    same_texts: std::cell::RefCell<HashMap<usize, (PropId, usize, bool)>>,
+    /// The child of a layout whose compared texts the layout already measured, before reading its
+    /// `show:`: `statement` does not measure them again.
+    compared_child: std::cell::Cell<usize>,
     /// A string to build a name to look up in, without making a new one each time.
     scratch: std::cell::RefCell<String>,
     resolved_name: std::cell::RefCell<Option<(usize, usize, String)>>,
@@ -1006,7 +1014,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
             "pose" => Spring::POSE,
             other => unreachable!("'{other}' is in the vocabulary, but it has no stiffness or damping"),
         })).collect(),
-        under: Vec::new(), candidates: Vec::new(), zparents: vec![0], next_zparent: 1, zblock: None, rules: Vec::new(), errors: Vec::new(), declared: Vec::new(), symbols, noting: Default::default(), scratch: Default::default(), resolved_name: Default::default(), used: Default::default(), current_class: String::new(),
+        under: Vec::new(), candidates: Vec::new(), zparents: vec![0], next_zparent: 1, zblock: None, rules: Vec::new(), errors: Vec::new(), declared: Vec::new(), symbols, noting: Default::default(), same_texts: Default::default(), compared_child: Default::default(), scratch: Default::default(), resolved_name: Default::default(), used: Default::default(), current_class: String::new(),
         scrolls: Vec::new(), row_scrolls: Default::default(), pending_surfaces: Vec::new(), pending_levels: Vec::new(), pending_reserves: Vec::new(), pending_zooms: Vec::new(), pending_margins: Vec::new(), pending_keyboards: Vec::new(), pending_rates: Vec::new(), hover_mentions: Default::default(), declaring_zone: false, zone_springs: Vec::new(), zone_springs_named: Default::default(), pending_anchors: Vec::new(), pending_screens: Vec::new(), files, dirs, strict_files, libraries, brought_scenes, event_fields: Default::default(), boundary_of: Default::default(), permissions_of: Default::default(), pass: 0, next_origin: 0.0, values: Default::default(), ambiguous: Default::default(), instance_children: Vec::new(), from_library: Default::default(), unrequested: Default::default(), unwatched: Default::default(), hiding_noted: Default::default(), extra_noted: Default::default(), in_letters: Default::default(), in_cursor: Default::default(), scopes: Vec::new(), components: Default::default(), copies: 0, let_props: Default::default(), copy_props: Default::default(), later_copy: false, twins: Default::default(), bound: Vec::new(), bound_by_read: Default::default(), bound_twins: Default::default(), effects_depth: 0, in_pixel: false, in_slot: false, last_size: None, imposed_measure: None, pending_keyboard: None, prop_sites: Default::default(), arrays: Default::default(), elements: Default::default(), hoisted: Default::default(), in_hoisted: 0, hoisting: None, top: &[], rows: Default::default(), inner_cut: Vec::new(), fold_scope: None, turns: Default::default(), folds: Default::default(), image_sites: Default::default(), type_index: Default::default(),
         page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_def_of: Default::default(), next_page: None, stamps: Default::default(), lazy: Default::default(), mounts: Default::default(),
     };
@@ -1726,6 +1734,13 @@ fn is_declaration(n: &Node) -> bool {
 }
 
 /// `a[i] = ...`: an element of an array being defined.
+/// What a text read as a number is told.
+const TEXT_AS_NUMBER: &str = "It is shown inside a text (`\"{title}\"`), or compared with another text with `==` or `!=` (`title != \"\"`, `rows[i - 1].day != r.day`) in what is drawn: a `show:`, an `opacity:`, an `if(…)` there. Not inside a `{…}`, nor in a rule";
+
+/// Declarations whose expressions are not read where they are drawn: a text compared there
+/// would have nowhere to be measured (a rule's are read when it runs).
+const NO_TEXT_COMPARISONS: &[&str] = &["on", "every", "component", "model", "let", "fact", "prop", "pose", "spring", "translations", "permissions", "service", "share", "mount", "windows", "live", "surface"];
+
 fn is_definition(n: &Node) -> bool {
     matches!((n.head.first().map(|t| &t.kind), n.head.get(1).map(|t| &t.kind)), (Some(TokenKind::Id(_)), Some(TokenKind::Sym("["))))
 }
@@ -2855,6 +2870,14 @@ impl<'a> Compiler<'a> {
         if c.word("not") {
             return Ok(self.expr_not(c)?.not());
         }
+        // Two texts compared: what was measured for them (`text_comparisons`).
+        if let Some(t) = c.tokens.get(c.i) {
+            if let Some(&(w, end, same)) = self.same_texts.borrow().get(&(t as *const Token as usize)) {
+                c.i = end;
+                let equal = w.e().gt(Expr::K(0.5));
+                return Ok(if same { equal } else { equal.not() });
+            }
+        }
         let from = c.i;
         let a = self.expr_sum(c)?;
         let enum_fact = self.bare_enum(c, from);
@@ -3017,6 +3040,7 @@ impl<'a> Compiler<'a> {
                 self.noting.set(Some((c.tokens.as_ptr() as usize, c.i - 1)));
                 self.resolve(c, n)
             }
+            Some(TokenKind::Str(_)) => c.error(format!("a text in quotes is not a number. {TEXT_AS_NUMBER}")),
             _ => c.error("expected a number, a name or a parenthesis here"),
         }
     }
@@ -3110,6 +3134,10 @@ impl<'a> Compiler<'a> {
             }
         }
         let r = self.resolve_global(c, &g);
+        // A text parameter of the component, read as a number.
+        if r.is_err() && self.scopes.iter().any(|s| s.strings.contains_key(n)) {
+            return c.error(format!("'{n}' is a text, not a number. {TEXT_AS_NUMBER}"));
+        }
         if let Some((tokens, at)) = noting {
             *self.resolved_name.borrow_mut() = Some((tokens, at, g));
         }
@@ -3183,6 +3211,8 @@ impl<'a> Compiler<'a> {
             let hint = closest_match(n, all.iter()).map_or(String::new(), |p| format!(" Did you mean '{p}'?"));
             let t = &c.tokens[c.i - 1];
             Err(CompileError::at(t.line, t.col, format!("there is nothing called '{n}': in a `cursor:`, a cursor is {}.{hint}", join_or(vocab::CURSORS))))
+        } else if self.texts.contains_key(n.as_str()) {
+            c.error(format!("'{n}' is a text, not a number. {TEXT_AS_NUMBER}"))
         } else {
             let known: Vec<&String> = self.lets.keys().chain(self.props.keys()).chain(self.facts.keys()).chain(self.values.keys()).collect();
             self.unknown(c, "nothing", n, known)
@@ -4041,6 +4071,9 @@ impl<'a> Compiler<'a> {
         }
         if is_fold(n) {
             return self.fold(n);
+        }
+        if self.compared_child.replace(0) != n as *const Node as usize && !matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if NO_TEXT_COMPARISONS.contains(&w.as_str())) {
+            self.text_comparisons(n);
         }
         {
             let mut c = Cur::new(&n.head, n.line, n.col);
@@ -5855,6 +5888,109 @@ impl<'a> Compiler<'a> {
         }
         c.expect_end()?;
         Ok(Piece::Number(e, 0))
+    }
+
+    /// The texts compared in a declaration (`show: title != ""`, `opacity: if(r.day == "Mon", 1, 0.5)`),
+    /// on its line or in its properties: each one becomes a hidden text that writes a letter when
+    /// both sides come out the same, and the comparison reads its width (`expr_not`). That way it
+    /// follows the texts wherever they live —a unit, a `for`'s row, the phone—, as any text does,
+    /// and nothing is worked out per frame: only when one of the two changes.
+    fn text_comparisons(&mut self, n: &'a Node) {
+        let mut lists: Vec<&'a [Token]> = vec![&n.head[1..]];
+        for e in n.body.as_deref().unwrap_or(&[]) {
+            if let Entry::Prop { value, .. } = e {
+                lists.push(value);
+            }
+        }
+        for tokens in lists {
+            if !tokens.iter().any(|t| matches!(t.kind, TokenKind::Sym("==" | "!="))) {
+                continue;
+            }
+            let mut i = 0;
+            while i < tokens.len() {
+                let starts = i == 0
+                    || matches!(&tokens[i - 1].kind, TokenKind::Sym("(" | ","))
+                    || matches!(&tokens[i - 1].kind, TokenKind::Id(w) if w == "and" || w == "or" || w == "not");
+                let found = starts.then(|| self.text_comparison(tokens, i)).flatten();
+                match found {
+                    Some((a, b, end, same)) => {
+                        self.copies += 1;
+                        let name = interned(&self.counted("·same"));
+                        let m = self.e.measured(name);
+                        let content = Content::Template(vec![Piece::Same(a, b)]);
+                        let style = Style::new(14.0, color(1.0, 1.0, 1.0));
+                        self.e.paint(Instr::Text { content: Box::new(content), at: Box::new((Expr::K(0.0), Expr::K(0.0))), anchor: (0.0, 0.0), width: None, style: style.kept_once(), alpha: Expr::K(0.0).into(), measure: Some(m) });
+                        self.same_texts.borrow_mut().insert(&tokens[i] as *const Token as usize, (m.0, end, same));
+                        i = end;
+                    }
+                    None => i += 1,
+                }
+            }
+        }
+    }
+
+    /// `left ==|!= right` from `i`, when both sides are texts (at least one of them not in quotes):
+    /// what each writes, where the right one ends and whether it was `==`.
+    fn text_comparison(&self, tokens: &[Token], i: usize) -> Option<(Vec<Piece>, Vec<Piece>, usize, bool)> {
+        let (a, a_end, a_quoted) = self.text_operand(tokens, i)?;
+        let same = match tokens.get(a_end).map(|t| &t.kind) {
+            Some(TokenKind::Sym("==")) => true,
+            Some(TokenKind::Sym("!=")) => false,
+            _ => return None,
+        };
+        let (b, end, b_quoted) = self.text_operand(tokens, a_end + 1)?;
+        if a_quoted && b_quoted {
+            return None;
+        }
+        let ends = match tokens.get(end).map(|t| &t.kind) {
+            None | Some(TokenKind::Sym(")" | ",")) => true,
+            Some(TokenKind::Id(w)) => w == "and" || w == "or",
+            _ => false,
+        };
+        ends.then_some((a, b, end, same))
+    }
+
+    /// A text where a comparison has a side: a quoted one, a live text (`r.day`, `rows[i - 1].day`)
+    /// or a component's text parameter. What it writes, where it ends and whether it was quoted.
+    fn text_operand(&self, tokens: &[Token], i: usize) -> Option<(Vec<Piece>, usize, bool)> {
+        match &tokens.get(i)?.kind {
+            TokenKind::Str(s) => {
+                let pieces = match self.content_of_one(s, &tokens[i]).ok()? {
+                    Content::Literal(s) => vec![Piece::Literal(s)],
+                    Content::Template(p) => p,
+                    Content::Live(t) => vec![Piece::Live(t, LetterCase::AsIs)],
+                    _ => return None,
+                };
+                Some((pieces, i + 1, true))
+            }
+            TokenKind::Id(name) => {
+                if ["and", "or", "not", "true", "false"].contains(&name.as_str()) || matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Sym("("))) {
+                    return None;
+                }
+                // `rows[i - 1].day`: a live text by its place.
+                if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Sym("["))) {
+                    let mut c = Cur::new(tokens, tokens[i].line, tokens[i].col);
+                    c.i = i + 1;
+                    let p = self.text_at(name, &mut c, LetterCase::AsIs).ok()??;
+                    return Some((vec![p], c.i, false));
+                }
+                if let Some(e) = self.scopes.iter().rev().find(|e| e.strings.contains_key(name)) {
+                    let kept = match e.contents.get(name) {
+                        Some(Content::Translated { versions, .. }) => versions.first(),
+                        k => k,
+                    };
+                    let p = match kept {
+                        Some(Content::Template(pieces)) => Piece::Span(pieces.clone()),
+                        _ if e.strings[name].is_empty() => Piece::Empty,
+                        _ => Piece::Literal(e.strings[name].clone()),
+                    };
+                    return Some((vec![p], i + 1, false));
+                }
+                let t = self.texts.get(&self.global(name)).copied()?;
+                Some((vec![Piece::Live(t, LetterCase::AsIs)], i + 1, false))
+            }
+            _ => None,
+        }
     }
 
     /// `win[i].title` where a text goes: the live text at that place, as a
@@ -8993,6 +9129,11 @@ impl<'a> Compiler<'a> {
                     (extra, None, Vec::new())
                 }
             };
+            // Its texts compared (`show: title != ""`) are measured before its `show:` is read.
+            if !matches!(child.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if NO_TEXT_COMPARISONS.contains(&w.as_str())) {
+                self.text_comparisons(child);
+                self.compared_child.set(child as *const Node as usize);
+            }
             // `show:` decides whether the child is there: it takes room and is seen, or neither.
             // And `grow:`, how much of what is left over along the axis it asks for.
             let mut visible = Expr::K(1.0);
@@ -9250,6 +9391,7 @@ impl<'a> Compiler<'a> {
                 self.statement(child, &mut no_clips)
             };
             self.in_slot = false;
+            self.compared_child.set(0);
             self.imposed_measure = None;
             self.under.pop();
             self.e.paint(Instr::Transform(None));

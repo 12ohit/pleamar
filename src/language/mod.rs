@@ -2009,4 +2009,36 @@ scene W {
         assert!(Arc::ptr_eq(&was[0], &row[0]), "the theme's colour is every row's");
         assert!(!Arc::ptr_eq(&was[1], &row[1]) && format!("{:?}", was[1]) != format!("{:?}", row[1]), "one that reads its record is the row's own");
     }
+
+    /// Two texts compared (`title != ""`, `rows[i - 1].day != rows.$i.day`): each becomes a hidden
+    /// measured text that writes a letter when both come out the same, in a layout's child too
+    /// (its `show:` is read before the child). A text read as a number says how texts are compared.
+    #[test]
+    fn texts_are_compared_through_a_hidden_measured_text() {
+        use crate::scene::{Content, Instr, Piece};
+        let d = std::env::temp_dir().join(format!("pleamar-text-compare-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let path = d.join("s.plm");
+        std::fs::write(&path, r#"language 0.15
+scene S {
+    surface { size: 300, 300; kind: window }
+    text title = ""
+    model rows max 4 { day: text }
+    component Tag(s: text) { text "x" { at: 4, 4; size: 12; color: #ffffff; show: s != "" } }
+    text "a" { at: 4, 10; size: 12; color: #ffffff; show: title != "" }
+    column { at: 4, 40
+        text "b" { size: 12; color: #ffffff; show: title == "Hi" and title != "" }
+        repeat i in 1..4 { text "c" { size: 12; color: #ffffff; show: rows.$i.day != rows[i - 1].day } }
+    }
+    Tag("y")
+}
+"#).unwrap();
+        let (scene, _) = super::read_file(path.to_str().unwrap()).unwrap();
+        let same = scene.instrs.iter().filter(|i| matches!(i, Instr::Text { content, measure: Some(_), .. } if matches!(&**content, Content::Template(p) if matches!(p.as_slice(), [Piece::Same(..)])))).count();
+        assert_eq!(same, 1 + 2 + 3 + 1, "one hidden text per comparison");
+        std::fs::write(&path, "language 0.15\nscene S {\n    surface { size: 100, 100; kind: window }\n    text title = \"\"\n    box { from: 0, 0; size: 10, 10; color: #ffffff; opacity: title }\n}\n").unwrap();
+        let said = super::read_file(path.to_str().unwrap()).err().map(|e| format!("{e:?}")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(said.contains("is a text, not a number"), "{said}");
+    }
 }

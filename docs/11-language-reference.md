@@ -728,6 +728,8 @@ They are numbers. **True is more than 0.5**; `true` is 1 and `false` is 0. The r
 
 From weakest to strongest: `or` · `and` · `not` · `< > <= >= == !=` (they do not chain: `a < b < c` is not valid) · `+ -` · `* /` · `-` in front. `==` means "equal to within a thousandth": these are numbers with a decimal point, and a spring never quite arrives.
 
+**Two texts are compared with `==` and `!=`**: `show: title != ""` (there only when the title has words), `show: sel == "Mon"`, `show: rows[i - 1].day != rows.$i.day` (a new day starts in this row), `show: r.day == "Mon"` in a `for`'s row, `show: s != ""` with a component's text parameter. A side is a quoted text (with holes too: `"{a} {b}"`), a live text (also by its place, `rows[i - 1].day`; past the end of the list it is empty) or a text parameter; at least one of the two is not in quotes. They are exact: letter by letter, upper and lower case apart. It goes where what is drawn reads numbers —`show:`, `opacity:`, `if(…)`, a `pick`— alone or joined with `and`, `or` and `not` (`show: title != "" and open`). Inside it is one more text, hidden, that writes a letter when both sides come out the same, and the comparison reads how wide it is: it follows the texts wherever they live (a unit, a row, the phone), and is worked out again only when one of them changes, on the next frame. Not inside a hole (`"{…}"`) nor in a rule: there a text is still not a number, and the error says so.
+
 | Function | |
 | --- | --- |
 | `min(a, b)` `max(a, b)` `abs(x)` | |

@@ -823,6 +823,7 @@ impl<'a> ProtoReloc<'a> {
                 Piece::TimeSpan(e) => Piece::TimeSpan(self.expr(e)),
                 Piece::Name(e, n) => Piece::Name(self.expr(e), n.clone()),
                 Piece::Optional(i) => Piece::Optional(self.pieces(i)),
+                Piece::Same(a, b) => Piece::Same(self.pieces(a), self.pieces(b)),
                 Piece::Span(i) => Piece::Span(self.pieces(i)),
                 Piece::Empty => Piece::Empty,
                 Piece::Pick(e, ids, c) => Piece::Pick(self.expr(e), ids.iter().map(|t| self.text(*t)).collect(), *c),
@@ -1811,6 +1812,10 @@ impl IdCollector {
                 }
                 Piece::Number(e, _) | Piece::TimeSpan(e) | Piece::Name(e, _) => self.expr(e),
                 Piece::Optional(i) | Piece::Span(i) => self.pieces(i),
+                Piece::Same(a, b) => {
+                    self.pieces(a);
+                    self.pieces(b);
+                }
                 Piece::Pick(e, ids, _) => {
                     self.expr(e);
                     for t in ids {
