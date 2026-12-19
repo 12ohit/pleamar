@@ -4267,23 +4267,18 @@ impl DrawList {
             };
             let radius = if p.kind == 4 { 0.0 } else { at_origin.radius };
             let key = [at_origin.kind as f32, at_origin.mx, at_origin.my, radius, at_origin.rotation, at_origin.ex, at_origin.ey, at_origin.stroke, at_origin.affine.m[0], at_origin.affine.m[1], at_origin.affine.m[2], at_origin.affine.m[3]].map(f32::to_bits);
-            let strips = {
-                let cached = self.glass_cache.entry((key, points_key)).or_insert_with(|| (strips_of(&at_origin, points), false));
-                cached.1 = true;
-                cached.0.clone()
-            };
-            self.glass_regions.extend(strips.into_iter().map(|f| [(f[0] + ox).max(cut[0]), (f[1] + oy).max(cut[1]), (f[2] + ox).min(cut[2]), (f[3] + oy).min(cut[3])]).filter(|f| f[2] > f[0] && f[3] > f[1]).map(|f| (f, if lens { Behind::Lens } else { Behind::Blur })));
+            // Read where it is kept, not copied out of it (the cache and the regions are two fields).
+            let cached = self.glass_cache.entry((key, points_key)).or_insert_with(|| (strips_of(&at_origin, points), false));
+            cached.1 = true;
+            self.glass_regions.extend(cached.0.iter().map(|f| [(f[0] + ox).max(cut[0]), (f[1] + oy).max(cut[1]), (f[2] + ox).min(cut[2]), (f[3] + oy).min(cut[3])]).filter(|f| f[2] > f[0] && f[3] > f[1]).map(|f| (f, if lens { Behind::Lens } else { Behind::Blur })));
         }
         // Where two shapes of the body melt the body is more than the shapes: the neck between them, which
         // the shader draws and the strips above do not reach (the wallpaper stayed sharp in it).
         if blends.len() == flats.len() && flats.len() > 1 && blends[1..].iter().any(|k| *k >= 0.5) {
             let key = neck_key(flats, blends);
-            let necks = {
-                let cached = self.neck_cache.entry(key).or_insert_with(|| (blend_necks(flats, blends), false));
-                cached.1 = true;
-                cached.0.clone()
-            };
-            self.glass_regions.extend(necks.into_iter().map(|f| [f[0].max(cut[0]), f[1].max(cut[1]), f[2].min(cut[2]), f[3].min(cut[3])]).filter(|f| f[2] > f[0] && f[3] > f[1]).map(|f| (f, if lens { Behind::Lens } else { Behind::Blur })));
+            let cached = self.neck_cache.entry(key).or_insert_with(|| (blend_necks(flats, blends), false));
+            cached.1 = true;
+            self.glass_regions.extend(cached.0.iter().map(|f| [f[0].max(cut[0]), f[1].max(cut[1]), f[2].min(cut[2]), f[3].min(cut[3])]).filter(|f| f[2] > f[0] && f[3] > f[1]).map(|f| (f, if lens { Behind::Lens } else { Behind::Blur })));
         }
     }
 
@@ -9709,9 +9704,15 @@ impl Gpu {
             pass.set_bind_group(1, if on_layer { &self.no_layers_group } else { &l.layer_group }, &[]);
             pass.set_bind_group(2, if on_layer { &l.layer_uniforms.1 } else { &l.uniform_group }, &[]);
             pass.set_bind_group(3, backdrop_group, &[]);
-            // Which of the two that paint elements is set, not to set it again.
+            // Which of the two that paint elements is set, not to set it again; and which
+            // picture's group is bound in place of the scene's (`None`: the scene's).
             let mut set = None;
+            let mut picture: Option<u32> = None;
             for (range, how) in draws {
+                // A picture's group is only for its own element: anything else reads the scene's.
+                if !matches!(how, Draw::Picture(_)) && picture.take().is_some() {
+                    pass.set_bind_group(0, &self.scene_group, &[]);
+                }
                 let elements = match how {
                     Draw::Plain => plain.unwrap_or(&self.pipeline),
                     _ => &self.pipeline,
@@ -9737,12 +9738,15 @@ impl Gpu {
                         }
                         set = Some(&self.pipeline);
                     }
-                    // A picture of its own, with its texture bound.
+                    // A picture of its own, with its texture bound: the next of the same page,
+                    // right after it, finds it bound.
                     Draw::Picture(page) => {
                         if let Some((.., group)) = self.pictures.get(&page) {
-                            pass.set_bind_group(0, group, &[]);
+                            if picture != Some(page) {
+                                pass.set_bind_group(0, group, &[]);
+                                picture = Some(page);
+                            }
                             pass.draw(0..6, range);
-                            pass.set_bind_group(0, &self.scene_group, &[]);
                         }
                     }
                     Draw::Blend(m) => {
