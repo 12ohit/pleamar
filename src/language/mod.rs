@@ -1456,6 +1456,39 @@ scene W {
     }
 
     #[test]
+    fn a_surface_on_every_monitor_reads_its_rate_reserve_zoom_and_margin_in_each_copy() {
+        // disr6pt on Discord: `rate: 480, 30 while mon.$screen.moveState == 0` on a `screens: each`
+        // surface said "there is nothing called 'mon.$screen.moveState'". The `while` of `rate:` and
+        // `reserve:`, `zoom:` and `margin:` were read once for all the copies, outside their scope.
+        let (scene, _) = super::read_file(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/surface-values-each-monitor.plm")).unwrap();
+        let bars: Vec<&crate::scene::Surface> = scene.surfaces.iter().filter(|s| s.name == "bar").collect();
+        assert!(bars.len() >= 2, "a copy per monitor");
+        let reads = |e: &crate::scene::Expr| -> Vec<String> {
+            let (mut p, mut f) = (Vec::new(), Vec::new());
+            e.inputs(&mut p, &mut f);
+            let mut names: Vec<String> = p.iter().map(|&k| scene.props[k as usize].0.to_string()).chain(f.iter().map(|&k| scene.facts[k as usize].0.to_string())).collect();
+            names.sort();
+            names
+        };
+        for s in &bars {
+            let i = s.instance;
+            assert_eq!(s.rate_while.len(), 1, "one step, not one per copy");
+            let busy = format!("mon.{i}.busy");
+            assert!(reads(&s.rate_while[0].1).contains(&busy), "copy {i}'s rate reads {busy}: {:?}", reads(&s.rate_while[0].1));
+            assert!(reads(s.reserve_while.as_ref().unwrap()).contains(&busy), "copy {i}'s reserve reads {busy}");
+            let index = |e: &crate::scene::Expr| reads(e).into_iter().filter(|n| n.contains("index")).collect::<Vec<_>>();
+            let zoom = index(s.zoom.as_ref().unwrap());
+            let margin = index(&s.margin_from.as_ref().expect("a margin that changes")[0]);
+            assert_eq!(zoom.len(), 1, "copy {i}'s zoom reads one index: {zoom:?}");
+            assert_eq!(zoom, margin, "copy {i}'s zoom and margin read the same index");
+        }
+        // And each copy its own: no two copies read the same monitor's index.
+        let mut seen: Vec<Vec<String>> = bars.iter().map(|s| reads(s.zoom.as_ref().unwrap())).collect();
+        seen.dedup();
+        assert_eq!(seen.len(), bars.len(), "every copy reads its own monitor's index: {seen:?}");
+    }
+
+    #[test]
     fn a_list_scroll_is_read_before_the_list_is_done() {
         // #157: `lst.scroll` in a `let` above the list and in its own rows' zones: it
         // compiles, and it is the one property the list scrolls with (no second one).

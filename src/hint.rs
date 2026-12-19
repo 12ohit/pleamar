@@ -102,6 +102,12 @@ impl Walking {
             //  else, so it is not offered. `cut` is the rect each instruction is clipped to, and
             //  the middle of the zone is what has to fall inside it.
             .filter(|k| in_sight(cut, scene.zones[*k].at, bounds[*k].unwrap_or([0.0; 4])))
+            //  A zone off the screen is no more reachable: a bar piece slid away above the top
+            //  edge, a drawer gone out. A press refuses it ("is not on screen"), so the walk must
+            //  not offer it either — and, the first offered box being what names the surface's
+            //  piece of the plane below (`origin`), an off-screen box on another monitor used to
+            //  take the whole list's boxes with it.
+            .filter(|k| on_screen(shown, bounds[*k].unwrap_or([0.0; 4])))
             .filter(|k| {
                 let z = &scene.zones[*k];
                 let word = role_word(role_of(scene, *k, z));
@@ -341,6 +347,14 @@ impl Walking {
     pub fn box_of(&self, i: usize) -> Option<[f32; 4]> {
         self.boxes.get(i).copied()
     }
+}
+
+/// Whether a zone is on a surface that is shown: the middle of its box falls in one of the open
+/// views' rects (`shown`, in the plane's coordinates). A box entirely outside them —above the top
+/// edge, beyond a side— cannot be pressed (a press answers "is not on screen"), so it is not offered.
+fn on_screen(shown: &[[f32; 4]], b: [f32; 4]) -> bool {
+    let (cx, cy) = ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
+    shown.iter().any(|s| cx >= s[0] && cx <= s[2] && cy >= s[1] && cy <= s[3])
 }
 
 /// Whether what a zone marks is drawn: the middle of its box has to fall inside
@@ -674,6 +688,37 @@ mod tests {
         assert!(!in_sight(&cut, 1, [10.0, 20.0, 90.0, 80.0]), "above it: out of sight");
         assert!(!in_sight(&cut, 1, [10.0, 600.0, 90.0, 660.0]), "below it: out of sight");
         assert!(in_sight(&cut, 7, [10.0, 20.0, 90.0, 80.0]), "no instruction, nothing clips");
+    }
+
+    #[test]
+    fn a_zone_off_the_screen_is_not_offered_and_does_not_shift_another_monitor() {
+        // Two monitors stacked: the first at y 0..200, the second at y 1000..1200. A zone
+        // above the second's top edge (a bar piece slid away) has its box at plane y 930..960,
+        // outside every shown rect; the second copy's real zone is at plane y 1050..1080.
+        let dir = std::env::temp_dir().join(format!("pleamar-hint-onscreen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("monitors.plm");
+        std::fs::write(
+            &path,
+            "scene Monitors {\n    surface { size: 400, 200 }\n    group {\n        zone box high { from: 10, 1050; size: 50, 30; cursor: pointer; label: \"High\" }\n        zone box low { from: 10, 1100; size: 50, 30; cursor: pointer; label: \"Low\" }\n        hints walk { max: 8 }\n    }\n}\n",
+        )
+        .unwrap();
+        let (scene, _) = crate::language::read_file(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // bounds are the plane's, as the render memo gives them
+        let bounds = vec![Some([10.0, 930.0, 60.0, 960.0]), Some([10.0, 1050.0, 60.0, 1080.0])];
+        let cut = vec![None; scene.instrs.len()];
+        let shown = [[0.0, 0.0, 400.0, 200.0], [0.0, 1000.0, 400.0, 1200.0]];
+        let mut w = Walking::default();
+        let n = w.start(&scene, 0, &[true, true], &bounds, &cut, &shown, 8);
+        assert_eq!(n, 1, "only the zone on a screen is offered");
+        assert_eq!(w.zones().len(), 1);
+        // And its box is the second monitor's own pixels: y 50..80, not 1050..1080.
+        let b = w.box_of(0).unwrap();
+        assert!((b[0] - 10.0).abs() < 0.01 && (b[1] - 50.0).abs() < 0.01 && (b[3] - 80.0).abs() < 0.01, "{b:?}");
+        // With nothing on any screen there is nothing to walk.
+        let empty = vec![Some([10.0, 930.0, 60.0, 960.0])];
+        assert_eq!(w.start(&scene, 0, &[true, false], &empty, &cut, &shown, 8), 0);
     }
 
     #[test]

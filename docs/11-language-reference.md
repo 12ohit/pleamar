@@ -3,7 +3,7 @@
 **What this note is.** The complete, exact description of what the language accepts. [The language — the guide](09-language-v0.md) is the guide —read straight through, with the reason behind each thing—; this is where a doubt gets looked up. It comes from the compiler (`src/language/`), not from memory, and **it cannot fall behind without `./run-tests.sh` saying so**: its whole examples compile, and its vocabulary (§17) is compared against the one the compiler consults.
 
 ```sh
-pleamar --version                  # pleamar 0.9.0-exp.7 · language 0.17
+pleamar --version                  # pleamar 0.9.0-exp.10 · language 0.17
 pleamar --check scene.plm      # reads it, with whatever it imports; says whether it is fine, exits
 ./run-tests.sh                        # tests/*.plm, examples/*.plm and the examples in this note
 ```
@@ -640,6 +640,8 @@ scene Shell { }
 | `screen.name` | the name of **its** monitor, set by the renderer (`HDMI-A-1`) |
 | `screen.width` · `screen.height` | what **its** monitor measures |
 | `screens.count` | how many monitors are showing something (so a model cannot be called `screens`: its own `.count` would be this one, and `--check` says so) |
+
+They reach the surface's own properties too: `open:`, `keyboard: … while`, `rate: … while`, `reserve: … while`, `zoom:` and `margin:` are read in each copy, so `rate: 120, 30 while mon.$screen.busy == 0` slows each monitor's copy by its own `busy`. Only `size:` takes no values: it is fixed when the surface is made (`full` follows each monitor).
 
 **The keyboard is the copy's whose monitor has it**: its `on key`, `on keyup`, `on focus` and `on blur` rules fire, and its `input` is typed into; the other copies' do not (a rule outside the copies hears the keys as ever). The copy is the one the compositor gives the keyboard to, or the one last pressed. It goes by monitor: with the keyboard on a copy, every copy on that monitor hears the keys —the scene's own, a named surface's, a scene brought in's— and those on the other monitors do not. A `keyboard: exclusive while …` is read in each copy, so `while open_screen == screen.index` asks for it only on that monitor.
 

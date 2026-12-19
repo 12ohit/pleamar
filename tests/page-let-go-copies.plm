@@ -1,0 +1,26 @@
+// expect: ok
+language 0.15
+// A page (`include … while`) with a copy of a component, made and let go while another copy of
+// the same component is outside it (#195, `tests/page_let_go.rs`): the copy in the page starts at
+// its written value each time the page is made, and the one outside is never touched.
+scene PageLetGoCopies {
+    surface { size: 300, 200 }
+    event open
+    event close
+    fact v = 0
+    fact inPage = 0
+    fact outside = 0
+    on open { v = 1 }
+    on close { v = 0 }
+    component LetGoBar(target: number, inside: bool = false) {
+        prop w = 0 ~lively
+        follow w = target
+        on change w while inside { inPage = w }
+        on change w while not inside { outside = w }
+        box { from: 0, 0; size: w, 10; color: #ffffff }
+    }
+    group { include "parts/let-go-copies.plm" while v == 1 keep 0.3s }
+    group { move: 0, 100
+        LetGoBar(50)
+    }
+}

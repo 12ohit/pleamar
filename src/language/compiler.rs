@@ -866,6 +866,9 @@ struct Compiler<'a> {
     page_reach: std::cell::RefCell<Vec<CompileError>>,
     /// The pages being read (pass 2): which one in `e.pages`, and where its lists stood.
     open_pages: Vec<OpenPage>,
+    /// Where each page's copies counter goes on (`page_copies_base`): a page read again in
+    /// another copy per monitor goes on from where its last reading ended.
+    page_copies: std::collections::HashMap<usize, usize>,
     /// Each page's `include` mark by where it is in the tree: its number in `page_defs`.
     page_def_of: HashMap<*const Node, usize>,
     /// The page whose mark is read next (`group`): its number, whether it can be left out of a
@@ -886,6 +889,16 @@ struct OpenPage {
     behaviors: usize,
     rules: usize,
     clips: usize,
+    /// The copies counter outside the page, given back at its end (`page_copies`).
+    outer_copies: Option<usize>,
+}
+
+/// Where the copies counter of each page starts (#195): far past the scene's own, and each
+/// page in its own stretch, so a page made or left out does not move the names of the copies
+/// read after it, and its own are never the names of another copy.
+fn page_copies_base(def: usize) -> usize {
+    let span: usize = if usize::BITS >= 64 { 1 << 32 } else { 1 << 20 };
+    usize::MAX / 4 + (def % 1024) * span
 }
 
 /// A name the scene declares, with its location: what the editor needs to
@@ -1016,7 +1029,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         })).collect(),
         under: Vec::new(), candidates: Vec::new(), zparents: vec![0], next_zparent: 1, zblock: None, rules: Vec::new(), errors: Vec::new(), declared: Vec::new(), symbols, noting: Default::default(), same_texts: Default::default(), compared_child: Default::default(), scratch: Default::default(), resolved_name: Default::default(), used: Default::default(), current_class: String::new(),
         scrolls: Vec::new(), row_scrolls: Default::default(), pending_surfaces: Vec::new(), pending_levels: Vec::new(), pending_reserves: Vec::new(), pending_zooms: Vec::new(), pending_margins: Vec::new(), pending_keyboards: Vec::new(), pending_rates: Vec::new(), hover_mentions: Default::default(), declaring_zone: false, zone_springs: Vec::new(), zone_springs_named: Default::default(), pending_anchors: Vec::new(), pending_screens: Vec::new(), files, dirs, strict_files, libraries, brought_scenes, event_fields: Default::default(), boundary_of: Default::default(), permissions_of: Default::default(), pass: 0, next_origin: 0.0, values: Default::default(), ambiguous: Default::default(), instance_children: Vec::new(), from_library: Default::default(), unrequested: Default::default(), unwatched: Default::default(), hiding_noted: Default::default(), extra_noted: Default::default(), in_letters: Default::default(), in_cursor: Default::default(), scopes: Vec::new(), components: Default::default(), copies: 0, let_props: Default::default(), copy_props: Default::default(), later_copy: false, twins: Default::default(), bound: Vec::new(), bound_by_read: Default::default(), bound_twins: Default::default(), effects_depth: 0, in_pixel: false, in_slot: false, last_size: None, imposed_measure: None, pending_keyboard: None, prop_sites: Default::default(), arrays: Default::default(), elements: Default::default(), hoisted: Default::default(), in_hoisted: 0, hoisting: None, top: &[], rows: Default::default(), inner_cut: Vec::new(), fold_scope: None, turns: Default::default(), folds: Default::default(), image_sites: Default::default(), type_index: Default::default(),
-        page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_def_of: Default::default(), next_page: None, stamps: Default::default(), lazy: Default::default(), mounts: Default::default(),
+        page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_copies: Default::default(), page_def_of: Default::default(), next_page: None, stamps: Default::default(), lazy: Default::default(), mounts: Default::default(),
     };
     // Two facts that always exist: what the surface really measures. The
     // render sets them when the compositor configures it.
@@ -1356,53 +1369,53 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         }
     }
     // `zoom: ui_zoom`: read at the end, when every fact is known; every copy of the surface has it.
+    // `zoom:`, `reserve: … while`, `margin:` and `rate: … while` are read once per copy of a
+    // `screens: each`, in its scope, as `open:` and `keyboard:` are. Read once outside any
+    // scope, `$screen` was nothing ("there is nothing called 'mon.$screen.busy'") and
+    // `screen.*` was the first copy's on every monitor.
     for (which, tokens, (l, col)) in std::mem::take(&mut o.pending_zooms) {
-        o.scopes.clear();
-        let mut c = Cur::new(tokens, l, col);
-        match o.expr(&mut c) {
-            Ok(e) => {
-                if let Some(z) = e.literal_value().filter(|z| !(z.is_finite() && *z > 0.0)) {
+        match o.per_copy(which, tokens, (l, col), |o, c| o.expr(c)) {
+            Ok(read) => {
+                if let Some(z) = read.first().and_then(|(_, e)| e.literal_value()).filter(|z| !(z.is_finite() && *z > 0.0)) {
                     o.errors.push(CompileError::at(l, col, format!("a zoom is how much bigger it is drawn, above 0 (1 is as it is): not {z}")));
                     continue;
                 }
-                let owner = o.e.surfaces[which].name.clone();
-                for s in o.e.surfaces.iter_mut().filter(|s| s.name == owner) {
-                    s.zoom = Some(e.clone());
+                for (k, e) in read {
+                    o.e.surfaces[k].zoom = Some(e);
                 }
             }
             Err(f) => o.errors.push(f),
         }
     }
     for (which, tokens, (l, col)) in std::mem::take(&mut o.pending_reserves) {
-        o.scopes.clear();
-        let mut c = Cur::new(tokens, l, col);
-        match o.expr(&mut c) {
-            Ok(e) => {
-                let owner = o.e.surfaces[which].name.clone();
-                for s in o.e.surfaces.iter_mut().filter(|s| s.name == owner) {
-                    s.reserve_while = Some(e.clone());
+        match o.per_copy(which, tokens, (l, col), |o, c| o.expr(c)) {
+            Ok(read) => {
+                for (k, e) in read {
+                    o.e.surfaces[k].reserve_while = Some(e);
                 }
             }
             Err(f) => o.errors.push(f),
         }
     }
     for (which, tokens, (l, col)) in std::mem::take(&mut o.pending_margins) {
-        o.scopes.clear();
-        let mut c = Cur::new(tokens, l, col);
-        let mut sides = [Expr::K(0.0), Expr::K(0.0), Expr::K(0.0), Expr::K(0.0)];
-        let mut read = || -> R<()> {
+        let read = o.per_copy(which, tokens, (l, col), |o, c| {
+            let mut sides = [Expr::K(0.0), Expr::K(0.0), Expr::K(0.0), Expr::K(0.0)];
             for k in 0..4 {
-                sides[k] = o.expr(&mut c)?;
+                sides[k] = o.expr(c)?;
                 if k < 3 && !c.sym(",") {
                     break;
                 }
             }
-            c.expect_end()
+            c.expect_end()?;
+            Ok(sides)
+        });
+        let read = match read {
+            Ok(read) => read,
+            Err(f) => {
+                o.errors.push(f);
+                continue;
+            }
         };
-        if let Err(f) = read() {
-            o.errors.push(f);
-            continue;
-        }
         if o.e.surfaces[which].window.is_some() || o.e.surfaces[which].lock_screen {
             o.push_error(CompileError::at(l, col, "a `margin:` that changes is a panel's: a window is placed by the compositor, and a lock covers the monitor"));
             continue;
@@ -1411,31 +1424,29 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         let facts: Vec<f32> = o.e.facts.iter().map(|f| f.1).collect();
         let props: Vec<crate::scene::Animated> = o.e.props.iter().map(|(_, x, s)| crate::scene::Animated::at(*x, *s)).collect();
         let ctx = crate::scene::Ctx { props: &props, facts: &facts, seen: None };
-        let born = [0, 1, 2, 3].map(|k| sides[k].eval(ctx).round() as i32);
-        let changes = sides.iter().any(|e| {
-            let (mut p, mut f) = (Vec::new(), Vec::new());
-            e.inputs(&mut p, &mut f);
-            !p.is_empty() || !f.is_empty()
-        });
-        let owner = o.e.surfaces[which].name.clone();
-        for s in o.e.surfaces.iter_mut().filter(|s| s.name == owner) {
+        for (k, sides) in read {
+            let born = [0, 1, 2, 3].map(|j| sides[j].eval(ctx).round() as i32);
+            let changes = sides.iter().any(|e| {
+                let (mut p, mut f) = (Vec::new(), Vec::new());
+                e.inputs(&mut p, &mut f);
+                !p.is_empty() || !f.is_empty()
+            });
+            let s = &mut o.e.surfaces[k];
             s.margin = born;
-            s.margin_from = changes.then(|| Box::new(sides.clone()));
+            s.margin_from = changes.then(|| Box::new(sides));
         }
     }
     for (which, step, low, tokens, (l, col)) in std::mem::take(&mut o.pending_rates) {
-        o.scopes.clear();
-        let mut c = Cur::new(tokens, l, col);
-        match o.expr(&mut c) {
-            Ok(e) => {
-                let owner = o.e.surfaces[which].name.clone();
-                for s in o.e.surfaces.iter_mut().filter(|s| s.name == owner) {
+        match o.per_copy(which, tokens, (l, col), |o, c| o.expr(c)) {
+            Ok(read) => {
+                for (k, e) in read {
+                    let s = &mut o.e.surfaces[k];
                     // By its step, so that a surface read twice —a copy per monitor— ends
                     // up with the steps it was written with, and not with them doubled.
                     if step < s.rate_while.len() {
-                        s.rate_while[step] = (low, e.clone());
+                        s.rate_while[step] = (low, e);
                     } else {
-                        s.rate_while.push((low, e.clone()));
+                        s.rate_while.push((low, e));
                     }
                 }
             }
@@ -2075,6 +2086,11 @@ impl<'a> Compiler<'a> {
         }
         if n.head.len() == 1 {
             let Some(open) = self.open_pages.pop() else { return };
+            if let Some(outer) = open.outer_copies {
+                let def = self.e.pages[open.k].def as usize;
+                self.page_copies.insert(def, self.copies);
+                self.copies = outer;
+            }
             // A loose `clip` holds until the end of the page, not beyond it: what is
             // asleep is jumped over whole.
             for _ in open.clips..*clips {
@@ -2120,7 +2136,15 @@ impl<'a> Compiler<'a> {
         self.page_edge();
         let (def, leavable, out) = self.next_page.take().unwrap_or_else(|| (self.page_def_of.get(&(n as *const Node)).copied().unwrap_or(usize::MAX), false, false));
         self.e.pages.push(crate::scene::Page { file, when, keep, instrs: 0..0, behaviors: 0..0, rules: 0..0, def: def as u32, leavable, out });
-        self.open_pages.push(OpenPage { k: self.e.pages.len() - 1, instrs: self.e.instrs.len(), behaviors: self.e.behaviors.len(), rules: self.rules.len(), clips: *clips });
+        // A page not inside another one names its copies in its own stretch of the counter (#195):
+        // the copies after it are named the same whether it is made or left out, and a reading
+        // with it carries none of their state into it (its props start at their written values).
+        let outer_copies = (def != usize::MAX && self.open_pages.is_empty()).then(|| {
+            let outer = self.copies;
+            self.copies = *self.page_copies.entry(def).or_insert_with(|| page_copies_base(def));
+            outer
+        });
+        self.open_pages.push(OpenPage { k: self.e.pages.len() - 1, instrs: self.e.instrs.len(), behaviors: self.e.behaviors.len(), rules: self.rules.len(), clips: *clips, outer_copies });
     }
 
     /// An instruction that does nothing (a transform that moves nothing, and its end) at
@@ -7787,6 +7811,42 @@ impl<'a> Compiler<'a> {
             env.alias.insert(format!("screen.{part}"), full_name);
         }
         env
+    }
+
+    /// A surface's value written once and read at the end, for each of its copies: in
+    /// a copy of a `screens: each`, in its scope (`$screen` and `screen.*` are ITS
+    /// monitor's); anywhere else, once and outside any scope, as before. The first
+    /// error ends it, so it is said once and not once per copy.
+    fn per_copy<T: Clone>(&mut self, which: usize, tokens: &'a [Token], (l, col): (usize, usize), read: impl Fn(&mut Self, &mut Cur<'a>) -> R<T>) -> R<Vec<(usize, T)>> {
+        self.scopes.clear();
+        let owner = self.e.surfaces[which].name.clone();
+        let copies: Vec<(usize, Option<usize>)> = self.e.surfaces.iter().enumerate()
+            .filter(|(_, s)| s.name == owner)
+            .map(|(k, s)| (k, matches!(s.screens, Screens::Number(_)).then_some(s.instance)))
+            .collect();
+        let mut shared: Option<T> = None;
+        let mut out = Vec::with_capacity(copies.len());
+        for (k, instance) in copies {
+            let value = match (instance, &shared) {
+                (Some(i), _) => {
+                    self.scopes.push(Rc::new(self.screen_scope(i)));
+                    let mut c = Cur::new(tokens, l, col);
+                    let v = read(self, &mut c);
+                    drop(c);
+                    self.scopes.pop();
+                    v?
+                }
+                (None, Some(v)) => v.clone(),
+                (None, None) => {
+                    let mut c = Cur::new(tokens, l, col);
+                    let v = read(self, &mut c)?;
+                    shared = Some(v.clone());
+                    v
+                }
+            };
+            out.push((k, value));
+        }
+        Ok(out)
     }
 
     /// Inside a `screens: each` surface: what holds for that copy.

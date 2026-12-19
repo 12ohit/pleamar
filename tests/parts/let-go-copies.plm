@@ -1,0 +1,3 @@
+part LetGoCopies {
+    LetGoBar(100, inside: true)
+}
