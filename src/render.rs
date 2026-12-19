@@ -1345,11 +1345,25 @@ pub fn run(
                         Vec::new()
                     };
                     settle_made = fresh.rows.grown.then(|| (fresh.props.iter().map(|p| p.0.starts_with('\u{b7}')).collect(), 8));
+                    // A mount's copy of a value (`·margN`: an argument, a shared colour's channel) is
+                    // numbered in the order the scene was read: another mount before it, and the
+                    // same name is another value's. One that is a constant has nothing that sets it
+                    // again, so it is the new scene's, never the old one's (a piece shown in a chat
+                    // left every shared `ink` and `card` with the alpha of a tint, until a restart).
+                    let bound: std::collections::HashSet<usize> =
+                        fresh.behaviors.iter().filter_map(|b| match b { Behavior::Bind { prop, .. } => Some(prop.0 as usize), _ => None }).collect();
+                    let constant_copy = |k: usize, name: &str| name.starts_with("\u{b7}marg") && !bound.contains(&k);
                     props = Props::new(
                         fresh
                             .props
                             .iter()
-                            .map(|(name, initial, spring)| old.get(name).copied().unwrap_or(Animated::at(*initial, *spring)))
+                            .enumerate()
+                            .map(|(k, (name, initial, spring))| {
+                                if constant_copy(k, name) {
+                                    return Animated::at(*initial, *spring);
+                                }
+                                old.get(name).copied().unwrap_or(Animated::at(*initial, *spring))
+                            })
                             .collect(),
                     );
                     // What was true and what the texts said also survives: on a
