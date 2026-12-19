@@ -9720,6 +9720,12 @@ impl<'a> Compiler<'a> {
             let total = said_total.e().max(self.facts.get(&format!("{model}.total")).map_or(Expr::K(0.0), |t| t.e()));
             let capacity = self.models.get(model).copied().unwrap_or(0) as f32;
             let whole = total.clone() * step.clone() + padding.clone() * 2.0;
+            // While the whole list fits in the copies (no slice: everything is there), its length is
+            // what the copies really take: a row that unfolds (a step's detail, a long message)
+            // makes it longer. Taken from the first copy's length alone, what grew under the
+            // last row was drawn past the end, where no scrolling reached it.
+            let laid = if is_row { content.0.clone() } else { content.1.clone() };
+            let whole = laid.mix(whole, total.clone().gt(Expr::K(capacity)));
             if is_row { content.0 = whole } else { content.1 = whole }
             // Two records before what is seen, so a little scrolling back finds them there.
             let wanted = ((scroll.e() / step.max(Expr::K(1.0))).floor() - Expr::K(2.0)).max(Expr::K(0.0)).min((total - Expr::K(capacity)).max(Expr::K(0.0)));
