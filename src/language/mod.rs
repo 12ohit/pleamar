@@ -2024,18 +2024,23 @@ scene S {
     surface { size: 300, 300; kind: window }
     text title = ""
     model rows max 4 { day: text }
-    component Tag(s: text) { text "x" { at: 4, 4; size: 12; color: #ffffff; show: s != "" } }
+    component Tag(s: text) {
+        let h = s != ""
+        size: 40, if(s == "z", 30, 20)
+        text "x" { at: 4, 4; size: 12; color: #ffffff; show: h }
+    }
     text "a" { at: 4, 10; size: 12; color: #ffffff; show: title != "" }
     column { at: 4, 40
         text "b" { size: 12; color: #ffffff; show: title == "Hi" and title != "" }
+        space if(title != "", 4, 0)
         repeat i in 1..4 { text "c" { size: 12; color: #ffffff; show: rows.$i.day != rows[i - 1].day } }
+        Tag("y")
     }
-    Tag("y")
 }
 "#).unwrap();
         let (scene, _) = super::read_file(path.to_str().unwrap()).unwrap();
         let same = scene.instrs.iter().filter(|i| matches!(i, Instr::Text { content, measure: Some(_), .. } if matches!(&**content, Content::Template(p) if matches!(p.as_slice(), [Piece::Same(..)])))).count();
-        assert_eq!(same, 1 + 2 + 3 + 1, "one hidden text per comparison");
+        assert_eq!(same, 1 + 2 + 1 + 3 + 2, "one hidden text per comparison");
         std::fs::write(&path, "language 0.15\nscene S {\n    surface { size: 100, 100; kind: window }\n    text title = \"\"\n    box { from: 0, 0; size: 10, 10; color: #ffffff; opacity: title }\n}\n").unwrap();
         let said = super::read_file(path.to_str().unwrap()).err().map(|e| format!("{e:?}")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&d);

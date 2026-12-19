@@ -757,8 +757,8 @@ struct Compiler<'a> {
     noting: std::cell::Cell<Option<(usize, usize)>>,
     /// Two texts compared (`title != ""`): found before the declaration that has them is read
     /// (`text_comparisons`), by where its left side starts. What the comparison reads, the width of
-    /// a hidden text that writes a letter when both come out the same; where the right side ends;
-    /// and whether it was `==`.
+    /// a hidden text that writes a letter when both come out the same; how many tokens the comparison
+    /// takes; and whether it was `==`.
     same_texts: std::cell::RefCell<HashMap<usize, (PropId, usize, bool)>>,
     /// The child of a layout whose compared texts the layout already measured, before reading its
     /// `show:`: `statement` does not measure them again.
@@ -1739,7 +1739,7 @@ const TEXT_AS_NUMBER: &str = "It is shown inside a text (`\"{title}\"`), or comp
 
 /// Declarations whose expressions are not read where they are drawn: a text compared there
 /// would have nowhere to be measured (a rule's are read when it runs).
-const NO_TEXT_COMPARISONS: &[&str] = &["on", "every", "component", "model", "let", "fact", "prop", "pose", "spring", "translations", "permissions", "service", "share", "mount", "windows", "live", "surface"];
+const NO_TEXT_COMPARISONS: &[&str] = &["on", "every", "component", "model", "fact", "prop", "pose", "spring", "translations", "permissions", "service", "share", "mount", "windows", "live", "surface"];
 
 fn is_definition(n: &Node) -> bool {
     matches!((n.head.first().map(|t| &t.kind), n.head.get(1).map(|t| &t.kind)), (Some(TokenKind::Id(_)), Some(TokenKind::Sym("["))))
@@ -2872,8 +2872,8 @@ impl<'a> Compiler<'a> {
         }
         // Two texts compared: what was measured for them (`text_comparisons`).
         if let Some(t) = c.tokens.get(c.i) {
-            if let Some(&(w, end, same)) = self.same_texts.borrow().get(&(t as *const Token as usize)) {
-                c.i = end;
+            if let Some(&(w, len, same)) = self.same_texts.borrow().get(&(t as *const Token as usize)) {
+                c.i += len;
                 let equal = w.e().gt(Expr::K(0.5));
                 return Ok(if same { equal } else { equal.not() });
             }
@@ -4072,7 +4072,11 @@ impl<'a> Compiler<'a> {
         if is_fold(n) {
             return self.fold(n);
         }
-        if self.compared_child.replace(0) != n as *const Node as usize && !matches!(n.head.first().map(|t| &t.kind), Some(TokenKind::Id(w)) if NO_TEXT_COMPARISONS.contains(&w.as_str())) {
+        let compared = match n.head.first().map(|t| &t.kind) {
+            Some(TokenKind::Id(w)) => !NO_TEXT_COMPARISONS.contains(&w.as_str()),
+            _ => true,
+        };
+        if self.compared_child.replace(0) != n as *const Node as usize && compared {
             self.text_comparisons(n);
         }
         {
@@ -5902,6 +5906,11 @@ impl<'a> Compiler<'a> {
                 lists.push(value);
             }
         }
+        self.text_comparisons_in(lists);
+    }
+
+    /// `text_comparisons` over these lists of tokens: a line, or a property's value.
+    fn text_comparisons_in(&mut self, lists: Vec<&'a [Token]>) {
         for tokens in lists {
             if !tokens.iter().any(|t| matches!(t.kind, TokenKind::Sym("==" | "!="))) {
                 continue;
@@ -5909,7 +5918,7 @@ impl<'a> Compiler<'a> {
             let mut i = 0;
             while i < tokens.len() {
                 let starts = i == 0
-                    || matches!(&tokens[i - 1].kind, TokenKind::Sym("(" | ","))
+                    || matches!(&tokens[i - 1].kind, TokenKind::Sym("(" | "," | "="))
                     || matches!(&tokens[i - 1].kind, TokenKind::Id(w) if w == "and" || w == "or" || w == "not");
                 let found = starts.then(|| self.text_comparison(tokens, i)).flatten();
                 match found {
@@ -5920,7 +5929,7 @@ impl<'a> Compiler<'a> {
                         let content = Content::Template(vec![Piece::Same(a, b)]);
                         let style = Style::new(14.0, color(1.0, 1.0, 1.0));
                         self.e.paint(Instr::Text { content: Box::new(content), at: Box::new((Expr::K(0.0), Expr::K(0.0))), anchor: (0.0, 0.0), width: None, style: style.kept_once(), alpha: Expr::K(0.0).into(), measure: Some(m) });
-                        self.same_texts.borrow_mut().insert(&tokens[i] as *const Token as usize, (m.0, end, same));
+                        self.same_texts.borrow_mut().insert(&tokens[i] as *const Token as usize, (m.0, end - i, same));
                         i = end;
                     }
                     None => i += 1,
@@ -8249,6 +8258,8 @@ impl<'a> Compiler<'a> {
         self.instance_children.push(InstanceChildren { outer: self.scopes.clone(), slots });
         self.scopes.push(Rc::new(env));
         self.declare_measures_early(body);
+        // Its own properties (`size: w, if(word != "", 32, 0)`) may compare texts too.
+        self.text_comparisons_in(body.iter().filter_map(|e| if let Entry::Prop { value, .. } = e { Some(value.as_slice()) } else { None }).collect());
         // How much room it takes is said by the component itself: `size: 300, 44`. It is read after
         // the body, still inside its scope, so that it sees the body's own `let`s. If it fails, the
         // scope is closed all the same: otherwise, what comes after would be read as if it were in here.
