@@ -21,6 +21,12 @@ use std::time::Duration;
 
 /// What fills the frame where no surface is.
 const BACKGROUND: [u8; 3] = [0x16, 0x18, 0x1c];
+/// `PLEAMAR_FILM_CLEAR=none`: nothing fills it, and PNG frames keep what the scene left transparent
+/// (a sticker, an icon filmed to be laid over anything); a video is still filmed over the background.
+fn clear_none() -> bool {
+    static C: OnceLock<bool> = OnceLock::new();
+    *C.get_or_init(|| std::env::var("PLEAMAR_FILM_CLEAR").is_ok_and(|v| v.trim().eq_ignore_ascii_case("none")))
+}
 /// A surface as wide (or as tall) as the monitor, on a monitor of this size.
 const MONITOR: (u32, u32) = (1280, 720);
 /// How long a keycap stays, and the last part of it fading.
@@ -295,8 +301,11 @@ impl Film {
             (a, b, w.max(2), h.max(2))
         });
         let mut frame = vec![0u8; (w * h * 4) as usize];
-        for p in frame.chunks_exact_mut(4) {
-            p.copy_from_slice(&[BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 255]);
+        let clear = clear_none() && !self.out.extension().is_some_and(|e| ["mp4", "webm", "mkv", "mov", "gif"].contains(&e.to_string_lossy().to_ascii_lowercase().as_str()));
+        if !clear {
+            for p in frame.chunks_exact_mut(4) {
+                p.copy_from_slice(&[BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 255]);
+            }
         }
         for s in &self.sheets {
             let Some(px) = &s.pixels else { continue };
@@ -318,12 +327,26 @@ impl Film {
                     for (k, c) in [r, g, b].into_iter().enumerate() {
                         frame[o + k] = (c + frame[o + k] as u32 * (255 - a) / 255).min(255) as u8;
                     }
+                    if clear {
+                        frame[o + 3] = (a + frame[o + 3] as u32 * (255 - a) / 255).min(255) as u8;
+                    }
                 }
             }
         }
         crate::layout::frame(&frame, w, h, x0, y0);
         let t = crate::clock::gone().as_secs_f32();
         self.draw_marks(&mut frame, (w, h), (x0, y0), t);
+        if clear {
+            // Premultiplied until here; a PNG's colour is not.
+            for p in frame.chunks_exact_mut(4) {
+                let a = p[3] as u32;
+                if a > 0 && a < 255 {
+                    for c in &mut p[..3] {
+                        *c = (*c as u32 * 255 / a).min(255) as u8;
+                    }
+                }
+            }
+        }
         if let Err(e) = self.put(&frame, (w, h)) {
             self.failed = Some(e);
         }
