@@ -5992,7 +5992,7 @@ impl DrawList {
                     // A shape with `show:` false is not in its body: not painted, not merged
                     // with its neighbours and not in the body's bounds (pleamar#197). What it
                     // reads is noted all the same, so that it comes back when it changes.
-                    if show.eval(c) < 0.5 {
+                    if show.as_ref().is_some_and(|s| s.eval(c) < 0.5) {
                         continue;
                     }
                     let (mut p, k) = match c.seen {
@@ -11231,7 +11231,7 @@ mod tests {
             let shape = Shape::rect(((x + 30.0).into(), 40.0.into()), (30.0.into(), 30.0.into()), 12.0.into());
             [
                 Instr::Group { shadow: None },
-                Instr::Shape { shape: Box::new(shape), fusion: 0.0.into(), show: 1.0.into() },
+                Instr::Shape { shape: Box::new(shape), fusion: 0.0.into(), show: None },
                 Instr::Fill { paint: crate::scene::color(0.125, 0.125, 0.125).into(), alpha: 1.0.into(), rim: 0.0.into(), light: None, border: border.map(Box::new), glass_spec: None },
             ]
         };

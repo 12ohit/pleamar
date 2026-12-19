@@ -5420,7 +5420,7 @@ impl<'a> Compiler<'a> {
                 if shapes == 0 {
                     size = f.size;
                 }
-                self.e.paint(Instr::Shape { shape: Box::new(f.shape), fusion: f.blend.unwrap_or(Expr::K(0.0)), show: f.show.unwrap_or(Expr::K(1.0)) });
+                self.e.paint(Instr::Shape { shape: Box::new(f.shape), fusion: f.blend.unwrap_or(Expr::K(0.0)), show: f.show.map(Box::new) });
                 shapes += 1;
             }
         }
@@ -6838,7 +6838,7 @@ impl<'a> Compiler<'a> {
     fn figure_in_body(&mut self, n: &Node) -> R<usize> {
         // Its `show:`, which loose goes in each stroke's opacity: here it leaves them all out.
         let (affine, strokes, blend, show) = self.placed_figure(n)?;
-        let show = show.unwrap_or(Expr::K(1.0));
+        let show = show.map(Box::new);
         let how_many = strokes.len();
         self.e.paint(Instr::Transform(Some(affine)));
         for (shape, _, _) in strokes {

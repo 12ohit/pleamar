@@ -875,7 +875,7 @@ impl<'a> ProtoReloc<'a> {
     fn instr(&mut self, i: &Instr) -> Instr {
         match i {
             Instr::Group { shadow } => Instr::Group { shadow: shadow.as_ref().map(|s| Box::new(self.shadow(s))) },
-            Instr::Shape { shape, fusion, show } => Instr::Shape { shape: Box::new(self.shape(shape)), fusion: self.expr(fusion), show: self.expr(show) },
+            Instr::Shape { shape, fusion, show } => Instr::Shape { shape: Box::new(self.shape(shape)), fusion: self.expr(fusion), show: show.as_ref().map(|s| Box::new(self.expr(s))) },
             Instr::Fill { paint, alpha, rim, light, border, glass_spec } => Instr::Fill {
                 paint: Box::new(self.paint(paint)),
                 alpha: self.kid(alpha),
@@ -1857,7 +1857,9 @@ impl IdCollector {
             Instr::Shape { shape, fusion, show } => {
                 self.shape(shape);
                 self.expr(fusion);
-                self.expr(show);
+                if let Some(s) = show {
+                    self.expr(s);
+                }
             }
             Instr::Fill { paint, alpha, rim, light, border, glass_spec } => {
                 self.paint(paint);

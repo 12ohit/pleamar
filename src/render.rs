@@ -9720,11 +9720,11 @@ fn error_banner(message: &str, width: f32) -> Vec<Instr> {
     let rect = |x: f32, w: f32, r: f32| Shape::rect(((x + w * 0.5).into(), (height * 0.5).into()), ((w * 0.5).into(), (height * 0.5).into()), r.into());
     vec![
         Instr::Group { shadow: Some(Box::new(Shadow { offset: (0.0.into(), 6.0.into()), blur: 18.0.into(), alpha: 0.45.into(), color: None })) },
-        Instr::Shape { shape: Box::new(rect(8.0, width - 16.0, 10.0)), fusion: 0.0.into(), show: 1.0.into() },
+        Instr::Shape { shape: Box::new(rect(8.0, width - 16.0, 10.0)), fusion: 0.0.into(), show: None },
         Instr::Fill { paint: color(0.18, 0.05, 0.06).into(), alpha: 1.0.into(), rim: 0.05.into(), light: None, border: None, glass_spec: None },
         // A tab in the colour of errors, on the left: it is read before the text.
         Instr::Group { shadow: None },
-        Instr::Shape { shape: Box::new(rect(8.0, 5.0, 2.5)), fusion: 0.0.into(), show: 1.0.into() },
+        Instr::Shape { shape: Box::new(rect(8.0, 5.0, 2.5)), fusion: 0.0.into(), show: None },
         Instr::Fill { paint: color(0.99, 0.41, 0.33).into(), alpha: 1.0.into(), rim: 0.05.into(), light: None, border: None, glass_spec: None },
         Instr::Text {
             content: Box::new(Content::Literal("this does not compile — the last good scene is still running".into())),
