@@ -147,3 +147,12 @@ required-features = ["heap-count"]
 name = "allocation-profile"
 required-features = ["heap-count"]
 
+
+# The build that is shipped: no symbol table (a panic's backtrace names no
+# functions; the frames' addresses are still there), and the crates optimised
+# together. Not `panic = "abort"`: the render, a document and a scene's reading
+# are caught when they panic (`catch_unwind`), and go on.
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
