@@ -5988,7 +5988,13 @@ impl DrawList {
                 Instr::Group { shadow } => {
                     body = Some(OpenBody { first: self.shapes.len() / PER_SHAPE, n: 0, bounds: None, slack: 0.0, shadow: shadow.as_deref().cloned(), flats: Vec::new(), blends: Vec::new() })
                 }
-                Instr::Shape { shape, fusion: blend } => {
+                Instr::Shape { shape, fusion: blend, show } => {
+                    // A shape with `show:` false is not in its body: not painted, not merged
+                    // with its neighbours and not in the body's bounds (pleamar#197). What it
+                    // reads is noted all the same, so that it comes back when it changes.
+                    if show.eval(c) < 0.5 {
+                        continue;
+                    }
                     let (mut p, k) = match c.seen {
                         Some(seen) if !self.no_copy => self.shape_once(idx, shape, blend, c, seen),
                         _ => (shape.flatten_into(c, &mut self.points), blend.eval(c).max(0.0)),
@@ -11225,7 +11231,7 @@ mod tests {
             let shape = Shape::rect(((x + 30.0).into(), 40.0.into()), (30.0.into(), 30.0.into()), 12.0.into());
             [
                 Instr::Group { shadow: None },
-                Instr::Shape { shape: Box::new(shape), fusion: 0.0.into() },
+                Instr::Shape { shape: Box::new(shape), fusion: 0.0.into(), show: 1.0.into() },
                 Instr::Fill { paint: crate::scene::color(0.125, 0.125, 0.125).into(), alpha: 1.0.into(), rim: 0.0.into(), light: None, border: border.map(Box::new), glass_spec: None },
             ]
         };

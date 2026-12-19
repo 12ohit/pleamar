@@ -1562,7 +1562,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
     fn instruction(&mut self, i: &Instr) -> Instr {
         match i {
             Instr::Group { shadow } => Instr::Group { shadow: shadow.as_ref().map(|s| Box::new(self.shadow(s))) },
-            Instr::Shape { shape, fusion } => Instr::Shape { shape: Box::new(self.shape(shape)), fusion: self.expr(fusion) },
+            Instr::Shape { shape, fusion, show } => Instr::Shape { shape: Box::new(self.shape(shape)), fusion: self.expr(fusion), show: self.expr(show) },
             Instr::Fill { paint, alpha, rim, light, border, glass_spec } => Instr::Fill {
                 paint: Box::new(self.paint(paint)),
                 alpha: self.kid(alpha),

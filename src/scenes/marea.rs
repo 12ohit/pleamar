@@ -47,8 +47,8 @@ impl Script for Marea {
 
         // The body: ball and card merged by a neck of water.
         e.paint(Instr::Group { shadow: Some(Box::new(Shadow { offset: (0.0.into(), 10.0.into()), blur: 30.0.into(), alpha: 0.34.into(), color: None })) });
-        e.paint(Instr::Shape { shape: Box::new(orb.clone()), fusion: 0.0.into() });
-        e.paint(Instr::Shape { shape: Box::new(panel.clone()), fusion: fusion * panel_w.e().smoothstep(0.0, 40.0) });
+        e.paint(Instr::Shape { shape: Box::new(orb.clone()), fusion: 0.0.into(), show: 1.0.into() });
+        e.paint(Instr::Shape { shape: Box::new(panel.clone()), fusion: fusion * panel_w.e().smoothstep(0.0, 40.0), show: 1.0.into() });
         e.paint(Instr::Fill { paint: color(0.082, 0.086, 0.086).into(),
             alpha: 1.0.into(),
             rim: 0.05.into(),

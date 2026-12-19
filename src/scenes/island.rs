@@ -31,8 +31,8 @@ impl Script for Island {
         let drop_y = TOP + 18.0;
 
         e.paint(Instr::Group { shadow: Some(Box::new(Shadow { offset: (0.0.into(), 8.0.into()), blur: 26.0.into(), alpha: 0.3.into(), color: None })) });
-        e.paint(Instr::Shape { shape: Box::new(island.clone()), fusion: 0.0.into() });
-        e.paint(Instr::Shape { shape: Box::new(Shape::circle((drop_x.clone(), drop_y.into()), 18.0 * drop.e().smoothstep(0.0, 0.35))), fusion: fusion.e() });
+        e.paint(Instr::Shape { shape: Box::new(island.clone()), fusion: 0.0.into(), show: 1.0.into() });
+        e.paint(Instr::Shape { shape: Box::new(Shape::circle((drop_x.clone(), drop_y.into()), 18.0 * drop.e().smoothstep(0.0, 0.35))), fusion: fusion.e(), show: 1.0.into() });
         e.paint(Instr::Fill { paint: color(0.04, 0.043, 0.045).into(), alpha: 1.0.into(), rim: 0.06.into(), light: None, border: None, glass_spec: None });
 
         // The drop's pilot light, which pulses by itself.

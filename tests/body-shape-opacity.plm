@@ -1,0 +1,10 @@
+// expect: note «inside a body the body decides the opacity»
+language 0.16
+// pleamar#197: a shape's `opacity:` inside a `body` is not read (the body's is): it is said, not refused.
+scene BodyShapeOpacity {
+    surface { size: 100, 100 }
+    body {
+        color: #000000
+        box { at: 50, 50; size: 40, 40; opacity: 50% }
+    }
+}

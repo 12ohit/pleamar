@@ -1,0 +1,44 @@
+// expect: ok
+language 0.16
+// pleamar#197: inside a `body`, a shape's `show:` leaves it out of the silhouette. Three bodies
+// on a white page: a box that is never shown (50,50 stays white), one that always is (150,50 is
+// black), and one that follows a prop (250,50, black until `a` is pressed). And a box melted
+// (`blend`) next to a hidden ellipse keeps its own outline: nothing bridges to what is not there.
+// And copies of a component (stamped from the first): each copy's `show:` is its own.
+scene BodyShow {
+    surface { size: 400, 200 }
+    prop on = 1
+    on key a { on: 0 }
+    on key b { on: 1 }
+    component Tile(hide: bool) {
+        size: 20, 20
+        body {
+            color: #000000
+            box { from: 0, 0; size: 20, 20; show: not hide }
+            box { from: 0, 0; size: 2, 2 }
+        }
+    }
+    box { at: 200, 100; size: 400, 200; color: #ffffff }
+    body {
+        color: #000000
+        box { at: 50, 50; size: 40, 40; show: false }
+        box { at: 50, 150; size: 4, 4 }
+    }
+    body {
+        color: #000000
+        box { at: 150, 50; size: 40, 40; show: true }
+    }
+    body {
+        color: #000000
+        box { at: 250, 50; size: 40, 40; show: on > 0.5 }
+        box { at: 250, 150; size: 4, 4 }
+    }
+    body {
+        color: #000000
+        ellipse { at: 330, 150; radius: 20; show: false }
+        box { at: 370, 150; size: 20, 20; blend: 30 }
+    }
+    row { at: 20, 170; gap: 10
+        repeat i in 0..4 { Tile(mod(i, 2) == 1) }
+    }
+}
