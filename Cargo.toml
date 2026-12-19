@@ -147,3 +147,11 @@ required-features = ["heap-count"]
 name = "allocation-profile"
 required-features = ["heap-count"]
 
+
+# (ola's line) The build that ships, optimised across crates: `cargo build --profile dist`. The plain
+# release keeps its symbols and builds faster, to measure and to try; the symbols of what ships are
+# taken away when it is packed (ola's packaging/appimage.sh).
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
