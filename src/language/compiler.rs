@@ -476,7 +476,7 @@ pub struct Library {
 }
 
 /// The facts every scene has, which the render sets.
-const ALWAYS: [&str; 32] = ["screen.width", "screen.height", "screen.index", "monitor.width", "monitor.height", "pointer.x", "pointer.y", "cursor.x", "cursor.y", "local.x", "local.y", "drag.dx", "drag.dy", "wheel", "wheel.x", "wheel.y", "pinch.scale", "key.ctrl", "key.shift", "key.alt", "key.super", "lock.held", "drag.over", "motion.reduced", "color.scheme", "self.maximized", "self.fullscreen", "self.active", "self.can_minimize", "self.can_maximize", "self.can_fullscreen", "input.idle"];
+const ALWAYS: [&str; 34] = ["screen.width", "screen.height", "screen.index", "monitor.width", "monitor.height", "pointer.x", "pointer.y", "pointer.pressure", "pointer.kind", "cursor.x", "cursor.y", "local.x", "local.y", "drag.dx", "drag.dy", "wheel", "wheel.x", "wheel.y", "pinch.scale", "key.ctrl", "key.shift", "key.alt", "key.super", "lock.held", "drag.over", "motion.reduced", "color.scheme", "self.maximized", "self.fullscreen", "self.active", "self.can_minimize", "self.can_maximize", "self.can_fullscreen", "input.idle"];
 
 /// The records a model declares at most, across its lists (`said max 160` with 24 records of
 /// lists inside each is 160 × 25 = 4000): each record's fields are facts and texts, ~100 bytes

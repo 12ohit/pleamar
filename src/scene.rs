@@ -5243,6 +5243,38 @@ pub static FRAME_LISTENERS: std::sync::atomic::AtomicUsize = std::sync::atomic::
 /// not queued behind it, their time is added to the one it is told of next.
 pub static FRAME_OWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What the pointer that last moved is: 0 the mouse, 1 a finger, 2 a pen (`pointer.kind`).
+pub static POINTER_KIND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The pressure a finger or a pen reported, 0 to 1 (an `f32`'s bits): what `pointer.pressure` says while it touches.
+pub static POINTER_DEVICE_PRESSURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+/// The places (x, y, pressure) the pointer went through while pressed since the logic's last frame,
+/// every coalesced event included, on the surface like `pointer.x`: what `mouse.trail` hands the logic.
+pub static POINTER_TRAIL: std::sync::Mutex<Vec<(f32, f32, f32)>> = std::sync::Mutex::new(Vec::new());
+/// The most places kept between two frames (a logic that does not listen to frames never empties it).
+pub const POINTER_TRAIL_MAX: usize = 1024;
+
+/// Hands over a place the pointer went through while pressed.
+pub fn pointer_trail_push(x: f32, y: f32, pressure: f32) {
+    let mut t = POINTER_TRAIL.lock().unwrap();
+    if t.len() >= POINTER_TRAIL_MAX {
+        t.remove(0);
+    }
+    t.push((x, y, pressure));
+}
+
+/// `pointer.pressure`, from the buttons held (bit 0 the left one): 0 with none down; 1 for the mouse;
+/// for a finger or a pen, what the device says while it touches.
+pub fn pointer_pressure(buttons: u8) -> f32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if buttons == 0 {
+        return 0.0;
+    }
+    if POINTER_KIND.load(Relaxed) == 0 {
+        return 1.0;
+    }
+    f32::from_bits(POINTER_DEVICE_PRESSURE.load(Relaxed)).clamp(0.0, 1.0)
+}
+
 /// An animated property: position, velocity and where it wants to go.
 #[derive(Clone, Copy)]
 pub struct Animated {
@@ -5689,5 +5721,26 @@ mod sizes {
         assert_eq!(k2.with_payload(4.0).eval(c).to_bits(), e.with_payload(4.0).eval(c).to_bits());
         assert_eq!(k2.into_expr().eval(c).to_bits(), want.to_bits());
         assert_eq!(format!("{:?}", Kid::new(Expr::K(2.0))), format!("{:?}", Expr::K(2.0)));
+    }
+}
+
+#[cfg(test)]
+mod pointer_pressure_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn pressure_and_kind() {
+        POINTER_KIND.store(0, Relaxed);
+        assert_eq!(pointer_pressure(0), 0.0);
+        assert_eq!(pointer_pressure(1), 1.0);
+        POINTER_KIND.store(2, Relaxed);
+        POINTER_DEVICE_PRESSURE.store(0.35f32.to_bits(), Relaxed);
+        assert_eq!(pointer_pressure(1), 0.35);
+        assert_eq!(pointer_pressure(0), 0.0);
+        POINTER_KIND.store(0, Relaxed);
+        pointer_trail_push(1.0, 2.0, 0.5);
+        let t = std::mem::take(&mut *POINTER_TRAIL.lock().unwrap());
+        assert_eq!(t.last(), Some(&(1.0, 2.0, 0.5)));
     }
 }

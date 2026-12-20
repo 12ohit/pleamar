@@ -2162,6 +2162,10 @@ pub fn run(
                     let p = p.map(|p| unzoomed(&sheets, p));
                     pointer = p;
                     real_pointer = p;
+                    // The places a pressed mouse goes through, for `mouse.trail` (a browser gives its own, coalesced).
+                    if let (Some(p), true) = (p, mouse_buttons & 1 != 0) {
+                        crate::scene::pointer_trail_push(p.0, p.1, 1.0);
+                    }
                     if p.is_some() {
                         pointer_seen = p;
                     }
@@ -4515,6 +4519,8 @@ pub fn run(
                     "wheel.x" => facts[k] = wheel_x,
                     "wheel.y" => facts[k] = wheel - wheel_x,
                     "pinch.scale" => facts[k] = pinch,
+                    "pointer.pressure" => facts[k] = crate::scene::pointer_pressure(mouse_buttons),
+                    "pointer.kind" => facts[k] = crate::scene::POINTER_KIND.load(std::sync::atomic::Ordering::Relaxed) as f32,
                     "key.ctrl" => facts[k] = mods_held.ctrl as u8 as f32,
                     "key.shift" => facts[k] = mods_held.shift as u8 as f32,
                     "key.alt" => facts[k] = mods_held.alt as u8 as f32,
@@ -10591,7 +10597,7 @@ struct NameIndex {
 }
 
 /// What the render writes every round from the pointer, the wheel and the keyboard.
-const POINTER_FACTS: &[&str] = &["pointer.x", "pointer.y", "cursor.x", "cursor.y", "local.x", "local.y", "drag.dx", "drag.dy", "wheel", "wheel.x", "wheel.y", "pinch.scale", "key.ctrl", "key.shift", "key.alt", "key.super"];
+const POINTER_FACTS: &[&str] = &["pointer.x", "pointer.y", "pointer.pressure", "pointer.kind", "cursor.x", "cursor.y", "local.x", "local.y", "drag.dx", "drag.dy", "wheel", "wheel.x", "wheel.y", "pinch.scale", "key.ctrl", "key.shift", "key.alt", "key.super"];
 
 impl NameIndex {
     fn fresh(&mut self, scene: &Scene) {

@@ -1,0 +1,22 @@
+// expect: ok
+language 0.1
+// A pen's hand: how hard it presses (`pointer.pressure`, 0 to 1: 0 while nothing touches, 1 for a mouse
+// button) and what it is (`pointer.kind`: 0 mouse, 1 finger, 2 pen) read like `pointer.x`, to make a
+// stroke thicker where it is pressed and to draw only with the pen. The logic reads the same as
+// `mouse.pressure`, `mouse.kind` and, every frame, `mouse.trail`.
+scene Pen {
+    surface { size: 300, 200 }
+    let ink = #f5f7f5
+    fact width = 0
+    fact pen = 0
+    zone box board { from: 0, 0; size: 300, 200 }
+    group {
+        size: 300, 200
+        text number(width, 2) { at: 10, 20; size: 14; color: ink }
+        text number(pen, 0) { at: 10, 50; size: 14; color: ink }
+        circle { at: pointer.x, pointer.y; radius: 1 + pointer.pressure * 5; color: ink }
+    }
+    event dab(x, y, w) ->
+    on press board { width = pointer.pressure * 6; pen = if(pointer.kind == 2, 1, 0) }
+    on drag board { emit dab(pointer.x, pointer.y, pointer.pressure * 6) }
+}

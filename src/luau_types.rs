@@ -85,6 +85,9 @@ declare mouse: {
 	left: boolean,
 	right: boolean,
 	middle: boolean,
+	pressure: number,
+	kind: number,
+	trail: { { x: number, y: number, pressure: number } },
 }
 
 declare hit: {

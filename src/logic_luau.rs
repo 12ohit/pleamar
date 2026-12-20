@@ -110,6 +110,8 @@ struct Shared {
     /// Where the mouse is on the scene, if it is over it, and which of its
     /// buttons are down: what `mouse.x`, `mouse.left` say.
     mouse: (Option<(f32, f32)>, u8),
+    /// The places (x, y, pressure) the pointer went through while pressed between the last two frames: `mouse.trail`.
+    trail: Vec<(f32, f32, f32)>,
 }
 
 impl Shared {
@@ -1427,8 +1429,11 @@ impl LuauScript {
         let c = self.c.clone();
         g.set("held", lua.create_function(move |_, name: String| Ok(c.lock().unwrap().held.contains(&name)))?)?;
         let c = self.c.clone();
-        let get = lua.create_function(move |_, (_, k): (Table, String)| {
-            let (at, buttons) = c.lock().unwrap().mouse;
+        let get = lua.create_function(move |lua, (_, k): (Table, String)| {
+            let (at, buttons, trail) = {
+                let c = c.lock().unwrap();
+                (c.mouse.0, c.mouse.1, if k == "trail" { c.trail.clone() } else { Vec::new() })
+            };
             Ok(match k.as_str() {
                 "x" => at.map_or(Value::Nil, |p| Value::Number(p.0 as f64)),
                 "y" => at.map_or(Value::Nil, |p| Value::Number(p.1 as f64)),
@@ -1436,7 +1441,20 @@ impl LuauScript {
                 "left" => Value::Boolean(buttons & 1 != 0),
                 "right" => Value::Boolean(buttons & 2 != 0),
                 "middle" => Value::Boolean(buttons & 4 != 0),
-                _ => return Err(mlua::Error::runtime(format!("the mouse has no '{k}': it has x, y, over, left, right and middle"))),
+                "pressure" => Value::Number(crate::scene::pointer_pressure(buttons) as f64),
+                "kind" => Value::Number(crate::scene::POINTER_KIND.load(Ordering::Relaxed) as f64),
+                "trail" => {
+                    let t = lua.create_table()?;
+                    for (i, (x, y, p)) in trail.iter().enumerate() {
+                        let r = lua.create_table_with_capacity(0, 3)?;
+                        r.set("x", *x as f64)?;
+                        r.set("y", *y as f64)?;
+                        r.set("pressure", *p as f64)?;
+                        t.set(i + 1, r)?;
+                    }
+                    Value::Table(t)
+                }
+                _ => return Err(mlua::Error::runtime(format!("the mouse has no '{k}': it has x, y, over, left, right, middle, pressure, kind and trail"))),
             })
         })?;
         let set = lua.create_function(|_, (_, k, _): (Table, String, Value)| -> mlua::Result<()> { Err(mlua::Error::runtime(format!("'mouse.{k}' is read, not written: the mouse is the user's"))) })?;
@@ -2446,7 +2464,10 @@ impl Script for LuauScript {
             }
             Event::Frame(dt, at, buttons) => {
                 if self.prefix.is_none() {
-                    self.c.lock().unwrap().mouse = (at, buttons);
+                    let mut c = self.c.lock().unwrap();
+                    c.mouse = (at, buttons);
+                    // What the pointer went through since the last frame (every coalesced event).
+                    c.trail = std::mem::take(&mut *crate::scene::POINTER_TRAIL.lock().unwrap());
                 }
                 let what = qualified_listener(&self.prefix, "frame");
                 let listeners: Vec<Function> = self.c.lock().unwrap().handlers.get(&what).cloned().unwrap_or_default();

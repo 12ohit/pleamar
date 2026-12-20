@@ -2,6 +2,13 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
+- **The pen: `pointer.pressure`, `pointer.kind`, `mouse.trail`.** A scene reads how hard the
+  pointer presses (0 to 1; 1 for a mouse button) and what it is (0 mouse, 1 finger, 2 pen) like
+  `pointer.x`, and the Luau logic as `mouse.pressure` and `mouse.kind`. `mouse.trail` hands the
+  logic every place (x, y, pressure) the pointer went through while pressed since its last frame,
+  the browser's coalesced events included, so a fast Apple Pencil stroke has all its points. The
+  language version stays 0.17. Reference, 8.
+
 - **Language 0.17: a pixel look everywhere, `steps:` and `caret: block`.** `steps: 2` on
   anything with `corner:` —a box, a row or column's fill, border and clip, a shader— draws its
   rounded corners as a pixel staircase of 2 of its own units a step: crisp, every pixel in or
