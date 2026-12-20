@@ -188,7 +188,7 @@ pub(crate) fn hash(text: &[u8]) -> (u64, u64) {
 /// made (the first time, or after the text or the width changed) and when it cannot be. Meanwhile
 /// the one made for another width of the same text, if there is one, is the answer: it stays
 /// where it was until the new one is there. Never waits.
-pub fn view(text: &str, dir: &Path, opts: &crate::scene::HtmlOpts, width: u32, height: u32, scale: f32, style: Option<&str>) -> Option<Arc<View>> {
+pub fn view(text: &str, dir: &Path, opts: &crate::scene::HtmlOpts, copy: u32, width: u32, height: u32, scale: f32, style: Option<&str>) -> Option<Arc<View>> {
     if text.trim().is_empty() {
         return None;
     }
@@ -199,7 +199,7 @@ pub fn view(text: &str, dir: &Path, opts: &crate::scene::HtmlOpts, width: u32, h
         {
             let width = width.clamp(1, MOST_WIDTH);
             let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-            match crate::html_js::view::view(text, dir, opts, width, height, scale, style) {
+            match crate::html_js::view::view(text, dir, opts, copy, width, height, scale, style) {
                 crate::html_js::view::Answer::Live(v) => return v,
                 // No room for one more: it is drawn as the document it is, with no scripts.
                 crate::html_js::view::Answer::Static => {}

@@ -6902,7 +6902,7 @@ impl<'a> Compiler<'a> {
                 let seen = Expr::Mix(Kid::from(mh.e()), Kid::from(h.clone().min(mh.e())), Kid::from(Expr::Gt(Kid::from(h.clone()), Kid::from(Expr::K(0.0)))));
                 self.last_size = Some((w.clone(), seen));
             }
-            self.e.paint(Instr::Html(Box::new(HtmlInstr { image, target: (x, y, w, h), alpha, measure })));
+            self.e.paint(Instr::Html(Box::new(HtmlInstr { image, target: (x, y, w, h), alpha, measure, copy: self.copy_suffix().strip_prefix("#screen").and_then(|k| k.parse().ok()).unwrap_or(0) })));
             return Ok(());
         }
         if let Some(c) = p.get_mut("measure") {

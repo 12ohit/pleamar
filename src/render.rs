@@ -2768,6 +2768,18 @@ pub fn run(
                     }
                 }
                 kind => {
+                    // `<pleamar-slot id="x">` in the page: where it is, as the facts `IMAGE.slot.x.x/.y/.width/.height`
+                    // a scene may declare and place a pleamar element by.
+                    if kind == EventKind::Status && ev.name == "slots" {
+                        for slot in ev.data.as_array().into_iter().flatten() {
+                            let Some(id) = slot.get("id").and_then(|v| v.as_str()) else { continue };
+                            for key in ["x", "y", "width", "height"] {
+                                if let (Some(v), Some(k)) = (slot.get(key).and_then(|v| v.as_f64()), names.fact(&scene, &format!("{image}.slot.{id}.{key}"))) {
+                                    facts[k] = v as f32;
+                                }
+                            }
+                        }
+                    }
                     let payload = ev.data.as_f64().map(|n| n as f32);
                     let value = crate::platform::SysValue::List(vec![crate::platform::SysValue::Text(ev.name.clone()), crate::platform::files::from_json(ev.data.clone())]);
                     let _ = to_logic.send(Event::Data(format!("html:{image}"), value));

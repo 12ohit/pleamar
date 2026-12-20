@@ -274,6 +274,13 @@ fn say(what: String) {
 /// Every live window's last frame, by the number in its `picture`.
 static FRAMES: Mutex<Option<HashMap<u64, Arc<Frame>>>> = Mutex::new(None);
 
+/// A frame for window `seq`, as a test of whoever draws them needs one (a solid colour, BGRA, opaque).
+#[cfg(test)]
+pub fn put_test_frame(seq: u64, width: u32, height: u32, bgra: [u8; 4]) {
+    let pixels = bgra.iter().copied().cycle().take((width * height * 4) as usize).collect();
+    FRAMES.lock().unwrap().get_or_insert_with(HashMap::new).insert(seq, Arc::new(Frame { version: 1, width, height, pixels, opaque: true, card: None }));
+}
+
 /// The frame a `picture` names (`thumbnails:3`, without its version), if it is one.
 pub fn frame(name: &str) -> Option<Arc<Frame>> {
     let seq: u64 = name.strip_prefix("thumbnails:")?.parse().ok()?;

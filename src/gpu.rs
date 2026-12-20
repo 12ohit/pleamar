@@ -6207,14 +6207,14 @@ impl DrawList {
                 // width it is drawn at and the card's own pixels, in strips (`crate::html`). Until it is
                 // ready it measures 0 and shows nothing; while another width is made, the one before stays.
                 Instr::Html(h) => {
-                    let HtmlInstr { image, target, alpha, measure } = &**h;
+                    let HtmlInstr { image, target, alpha, measure, copy } = &**h;
                     let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     let d = [target.0.eval(c), target.1.eval(c), target.2.eval(c), target.3.eval(c)];
                     self.placing.sized = true;
                     let Some((t, dir, opts)) = tip.html_source(image.0 as usize) else { continue };
                     let source = texts.get(t as usize).map_or("", |s| s.as_str());
                     let s = tip_scale;
-                    let Some(view) = crate::html::view(source, dir, opts, (d[2].max(1.0) * s).round() as u32, (d[3].max(0.0) * s).round() as u32, s, None) else { continue };
+                    let Some(view) = crate::html::view(source, dir, opts, *copy, (d[2].max(1.0) * s).round() as u32, (d[3].max(0.0) * s).round() as u32, s, None) else { continue };
                     let vs = view.scale.max(0.01);
                     if let Some((w, h, cut)) = measure {
                         self.measurements.push((*w, view.width as f32 / vs));
@@ -6245,7 +6245,7 @@ impl DrawList {
                     // A live document: where it is on the scene, for the pointer, the wheel and the keys.
                     #[cfg(feature = "html-js")]
                     if opts.live {
-                        if let Some(id) = crate::html_js::view::id_of(source, dir, opts) {
+                        if let Some(id) = crate::html_js::view::id_of(source, dir, opts, *copy) {
                             let own = [x0, y0, x0 + width, y0 + seen as f32 / vs];
                             let whole = affine.bounds(own);
                             let limit = clips.iter().map(|k| k.1).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);

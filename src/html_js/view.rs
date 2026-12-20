@@ -39,6 +39,8 @@ struct Key {
     dir: u64,
     clear: bool,
     system: bool,
+    /// The monitor's copy of the scene it is drawn in (`screens: each`): one view each.
+    copy: u32,
 }
 
 struct Entry {
@@ -92,13 +94,13 @@ pub enum Answer {
 /// The live view of an image (`html from body live`) at the size it is drawn at, made if it is not there yet. Never
 /// waits (except in a film, where it waits for the first picture).
 #[allow(clippy::too_many_arguments)]
-pub fn view(text: &str, dir: &Path, opts: &HtmlOpts, width: u32, height: u32, scale: f32, style: Option<&str>) -> Answer {
+pub fn view(text: &str, dir: &Path, opts: &HtmlOpts, copy: u32, width: u32, height: u32, scale: f32, style: Option<&str>) -> Answer {
     if text.trim().is_empty() {
         return Answer::Live(None);
     }
     let virtual_clock = crate::clock::is_virtual();
     let geom = Geometry { width: width.max(1), height, scale };
-    let key = Key { name: opts.name.clone(), text: hash_text(text), dir: hash_text(&dir.to_string_lossy()).0, clear: opts.clear, system: opts.system };
+    let key = Key { name: opts.name.clone(), text: hash_text(text), dir: hash_text(&dir.to_string_lossy()).0, clear: opts.clear, system: opts.system, copy };
     let style_hash = style.map_or(0, |s| hash_text(s).0 | 1);
     let now = crate::clock::now();
     let mut guard = registry();
@@ -126,12 +128,14 @@ pub fn view(text: &str, dir: &Path, opts: &HtmlOpts, width: u32, height: u32, sc
         let fonts = r.fonts.get_or_insert_with(FontContext::default).clone();
         let id = r.next_id;
         r.next_id += 1;
-        let cfg = Cfg { name: opts.name.clone(), text: text.to_owned(), dir: dir.to_owned(), clear: opts.clear, system: opts.system, fonts, limits: Limits::for_view(opts.system) };
+        let grant = super::shell::Grant::of(opts, copy);
+        let cfg = Cfg { name: opts.name.clone(), text: text.to_owned(), dir: dir.to_owned(), clear: opts.clear, system: opts.system, fonts, limits: Limits::for_view(opts.system), grant, dry: false };
         let sh = Shared::new(&opts.name, Box::new(crate::stream::wake_render));
         if let Some(t) = r.themes.get(&opts.name) {
             *sh.theme.lock().unwrap_or_else(|e| e.into_inner()) = t.clone();
         }
         let (tx, rx) = channel::<Msg>();
+        *sh.inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
         let (ready_tx, ready_rx) = channel::<()>();
         let (sh2, cfg2) = (sh.clone(), cfg);
         let spawned = std::thread::Builder::new().name(format!("pleamar-live-{}", opts.name)).stack_size(8 << 20).spawn(move || thread_main(cfg2, rx, sh2, ready_tx, geom, virtual_clock));
@@ -252,8 +256,8 @@ fn thread_main(cfg: Cfg, rx: std::sync::mpsc::Receiver<Msg>, sh: Arc<Shared>, re
 pub use crate::html::PlacedLive;
 
 /// The id of a live image's view, as the drawing places it: for the input to find it by.
-pub fn id_of(text: &str, dir: &Path, opts: &HtmlOpts) -> Option<u64> {
-    let key = Key { name: opts.name.clone(), text: hash_text(text), dir: hash_text(&dir.to_string_lossy()).0, clear: opts.clear, system: opts.system };
+pub fn id_of(text: &str, dir: &Path, opts: &HtmlOpts, copy: u32) -> Option<u64> {
+    let key = Key { name: opts.name.clone(), text: hash_text(text), dir: hash_text(&dir.to_string_lossy()).0, clear: opts.clear, system: opts.system, copy };
     registry().entries.get(&key).map(|e| e.id)
 }
 

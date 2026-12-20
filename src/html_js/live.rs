@@ -11,6 +11,7 @@
 use super::dom;
 use super::keys::{KeyInput, key_event};
 use super::sandbox::{Provider, Sandbox};
+use super::shell::{self, Grant, sys::Wanted};
 use super::{DocHandle, FaultKind, HostHooks, JsFault, Limits, LogLevel, MOST_MESSAGE};
 use crate::html::{Link, MOST_STRIPS, STRIP_ROWS, Strip, View};
 use anyrender::{AntiAliasing, ImageRenderer, PaintScene as _};
@@ -156,6 +157,11 @@ pub struct Shared {
     pub wake_render: Box<dyn Fn() + Send + Sync>,
     /// The thread is working on messages (the film waits for it to be done).
     pub idle: AtomicBool,
+    /// Where messages for the view's thread go (set by whoever runs it): what comes back from the system and the
+    /// network, off this thread, arrives here.
+    pub inbox: Mutex<Option<Sender<Msg>>>,
+    /// What the page asked of the system, for a check.
+    pub wanted: Wanted,
 }
 
 impl Shared {
@@ -168,7 +174,16 @@ impl Shared {
             keep: Mutex::new(Keep::default()),
             wake_render,
             idle: AtomicBool::new(true),
+            inbox: Mutex::new(None),
+            wanted: Wanted::default(),
         })
+    }
+
+    /// A message for the view's thread, from any thread: dropped if the view is gone.
+    pub fn post(&self, m: Msg) {
+        if let Some(tx) = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = tx.send(m);
+        }
     }
 
     pub fn out(&self) -> std::sync::MutexGuard<'_, Outbox> {
@@ -211,6 +226,10 @@ pub struct Cfg {
     pub system: bool,
     pub fonts: FontContext,
     pub limits: Limits,
+    /// What the scene gave the document to reach beyond its page: the system, if it is `system`, and the hosts.
+    pub grant: Grant,
+    /// A check (`--check-html`): what the page asks of the system is recorded and not done.
+    pub dry: bool,
 }
 
 /// The deadline of the task that is running, and whether it was passed: what the engine's interrupt handler reads.
@@ -292,6 +311,9 @@ pub struct Awake {
     bind: dom::Bindings,
     ctx: Context,
     rt: Runtime,
+    /// What the page started (programs, sockets) ends with it.
+    #[allow(dead_code)]
+    shell: Option<shell::Guard>,
     pub sh: Arc<Shared>,
     cfg: Cfg,
     doc: DocHandle,
@@ -312,6 +334,8 @@ pub struct Awake {
     folder: PathBuf,
     /// Gone from here once a paint is made of it: a view that was painted at least once.
     painted_once: bool,
+    /// The `<pleamar-slot>` rectangles last told, as the event's JSON (told again only when they change).
+    slots: String,
     theme_css_node: Option<blitz_dom::NodeId>,
     style_css_node: Option<blitz_dom::NodeId>,
 }
@@ -348,6 +372,13 @@ impl Awake {
         let t0 = Instant::now();
         let (html, folder, file) = read_document(&cfg.text, &cfg.dir)?;
         let sandbox = Sandbox::new(&folder);
+        // The network the scene granted, if any: the hosts of its `permissions { }`.
+        for h in &cfg.grant.permissions.hosts {
+            sandbox.grant_host(h);
+        }
+        // The pictures of windows: only a `system` document that may use the `thumbnails` service.
+        let p = &cfg.grant.permissions;
+        sandbox.allow_thumbnails(cfg.grant.system && p.services.iter().any(|s| s == "thumbnails" || s == "thumbnails.*"));
         // What the document is made of, for the reload when one of them changes.
         let mut watched = Vec::new();
         if let Some(f) = &file {
@@ -399,11 +430,18 @@ impl Awake {
         let hooks = hooks_for(cfg, sh, &sandbox, &clock, &wanted, &folder, geom);
         let hooks_viewport = hooks.viewport.clone();
         let bind = ctx.with(|c| dom::install(&c, doc.clone(), hooks)).map_err(|e| format!("the page's layer could not be installed: {e}"))?;
+        // What the page may reach beyond itself: `pleamar.sys`, `run`, `spawn`, `fetch`, WebSocket…
+        let post: shell::sys::Post = {
+            let s = sh.clone();
+            Arc::new(move |v| s.post(Msg::Deliver("@sys".to_owned(), v)))
+        };
+        let guard = ctx.with(|c| shell::install(&c, cfg.grant.clone(), &sandbox, &folder, post, cfg.dry, sh.wanted.clone())).map_err(|e| format!("the page's system layer could not be installed: {e}"))?;
         let mut me = Awake {
             sh: sh.clone(),
             cfg: cfg.clone(),
             rt,
             ctx,
+            shell: Some(guard),
             doc,
             bind,
             sandbox,
@@ -420,6 +458,7 @@ impl Awake {
             wanted,
             folder,
             painted_once: false,
+            slots: String::new(),
             theme_css_node: None,
             style_css_node: None,
         };
@@ -608,11 +647,27 @@ impl Awake {
             strips.push(Strip { page: pages[k], top, height: rows });
         }
         let links = self.doc.with(|d| collect_links(d));
+        // Where the page's `<pleamar-slot>`s are, for the scene to draw its own elements there (`slots` status event).
+        let slots = self.doc.with(|d| collect_slots(d)).to_string();
+        if slots != self.slots {
+            if slots != "[]" || !self.slots.is_empty() {
+                self.sh.event("slots", serde_json::from_str(&slots).unwrap_or_default(), EventKind::Status);
+            }
+            self.slots = slots;
+        }
         let view = Arc::new(View { width: w, height, scale, cut, strips, links });
         self.painted_once = true;
         let took = ms(t0);
         {
             let mut o = self.sh.out();
+            // The styles, scripts and pictures it has read since: a change in any of them starts the view again.
+            for f in self.sandbox.read_files() {
+                if !o.watched.iter().any(|(p, _)| *p == f) {
+                    if let Ok(m) = std::fs::metadata(&f).and_then(|m| m.modified()) {
+                        o.watched.push((f, m));
+                    }
+                }
+            }
             // A paint the frame thread never took: what it dropped is still to be dropped, and its textures are out of date.
             let (before, mut dropped) = match o.painted.take() {
                 Some(p) => (p.reshaped, [p.dropped, dropped].concat()),
@@ -740,7 +795,8 @@ impl Awake {
     /// The theme's variables as a `:root { --name: value }` rule in a style of the document's own.
     fn apply_theme_css(&mut self) {
         let theme = self.sh.theme.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut css = String::from(":root {");
+        // A slot is a block unless the page says otherwise (`:where` has no weight: any rule of the page wins).
+        let mut css = String::from(":where(pleamar-slot) { display: block; } :root {");
         if let Some(vars) = theme["vars"].as_object() {
             for (k, v) in vars {
                 let k: String = k.trim_start_matches('-').chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
@@ -859,6 +915,21 @@ pub fn collect_links(doc: &BaseDocument) -> Vec<Link> {
         }
     });
     links
+}
+
+/// The `<pleamar-slot id="x">` elements of the page and where each is, in document pixels: `[{id, x, y, width, height}]`.
+pub fn collect_slots(doc: &BaseDocument) -> serde_json::Value {
+    let mut out = Vec::new();
+    doc.visit(|_, node| {
+        let Some(e) = node.element_data() else { return };
+        if &*e.name.local != "pleamar-slot" {
+            return;
+        }
+        let id = e.attr(local_name!("id")).unwrap_or_default();
+        let (o, s) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+        out.push(serde_json::json!({ "id": id, "x": o.x, "y": o.y, "width": s.width, "height": s.height }));
+    });
+    serde_json::Value::Array(out)
 }
 
 fn coords(x: f32, y: f32) -> PointerCoords {
@@ -994,7 +1065,7 @@ mod tests {
         let html = format!("<body><p id='p'>idle</p><script>{script}</script></body>");
         std::thread::scope(|s| {
             s.spawn(|| {
-                let cfg = Cfg { name: "idle".into(), text: html.clone(), dir: std::env::temp_dir(), clear: false, system: false, fonts: FontContext::default(), limits: crate::html_js::Limits::for_view(false) };
+                let cfg = Cfg { name: "idle".into(), text: html.clone(), dir: std::env::temp_dir(), clear: false, system: false, fonts: FontContext::default(), limits: crate::html_js::Limits::for_view(false), grant: Grant::default(), dry: false };
                 let sh = Shared::new("idle", Box::new(|| {}));
                 let t0 = Instant::now();
                 let clock: Clock = Rc::new(move || t0.elapsed().as_secs_f64() * 1000.0);

@@ -51,7 +51,15 @@ pub fn check_file(file: &str, width: u32, seconds: f64, still: Option<&str>) -> 
     }
     let dir = path.parent().map(std::path::Path::to_owned).unwrap_or_default();
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
-    let cfg = Cfg { name: name.clone(), text: path.to_string_lossy().into_owned(), dir, clear: false, system: false, fonts: FontContext::default(), limits: Limits::for_view(false) };
+    // A page with pleamar's <meta> tags is a shell (`pleamar --html`): it is checked as it would run, a `system` view
+    // with the permissions its tags ask for. What it asks of the system is listed, and none of it is done.
+    let shell = super::shell::manifest::read(file).ok().filter(|m| m.declared);
+    let grant = match &shell {
+        Some(m) => super::shell::Grant { owner: m.name.clone(), permissions: m.permissions.clone(), system: true, view: "ui".into(), copy: 0, screen_name: String::new() },
+        None => super::shell::Grant::default(),
+    };
+    let system = shell.is_some();
+    let cfg = Cfg { name: name.clone(), text: path.to_string_lossy().into_owned(), dir, clear: shell.as_ref().is_some_and(|m| m.transparent), system, fonts: FontContext::default(), limits: Limits::for_view(system), grant, dry: true };
     // The time of the check is its own: a second of the document's life is as many steps as a second has frames.
     let now = Rc::new(Cell::new(0.0f64));
     let clock: Clock = {
@@ -93,6 +101,15 @@ pub fn check_file(file: &str, width: u32, seconds: f64, still: Option<&str>) -> 
     }
     for e in &errors {
         println!("  error      {e}");
+    }
+    if let Some(m) = &shell {
+        for n in &m.notes {
+            println!("  warning    {n}");
+        }
+        println!("  asks       {}", crate::permissions::describe(&m.permissions));
+        for w in sh.wanted.list.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            println!("  system     {w}");
+        }
     }
     for r in &refused {
         println!("  refused    {r}");

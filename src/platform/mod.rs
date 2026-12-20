@@ -1897,6 +1897,8 @@ mod capture;
 mod video;
 #[cfg(target_os = "linux")]
 pub use thumbnails::Frame as ThumbnailFrame;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use thumbnails::put_test_frame as put_thumbnail_frame;
 /// A frame kept in memory, by the name that `image … = from` was given: a
 /// live window's last one (`thumbnails:3`, `thumbnails.live`) or a frozen
 /// monitor (`capture:DP-1`, `capture.freeze`).

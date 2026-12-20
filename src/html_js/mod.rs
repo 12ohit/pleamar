@@ -22,7 +22,8 @@ pub mod view;
 mod check;
 mod doc;
 pub(crate) mod keys;
-mod sandbox;
+pub(crate) mod sandbox;
+pub mod shell;
 
 pub use check::check_cli;
 pub use doc::DocHandle;

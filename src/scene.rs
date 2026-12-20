@@ -3040,6 +3040,9 @@ pub struct HtmlInstr {
     pub target: (Expr, Expr, Expr, Expr),
     pub alpha: Expr,
     pub measure: Option<(PropId, PropId, PropId)>,
+    /// Which monitor's copy of the scene this is drawn in (`screens: each`): a live document has one view for each.
+    #[serde(default)]
+    pub copy: u32,
 }
 
 /// `Instr::Shader`'s, boxed: see there.
