@@ -21,6 +21,8 @@ pub struct Shown {
 pub struct Sight<'a> {
     pub shown: Vec<Shown>,
     pub texts_seen: &'a [SeenText],
+    /// The html documents drawn, with their elements.
+    pub documents: &'a [SeenDoc],
     /// By instruction: inside a group that is hidden, or in a copy whose
     /// monitor is not there. Its zones are not there either.
     pub gone: &'a dyn Fn(usize) -> bool,
@@ -53,6 +55,8 @@ pub enum Role {
     Window,
     /// Words drawn outside every zone: a title, a status line.
     Text,
+    /// An html document drawn in the scene (`image X = html from T`): its elements and its words are in `Node::document`.
+    Document,
 }
 
 impl Role {
@@ -69,8 +73,40 @@ impl Role {
             Role::Region => "region",
             Role::Window => "window",
             Role::Text => "text",
+            Role::Document => "document",
         }
     }
+}
+
+/// An element of an html document, where it is on the surface (logical pixels, from its corner).
+#[derive(Debug, Clone)]
+pub struct DocElement {
+    pub at: [f32; 4],
+    pub tag: String,
+    pub id: String,
+    pub classes: String,
+    pub text: String,
+}
+
+/// What the render knows of an html document that is drawn: where, its elements (as the scene shows them) and what it says.
+#[derive(Debug, Clone)]
+pub struct SeenDoc {
+    pub at: usize,
+    pub name: String,
+    pub live: bool,
+    /// What shows of it, in the scene's pixels.
+    pub bounds: [f32; 4],
+    pub text: String,
+    /// In the scene's pixels (`[x0, y0, x1, y1]`).
+    pub elements: Vec<DocElement>,
+}
+
+/// What a document node adds to the node: its words, as one block, and its elements.
+#[derive(Debug)]
+pub struct Doc {
+    pub live: bool,
+    pub text: String,
+    pub elements: Vec<DocElement>,
 }
 
 /// One thing to read or touch.
@@ -101,6 +137,8 @@ pub struct Node {
     pub inside: Option<usize>,
     /// Where its zone was written, `chat/ask.plm:42`, when that is known.
     pub source: Option<String>,
+    /// An html document's elements and words.
+    pub document: Option<Box<Doc>>,
 }
 
 /// One surface or popup, with what it holds.
@@ -429,6 +467,7 @@ pub fn describe(scene: &Scene, c: Ctx, texts: &[String], sight: &Sight) -> Vec<P
                 at: [zb[0] - b[0], zb[1] - b[1], zb[2] - zb[0], zb[3] - zb[1]],
                 inside: None,
                 source: scene.source(z),
+                document: None,
             });
         }
         // And the words that are no zone's: a title, a status line. Read, not touched.
@@ -450,6 +489,40 @@ pub fn describe(scene: &Scene, c: Ctx, texts: &[String], sight: &Sight) -> Vec<P
                 at: [t.bounds[0] - b[0], t.bounds[1] - b[1], t.bounds[2] - t.bounds[0], t.bounds[3] - t.bounds[1]],
                 inside: None,
                 source: None,
+                document: None,
+            });
+        }
+        // The html documents drawn here: what they are made of, where each piece is (by the surface's own pixels).
+        for d in sight.documents {
+            let (x, y) = centre(d.bounds);
+            if !inside(b, x, y) || (sight.gone)(d.at) {
+                continue;
+            }
+            let rel = |r: [f32; 4]| [r[0] - b[0], r[1] - b[1], r[2] - r[0], r[3] - r[1]];
+            let words: String = d.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let label = if words.chars().count() > 80 { words.chars().take(79).collect::<String>() + "…" } else { words };
+            nodes.push(Node {
+                zone: usize::MAX,
+                order: d.at,
+                name: crate::scene::intern(&d.name),
+                role: Role::Document,
+                label,
+                value: None,
+                inactive: false,
+                covered_by: None,
+                checked: None,
+                selected: None,
+                off_view: false,
+                persons: false,
+                secret: false,
+                at: rel(d.bounds),
+                inside: None,
+                source: None,
+                document: Some(Box::new(Doc {
+                    live: d.live,
+                    text: d.text.clone(),
+                    elements: d.elements.iter().map(|e| DocElement { at: rel(e.at), ..e.clone() }).collect(),
+                })),
             });
         }
         // As written: a status line under the button that changes it.
@@ -1313,6 +1386,22 @@ pub fn to_text(parts: &[Part]) -> String {
                 line.push_str("  · a person's");
             }
             let _ = writeln!(out, "{line}  at {},{} {}×{}", round(n.at[0]), round(n.at[1]), round(n.at[2]), round(n.at[3]));
+            if let Some(d) = &n.document {
+                for e in d.elements.iter().take(60) {
+                    let mut who = format!("<{}", e.tag);
+                    if !e.id.is_empty() {
+                        let _ = write!(who, " id={}", e.id);
+                    }
+                    if !e.classes.is_empty() {
+                        let _ = write!(who, " class=\"{}\"", e.classes);
+                    }
+                    who.push('>');
+                    let _ = writeln!(out, "{}{}{}  at {},{} {}×{}", "  ".repeat(depth + 2), who, if e.text.is_empty() { String::new() } else { format!("  «{}»", e.text) }, round(e.at[0]), round(e.at[1]), round(e.at[2]), round(e.at[3]));
+                }
+                if d.elements.len() > 60 {
+                    let _ = writeln!(out, "{}… {} more (describe json has them all)", "  ".repeat(depth + 2), d.elements.len() - 60);
+                }
+            }
         };
         // Depth first, in the order they were written.
         fn walk(nodes: &[Node], parent: Option<usize>, depth: usize, write: &mut dyn FnMut(&Node, usize)) {
@@ -1374,6 +1463,28 @@ pub fn to_json(parts: &[Part]) -> String {
         if let Some(at) = &n.source {
             v["at"] = at.clone().into();
         }
+        if let Some(d) = &n.document {
+            v["live"] = d.live.into();
+            v["text"] = d.text.clone().into();
+            v["elements"] = d
+                .elements
+                .iter()
+                .map(|e| {
+                    let mut o = serde_json::json!({ "tag": e.tag, "box": [round(e.at[0]), round(e.at[1]), round(e.at[2]), round(e.at[3])] });
+                    if !e.id.is_empty() {
+                        o["id"] = e.id.clone().into();
+                    }
+                    if !e.classes.is_empty() {
+                        o["classes"] = e.classes.split(' ').collect::<Vec<_>>().into();
+                    }
+                    if !e.text.is_empty() {
+                        o["text"] = e.text.clone().into();
+                    }
+                    o
+                })
+                .collect::<Vec<_>>()
+                .into();
+        }
         let inner: Vec<serde_json::Value> = (0..nodes.len()).filter(|j| nodes[*j].inside == Some(i)).map(|j| node(nodes, j)).collect();
         if !inner.is_empty() {
             v["children"] = inner.into();
@@ -1420,7 +1531,7 @@ mod tests {
             .map(|(k, s)| Shown { surface: k, popup: None, bounds: [s.origin.0, s.origin.1, s.origin.0 + s.width as f32, s.origin.1 + s.height as f32], scale: 1.0 })
             .collect();
         let never = |_: usize| false;
-        let sight = Sight { shown, texts_seen: seen, gone: &never, rank: None, zones: None, index: None, person: false };
+        let sight = Sight { shown, texts_seen: seen, documents: &[], gone: &never, rank: None, zones: None, index: None, person: false };
         describe(&scene, Ctx { props: &props, facts: &facts, seen: None }, &texts, &sight)
     }
 
@@ -1442,8 +1553,8 @@ mod tests {
             let boxes: Vec<Option<[f32; 4]>> = scene.zones.iter().zip(&live).map(|(z, l)| if *l { z.bounds(c) } else { None }).collect();
             let never = |_: usize| false;
             let shown = || scene.surfaces.iter().enumerate().map(|(k, s)| Shown { surface: k, popup: None, bounds: [s.origin.0, s.origin.1, s.origin.0 + s.width as f32, s.origin.1 + s.height as f32], scale: 1.0 }).collect();
-            let alone = describe(&scene, c, &texts, &Sight { shown: shown(), texts_seen: &[], gone: &never, rank: None, zones: None, index: None, person: false });
-            let given = describe(&scene, c, &texts, &Sight { shown: shown(), texts_seen: &[], gone: &never, rank: None, zones: Some((&live, &boxes)), index: Some(&index), person: false });
+            let alone = describe(&scene, c, &texts, &Sight { shown: shown(), texts_seen: &[], documents: &[], gone: &never, rank: None, zones: None, index: None, person: false });
+            let given = describe(&scene, c, &texts, &Sight { shown: shown(), texts_seen: &[], documents: &[], gone: &never, rank: None, zones: Some((&live, &boxes)), index: Some(&index), person: false });
             assert_eq!(to_text(&alone), to_text(&given));
             assert_eq!(to_json(&alone), to_json(&given));
         }
@@ -1516,7 +1627,7 @@ mod tests {
         let c = Ctx { props: &props, facts: &facts, seen: None };
         let shown = vec![Shown { surface: 0, popup: None, bounds: [0.0, 0.0, 400.0, 300.0], scale: 1.0 }];
         let never = |_: usize| false;
-        let sight = Sight { shown, texts_seen: &[], gone: &never, rank: None, zones: None, index: None, person: false };
+        let sight = Sight { shown, texts_seen: &[], documents: &[], gone: &never, rank: None, zones: None, index: None, person: false };
         let at = |n: &str| reach_point(&scene, c, locate(&scene, c, n, &sight).unwrap(), &sight);
         assert_eq!(at("knob.1"), Ok(Some((100.0, 100.0))));
         assert!(at("delete").unwrap_err().contains("a person's hand"));
@@ -1734,7 +1845,7 @@ mod tests {
         let boxes: Vec<Option<[f32; 4]>> = scene.zones.iter().map(|z| if z.active.is_true(c) { z.bounds(c) } else { None }).collect();
         let shown = scene.surfaces.iter().enumerate().map(|(k, s)| Shown { surface: k, popup: None, bounds: [s.origin.0, s.origin.1, s.origin.0 + s.width as f32, s.origin.1 + s.height as f32], scale: 1.0 }).collect();
         let never = |_: usize| false;
-        let parts = describe(&scene, c, &texts, &Sight { shown, texts_seen: &[], gone: &never, rank: None, zones: None, index: None, person: false });
+        let parts = describe(&scene, c, &texts, &Sight { shown, texts_seen: &[], documents: &[], gone: &never, rank: None, zones: None, index: None, person: false });
         let off = |n: &str| node(&parts, n).unwrap_or_else(|| panic!("{n} is not told")).off_view;
         for k in 0..10 {
             let (card, cross) = (format!("iz.{k}"), format!("ix.{k}"));

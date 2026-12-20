@@ -271,11 +271,16 @@ mod reader {
             Role::Region => accesskit::Role::Group,
             Role::Window => accesskit::Role::Window,
             Role::Text => accesskit::Role::Label,
+            Role::Document => accesskit::Role::Document,
         };
         let mut node = Node::new(role);
         // Words drawn on their own are a label's text: AccessKit reads that from its value.
         if n.role == Role::Text {
             node.set_value(n.label.as_str());
+        } else if let Some(d) = &n.document {
+            // A document says all its words, as one block: for a reader the page is its text.
+            node.set_label(n.name);
+            node.set_value(d.text.as_str());
         } else if !n.label.is_empty() {
             node.set_label(n.label.as_str());
         }
@@ -343,7 +348,7 @@ mod tests {
         let texts: Vec<String> = scene.texts.iter().map(|t| t.1.clone()).collect();
         let shown = scene.surfaces.iter().enumerate().map(|(k, s)| Shown { surface: k, popup: None, bounds: [s.origin.0, s.origin.1, s.origin.0 + s.width as f32, s.origin.1 + s.height as f32], scale: 1.0 }).collect();
         let never = |_: usize| false;
-        let sight = Sight { shown, texts_seen: &[], gone: &never, rank: None, zones: None, index: None, person: true };
+        let sight = Sight { shown, texts_seen: &[], documents: &[], gone: &never, rank: None, zones: None, index: None, person: true };
         describe(&scene, Ctx { props: &props, facts: &facts, seen: None }, &texts, &sight)
     }
 
