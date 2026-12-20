@@ -166,7 +166,7 @@ fn clean(scene: &str) {
 #[test]
 fn the_live_scenes_check() {
     let dir = sandbox_home("scenes");
-    for scene in ["tests/html-live-counter.plm", "tests/html-live-loop.plm", "tests/html-live-post.plm"] {
+    for scene in ["tests/html-live-counter.plm", "tests/html-live-loop.plm", "tests/html-live-post.plm", "tests/html-live-tick.plm"] {
         let done = pleamar(&dir, &[]).arg("--check").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(scene)).output().unwrap();
         assert!(done.status.success(), "{scene} did not check: {}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
     }
@@ -187,6 +187,24 @@ fn a_live_counter_counts_a_simulated_click() {
     let last = rows.last().expect("--record printed its rows");
     assert_eq!(last[1].trim().parse::<f32>().unwrap(), 2.0, "two presses on the button were counted, the third was beside it: {last:?}\n{log}");
     assert!(frames.len() > 10, "the film has frames");
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_page_changed_by_its_timer_changes_the_scene() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // Nobody touches it: only its own `setInterval` changes the page, every 200 ms. A view painted again in its
+    // place once went to the card and was never shown (the scene kept the frame before).
+    let scene = "tests/html-live-tick.plm";
+    let (_, frames, log) = film(scene, "0,0@100", "2", "seen", &[]);
+    assert!(frames.len() >= 100, "the film has frames: {}", frames.len());
+    let read = |i: usize| std::fs::read(&frames[i]).unwrap();
+    let pictures: std::collections::HashSet<Vec<u8>> = (30..frames.len()).step_by(6).map(read).collect();
+    clean(scene);
+    assert!(pictures.len() >= 4, "the page's timer changed what the scene shows ({} different pictures)\n{log}", pictures.len());
 }
 
 #[test]

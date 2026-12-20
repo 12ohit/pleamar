@@ -290,6 +290,7 @@ pub fn take(taken: &mut HtmlTaken) {
                 taken.uploads.extend(p.pixels);
                 taken.dropped.extend(p.dropped);
                 taken.reshaped |= p.reshaped;
+                taken.repainted |= !p.reshaped;
             }
             for ev in o.events.drain(..) {
                 taken.live_events.push((e.name.clone(), ev));

@@ -81,6 +81,9 @@ pub struct Taken {
     pub uploads: Vec<(u32, (u32, u32), Vec<u8>)>,
     pub dropped: Vec<u32>,
     pub reshaped: bool,
+    /// A live document painted again over the textures it already had: what is drawn is the same, the pixels are
+    /// not, so the frame before says nothing (the render takes it as an upload over something in use).
+    pub repainted: bool,
     /// What the live documents said since the last round: the image's name and the event.
     #[cfg(feature = "html-js")]
     pub live_events: Vec<(String, crate::html_js::live::LiveEvent)>,

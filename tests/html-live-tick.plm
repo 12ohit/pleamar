@@ -1,0 +1,11 @@
+// expect: ok
+language 0.17
+// A live document changed by its own timer, with nobody touching it: the scene's picture has to change with it
+// (a view painted again over the textures it had is an upload over something in use: tests/html_live.rs).
+scene LiveTick {
+    surface { size: 300, 160 }
+    text page = "<body style='margin:0;font:40px monospace;background:#fff'><div id='n'>0</div><script>let k = 0; setInterval(function () { k++; document.getElementById('n').textContent = String(k); document.body.style.background = k % 2 ? '#f4c430' : '#5ab4e0'; }, 200);</script></body>"
+    image tick = html from page live
+    box { from: 0, 0; size: 300, 160; color: #202428 }
+    image tick { at: 10, 10; size: 280, 140 }
+}

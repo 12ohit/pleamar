@@ -7291,7 +7291,8 @@ pub fn run(
         // atlas, any letter; a live picture painted again in its place. Then the frame before says
         // nothing. A letter or a picture put in free room changes nothing already drawn: what asked
         // for it was put together again above, and differs.
-        let over = letters.take_over();
+        // (A live document painted again in its place is such an upload too.)
+        let over = letters.take_over() | documents.repainted;
         if over {
             previous.forget();
         }
