@@ -166,7 +166,7 @@ fn clean(scene: &str) {
 #[test]
 fn the_live_scenes_check() {
     let dir = sandbox_home("scenes");
-    for scene in ["tests/html-live-counter.plm", "tests/html-live-loop.plm", "tests/html-live-post.plm", "tests/html-live-tick.plm", "tests/html-live-input.plm", "tests/html-live-style.plm"] {
+    for scene in ["tests/html-live-counter.plm", "tests/html-live-loop.plm", "tests/html-live-post.plm", "tests/html-live-tick.plm", "tests/html-live-input.plm", "tests/html-live-style.plm", "tests/html-live-sleep.plm"] {
         let done = pleamar(&dir, &[]).arg("--check").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(scene)).output().unwrap();
         assert!(done.status.success(), "{scene} did not check: {}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
     }
@@ -253,4 +253,28 @@ fn typing_in_a_field_of_the_page_reaches_its_value() {
     let (length, total, area) = (last[1].trim().parse::<f32>().unwrap(), last[2].trim().parse::<f32>().unwrap(), last[3].trim().parse::<f32>().unwrap());
     // «hell» is 104 + 101 + 108 + 108 = 421.
     assert_eq!((length, total, area), (4.0, 421.0, 2.0), "the field says what was typed in it (hello, then Backspace), the text area what was typed in it (ab): {last:?}\n{log}");
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_view_scrolled_far_away_sleeps_deeply_and_wakes_with_its_state_and_what_was_said() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // The page counts how many times it was made (in `pleamar.state`). It is scrolled out of sight at 1 s, and well
+    // away from it at 4 s (the end of the scroll), when the logic says three things to it; sleep times are short (0.3 s,
+    // deep at 0.8 s), so the view is in deep sleep by then. Scrolled back at 6 s: made again, its state back (2), the three things in order.
+    let scene = "tests/html-live-sleep.plm";
+    let mouse = "150,100@300 wheel-@1000 wheel-@1150 wheel-@1300 wheel-@1450 wheel-@4000 wheel-@4150 wheel-@4300 wheel-@4450 wheel+@6000 wheel+@6150 wheel+@6300 wheel+@6450 wheel+@6600 wheel+@6750 wheel+@6900 wheel+@7050";
+    let (rows, frames, log) = film(scene, mouse, "9", "boots_n,got_n,got_sum", &[("PLEAMAR_LIVE_SLEEP", "0.3"), ("PLEAMAR_LIVE_DEEP", "0.8"), ("PLEAMAR_LIVE_LOG", "1")]);
+    let last = rows.last().expect("--record printed its rows");
+    let v = |i: usize| last[i].trim().parse::<f32>().unwrap();
+    assert_eq!((v(1), v(2), v(3)), (2.0, 3.0, 123.0), "made twice (its state came back), three messages heard in order: {last:?}\n{log}");
+    assert!(log.contains("c: deep sleep") && log.contains("c: awake (deep sleep)"), "it went to deep sleep and woke from it: {log}");
+    // It was not left blank: the last frame shows its blue page where the scene scrolled back to it (the scroll ends a little short of the top).
+    let png = image::open(frames.last().unwrap()).unwrap().to_rgb8();
+    let px = png.get_pixel(150, 50);
+    assert!(px[2] > px[0] + 40, "the page is drawn at the top of the scene (blue over red): {px:?}");
+    clean(scene);
 }

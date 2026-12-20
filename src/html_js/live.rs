@@ -90,6 +90,9 @@ pub enum Msg {
     Suspend,
     /// Make them again, from the state kept.
     Resume,
+    /// Deep sleep: a view that is already down lets its thread go too. What it keeps for the next waking (what the
+    /// scene said meanwhile, the css of `style:`) it leaves in `Shared::handoff`.
+    Deep,
     /// `--describe`: the elements and the words of the document, answered on the channel.
     Elements(Sender<(Vec<crate::html::ElementInfo>, String)>),
     /// What is seen of the picture changed (`Shared::visible`): what was left unpainted out of sight may be wanted.
@@ -183,6 +186,11 @@ pub struct Shared {
     pub theme: Mutex<serde_json::Value>,
     /// What survives a sleep: the pages the view paints into and how it was laid out when it was last painted.
     pub keep: Mutex<Keep>,
+    /// The last picture of a view that went to sleep, compressed: what is shown at its place once the card has let go
+    /// of its textures, until the view is up again and paints.
+    pub still: Mutex<Option<Still>>,
+    /// What a view's thread leaves when it ends in a deep sleep, for the thread of its waking.
+    pub handoff: Mutex<Option<super::view::Handoff>>,
     /// Told when something is ready for the frame thread to take (a paint, an event).
     pub wake_render: Box<dyn Fn() + Send + Sync>,
     /// The thread is working on messages (the film waits for it to be done).
@@ -208,6 +216,8 @@ impl Shared {
             state: Mutex::new(serde_json::Value::Null),
             theme: Mutex::new(serde_json::json!({ "scheme": "light", "vars": {} })),
             keep: Mutex::new(Keep::default()),
+            still: Mutex::new(None),
+            handoff: Mutex::new(None),
             wake_render,
             idle: AtomicBool::new(true),
             visible: Mutex::new(None),
@@ -251,6 +261,33 @@ impl Shared {
 pub struct Keep {
     pub pages: Vec<u32>,
     pub shape: Option<(u32, u32, f32)>,
+}
+
+/// The picture a view had when it went to sleep, each strip a PNG (deflate, fast): a few KB for a page that is mostly
+/// flat colour. Decoded into the textures the view had when it is seen again before it has painted.
+pub struct Still {
+    /// Per strip: its page, its size (width, rows) and the PNG.
+    pub strips: Vec<(u32, (u32, u32), Vec<u8>)>,
+}
+
+/// More than this of a still and it is not kept (the place shows nothing until the view paints).
+const MOST_STILL: usize = 512 << 10;
+
+impl Still {
+    pub fn bytes(&self) -> usize {
+        self.strips.iter().map(|s| s.2.len()).sum()
+    }
+
+    /// The pixels of each strip, as the card takes them.
+    pub fn decode(&self) -> Vec<(u32, (u32, u32), Vec<u8>)> {
+        self.strips
+            .iter()
+            .filter_map(|(page, size, png)| {
+                let im = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.into_rgba8();
+                (im.dimensions() == *size).then(|| (*page, *size, im.into_raw()))
+            })
+            .collect()
+    }
 }
 
 /// What a view is made from.
@@ -948,6 +985,47 @@ impl Awake {
         true
     }
 
+    /// The page is about to be put down (it has not been seen for a while): `pleamar.on("sleep", …)` is its last
+    /// word, the time to put into `pleamar.state` what it wants back (its variables go with the engine).
+    pub fn going_to_sleep(&mut self) {
+        self.deliver("sleep", serde_json::Value::Null);
+    }
+
+    /// The picture as it is now, whole and compressed, for the place to show while the view is down and the card has
+    /// let go of its textures. `None` if it was never painted, was stopped, or comes out too big to keep.
+    pub fn still(&mut self) -> Option<Still> {
+        if !self.painted_once || self.stopped.is_some() {
+            return None;
+        }
+        let (pages, shape) = {
+            let k = self.sh.keep.lock().unwrap_or_else(|e| e.into_inner());
+            (k.pages.clone(), k.shape?)
+        };
+        let (w, height, scale) = shape;
+        let (clear, ts) = (self.cfg.clear, self.timestamp());
+        self.doc.with(|d| d.resolve_frame(ts));
+        let mut strips = Vec::new();
+        let mut top = 0;
+        let mut total = 0;
+        for page in pages {
+            if top >= height {
+                break;
+            }
+            let rows = STRIP_ROWS.min(height - top);
+            let rgba = self.doc.with(|d| self.painter.region(d, [0, top, w, top + rows], scale, clear));
+            let mut png = Vec::new();
+            let enc = image::codecs::png::PngEncoder::new_with_quality(&mut png, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub);
+            image::ImageEncoder::write_image(enc, &rgba, w, rows, image::ExtendedColorType::Rgba8).ok()?;
+            total += png.len();
+            if total > MOST_STILL {
+                return None;
+            }
+            strips.push((page, (w, rows), png));
+            top += rows;
+        }
+        Some(Still { strips })
+    }
+
     /// What to do after anything: timers due, a paint if one is wanted and it is time. Returns when to be woken next
     /// (in the view's clock), if ever.
     pub fn settle(&mut self) -> Option<f64> {
@@ -1317,6 +1395,8 @@ fn wheel(x: f32, y: f32, dx: f32, dy: f32) -> BlitzWheelEvent {
 pub enum Exit {
     Quit,
     Suspend,
+    /// Down, and the thread with it (it was already awake again by a reload when the deep sleep came).
+    Deep,
     Reload,
 }
 
@@ -1345,6 +1425,7 @@ pub fn run(a: &mut Awake, rx: &Receiver<Msg>, virtual_clock: bool) -> Exit {
             None => {}
             Some(Msg::Quit) => return Exit::Quit,
             Some(Msg::Suspend) => return Exit::Suspend,
+            Some(Msg::Deep) => return Exit::Deep,
             Some(Msg::Reload) => return Exit::Reload,
             Some(Msg::Restart) => {
                 if a.stopped.is_some() {

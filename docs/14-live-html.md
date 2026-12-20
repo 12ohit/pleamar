@@ -15,11 +15,28 @@ Without `live` nothing changes: no scripts, nothing from the network. Words afte
 
 Each live image is **one thread** that holds the document and its JavaScript engine (QuickJS) together; the frame thread only gets the finished texture. So a page can never make a frame late: it can only be late itself.
 
-- **Created** when the scene first draws it; **asleep** (0 % CPU, memory kept) after 3 s without being seen, awake again when seen; **ended** after a minute of not being asked for. At most 8 are awake at once (`PLEAMAR_LIVE_VIEWS`); the oldest unseen sleeps first.
+- **Created** when the scene first draws it; **asleep** after a few seconds without being seen, awake again when seen; **ended** after ten minutes of not being asked for. At most 8 are awake at once (`PLEAMAR_LIVE_VIEWS`); the oldest unseen sleeps first. How a view sleeps, and what it loses, is under [Lifecycle](#lifecycle).
 - **Hot reload**: when a `file:` the page was made from changes on disk, or the text changes, the view is made again.
 - **Painted only when something changed** (a mutation, a focus, an animation), at most once per frame, into strips of 4096 rows like a static document.
 - **Painted in parts**: Blitz has no damage of its own for painting, so the view compares the document with what it was at the last paint (every node: its attributes, text, computed style, box, and the shadows and outlines it bleeds out) and paints only the rectangles that differ, only what is on the screen (plus a margin), and uploads only those sub-rectangles to the texture. Anything it cannot follow — a scroll, a selection, a new style sheet, a different scale, a transform, filter, `position: fixed|sticky`, a canvas, an image still loading — repaints everything: it is never wrong, sometimes wide. What was out of sight is painted when it comes into sight. `PLEAMAR_HTML_PAINT=full` paints the whole document each time (to compare, or as an escape hatch). Not followed (it paints whole, assuming nothing): `mix-blend-mode`, `clip-path` and `mask` that reach beyond the box.
 - **Timers**: every callback that is due runs as a task of its own with its own budget (up to 200 in a round), so one slow callback is cut alone, and what the ones before it did to the page stays.
+
+## Lifecycle
+
+A view costs what it is doing: one nobody sees costs almost nothing, so a chat with twenty live pieces costs about what twenty native ones do. *Seen* means drawn on the screen this frame: a view in a row the list does not stamp (scrolled far away), under another thing, or not drawn at all (`opacity: 0`) is not seen.
+
+| stage | when | what is there | what is not |
+| --- | --- | --- | --- |
+| **awake** | seen | everything: the document, the engine, the thread, the textures | |
+| **light sleep** | unseen for 3 s (`PLEAMAR_LIVE_SLEEP`, seconds) | the thread (waiting), the card's textures, `pleamar.state`, what the scene says meanwhile, a still | the document and the engine: **0 % CPU**, no timers, the page's variables |
+| **deep sleep** | unseen for 12 s (`PLEAMAR_LIVE_DEEP`, seconds; `off`: never) | the source (or its file's name), `pleamar.state`, what the scene says meanwhile (64 messages / 4 MB, see below), the theme, the `style:`, the still (compressed: a few KB, never over 512 KB; a page whose picture does not fit leaves none) | the thread and its heap, the textures of the card, the pictures in memory |
+| **ended** | not asked for, 10 min (`PLEAMAR_LIVE_END`, seconds) | nothing | its `pleamar.state` too |
+
+**Waking.** A view seen again is made again from its source (the bytecode cache helps): the document and the scripts run as at the first time, then `ready` or `resume` is told to the scene, then **`pleamar.on("wake", fn)`** (`{ deep: true|false }`; not at the first start), then what the scene said while it slept, in order. The page asks `pleamar.state.get()` for what it kept. Until the view paints, the place shows what it showed: light sleep keeps the card's textures, deep sleep puts the still back (decoded from its few KB) into them, so nothing flashes or moves: the view keeps its last size. (A deep view that comes into sight is one frame without its picture before the still is there, the round it takes to see that it is seen.)
+
+**What a page loses** while it sleeps, light or deep: every variable that is only in memory, its timers and animation frames, an open `fetch`, `WebSocket`, `EventSource` or program of `pleamar.spawn` (`system` pages: they end with the document), the scroll of its own boxes and the focus. What it keeps: what it put in `pleamar.state.set(obj)`, what is in its files, and what the scene gives it again (`ready` / `resume` / `pleamar.on("wake")`). **`pleamar.on("sleep", fn)`** is told just before the document is put down: the page's last chance to write its state (`pleamar.state.set`) or to leave its picture as it wants the still to show it (the still is made right after).
+
+The stages are kept by the frame thread, with no clock but the one of the scene (a film's is virtual). `PLEAMAR_LIVE_LOG=1` says each change of stage in the log. A page that must not lose its memory when it is unseen should not be a `live` image in a list that scrolls: it is a window of its own.
 
 ## Budgets
 
@@ -42,7 +59,9 @@ From the page:
 ```js
 pleamar.emit("counted", n);        // → on("html:NAME", fn(event, data)) in Luau, and `event counted` in the scene's rules
 pleamar.on("pong", v => …);        // ← html.post("NAME", "pong", v) from Luau
-pleamar.state.get() / .set(obj)    // a small value kept while the scene runs
+pleamar.state.get() / .set(obj)    // a small value kept while the scene runs (and through a sleep)
+pleamar.on("sleep", fn)            // the page is about to be put down: write the state
+pleamar.on("wake", fn)             // made again after a sleep ({ deep })
 pleamar.theme                      // { scheme, vars } as the scene gave it with html.theme
 ```
 
@@ -70,7 +89,7 @@ The keys that type reach `<input>` and `<textarea>` as Blitz takes them (the fie
 
 ## Messages while it sleeps
 
-What the scene says with `html.post` to a view that is asleep is kept, in order, and given when it wakes (after `ready`). At most 64 messages and 4 MB per view: past that the oldest are let go, and the view is told with a warning in its log («N messages of the scene were let go while the view slept»). `html.theme` is kept as the last one only.
+What the scene says with `html.post` to a view that is asleep (light or deep) is kept, in order, and given when it wakes (after `ready` and `wake`). At most 64 messages and 4 MB per view: past that the oldest are let go, and the view is told with a warning in its log («N messages of the scene were let go while the view slept»). `html.theme` is kept as the last one only.
 
 ## `--describe`
 
