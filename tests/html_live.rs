@@ -83,6 +83,39 @@ fn a_script_that_never_ends_is_cut_and_the_check_ends() {
     assert!(said.contains("interrupt") || said.contains("cut") || said.contains("stopped"), "the cut is said: {said}");
 }
 
+/// `--check-html` for `seconds` seconds on a page, with a patience that cuts a loop quickly.
+fn check_page_for(name: &str, html: &str, seconds: &str) -> (Output, String) {
+    let dir = sandbox_home(name);
+    let site = dir.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    let file = site.join("page.html");
+    std::fs::write(&file, html).unwrap();
+    let done = pleamar(&dir, &[("PLEAMAR_HTML_PATIENCE", "80")]).arg("--check-html").arg(&file).args(["--seconds", seconds]).output().expect("pleamar runs");
+    let said = format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+    (done, said)
+}
+
+#[test]
+fn a_cut_interval_comes_back_and_three_cuts_in_a_row_stop_the_view() {
+    // The interval is slower than the retry after a cut (50 ms): looking at the timers where none is due must not
+    // count as a good task, or the page would be cut for ever. A timer of the page that is not at fault still runs.
+    let (_, said) = check_page_for("cut-interval", "<body><p id='p'>a</p><script>setInterval(function () { while (true) {} }, 300); setTimeout(function () { pleamar.emit('fine', 1); }, 350);</script></body>", "3");
+    assert!(said.contains("stopped after 3 cuts in a row"), "the view is stopped: {said}");
+    assert!(said.contains("fine"), "the other timer ran: {said}");
+}
+
+#[test]
+fn a_cut_one_shot_and_the_timers_due_with_it_are_not_lost() {
+    let (_, said) = check_page_for(
+        "cut-oneshot",
+        "<body><p id='p'>a</p><script>var first = true; setTimeout(function () { if (first) { first = false; while (true) {} } pleamar.emit('back', 1); }, 100); setTimeout(function () { pleamar.emit('second', 1); }, 100);</script></body>",
+        "2",
+    );
+    assert!(said.contains("back") && said.contains("second"), "the cut one-shot came back and the one due with it ran: {said}");
+    assert!(!said.contains("stopped"), "one cut does not stop the view: {said}");
+}
+
 #[test]
 fn a_file_outside_the_documents_folder_is_refused() {
     let (done, said, dir) = check_page(

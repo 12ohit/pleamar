@@ -1,0 +1,5 @@
+body
+ h1 "Stepper"
+ button#m "-"
+ span#v "3"
+ button#p "+"

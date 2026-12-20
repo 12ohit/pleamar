@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>07-drag</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+#area{position:relative;width:400px;height:220px;border:2px dashed #94a3b8;background:#f8fafc} #box{position:absolute;left:20px;top:20px;width:60px;height:60px;background:#f59e0b;border-radius:8px} #pos{margin-top:8px;font-family:monospace}
+</style></head><body>
+<h1>Drag</h1><div id="area"><div id="box"></div></div><div id="pos">20,20</div>
+<script>
+var box=document.getElementById('box'),pos=document.getElementById('pos'),drag=null;
+box.addEventListener('pointerdown',function(e){drag={x:e.clientX-box.offsetLeft,y:e.clientY-box.offsetTop}});
+document.addEventListener('pointermove',function(e){if(!drag)return;var x=e.clientX-drag.x,y=e.clientY-drag.y;box.style.left=x+'px';box.style.top=y+'px';pos.textContent=Math.round(x)+','+Math.round(y)});
+document.addEventListener('pointerup',function(){drag=null});
+</script></body></html>

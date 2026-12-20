@@ -1,0 +1,12 @@
+body
+ h1 "Accordion"
+ div#acc
+  div.item
+   div.hd "First"
+   div.bd HIDDEN "Body of first"
+  div.item.open
+   div.hd "Second"
+   div.bd "Body of second"
+  div.item
+   div.hd "Third"
+   div.bd HIDDEN "Body of third"

@@ -1,0 +1,9 @@
+body
+ h1 "Tabs"
+ div.tabs
+  button "One"
+  button "Two"
+  button.on "Three"
+ div#a.panel HIDDEN "Panel one"
+ div#b.panel HIDDEN "Panel two"
+ div#c.on.panel "Panel three"

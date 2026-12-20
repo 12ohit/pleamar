@@ -30,12 +30,23 @@ pub use doc::DocHandle;
 /// How a task of JavaScript ended badly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultKind {
-    /// An exception of the script's own (a mistake in it, a `throw`): reported with its line, the view lives on.
-    Error,
-    /// Cut for taking longer than its patience (`while (true) {}`): counts as a cut.
+    /// The host's interrupt handler cut it (its time budget ran out, `while (true) {}`): not catchable by the page,
+    /// counts as a cut.
     Interrupted,
-    /// Cut for going past the memory it may use: counts as a cut.
-    Memory,
+    /// The heap limit of the runtime was hit: counts as a cut.
+    OutOfMemory,
+    /// An error the page threw and nothing caught (a mistake of the script's own, a `throw`): reported with its line,
+    /// the view lives on.
+    Exception,
+    /// The layer itself failed (a bug in it, or a document that is gone).
+    Host,
+}
+
+impl FaultKind {
+    /// A cut that ends the task (the page cannot catch it): the task is taken back and counts toward the stop.
+    pub fn is_cut(self) -> bool {
+        matches!(self, FaultKind::Interrupted | FaultKind::OutOfMemory)
+    }
 }
 
 /// What a task of JavaScript failed with: what it said and where.
@@ -43,6 +54,8 @@ pub enum FaultKind {
 pub struct JsFault {
     pub kind: FaultKind,
     pub message: String,
+    /// `name (file:line:col)` frames, when the engine gave a stack.
+    pub stack: Option<String>,
     /// The line of the script it was on, if the engine said.
     pub line: Option<u32>,
     /// Which script (`inline#0`, `app.js`).
@@ -51,7 +64,12 @@ pub struct JsFault {
 
 impl JsFault {
     pub fn new(kind: FaultKind, message: impl Into<String>) -> JsFault {
-        JsFault { kind, message: message.into(), line: None, file: None }
+        JsFault { kind, message: message.into(), stack: None, line: None, file: None }
+    }
+
+    /// The layer failed itself.
+    pub(crate) fn host(message: impl Into<String>) -> JsFault {
+        JsFault::new(FaultKind::Host, message)
     }
 
     /// A fault from what the engine said: its message tells a cut from a mistake.
@@ -60,11 +78,11 @@ impl JsFault {
         let kind = if message.contains("interrupted") {
             FaultKind::Interrupted
         } else if message.contains("out of memory") {
-            FaultKind::Memory
+            FaultKind::OutOfMemory
         } else {
-            FaultKind::Error
+            FaultKind::Exception
         };
-        JsFault { kind, message, line, file }
+        JsFault { kind, message, stack: None, line, file }
     }
 
     /// `file:line: message`, as a mistake of a script is told.
@@ -78,44 +96,30 @@ impl JsFault {
     }
 }
 
+impl std::fmt::Display for JsFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)?;
+        if let Some(l) = self.line {
+            write!(f, " (line {l})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for JsFault {}
+
 impl From<rquickjs::Error> for JsFault {
     fn from(e: rquickjs::Error) -> JsFault {
         JsFault::from_message(e.to_string(), None, None)
     }
 }
 
-/// What a failed call into the engine was, with the line of the script it happened on (read from the exception's
-/// own stack: `at f (file.js:12:5)`), told by `file` if the stack names none. To be called right when the call
-/// failed, in the same `ctx.with`, since it takes the pending exception out of the engine.
-pub fn fault(ctx: &rquickjs::Ctx<'_>, e: rquickjs::Error, file: &str) -> JsFault {
-    if !matches!(e, rquickjs::Error::Exception) {
-        let mut f = JsFault::from(e);
-        f.file = Some(file.to_owned());
-        return f;
-    }
-    let caught = ctx.catch();
-    let (message, stack) = match caught.as_exception() {
-        Some(x) => (x.message().unwrap_or_default(), x.stack().unwrap_or_default()),
-        None => (caught.as_string().and_then(|s| s.to_string().ok()).unwrap_or_else(|| "an exception that is not an error".to_owned()), String::new()),
-    };
-    // The first frame that has a line: `    at <eval> (app.js:12:5)` or `    at app.js:12:5`.
-    let at = stack.lines().find_map(|l| {
-        let t = l.trim().strip_prefix("at ")?;
-        let spot = t.rsplit_once('(').map_or(t, |(_, r)| r).trim_end_matches(')');
-        let mut parts = spot.rsplitn(3, ':');
-        let _col = parts.next()?;
-        let line: u32 = parts.next()?.parse().ok()?;
-        Some((parts.next().unwrap_or("").to_owned(), line))
-    });
-    let mut f = JsFault::from_message(message, at.as_ref().map(|a| a.1), None);
-    f.file = Some(at.filter(|a| !a.0.is_empty() && a.0 != "<eval>").map_or_else(|| file.to_owned(), |a| a.0));
-    f
-}
-
-/// How serious what a script logged was.
+/// How serious what a script logged was (`console.*`, or an error of the page).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
     Log,
+    Info,
+    Debug,
     Warn,
     Error,
 }

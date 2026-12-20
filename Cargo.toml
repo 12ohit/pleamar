@@ -156,6 +156,17 @@ required-features = ["heap-count"]
 name = "allocation-profile"
 required-features = ["heap-count"]
 
+# The DOM layer of `html-js` (src/html_js/dom) on its own: a document, QuickJS, scripts, events, a PNG.
+[[example]]
+name = "html-js-dom"
+path = "examples/html_js_dom.rs"
+required-features = ["html-js"]
+
+[[test]]
+name = "html_js_dom"
+path = "tests/html_js_dom.rs"
+required-features = ["html-js"]
+
 
 # (ola's line) The build that ships, optimised across crates: `cargo build --profile dist`. The plain
 # release keeps its symbols and builds faster, to measure and to try; the symbols of what ships are

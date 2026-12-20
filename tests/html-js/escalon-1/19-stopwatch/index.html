@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>19-stopwatch</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+#sw{font:36px monospace}
+</style></head><body>
+<h1>Stopwatch</h1><div id="sw">00:00.0</div><button id="s">Start</button>
+<script>
+var el=document.getElementById('sw'),ms=0,h=null;
+function pad(n,l){return String(n).padStart(l||2,'0')}
+function show(){var s=Math.floor(ms/1000);el.textContent=pad(Math.floor(s/60))+':'+pad(s%60)+'.'+Math.floor((ms%1000)/100)}
+function tick(){ms+=100;show();h=setTimeout(tick,100)}
+document.getElementById('s').addEventListener('click',function(){if(h){clearTimeout(h);h=null;this.textContent='Start'}else{h=setTimeout(tick,100);this.textContent='Stop'}});
+</script></body></html>

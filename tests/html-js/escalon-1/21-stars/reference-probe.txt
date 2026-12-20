@@ -1,0 +1,9 @@
+body
+ h1 "Rating"
+ div#r
+  span.on.st "★"
+  span.on.st "★"
+  span.st "★"
+  span.st "★"
+  span.st "★"
+ div#o "rating: 4"

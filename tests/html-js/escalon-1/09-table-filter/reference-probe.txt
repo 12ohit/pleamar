@@ -1,0 +1,20 @@
+body
+ h1 "Fruit"
+ input#q value="red"
+ table#tb
+  tbody
+   tr
+    th "Name"
+    th "Colour"
+   tr
+    td "Apple"
+    td "red"
+   tr HIDDEN
+    td "Banana"
+    td "yellow"
+   tr
+    td "Cherry"
+    td "red"
+   tr HIDDEN
+    td "Lime"
+    td "green"

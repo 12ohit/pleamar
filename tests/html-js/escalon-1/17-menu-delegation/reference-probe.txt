@@ -1,0 +1,8 @@
+body
+ h1 "Menu"
+ ul#menu
+  li "Home"
+  li "Docs"
+  li "Blog"
+  li.active "About"
+ div#sel "selected: about"

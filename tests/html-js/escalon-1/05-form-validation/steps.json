@@ -1,0 +1,1 @@
+[{"click": "#email"}, {"type": "a@b"}, {"click": "button"}, {"click": "#email"}, {"type": ".com"}, {"click": "#pw"}, {"type": "secret1"}, {"click": "button"}]

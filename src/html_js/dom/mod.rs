@@ -1,262 +1,295 @@
-//! PROVISIONAL: a small DOM layer, enough for `view` to be built and tried against (a counter, timers, `pleamar.emit`
-//! / `on` / `state` / `theme`, an undo log for a cut task). The other builder's `dom` replaces this whole module, with
-//! the same functions: see the interface in `html-js-proto/F1-view.md`.
+//! The DOM layer of the JavaScript a live `html` document runs (QuickJS-NG through rquickjs).
+//!
+//! QuickJS is only the language: `document`, `Element`, events, timers, `console`, `Intl`, `URL`… are
+//! made here, in JS (`prelude.js`, `polyfills.js`) over a few dozen native primitives (`natives.rs`) that
+//! call Blitz's `DocumentMutator` and queries. The document lives in the same thread as the engine, so
+//! every call is synchronous (`getBoundingClientRect` answers on the spot).
+//!
+//! This module is self-contained (no `crate::` paths): the view machinery around it (thread per view,
+//! budgets, `live` syntax) is `html_js/view.rs`, someone else's. The contract between the two:
+//!
+//! * [`DocHandle`] is `Rc<RefCell<BaseDocument>>`. It is borrowed only while one native runs, never while
+//!   JS runs, so the host may keep its own clone and paint with it between tasks. Blitz's event driver
+//!   releases its own borrow around each handler call, so JS may touch the document from a listener.
+//! * Every entry point (`run_scripts`, `dispatch`, `run_due`, `deliver`) is one *task*. The host wraps it:
+//!   `begin_task`, the call under its own time budget, then `commit_task` (it went through) or
+//!   `abort_task` (it was cut): the DOM changes the task made are undone, so the last frame stays whole.
+//! * Time is the host's: `now_ms` of [`run_due`] / [`set_now`] on any clock that starts near 0, so a
+//!   `--film` on a virtual clock gives the same pictures every time.
 
-use super::{DocHandle, FaultKind, HostHooks, JsFault, LogLevel, fault};
-use blitz_dom::{Document, EventDriver, EventHandler, LocalName, NodeId, QualName, local_name, ns};
-use blitz_traits::events::{DomEvent, DomEventData, EventState, UiEvent};
-use rquickjs::{Ctx, Function, Object, Result as QResult};
-use std::cell::RefCell;
+mod events;
+mod journal;
+mod natives;
+mod timers;
+
+use blitz_traits::events::UiEvent;
+use rquickjs::{CatchResultExt, Ctx, Function, Object, Persistent};
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-const LAYER: &str = include_str!("stub.js");
+pub use events::flush_pending;
 
-/// What the layer keeps between calls.
+const PRELUDE: &str = include_str!("prelude.js");
+const POLYFILLS: &str = include_str!("polyfills.js");
+
+// The types shared with the view (`DocHandle`, `HostHooks`, `JsFault`, `FaultKind`, `LogLevel`) are defined once, in
+// `html_js/mod.rs`; this layer uses them as they are.
+pub use super::{DocHandle, FaultKind, HostHooks, JsFault, LogLevel};
+
+impl JsFault {
+    /// From what rquickjs says after a failed call (the exception is read from the context).
+    pub(crate) fn from_caught(e: rquickjs::CaughtError<'_>) -> JsFault {
+        use rquickjs::CaughtError as C;
+        let (message, stack, at) = match &e {
+            C::Exception(x) => {
+                let m = x.message().unwrap_or_default();
+                let st = x.stack();
+                let at = st.as_deref().and_then(first_frame);
+                (if m.is_empty() { e.to_string() } else { m }, st, at)
+            }
+            C::Value(v) => (format!("uncaught {v:?}"), None, None),
+            C::Error(err) => (err.to_string(), None, None),
+        };
+        let mut f = JsFault::from_message(message, at.as_ref().map(|a| a.1), at.and_then(|a| Some(a.0).filter(|n| !n.is_empty() && n != "<eval>")));
+        f.stack = stack;
+        f
+    }
+}
+
+/// The first frame of a stack that has a line: `    at name (file:LINE:COL)` or `    at file:LINE:COL`.
+pub(crate) fn first_frame(stack: &str) -> Option<(String, u32)> {
+    stack.lines().find_map(|l| {
+        let t = l.trim().strip_prefix("at ")?;
+        let spot = t.rsplit_once('(').map_or(t, |(_, r)| r).trim_end_matches(')');
+        let mut parts = spot.rsplitn(3, ':');
+        let _col = parts.next()?;
+        let line: u32 = parts.next()?.parse().ok()?;
+        Some((parts.next().unwrap_or("").to_owned(), line))
+    })
+}
+
+/// What is shared between the natives, the event handler and the entry points (one per view, one thread).
+pub(crate) struct Shared {
+    pub doc: DocHandle,
+    pub host: HostHooks,
+    pub now: Cell<f64>,
+    pub epoch_ms: Cell<f64>,
+    pub frame_ms: Cell<f64>,
+    pub timers: RefCell<timers::Timers>,
+    /// Event types somebody listens to: a type nobody listens to never enters JS.
+    pub listened: RefCell<HashSet<String>>,
+    pub journal: RefCell<journal::Journal>,
+    pub dirty: Cell<bool>,
+    pub layout_reads: Cell<u32>,
+    pub errors: RefCell<Vec<JsFault>>,
+    pub locale: RefCell<String>,
+    pub woke: Cell<bool>,
+    /// Nodes the page holds a wrapper of (a detached node nobody holds is dropped).
+    pub wrapped: RefCell<HashSet<blitz_dom::NodeId>>,
+    /// A ResizeObserver exists: look at the sizes after every task.
+    pub observing: Cell<bool>,
+    pub api: RefCell<Option<Persistent<Object<'static>>>>,
+}
+
+impl Shared {
+    pub(crate) fn log(&self, level: LogLevel, msg: &str) {
+        (self.host.log)(level, msg);
+    }
+    pub(crate) fn wake(&self) {
+        self.woke.set(true);
+    }
+    /// Called at the end of a task: tell the host once if something was scheduled.
+    pub(crate) fn flush_wake(&self) {
+        if self.woke.replace(false) {
+            (self.host.wake)();
+        }
+    }
+}
+
+/// The installed layer: hold it as long as the JS context lives.
 pub struct Bindings {
-    doc: DocHandle,
-    host: HostHooks,
-    /// The event types some script listens to: Blitz's other events are not worth entering JavaScript for.
-    listened: Rc<RefCell<HashSet<String>>>,
-    /// What a task changed, to put back if it is cut.
-    undo: Rc<RefCell<Vec<Undo>>>,
+    pub(crate) sh: Rc<Shared>,
 }
 
-enum Undo {
-    Text(NodeId, String),
-    Attr(NodeId, String, Option<String>),
-}
-
-fn nid(x: f64) -> NodeId {
-    NodeId::from_u64(x as u64)
-}
-
-fn attr_name(n: &str) -> QualName {
-    QualName::new(None, ns!(), LocalName::from(n))
-}
-
-pub fn install(ctx: &Ctx<'_>, doc: DocHandle, host: HostHooks) -> QResult<Bindings> {
-    let listened = Rc::new(RefCell::new(HashSet::new()));
-    let undo: Rc<RefCell<Vec<Undo>>> = Rc::new(RefCell::new(Vec::new()));
-    let n = Object::new(ctx.clone())?;
-    macro_rules! f {
-        ($name:expr, $func:expr) => {
-            n.set($name, Function::new(ctx.clone(), $func)?.with_name($name)?)?;
-        };
-    }
-    let h = host.clone();
-    f!("log", move |level: i32, text: String| (h.log)(match level { 2 => LogLevel::Error, 1 => LogLevel::Warn, _ => LogLevel::Log }, &text));
-    let h = host.clone();
-    f!("now", move || -> f64 { (h.now)() });
-    let h = host.clone();
-    f!("wake", move || (h.wake)());
-    let h = host.clone();
-    f!("emit", move |name: String, json: String| {
-        if json.len() <= super::MOST_MESSAGE {
-            (h.emit)(&name, serde_json::from_str(&json).unwrap_or(serde_json::Value::Null));
-        } else {
-            (h.log)(LogLevel::Error, &format!("pleamar.emit(\"{name}\"): the message is over {} bytes", super::MOST_MESSAGE));
-        }
+/// Install the layer in `ctx`: the primitives, the polyfills and the DOM (JS), then `window`, `document`,
+/// `pleamar`… exist as globals. Scripts are not run (see [`run_scripts`]).
+pub fn install(ctx: &Ctx<'_>, doc: DocHandle, host: HostHooks) -> rquickjs::Result<Bindings> {
+    let sh = Rc::new(Shared {
+        doc,
+        host,
+        now: Cell::new(0.0),
+        epoch_ms: Cell::new(
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0),
+        ),
+        frame_ms: Cell::new(1000.0 / 60.0),
+        timers: RefCell::new(timers::Timers::default()),
+        listened: RefCell::new(HashSet::new()),
+        journal: RefCell::new(journal::Journal::default()),
+        dirty: Cell::new(false),
+        layout_reads: Cell::new(0),
+        errors: RefCell::new(Vec::new()),
+        locale: RefCell::new(system_locale()),
+        woke: Cell::new(false),
+        wrapped: RefCell::new(HashSet::new()),
+        observing: Cell::new(false),
+        api: RefCell::new(None),
     });
-    let h = host.clone();
-    f!("stateGet", move || -> String { (h.state_get)().to_string() });
-    let h = host.clone();
-    f!("stateSet", move |json: String| (h.state_set)(serde_json::from_str(&json).unwrap_or(serde_json::Value::Null)));
-    let h = host.clone();
-    f!("theme", move || -> String { (h.theme)().to_string() });
-    let l = listened.clone();
-    f!("listen", move |t: String| {
-        l.borrow_mut().insert(t);
-    });
-    let d = doc.clone();
-    f!("byId", move |s: String| -> f64 { d.with(|d| d.get_element_by_id(&s).map_or(-1.0, |i| i.as_u64() as f64)) });
-    let d = doc.clone();
-    f!("body", move || -> f64 {
-        d.with(|d| d.root_element().children.iter().copied().find(|c| d.get_node(*c).and_then(|n| n.element_data()).is_some_and(|e| e.name.local == local_name!("body"))).map_or(-1.0, |i| i.as_u64() as f64))
-    });
-    let d = doc.clone();
-    f!("text", move |id: f64| -> String { d.with(|d| d.get_node(nid(id)).map(|n| n.text_content()).unwrap_or_default()) });
-    let (d, u) = (doc.clone(), undo.clone());
-    f!("setText", move |id: f64, s: String| {
-        d.with(|d| {
-            let i = nid(id);
-            let Some(node) = d.get_node(i) else { return };
-            u.borrow_mut().push(Undo::Text(i, node.text_content()));
-            let mut m = d.mutate();
-            if m.doc.get_node(i).is_some_and(|n| n.is_text_node()) {
-                m.set_node_text(i, &s);
-            } else {
-                m.remove_and_drop_all_children(i);
-                if !s.is_empty() {
-                    let t = m.create_text_node(&s);
-                    m.append_children(i, &[t]);
-                }
+    natives::install(ctx, &sh)?;
+    ctx.eval::<(), _>(POLYFILLS).catch(ctx).map_err(|e| rquickjs::Error::new_from_js_message("polyfills", "install", e.to_string()))?;
+    let api: Object = ctx.eval(PRELUDE).catch(ctx).map_err(|e| rquickjs::Error::new_from_js_message("prelude", "install", e.to_string()))?;
+    *sh.api.borrow_mut() = Some(Persistent::save(ctx, api));
+    Ok(Bindings { sh })
+}
+
+fn system_locale() -> String {
+    for k in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(v) = std::env::var(k) {
+            let base = v.split('.').next().unwrap_or("");
+            if !base.is_empty() && base != "C" && base != "POSIX" {
+                return base.replace('_', "-");
             }
-        })
-    });
-    let d = doc.clone();
-    f!("getAttr", move |id: f64, name: String| -> Option<String> { d.with(|d| d.get_node(nid(id)).and_then(|n| n.element_data()).and_then(|e| e.attr(attr_name(&name).local).map(str::to_owned))) });
-    let (d, u) = (doc.clone(), undo.clone());
-    f!("setAttr", move |id: f64, name: String, v: String| {
-        d.with(|d| {
-            let i = nid(id);
-            let Some(e) = d.get_node(i).and_then(|n| n.element_data()) else { return };
-            u.borrow_mut().push(Undo::Attr(i, name.clone(), e.attr(attr_name(&name).local).map(str::to_owned)));
-            d.mutate().set_attribute(i, attr_name(&name), &v);
-        })
-    });
-    ctx.globals().set("__n", n)?;
-    ctx.eval::<(), _>(LAYER)?;
-    Ok(Bindings { doc, host, listened, undo })
+        }
+    }
+    "en-US".to_string()
 }
 
-/// Runs the document's `<script>`s, in order, as they are on the page; the first that fails is the fault.
+impl Drop for Bindings {
+    /// The api object holds JS values: letting go of it here, while the runtime is still alive (so drop
+    /// the `Bindings` *before* the `Runtime`), is what lets QuickJS free the runtime without leftovers.
+    fn drop(&mut self) {
+        self.sh.api.borrow_mut().take();
+    }
+}
+
+impl Bindings {
+    /// The host's clock, in ms, for `performance.now()`, `Event.timeStamp` and the timers. Entry points that
+    /// bring a time ([`run_due`]) set it themselves.
+    pub fn set_now(&self, now_ms: f64) {
+        self.sh.now.set(now_ms);
+    }
+
+    /// The wall clock the page's `Date.now()` starts from, ms since the Unix epoch at `now = 0`. Set it
+    /// from a virtual clock to get the same dates every run.
+    pub fn set_epoch_ms(&self, ms: f64) {
+        self.sh.epoch_ms.set(ms);
+    }
+
+    /// Minimum time between two `requestAnimationFrame` rounds (default 1000/60 ms: the rate of the surface).
+    pub fn set_frame_ms(&self, ms: f64) {
+        self.sh.frame_ms.set(ms.max(1.0));
+    }
+
+    /// `navigator.language` and the default locale of `Intl` (default: from `LC_ALL`/`LANG`).
+    pub fn set_locale(&self, tag: &str) {
+        *self.sh.locale.borrow_mut() = tag.to_string();
+    }
+
+    /// Has the document changed since the last [`take_dirty`](Self::take_dirty)? The view paints when it has
+    /// (or when the document animates).
+    pub fn take_dirty(&self) -> bool {
+        self.sh.dirty.replace(false)
+    }
+
+    /// How many times a task read the layout after changing the document (`getBoundingClientRect`,
+    /// `offsetWidth`, `getComputedStyle`…): a high count in a loop is the read-write-read trap. Reset by the call.
+    pub fn take_layout_reads(&self) -> u32 {
+        self.sh.layout_reads.replace(0)
+    }
+
+    /// The errors the page threw and nothing caught since the last call, with their line and stack.
+    pub fn take_errors(&self) -> Vec<JsFault> {
+        std::mem::take(&mut self.sh.errors.borrow_mut())
+    }
+
+    /// When to come back (ms of the host's clock): the nearest timer or frame. `None`: nothing pending, the
+    /// view may sleep for good.
+    pub fn next_wake(&self) -> Option<f64> {
+        self.sh.timers.borrow().next_wake(self.sh.frame_ms.get())
+    }
+
+    /// How many timer or frame rounds ran to the end since the last call: a task that ran none (the host looked and
+    /// nothing was due) is not a sign of a page that works, for the host's count of cuts in a row.
+    pub fn take_ran(&self) -> u32 {
+        std::mem::take(&mut self.sh.timers.borrow_mut().ran)
+    }
+
+    /// Start a task: from here on the DOM changes are journaled, to be undone by [`abort_task`].
+    pub fn begin_task(&self) {
+        let mut j = self.sh.journal.borrow_mut();
+        j.clear();
+        j.pending_drop.clear();
+        j.open = true;
+    }
+
+    /// The task went through: forget the journal.
+    pub fn commit_task(&self) {
+        {
+            let mut j = self.sh.journal.borrow_mut();
+            j.open = false;
+            j.ops_clear();
+        }
+        self.sh.settle_detached();
+    }
+
+    /// The task was cut half way: put the DOM back as it was at [`begin_task`] (attributes, text, styles,
+    /// the tree). JS variables are not rolled back, and neither are text typed into a field or the focus.
+    pub fn abort_task(&self, ctx: &Ctx<'_>) {
+        journal::undo(&self.sh, ctx);
+        // The timers and frame callbacks the cut task had taken are still the page's: back they go.
+        self.sh.timers.borrow_mut().requeue_cut(self.sh.now.get());
+        let _ = call_api(ctx, &self.sh, "afterCut", ());
+        self.sh.dirty.set(true);
+    }
+}
+
+/// Run the document's `<script>` elements in order (Blitz leaves them inert), the way a browser does while
+/// it parses: inline text, or `src` relative to the document's base (files only). A script that throws is
+/// reported (log + [`Bindings::take_errors`]) and the next one runs; a cut (budget, memory) ends the task
+/// with `Err`. Then `DOMContentLoaded` and `load` fire, and `readyState` goes `interactive` → `complete`.
 pub fn run_scripts(ctx: &Ctx<'_>, b: &Bindings) -> Result<(), JsFault> {
-    let mut scripts: Vec<(String, Option<String>, String)> = Vec::new();
-    b.doc.with(|d| {
-        d.visit(|_, node| {
-            let Some(e) = node.element_data() else { return };
-            if e.name.local != local_name!("script") {
-                return;
-            }
-            if let Some(ty) = e.attr(local_name!("type")) {
-                if !(ty.is_empty() || ty.contains("javascript")) {
-                    return;
-                }
-            }
-            match e.attr(local_name!("src")) {
-                Some(src) => scripts.push((src.to_owned(), Some(src.to_owned()), String::new())),
-                None => scripts.push((format!("inline#{}", scripts.len()), None, node.text_content())),
-            }
-        })
-    });
-    let mut first: Option<JsFault> = None;
-    for (name, src, code) in scripts {
-        let code = match src {
-            Some(path) => match (b.host.read_text)(&path) {
-                Ok(c) => c,
-                Err(e) => {
-                    first.get_or_insert(JsFault::new(FaultKind::Error, format!("{path}: {e}")));
-                    continue;
-                }
-            },
-            None => code,
-        };
-        let mut o = rquickjs::context::EvalOptions::default();
-        o.strict = false;
-        o.filename = Some(name.clone());
-        if let Err(e) = ctx.eval_with_options::<(), _>(code, o) {
-            let f = fault(ctx, e, &name);
-            // A cut is the engine's, not the script's: it ends the load.
-            if f.kind != FaultKind::Error {
-                return Err(f);
-            }
-            (b.host.log)(LogLevel::Error, &f.describe());
-            first.get_or_insert(f);
-        }
-    }
-    match first {
-        Some(f) => Err(f),
-        None => Ok(()),
-    }
+    natives::run_scripts(ctx, &b.sh)
 }
 
-struct Handler<'a, 'js> {
-    ctx: &'a Ctx<'js>,
-    listened: Rc<RefCell<HashSet<String>>>,
-    host: &'a HostHooks,
-}
-
-impl EventHandler for Handler<'_, '_> {
-    fn handle_event(&mut self, chain: &[blitz_dom::NodeId], event: &mut DomEvent, _doc: &mut dyn Document, state: &mut EventState) {
-        let name = event.name();
-        if !self.listened.borrow().contains(name) {
-            return;
-        }
-        let ids: Vec<f64> = chain.iter().map(|c| c.as_u64() as f64).collect();
-        let go = || -> QResult<i32> {
-            let p = Object::new(self.ctx.clone())?;
-            if let DomEventData::Click(e) | DomEventData::PointerDown(e) | DomEventData::PointerUp(e) | DomEventData::MouseDown(e) | DomEventData::MouseUp(e) = &event.data {
-                p.set("clientX", e.coords.client_x as f64)?;
-                p.set("clientY", e.coords.client_y as f64)?;
-                p.set("button", e.button as i32)?;
-            }
-            let f: Function = self.ctx.globals().get("__dispatch")?;
-            f.call((name, ids.clone(), p))
-        };
-        match go() {
-            Ok(flags) => {
-                if flags & 1 != 0 {
-                    state.prevent_default();
-                }
-                if flags & 2 != 0 {
-                    state.stop_propagation();
-                }
-            }
-            Err(e) => {
-                let f = fault(self.ctx, e, "event");
-                (self.host.log)(LogLevel::Error, &format!("{name}: {}", f.describe()));
-            }
-        }
-    }
-}
-
-/// An event of the user, into the document: Blitz works out where it went and what it does, and a script that
-/// listens to its type hears it.
+/// Hand a user event (pointer, wheel, key, input method…) to the document: Blitz hit-tests, updates hover,
+/// focus and its own defaults, and every JS listener runs with capture and bubbling. Queued events the
+/// listeners cause (`focus`, `change`…) are delivered before it returns.
 pub fn dispatch(ctx: &Ctx<'_>, b: &Bindings, ev: UiEvent) -> Result<(), JsFault> {
-    let mut doc = b.doc.document();
-    let handler = Handler { ctx, listened: b.listened.clone(), host: &b.host };
-    EventDriver::new(&mut doc, handler).handle_ui_event(ev);
-    // A cut is not told through the handler (it only logs): ask the engine whether the interrupt is what is left.
-    Ok(())
+    events::dispatch(ctx, &b.sh, ev)
 }
 
-/// Timers and animation frames due at `now_ms` (the view's clock) run; says when to look again, if ever.
-pub fn run_due(ctx: &Ctx<'_>, _b: &Bindings, now_ms: f64) -> Result<Option<f64>, JsFault> {
-    let f: Function = ctx.globals().get("__run_due")?;
-    match f.call::<_, f64>((now_ms,)) {
-        Ok(next) if next >= 0.0 => Ok(Some(next)),
-        Ok(_) => Ok(None),
-        Err(e) => Err(fault(ctx, e, "timer")),
-    }
+/// Run what is due at `now_ms`: timers (in order of time, then of creation) and, if a frame is due,
+/// the `requestAnimationFrame` callbacks. Each callback is a task of its own for the host's budget only if
+/// the host calls this once per callback; here one call runs every callback due *at the start*. Returns when
+/// to come back ([`Bindings::next_wake`]), `None` if nothing is pending.
+pub fn run_due(ctx: &Ctx<'_>, b: &Bindings, now_ms: f64) -> Result<Option<f64>, JsFault> {
+    b.sh.now.set(now_ms.max(b.sh.now.get()));
+    timers::run_due(ctx, &b.sh, now_ms)?;
+    Ok(b.next_wake())
 }
 
-/// A task begins: what it changes is written down, to be put back if it is cut.
-pub fn begin_task(b: &Bindings) {
-    b.undo.borrow_mut().clear();
+/// A message of the scene to the page (`html.post(name, data)`): what `pleamar.on(name, fn)` listens to.
+/// The names `theme` and `resume` are the engine's own.
+pub fn deliver(ctx: &Ctx<'_>, b: &Bindings, name: &str, msg: serde_json::Value) -> Result<(), JsFault> {
+    natives::deliver(ctx, &b.sh, name, msg)
 }
 
-/// The task ended well: what it did stays.
-pub fn commit_task(b: &Bindings) {
-    b.undo.borrow_mut().clear();
+/// Run the JS garbage collector now (nodes the page let go of are freed when their wrappers are collected).
+/// The view calls it when idle after a task that removed many nodes.
+pub fn collect_garbage(ctx: &Ctx<'_>, b: &Bindings) -> Result<(), JsFault> {
+    ctx.run_gc();
+    natives::finish_task(ctx, &b.sh)
 }
 
-/// The task was cut: what it changed is put back, last first.
-pub fn abort_task(b: &Bindings) {
-    let log: Vec<Undo> = std::mem::take(&mut *b.undo.borrow_mut());
-    b.doc.with(|d| {
-        for u in log.into_iter().rev() {
-            match u {
-                Undo::Text(i, text) => {
-                    let mut m = d.mutate();
-                    m.remove_and_drop_all_children(i);
-                    if !text.is_empty() {
-                        let t = m.create_text_node(&text);
-                        m.append_children(i, &[t]);
-                    }
-                }
-                Undo::Attr(i, name, old) => match old {
-                    Some(v) => d.mutate().set_attribute(i, attr_name(&name), &v),
-                    None => d.mutate().clear_attribute(i, attr_name(&name)),
-                },
-            }
-        }
-    });
+/// Evaluate a snippet in the page (tests, `--check-html`, the agent's «dime qué ves»): the result as a string.
+pub fn eval(ctx: &Ctx<'_>, b: &Bindings, src: &str) -> Result<String, JsFault> {
+    natives::eval(ctx, &b.sh, src)
 }
 
-/// A message of the scene (`html.post`) for `pleamar.on(name, …)`.
-pub fn deliver(ctx: &Ctx<'_>, _b: &Bindings, name: &str, msg: serde_json::Value) {
-    if let Ok(f) = ctx.globals().get::<_, Function>("__deliver") {
-        let _ = f.call::<_, ()>((name, msg.to_string()));
-    }
+pub(crate) fn call_api<'js, A: rquickjs::function::IntoArgs<'js>>(ctx: &Ctx<'js>, sh: &Shared, name: &str, args: A) -> Result<rquickjs::Value<'js>, JsFault> {
+    let api = sh.api.borrow();
+    let api = api.as_ref().ok_or_else(|| JsFault::host("the layer is not installed"))?;
+    let api: Object = api.clone().restore(ctx).map_err(|e| JsFault::host(e.to_string()))?;
+    let f: Function = api.get(name).map_err(|e| JsFault::host(format!("api.{name}: {e}")))?;
+    f.call(args).catch(ctx).map_err(JsFault::from_caught)
 }

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>02-todo</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+li{margin:4px 0} li button{padding:0 6px;margin-left:8px;background:#ef4444} li.done span{text-decoration:line-through;color:#888}
+</style></head><body>
+<h1>Todo</h1><input id="t" placeholder="new task" style="width:200px"> <button id="add">Add</button><ul id="list"><li><span>Buy milk</span><button class="rm">x</button></li></ul><div id="count"></div>
+<script>
+var list=document.getElementById('list'),t=document.getElementById('t'),count=document.getElementById('count');
+function upd(){count.textContent=list.children.length+' items'}
+document.getElementById('add').addEventListener('click',function(){
+  if(!t.value.trim())return;
+  var li=document.createElement('li');var s=document.createElement('span');s.textContent=t.value;li.appendChild(s);
+  var b=document.createElement('button');b.className='rm';b.textContent='x';li.appendChild(b);list.appendChild(li);t.value='';upd();});
+list.addEventListener('click',function(e){
+  var b=e.target.closest('.rm');
+  if(b){b.parentNode.remove();upd();return}
+  var li=e.target.closest('li');if(li)li.classList.toggle('done');});
+upd();
+</script></body></html>

@@ -66,6 +66,14 @@ mod stream;
 mod html;
 #[cfg(feature = "html-js")]
 mod html_js;
+/// The DOM layer of `html-js` and the types it shares with the view, for the tests and the example that run it
+/// without a view (tests/html-js/harness.rs). Not an API.
+#[cfg(feature = "html-js")]
+#[doc(hidden)]
+pub mod html_js_testing {
+    pub use crate::html_js::dom::{self, Bindings};
+    pub use crate::html_js::{DocHandle, FaultKind, HostHooks, JsFault, LogLevel};
+}
 mod microphone;
 mod platform;
 mod laps;

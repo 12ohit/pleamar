@@ -182,7 +182,7 @@ impl Shared {
 
     pub fn log(&self, level: LogLevel, text: &str) {
         let tag = match level {
-            LogLevel::Log => "",
+            LogLevel::Log | LogLevel::Info | LogLevel::Debug => "",
             LogLevel::Warn => " (warning)",
             LogLevel::Error => " (error)",
         };
@@ -287,12 +287,14 @@ pub type Clock = Rc<dyn Fn() -> f64>;
 
 /// The real thing: what is awake in a thread.
 pub struct Awake {
+    // Drop order is the order of the fields, and it matters: the layer's bindings hold JavaScript values, so they go
+    // before the context and the runtime (or QuickJS asserts in `JS_FreeRuntime`).
+    bind: dom::Bindings,
+    ctx: Context,
+    rt: Runtime,
     pub sh: Arc<Shared>,
     cfg: Cfg,
-    rt: Runtime,
-    ctx: Context,
     doc: DocHandle,
-    bind: dom::Bindings,
     pub sandbox: Arc<Sandbox>,
     budget: Rc<Budget>,
     painter: Painter,
@@ -424,11 +426,10 @@ impl Awake {
         me.sh.out().watched = watched;
         me.apply_theme_css();
         // The scripts, in the time of the load; `ready` once they ran, with the mistakes (told as they came).
+        // (a script that throws is caught inside the layer: told by `report_page_errors`, the next one runs)
         let loaded = me.task("load", cfg.limits.load, |ctx, b| dom::run_scripts(ctx, b));
         if let Some(Err(f)) = loaded {
-            if f.kind == FaultKind::Error {
-                me.report(&f);
-            }
+            me.report(&f);
         }
         if me.stopped.is_none() {
             me.after_task();
@@ -453,7 +454,8 @@ impl Awake {
             return None;
         }
         let asked = self.redraw.load(Ordering::Acquire);
-        dom::begin_task(&self.bind);
+        self.bind.set_now((self.clock)());
+        self.bind.begin_task();
         self.budget.tripped.set(false);
         self.budget.deadline.set(Some(Instant::now() + patience));
         let bind = &self.bind;
@@ -464,15 +466,20 @@ impl Awake {
             r
         });
         self.budget.deadline.set(None);
-        let cut = self.budget.tripped.get() || matches!(&out, Err(e) if e.kind != FaultKind::Error);
+        let cut = self.budget.tripped.get() || matches!(&out, Err(e) if e.kind.is_cut());
         if cut {
-            dom::abort_task(&self.bind);
+            // The deadline is down: the layer may run a little JavaScript of its own to put its timers back.
+            let bind = &self.bind;
+            self.ctx.with(|ctx| bind.abort_task(&ctx));
+            // What the cut task threw before it was cut is not told: the task is taken back whole.
+            self.bind.take_errors();
+            self.bind.take_ran();
             // What the cut task asked to be painted is not wanted: the picture stays the last good one.
             self.redraw.store(asked, Ordering::Release);
             self.consecutive_cuts += 1;
             self.sh.out().stats.cuts += 1;
             let why = match &out {
-                Err(e) if e.kind == FaultKind::Memory => format!("{label}: cut for going past the {} MB it may use", self.cfg.limits.memory >> 20),
+                Err(e) if e.kind == FaultKind::OutOfMemory => format!("{label}: cut for going past the {} MB it may use", self.cfg.limits.memory >> 20),
                 _ => format!("{label}: cut for taking more than {} ms", patience.as_millis()),
             };
             self.sh.log(LogLevel::Error, &why);
@@ -483,8 +490,13 @@ impl Awake {
             }
             return None;
         }
-        dom::commit_task(&self.bind);
-        self.consecutive_cuts = 0;
+        self.bind.commit_task();
+        // A look at the timers where none was due says nothing of the page: the cuts in a row go on counting (a
+        // cut interval comes back at its time, and the third cut in a row stops the view).
+        if self.bind.take_ran() > 0 || label != "timers" {
+            self.consecutive_cuts = 0;
+        }
+        self.report_page_errors();
         Some(out)
     }
 
@@ -500,6 +512,14 @@ impl Awake {
     fn report(&self, f: &JsFault) {
         self.sh.log(LogLevel::Error, &f.describe());
         self.sh.event("error", serde_json::json!({ "message": f.message, "line": f.line, "file": f.file }), EventKind::Status);
+    }
+
+    /// What the page threw in the task that just ended and nothing caught (a script, a listener, a timer): the layer
+    /// already put it in the log, with its line; the scene is told too (`error`).
+    fn report_page_errors(&self) {
+        for f in self.bind.take_errors() {
+            self.sh.event("error", serde_json::json!({ "message": f.message, "line": f.line, "file": f.file }), EventKind::Status);
+        }
     }
 
     /// After a task: what the script set to wake it for.
@@ -680,8 +700,7 @@ impl Awake {
             return;
         }
         let step = self.task("message", self.cfg.limits.task, |ctx, b| {
-            dom::deliver(ctx, b, name, msg);
-            Ok(())
+            dom::deliver(ctx, b, name, msg)
         });
         if let Some(Err(f)) = step {
             self.report(&f);

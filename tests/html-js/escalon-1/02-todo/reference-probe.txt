@@ -1,0 +1,12 @@
+body
+ h1 "Todo"
+ input#t value=""
+ button#add "Add"
+ ul#list
+  li.done
+   span "Write tests"
+   button.rm "x"
+  li
+   span "Ship it"
+   button.rm "x"
+ div#count "2 items"

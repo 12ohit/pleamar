@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>14-raf-progress</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+#bar{height:20px;background:#e5e7eb;border-radius:10px;overflow:hidden} #fill{height:100%;width:0;background:#10b981} #pct{margin-top:6px}
+</style></head><body>
+<h1>Progress</h1><div id="bar"><div id="fill"></div></div><div id="pct">0%</div><button id="go">Go</button>
+<script>
+var fill=document.getElementById('fill'),pct=document.getElementById('pct');
+document.getElementById('go').addEventListener('click',function(){var t0=null;
+ function step(t){if(t0===null)t0=t;var p=Math.min(1,(t-t0)/500);fill.style.width=(p*100)+'%';pct.textContent=Math.round(p*100)+'%';if(p<1)requestAnimationFrame(step)}
+ requestAnimationFrame(step)});
+</script></body></html>

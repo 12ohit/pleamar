@@ -1,0 +1,4 @@
+body
+ h1 "Keys"
+ input#i value="ab"
+ div#log "a | b | Enter | c+ctrl | ArrowLeft"

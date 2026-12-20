@@ -1,0 +1,4 @@
+body
+ h1 "Stopwatch"
+ div#sw "00:01.3"
+ button#s "Start"

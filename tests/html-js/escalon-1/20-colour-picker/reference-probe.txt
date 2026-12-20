@@ -1,0 +1,7 @@
+body
+ h1 "Colour"
+ span.sw
+ span.sw
+ span.sw
+ div#pv
+ div#rd "rgb(59, 130, 246)"
