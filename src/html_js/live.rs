@@ -955,3 +955,63 @@ pub fn run(a: &mut Awake, rx: &Receiver<Msg>, virtual_clock: bool) -> Exit {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The CPU a thread has used, in clock ticks (user + system), from /proc.
+    #[cfg(target_os = "linux")]
+    fn thread_ticks() -> u64 {
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+        let after = &stat[stat.rfind(')').unwrap() + 2..];
+        let f: Vec<&str> = after.split(' ').collect();
+        f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
+    }
+
+    /// A view on the real clock, left alone: the ticks its thread used while it waited, for a page with `script`.
+    #[cfg(target_os = "linux")]
+    fn idle_ticks(script: &str, wait: Duration) -> u64 {
+        let html = format!("<body><p id='p'>idle</p><script>{script}</script></body>");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let cfg = Cfg { name: "idle".into(), text: html.clone(), dir: std::env::temp_dir(), clear: false, system: false, fonts: FontContext::default(), limits: crate::html_js::Limits::for_view(false) };
+                let sh = Shared::new("idle", Box::new(|| {}));
+                let t0 = Instant::now();
+                let clock: Clock = Rc::new(move || t0.elapsed().as_secs_f64() * 1000.0);
+                let mut a = Awake::boot(&cfg, &sh, Geometry { width: 300, height: 0, scale: 1.0 }, clock, false).expect("boots");
+                let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+                // Ends after `wait`: the quit comes from another thread.
+                let quit = tx.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(wait);
+                    let _ = quit.send(Msg::Quit);
+                });
+                // Settle what the boot left to do, then count what the waiting costs.
+                a.settle();
+                let before = thread_ticks();
+                let t = Instant::now();
+                run(&mut a, &rx, false);
+                assert!(t.elapsed() >= wait / 2);
+                let used = thread_ticks() - before;
+                *RESULT.lock().unwrap() = used;
+            });
+        });
+        let used = *RESULT.lock().unwrap();
+        used
+    }
+
+    static RESULT: Mutex<u64> = Mutex::new(0);
+
+    /// «Rest = 0 % CPU»: a page with nothing scheduled costs its thread nothing while it waits, and one with a
+    /// timer a second apart costs next to nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_view_at_rest_uses_no_cpu() {
+        let none = idle_ticks("", Duration::from_secs(3));
+        assert!(none <= 1, "a page with nothing scheduled used {none} ticks (10 ms each) in 3 s");
+        let timer = idle_ticks("let n = 0; setInterval(function () { n++; document.getElementById('p').textContent = 'tick ' + n; }, 1000);", Duration::from_secs(3));
+        println!("idle view: {none} ticks with nothing, {timer} ticks with a 1 s timer, in 3 s");
+        assert!(timer <= 8, "a 1 s timer used {timer} ticks in 3 s");
+    }
+}
