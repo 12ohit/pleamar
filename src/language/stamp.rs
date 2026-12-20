@@ -1677,6 +1677,7 @@ impl<'c, 'a> Reloc<'c, 'a> {
                 alpha: self.expr(&h.alpha),
                 measure: h.measure.map(|(a, b, c)| (self.prop(a), self.prop(b), self.prop(c))),
                 style: h.style.as_ref().map(|c| Box::new(self.content(c))),
+                copy: h.copy,
             })),
             Instr::Window { .. } => {
                 self.fail("a window in a row".to_owned());

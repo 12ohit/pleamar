@@ -64,6 +64,12 @@ rquickjs = { version = "0.15", optional = true }
 parley = { version = "0.14", default-features = false, features = ["std"], optional = true }
 # The keys of the scene as a document's script reads them (`KeyboardEvent.key`), the types Blitz's events are made of.
 keyboard-types = { version = "0.8", default-features = false, optional = true }
+# The network of a live document that was granted hosts (`fetch`, XHR, WebSocket, EventSource): a small HTTP/1.1 client
+# over `std::net`, TLS by rustls with the bundled roots (no OpenSSL), WebSockets by tungstenite (src/html_js/net.rs).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
+httparse = { version = "1", optional = true }
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"], optional = true }
 # The heap: mimalloc, which gives back to the system what a scene let go of (glibc kept +529 MB
 # after each reload of a large scene, +80 with another allocator). Linux, Windows (gnu and msvc), macOS.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
@@ -142,7 +148,7 @@ html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-paint", "dep:blitz-traits"
 # `html-js`: `html` plus the scripts of a document that says `live` (QuickJS, a Blitz document alive in a thread of its
 # own), with the SVG and custom-widget parts of Blitz that a page of the web with scripts draws with (plan §13).
 # Off, the build is as before: a `live` image is accepted and says that this build has no scripts.
-html-js = ["html", "dep:rquickjs", "dep:parley", "dep:keyboard-types", "blitz-dom/svg", "blitz-dom/custom-widget", "blitz-paint/svg", "blitz-paint/custom-widget"]
+html-js = ["html", "dep:rquickjs", "dep:parley", "dep:keyboard-types", "dep:rustls", "dep:webpki-roots", "dep:httparse", "dep:tungstenite", "blitz-dom/svg", "blitz-dom/custom-widget", "blitz-paint/svg", "blitz-paint/custom-widget"]
 # The heap is mimalloc's (`alloc_report`): off, the system's (a program that links pleamar and has an allocator of its own turns it off).
 mimalloc = ["dep:mimalloc"]
 # The heap counters (examples scene-memory, allocation-profile) bring an allocator of their own,

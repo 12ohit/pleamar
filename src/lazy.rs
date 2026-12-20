@@ -990,6 +990,7 @@ impl<'a> ProtoReloc<'a> {
                 alpha: self.expr(&h.alpha),
                 measure: h.measure.map(|(a, b, c)| (self.prop(a), self.prop(b), self.prop(c))),
                 style: h.style.as_ref().map(|c| Box::new(self.content(c))),
+                copy: h.copy,
             })),
             Instr::Window { .. } | Instr::Terminal(_) => i.clone(),
         }

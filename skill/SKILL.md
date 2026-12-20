@@ -44,6 +44,7 @@ pleamar --docs reference   # the reference: grammar, every element and property,
 pleamar --docs guide       # from zero to a bar, six steps
 pleamar --docs recipes     # whole scenes that work: lists, grids, gradients, paths, saved settings, windows, popups
 pleamar --docs logic       # what the .luau logic can and cannot do
+pleamar --docs html        # live HTML pages, and a whole shell written only in HTML/CSS/JS
 pleamar --docs measuring   # measuring cost and animations
 pleamar --docs limitations # what does not work yet (and what was fixed, when, how it was checked)
 pleamar --grammar          # every word the compiler accepts
@@ -368,6 +369,20 @@ sys.watch("audio", f)            -- a service; sys.ask(…) asks, sys.call(…) 
 
 Everything else is a mistake: the logic does not draw, does not move properties
 and does not know about coordinates.
+
+## A shell in HTML, if that is what they know
+
+Someone who writes the web may want a bar or a sidebar as **one HTML file** with
+its CSS and JavaScript, and that is as good a shell as a `.plm`: do not talk them
+out of it. `pleamar --html bar.html` runs it; `--print-scene` shows the scene its
+`<meta name="pleamar-…">` tags mean, `--permissions` what it asks of the system,
+`--check-html` runs it with no window. The page gets the system through
+`pleamar.sys.watch/call/ask`, programs through `pleamar.run/spawn`, and the
+network through `fetch`/`WebSocket` **only to the `hosts:` it declares**
+(`"*"` is allowed and shown with a warning). The same permission check and the
+same refusal words as the logic's `sys`: `"audio"` listens, `"audio.*"` commands.
+`pleamar --js-types > pleamar.d.ts` gives the editor its types. Everything:
+`pleamar --docs html`, and a whole example in `examples/html-sidebar/`.
 
 ## Before saying it is done
 

@@ -1,0 +1,31 @@
+<!doctype html>
+<!-- A sidebar written only in HTML, CSS and JavaScript: no .plm, no Luau. Run it with
+         pleamar --html examples/html-sidebar/sidebar.html
+     `--print-scene` shows the scene these tags mean, `--permissions` what it asks of the system. -->
+<meta charset="utf-8">
+<meta name="pleamar-name" content="Sidebar">
+<meta name="pleamar-surface" content="size: 300, full; anchor: left; margin: 8; reserve: 316; screens: each">
+<meta name="pleamar-permissions" content='services: "clock", "workspaces", "workspaces.focus", "battery", "audio", "audio.*", "apps.launch"; run: "wlogout"'>
+<meta name="pleamar-view" content="transparent">
+<link rel="stylesheet" href="sidebar.css">
+<body>
+  <header>
+    <time id="clock">--:--</time>
+    <span id="date"></span>
+  </header>
+  <nav id="desks" aria-label="Workspaces"></nav>
+  <section class="card">
+    <label>Volume <output id="vol-text">–</output></label>
+    <input id="vol" type="range" min="0" max="100" step="1">
+    <button id="mute">Mute</button>
+  </section>
+  <section class="card" id="power" hidden>
+    <label>Battery <output id="bat-text">–</output></label>
+    <progress id="bat" max="100" value="0"></progress>
+  </section>
+  <footer>
+    <button id="launch">Launcher</button>
+    <button id="off">Power</button>
+  </footer>
+  <script src="sidebar.js"></script>
+</body>
