@@ -1154,7 +1154,8 @@
   let tid = 1;
   g.setTimeout = (f, ms, ...a) => { if (typeof f !== 'function') { N.log('warn', 'setTimeout needs a function (a string of code is not run)'); return 0; } const id = tid++; timers.set(id, { f, a, repeat: false }); N.timer(id, +ms || 0, false); return id; };
   g.setInterval = (f, ms, ...a) => { if (typeof f !== 'function') { N.log('warn', 'setInterval needs a function (a string of code is not run)'); return 0; } const id = tid++; timers.set(id, { f, a, repeat: true }); N.timer(id, Math.max(1, +ms || 0), true); return id; };
-  g.clearTimeout = g.clearInterval = (id) => { timers.delete(id); N.clearTimer(id); };
+  // Like a browser: any id is taken (undefined, null, a string of a number); one that is no timer does nothing.
+  g.clearTimeout = g.clearInterval = (id) => { id = Number(id); if (!(id > 0) || !timers.has(id)) return; timers.delete(id); N.clearTimer(id); };
   g.setImmediate = (f, ...a) => g.setTimeout(f, 0, ...a);
   g.clearImmediate = g.clearTimeout;
   let rafs = []; let rafId = 1; let rafRun = null;
