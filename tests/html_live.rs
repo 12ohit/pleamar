@@ -268,13 +268,13 @@ fn a_view_scrolled_far_away_sleeps_deeply_and_wakes_with_its_state_and_what_was_
     let scene = "tests/html-live-sleep.plm";
     let mouse = "150,100@300 wheel-@1000 wheel-@1150 wheel-@1300 wheel-@1450 wheel-@4000 wheel-@4150 wheel-@4300 wheel-@4450 wheel+@6000 wheel+@6150 wheel+@6300 wheel+@6450 wheel+@6600 wheel+@6750 wheel+@6900 wheel+@7050";
     let (rows, frames, log) = film(scene, mouse, "9", "boots_n,got_n,got_sum", &[("PLEAMAR_LIVE_SLEEP", "0.3"), ("PLEAMAR_LIVE_DEEP", "0.8"), ("PLEAMAR_LIVE_LOG", "1")]);
-    clean(scene);
     let last = rows.last().expect("--record printed its rows");
     let v = |i: usize| last[i].trim().parse::<f32>().unwrap();
     assert_eq!((v(1), v(2), v(3)), (2.0, 3.0, 123.0), "made twice (its state came back), three messages heard in order: {last:?}\n{log}");
     assert!(log.contains("c: deep sleep") && log.contains("c: awake (deep sleep)"), "it went to deep sleep and woke from it: {log}");
-    // It was not left blank: the last frame shows its blue page (and its own text) where the scene scrolled back to it.
+    // It was not left blank: the last frame shows its blue page where the scene scrolled back to it (the scroll ends a little short of the top).
     let png = image::open(frames.last().unwrap()).unwrap().to_rgb8();
-    let px = png.get_pixel(150, 90);
+    let px = png.get_pixel(150, 50);
     assert!(px[2] > px[0] + 40, "the page is drawn at the top of the scene (blue over red): {px:?}");
+    clean(scene);
 }
