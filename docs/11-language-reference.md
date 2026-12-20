@@ -257,11 +257,10 @@ A library can also bring **what moves inside** —`prop`, `pose`, `gesture`, `po
 **A pen, in the logic.** `pointer.pressure` and `pointer.kind` are also read from the Luau logic as
 `mouse.pressure` and `mouse.kind` (beside `mouse.x`, `mouse.left`), and from a rule into an event,
 `emit dab(pointer.x, pointer.y, pointer.pressure)`. A pen moves faster than the frames, so
-`mouse.trail` is the list of the places the pointer went through **while pressed** since the logic's
-last frame, every one the browser had coalesced included: `{ { x = 12, y = 40, pressure = 0.4 }, … }`,
-on the surface like `pointer.x`, oldest first, empty when nothing was pressed. It is filled at each
-`on("frame", …)` of the logic (a logic that listens to no frame never gets it), and keeps at most the
-last 1024. In the browser, the pen's pressure and the finger's come from the pointer event (a finger
+`mouse.trail` is the list of the places the pointer went through **while pressed** since the logic
+last read it, every one the browser had coalesced included: `{ { x = 12, y = 40, pressure = 0.4 }, … }`,
+on the surface like `pointer.x`, oldest first, empty when nothing was pressed. Reading it empties it,
+so read it once when a press starts to drop what came before; it keeps at most the last 1024. In the browser, the pen's pressure and the finger's come from the pointer event (a finger
 that reports none counts as 1); on Linux and Windows a pressed mouse is pressure 1, kind 0, and its
 trail is the places the mouse reported.
 

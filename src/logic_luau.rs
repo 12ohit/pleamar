@@ -110,8 +110,6 @@ struct Shared {
     /// Where the mouse is on the scene, if it is over it, and which of its
     /// buttons are down: what `mouse.x`, `mouse.left` say.
     mouse: (Option<(f32, f32)>, u8),
-    /// The places (x, y, pressure) the pointer went through while pressed between the last two frames: `mouse.trail`.
-    trail: Vec<(f32, f32, f32)>,
 }
 
 impl Shared {
@@ -1430,10 +1428,9 @@ impl LuauScript {
         g.set("held", lua.create_function(move |_, name: String| Ok(c.lock().unwrap().held.contains(&name)))?)?;
         let c = self.c.clone();
         let get = lua.create_function(move |lua, (_, k): (Table, String)| {
-            let (at, buttons, trail) = {
-                let c = c.lock().unwrap();
-                (c.mouse.0, c.mouse.1, if k == "trail" { c.trail.clone() } else { Vec::new() })
-            };
+            let (at, buttons) = c.lock().unwrap().mouse;
+            // (`mouse.trail` hands over what the pointer went through since it was last read: read, it is emptied)
+            let trail = if k == "trail" { std::mem::take(&mut *crate::scene::POINTER_TRAIL.lock().unwrap()) } else { Vec::new() };
             Ok(match k.as_str() {
                 "x" => at.map_or(Value::Nil, |p| Value::Number(p.0 as f64)),
                 "y" => at.map_or(Value::Nil, |p| Value::Number(p.1 as f64)),
@@ -2464,10 +2461,7 @@ impl Script for LuauScript {
             }
             Event::Frame(dt, at, buttons) => {
                 if self.prefix.is_none() {
-                    let mut c = self.c.lock().unwrap();
-                    c.mouse = (at, buttons);
-                    // What the pointer went through since the last frame (every coalesced event).
-                    c.trail = std::mem::take(&mut *crate::scene::POINTER_TRAIL.lock().unwrap());
+                    self.c.lock().unwrap().mouse = (at, buttons);
                 }
                 let what = qualified_listener(&self.prefix, "frame");
                 let listeners: Vec<Function> = self.c.lock().unwrap().handlers.get(&what).cloned().unwrap_or_default();
