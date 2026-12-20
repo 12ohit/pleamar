@@ -1,0 +1,4 @@
+body
+ h1 "Share"
+ div#wrap
+  canvas#c

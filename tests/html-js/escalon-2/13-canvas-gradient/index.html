@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Gradients</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:12px;font:14px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:16px;margin:0 0 8px}
+#wrap{position:relative;width:456px;height:300px}
+canvas{display:block;border:1px solid #d1d5db}</style></head><body>
+<h1>Gradients</h1>
+<canvas id="c" width="456" height="300"></canvas>
+<script>
+var c = document.getElementById('c'), x = c.getContext('2d');
+var g = x.createLinearGradient(0, 0, 456, 0);
+g.addColorStop(0, '#ef4444'); g.addColorStop(0.5, '#f59e0b'); g.addColorStop(1, '#3b82f6');
+x.fillStyle = g; x.fillRect(10, 10, 436, 60);
+var r = x.createRadialGradient(100, 170, 5, 100, 170, 70);
+r.addColorStop(0, '#fff'); r.addColorStop(0.4, '#8b5cf6'); r.addColorStop(1, '#1e1b4b');
+x.fillStyle = r; x.fillRect(20, 90, 160, 160);
+var v = x.createLinearGradient(0, 100, 0, 240);
+v.addColorStop(0, 'rgba(16,185,129,1)'); v.addColorStop(1, 'rgba(16,185,129,0)');
+x.fillStyle = v; x.fillRect(220, 100, 100, 140);
+x.strokeStyle = g; x.lineWidth = 10; x.beginPath(); x.moveTo(340, 240); x.lineTo(440, 100); x.stroke();
+x.globalAlpha = 0.4; x.fillStyle = '#000'; x.fillRect(230, 150, 200, 50); x.globalAlpha = 1;
+</script></body></html>

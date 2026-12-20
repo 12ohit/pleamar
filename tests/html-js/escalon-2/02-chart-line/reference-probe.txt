@@ -1,0 +1,4 @@
+body
+ h1 "Temperature"
+ div#wrap
+  canvas#c

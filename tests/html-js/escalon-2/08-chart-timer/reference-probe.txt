@@ -1,0 +1,5 @@
+body
+ h1 "A chart updated by a timer"
+ div#wrap
+  canvas#c
+ p#n "updates: 4"

@@ -962,10 +962,18 @@ impl Widget for CanvasWidget {
 #[derive(Default)]
 pub struct Canvases {
     map: HashMap<NodeId, Weak<RefCell<Canvas>>>,
+    /// Pictures of `<img>` nodes that are not in the document: Blitz only loads those that are, so each waits
+    /// inside a hidden holder (image, holder) until it has arrived.
+    held: Vec<(NodeId, NodeId)>,
 }
 
 fn nid(x: f64) -> NodeId {
     NodeId::from_u64(x as u64)
+}
+
+/// Does this node have a canvas (the page asked a context of it)?
+pub(crate) fn has(sh: &Shared, n: NodeId) -> bool {
+    sh.canvases.borrow().map.get(&n).is_some_and(|w| w.strong_count() > 0)
 }
 
 fn canvas_of(sh: &Shared, id: f64) -> Option<Rc<RefCell<Canvas>>> {
@@ -1199,6 +1207,45 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, sh: &Rc<Shared>, n: &Object<'js>) -> 
             Some(r) => vec![r.width as f64, r.height as f64],
             None => vec![0.0, 0.0],
         }
+    });
+
+    // Has the picture of an `<img>` arrived? What the net provider answered is taken into the document first.
+    let s = sh.clone();
+    f!("imgState", move |id: f64| -> i32 {
+        let mut d = s.doc.borrow_mut();
+        d.handle_messages();
+        i32::from(d.get_node(nid(id)).and_then(|n| n.element_data()).and_then(|e| e.raster_image_data()).is_some())
+    });
+
+    // `new Image()` lives outside the document, where Blitz does not load pictures: park it in a hidden holder
+    // while it comes (the page never gets to see the holder in that time but through the tree walkers).
+    let s = sh.clone();
+    f!("imgHold", move |id: f64| {
+        let img = nid(id);
+        let mut d = s.doc.borrow_mut();
+        if d.get_node(img).is_none_or(|n| n.flags.is_in_document() || n.parent.is_some()) {
+            return;
+        }
+        let root = d.root_element().id;
+        let mut m = d.mutate();
+        let holder = m.create_element(super::natives::qual("", "div"), Vec::new());
+        m.set_attribute(holder, super::natives::qual("", "style"), "display:none");
+        m.append_children(root, &[holder]);
+        m.append_children(holder, &[img]);
+        drop(m);
+        s.canvases.borrow_mut().held.push((img, holder));
+    });
+    let s = sh.clone();
+    f!("imgRelease", move |id: f64| {
+        let img = nid(id);
+        let Some(at) = s.canvases.borrow().held.iter().position(|(i, _)| *i == img) else { return };
+        let (_, holder) = s.canvases.borrow_mut().held.remove(at);
+        let mut d = s.doc.borrow_mut();
+        let mut m = d.mutate();
+        if m.doc.get_node(img).is_some_and(|n| n.parent == Some(holder)) {
+            m.remove_node(img);
+        }
+        m.remove_and_drop_node(holder);
     });
 
     let s = sh.clone();

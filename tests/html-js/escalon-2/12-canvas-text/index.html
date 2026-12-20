@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Text</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:12px;font:14px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:16px;margin:0 0 8px}
+#wrap{position:relative;width:456px;height:300px}
+canvas{display:block;border:1px solid #d1d5db}</style></head><body>
+<h1>Text</h1>
+<canvas id="c" width="456" height="300"></canvas>
+<script>
+var c = document.getElementById('c'), x = c.getContext('2d');
+x.fillStyle = '#222';
+x.font = '24px sans-serif'; x.fillText('Hello canvas', 10, 34);
+x.font = 'bold 18px serif'; x.fillText('Bold serif 123', 10, 64);
+x.font = 'italic 16px sans-serif'; x.fillStyle = '#3b82f6'; x.fillText('Italic blue', 10, 90);
+x.font = '14px monospace'; x.fillStyle = '#222'; x.fillText('monospace text', 10, 114);
+x.textAlign = 'center'; x.font = '16px sans-serif'; x.fillText('centered', 228, 150);
+x.textAlign = 'right'; x.fillText('right aligned', 446, 150);
+x.textAlign = 'left'; x.strokeStyle = '#ef4444'; x.lineWidth = 1; x.font = '40px sans-serif'; x.strokeText('Outline', 10, 200);
+x.textBaseline = 'middle'; x.font = '16px sans-serif'; x.fillStyle = '#222';
+var w = x.measureText('measured').width;
+x.fillText('measured', 10, 250); x.strokeStyle = '#10b981'; x.beginPath(); x.moveTo(10, 262); x.lineTo(10 + w, 262); x.stroke();
+x.textBaseline = 'top'; x.fillText('top', 200, 240); x.textBaseline = 'bottom'; x.fillText('bottom', 260, 260);
+x.textBaseline = 'alphabetic'; x.save(); x.translate(400, 280); x.rotate(-Math.PI / 6); x.fillText('rotated', 0, 0); x.restore();
+</script></body></html>

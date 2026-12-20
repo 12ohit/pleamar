@@ -36,7 +36,11 @@ impl NetProvider for Local {
                 Some(b) => handler.bytes(url.to_string(), Bytes::from(b)),
                 None => handler.error(url.to_string(), "that file is not here".into()),
             },
-            _ => handler.error(url.to_string(), "only file: is served".into()),
+            "data" => match data_url::DataUrl::process(url.as_str()).ok().and_then(|d| d.decode_to_vec().ok()) {
+                Some((bytes, _)) => handler.bytes(url.to_string(), Bytes::from(bytes)),
+                None => handler.error(url.to_string(), "a data: address that is not one".into()),
+            },
+            _ => handler.error(url.to_string(), "only file: and data: are served".into()),
         }
     }
 }

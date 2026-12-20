@@ -34,7 +34,7 @@ fn in_doc(d: &BaseDocument, n: NodeId) -> bool {
     d.get_node(n).is_some_and(|n| n.flags.is_in_document())
 }
 
-fn qual(ns_uri: &str, tag: &str) -> QualName {
+pub(super) fn qual(ns_uri: &str, tag: &str) -> QualName {
     let ns = match ns_uri {
         "" | "html" | "http://www.w3.org/1999/xhtml" => ns!(html),
         "svg" | "http://www.w3.org/2000/svg" => ns!(svg),

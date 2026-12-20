@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Transforms and clips</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:12px;font:14px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:16px;margin:0 0 8px}
+#wrap{position:relative;width:456px;height:300px}
+canvas{display:block;border:1px solid #d1d5db}</style></head><body>
+<h1>Transforms and clips</h1>
+<canvas id="c" width="456" height="300"></canvas>
+<script>
+var c = document.getElementById('c'), x = c.getContext('2d');
+x.fillStyle = '#3b82f6'; x.fillRect(0, 0, 60, 60);
+x.save(); x.translate(100, 40); x.rotate(Math.PI / 6); x.fillStyle = '#ef4444'; x.fillRect(-30, -20, 60, 40); x.restore();
+x.save(); x.translate(200, 10); x.scale(2, 1); x.fillStyle = '#10b981'; x.fillRect(0, 0, 40, 40); x.restore();
+x.save(); x.setTransform(1, 0.3, 0, 1, 330, 10); x.fillStyle = '#f59e0b'; x.fillRect(0, 0, 60, 50); x.restore();
+x.save(); x.beginPath(); x.arc(70, 170, 50, 0, Math.PI * 2); x.clip();
+x.fillStyle = '#8b5cf6'; x.fillRect(0, 100, 200, 200); x.fillStyle = '#fff'; for (var i = 0; i < 8; i++) x.fillRect(10 + i * 18, 120, 8, 100); x.restore();
+x.save(); x.beginPath(); x.rect(160, 120, 100, 100); x.clip(); x.beginPath(); x.arc(210, 170, 70, 0, Math.PI * 2); x.fillStyle = '#06b6d4'; x.fill(); x.restore();
+x.fillStyle = '#222'; x.fillRect(300, 120, 20, 20);
+x.save(); x.beginPath(); x.rect(300, 150, 60, 60); x.clip(); x.save(); x.beginPath(); x.rect(330, 150, 60, 60); x.clip(); x.fillStyle = '#ec4899'; x.fillRect(0, 0, 456, 300); x.restore(); x.fillStyle = 'rgba(0,0,0,0.3)'; x.fillRect(300, 150, 20, 60); x.restore();
+x.fillStyle = '#84cc16'; x.fillRect(380, 150, 60, 60);
+x.resetTransform(); x.clearRect(395, 165, 30, 30);
+x.save(); x.globalCompositeOperation = 'destination-out'; x.beginPath(); x.arc(70, 170, 14, 0, Math.PI * 2); x.fill(); x.restore();
+</script></body></html>

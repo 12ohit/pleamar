@@ -1,0 +1,1 @@
+[{"wait": 200}, {"eval": "document.getElementById('wrap').style.width='300px';document.getElementById('wrap').style.height='200px'"}, {"wait": 400}, {"eval": "document.getElementById('w').textContent='canvas ' + document.getElementById('c').width + 'x' + document.getElementById('c').height"}]

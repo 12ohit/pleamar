@@ -326,5 +326,9 @@
     reset(el) { if (el._ctx2d) el._ctx2d._reset(); },
     toDataURL(el, type, q) { return N.cvEnsure(el._id) ? N.cvToDataURL(el._id, type || 'image/png', q === undefined ? 0.92 : +q) : 'data:,'; },
     imgSize(el) { return N.imgSize(el._id); },
+    // 0 still loading, 1 loaded, 2 it did not come (nothing in 3 s of the page's time).
+    imgHold(el) { N.imgHold(el._id); },
+    imgRelease(el) { N.imgRelease(el._id); },
+    imgState(el, t0) { const s = N.imgState(el._id); return s === 1 ? 1 : (N.now() - t0 > 3000 ? 2 : 0); },
   };
 })(globalThis);

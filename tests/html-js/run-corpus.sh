@@ -1,16 +1,19 @@
 #!/bin/sh
 # The corpus of step 1 through the DOM layer, compared with Chromium's references.
-#   run-corpus.sh            build the example, run the 25 cases, compare, print N/25 and the table
-#   run-corpus.sh --regen    first make the references again with headless Chromium (Node >= 22)
+#   run-corpus.sh [escalon-N]            build the example, run the cases (default escalon-1: 25), compare, print N/M and the table
+#   run-corpus.sh --regen [escalon-N]    first make the references again with headless Chromium (Node >= 22; escalon-2 pages
+#                                        load Chart.js from a CDN address, so the references need the network once)
 # Env: CARGO_TARGET_DIR, OUT (default: a folder under $TMPDIR). Needs python3 with PIL + numpy.
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-CORPUS="$HERE/escalon-1"
+REGEN=
+if [ "$1" = "--regen" ]; then REGEN=1; shift; fi
+CORPUS="$HERE/${1:-escalon-1}"
 OUT=${OUT:-${TMPDIR:-/tmp}/html-js-corpus}
 rm -rf "$OUT"; mkdir -p "$OUT/ours" "$OUT/ref"
 cd "$ROOT"
-if [ "$1" = "--regen" ]; then
+if [ -n "$REGEN" ]; then
   node "$HERE/reference/run.mjs" "$CORPUS" "$OUT/ref"
   for d in "$OUT"/ref/*/; do n=$(basename "$d"); cp "$d/shot.png" "$CORPUS/$n/reference.png"; cp "$d/probe.txt" "$CORPUS/$n/reference-probe.txt"; done
 fi

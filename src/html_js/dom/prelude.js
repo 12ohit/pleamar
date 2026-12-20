@@ -787,7 +787,23 @@
   reflectStr(HTMLAnchorElement, 'target'); reflectStr(HTMLAnchorElement, 'rel'); reflectStr(HTMLAnchorElement, 'download');
   class HTMLImageElement extends HTMLElement {
     get src() { return N.getAttr(this._id, 'src') || ''; }
-    set src(v) { setAttr(this, 'src', String(v)); }
+    set src(v) { setAttr(this, 'src', String(v)); this._watch(); }
+    setAttribute(n, v) { super.setAttribute(n, v); if (String(n).toLowerCase() === 'src') this._watch(); }
+    // Blitz loads the picture through the host's net provider; the page hears `load` (or `error`) when it is there.
+    _watch() {
+      if (this._watching) return;
+      this._watching = true;
+      const t0 = N.now();
+      CV.imgHold(this);
+      const poll = () => {
+        const st = CV.imgState(this, t0);
+        if (st === 0) { g.setTimeout(poll, 16); return; }
+        this._watching = false;
+        CV.imgRelease(this);
+        const ev = new Event(st === 1 ? 'load' : 'error'); ev.target = this; this.dispatchEvent(ev);
+      };
+      g.setTimeout(poll, 0);
+    }
     get naturalWidth() { return CV.imgSize(this)[0]; }
     get naturalHeight() { return CV.imgSize(this)[1]; }
     get complete() { return !N.getAttr(this._id, 'src') || CV.imgSize(this)[0] > 0; }

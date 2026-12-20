@@ -250,3 +250,12 @@ fn a_mistake_in_a_cached_size_script_is_told_with_its_line() {
     assert!(p.errors().iter().any(|e| e.contains("boom at the end") && e.contains("bad.js")), "{:?} {:?} {:?}", p.errors(), r, p.log_lines());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_canvas_hears_the_pointer_like_any_element() {
+    let mut p = page("<html><body style='margin:0'><canvas id=c width=100 height=50 style='display:block'></canvas><script>var c=document.getElementById('c'),x=c.getContext('2d'),ev=[];['mousemove','mousedown','mouseup','click','pointermove','pointerdown','pointerup'].forEach(function(t){c.addEventListener(t,function(e){ev.push(t+':'+e.clientX+','+e.clientY)})});</script></body></html>");
+    p.click(30.0, 20.0);
+    let seen = p.eval("ev.join(' ')");
+    assert!(seen.contains("click:30,20"), "{seen}");
+    assert!(seen.contains("mousedown:30,20") && seen.contains("pointermove:30,20"), "{seen}");
+}

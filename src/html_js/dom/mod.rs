@@ -97,6 +97,8 @@ pub(crate) struct Shared {
     pub api: RefCell<Option<Persistent<Object<'static>>>>,
     /// The `<canvas>` elements the page has asked a context of (canvas.rs).
     pub canvases: RefCell<canvas::Canvases>,
+    /// The canvas a main-button press began on (its release over the same one is a `click`: events.rs).
+    pub canvas_down: Cell<Option<blitz_dom::NodeId>>,
 }
 
 impl Shared {
@@ -142,6 +144,7 @@ pub fn install(ctx: &Ctx<'_>, doc: DocHandle, host: HostHooks) -> rquickjs::Resu
         observing: Cell::new(false),
         api: RefCell::new(None),
         canvases: RefCell::new(canvas::Canvases::default()),
+        canvas_down: Cell::new(None),
     });
     natives::install(ctx, &sh)?;
     ctx.eval::<(), _>(POLYFILLS).catch(ctx).map_err(|e| rquickjs::Error::new_from_js_message("polyfills", "install", e.to_string()))?;
