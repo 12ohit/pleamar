@@ -1,0 +1,9 @@
+body
+ h1 "Modal"
+ button#open "Open"
+ div#log "opened"
+ div#ov.on
+  div#dlg
+   b "Dialog"
+   p "Press Escape or the button."
+   button#close "Close"

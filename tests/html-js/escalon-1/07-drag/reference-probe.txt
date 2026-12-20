@@ -1,0 +1,5 @@
+body
+ h1 "Drag"
+ div#area
+  div#box
+ div#pos "140,80"

@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>15-sort-table</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+table{border-collapse:collapse;width:100%} td,th{border:1px solid #ddd;padding:4px 8px;text-align:left} th{cursor:pointer;background:#f3f4f6}
+</style></head><body>
+<h1>Sort</h1><table><thead><tr><th data-k="0">Name</th><th data-k="1">Qty</th></tr></thead><tbody id="tb"><tr><td>pear</td><td>7</td></tr><tr><td>apple</td><td>12</td></tr><tr><td>fig</td><td>3</td></tr></tbody></table>
+<script>
+var tb=document.getElementById('tb');
+document.querySelector('thead').addEventListener('click',function(e){var th=e.target.closest('th');if(!th)return;var k=+th.dataset.k;
+ var rows=Array.prototype.slice.call(tb.rows);
+ rows.sort(function(a,b){var x=a.cells[k].textContent,y=b.cells[k].textContent;return k===1?x-y:x.localeCompare(y)});
+ rows.forEach(function(r){tb.appendChild(r)})});
+</script></body></html>

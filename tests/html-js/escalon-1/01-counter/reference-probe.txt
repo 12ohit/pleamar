@@ -1,0 +1,5 @@
+body
+ h1 "Counter"
+ div#n "2"
+ button#inc "+1"
+ button#dec.alt "-1"

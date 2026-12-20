@@ -1,0 +1,5 @@
+body
+ h1 "Timer"
+ div#t "6"
+ button#go "Start"
+ button#stop.alt "Stop"

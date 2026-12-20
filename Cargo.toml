@@ -57,6 +57,8 @@ anyrender_vello_cpu = { version = "0.20.0", optional = true }
 peniko = { version = "0.6.0", optional = true }
 # The `data:` addresses a document's pictures may be.
 data-url = { version = "0.3.1", optional = true }
+# `html-js`: the JavaScript a live `html` document runs (QuickJS-NG), its DOM layer in src/html_js/dom.
+rquickjs = { version = "0.15", optional = true }
 # The heap: mimalloc, which gives back to the system what a scene let go of (glibc kept +529 MB
 # after each reload of a large scene, +80 with another allocator). Linux, Windows (gnu and msvc), macOS.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
@@ -132,6 +134,8 @@ alloc-report = []
 # The `html` element (docs/11-language-reference.md): Blitz lays a document out and paints it, on the CPU, off the
 # frame thread. Off, the scene is still accepted and the element draws nothing (and says so once). Not for wasm32.
 html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-paint", "dep:blitz-traits", "dep:anyrender", "dep:anyrender_vello_cpu", "dep:peniko", "dep:data-url"]
+# JavaScript in the `html` element's documents (src/html_js): QuickJS-NG with a DOM layer over Blitz. Needs `html`.
+html-js = ["html", "dep:rquickjs"]
 # The heap is mimalloc's (`alloc_report`): off, the system's (a program that links pleamar and has an allocator of its own turns it off).
 mimalloc = ["dep:mimalloc"]
 # The heap counters (examples scene-memory, allocation-profile) bring an allocator of their own,
@@ -146,6 +150,21 @@ required-features = ["heap-count"]
 [[example]]
 name = "allocation-profile"
 required-features = ["heap-count"]
+
+# The DOM layer of `html-js` (src/html_js/dom) on its own: a document, QuickJS, scripts, events, a PNG.
+[[example]]
+name = "html-js-dom"
+path = "examples/html_js_dom.rs"
+required-features = ["html-js"]
+
+[[test]]
+name = "html_js_dom"
+path = "tests/html_js_dom.rs"
+required-features = ["html-js"]
+
+[dev-dependencies]
+# The key types of Blitz's events (the test harness types text into a document).
+keyboard-types = "0.8"
 
 
 # (ola's line) The build that ships, optimised across crates: `cargo build --profile dist`. The plain

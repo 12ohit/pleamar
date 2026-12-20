@@ -1,0 +1,6 @@
+body
+ h1 "Progress"
+ div#bar
+  div#fill
+ div#pct "100%"
+ button#go "Go"

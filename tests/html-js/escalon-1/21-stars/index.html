@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>21-stars</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+.st{font-size:32px;cursor:pointer;color:#d1d5db} .st.on{color:#f59e0b}
+</style></head><body>
+<h1>Rating</h1><div id="r"><span class="st">&#9733;</span><span class="st">&#9733;</span><span class="st">&#9733;</span><span class="st">&#9733;</span><span class="st">&#9733;</span></div><div id="o">rating: 0</div>
+<script>
+var r=document.getElementById('r'),stars=Array.prototype.slice.call(r.children),cur=0;
+function paint(n){stars.forEach(function(s,i){s.classList.toggle('on',i<n)})}
+r.addEventListener('mouseover',function(e){var i=stars.indexOf(e.target);if(i>=0)paint(i+1)});
+r.addEventListener('mouseleave',function(){paint(cur)});
+r.addEventListener('click',function(e){var i=stars.indexOf(e.target);if(i>=0){cur=i+1;document.getElementById('o').textContent='rating: '+cur;paint(cur)}});
+</script></body></html>

@@ -1,0 +1,1 @@
+[{"click": "#t"}, {"type": "Write tests"}, {"click": "#add"}, {"click": "#t"}, {"type": "Ship it"}, {"click": "#add"}, {"click": "li:nth-child(2) span"}, {"click": "li:first-child .rm"}]

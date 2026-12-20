@@ -1,0 +1,1 @@
+[{"click": "#i"}, {"type": "ab"}, {"press": "Enter"}, {"press": "c", "ctrl": true}, {"press": "ArrowLeft"}]

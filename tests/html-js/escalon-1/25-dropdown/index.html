@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>25-dropdown</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+#dd{position:relative;width:200px} #cur{border:1px solid #888;padding:6px 10px;cursor:pointer;background:#fff} #opts{display:none;position:absolute;left:0;top:34px;width:200px;border:1px solid #888;background:#fff} #opts.on{display:block} #opts div{padding:6px 10px} #opts div:hover{background:#dbeafe}
+</style></head><body>
+<h1>Dropdown</h1><div id="dd"><div id="cur">Pick one</div><div id="opts"><div>Alpha</div><div>Beta</div><div>Gamma</div></div></div>
+<script>
+var cur=document.getElementById('cur'),opts=document.getElementById('opts');
+cur.addEventListener('click',function(e){e.stopPropagation();opts.classList.toggle('on')});
+opts.addEventListener('click',function(e){if(e.target.parentNode===opts){cur.textContent=e.target.textContent;opts.classList.remove('on')}});
+document.addEventListener('click',function(){opts.classList.remove('on')});
+</script></body></html>

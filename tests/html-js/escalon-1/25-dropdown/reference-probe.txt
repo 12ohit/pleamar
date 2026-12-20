@@ -1,0 +1,8 @@
+body
+ h1 "Dropdown"
+ div#dd
+  div#cur "Beta"
+  div#opts HIDDEN
+   div "Alpha"
+   div "Beta"
+   div "Gamma"

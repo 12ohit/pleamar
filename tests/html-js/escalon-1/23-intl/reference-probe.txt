@@ -1,0 +1,28 @@
+body
+ h1 "Format"
+ table#t
+  tbody
+   tr
+    td "number"
+    td "1,234,567.891"
+   tr
+    td "fixed 2"
+    td "1,234.50"
+   tr
+    td "currency"
+    td "$1,234.50"
+   tr
+    td "percent"
+    td "26%"
+   tr
+    td "de"
+    td "1.234.567,891"
+   tr
+    td "plural"
+    td "one/other"
+   tr
+    td "date"
+    td "March 5, 2024"
+   tr
+    td "url"
+    td "2"

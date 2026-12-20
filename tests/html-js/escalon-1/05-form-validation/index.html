@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>05-form-validation</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+.err{color:#b91c1c;font-size:13px;min-height:18px} input.bad{border-color:#b91c1c;background:#fef2f2} #ok{color:#15803d;font-weight:bold}
+</style></head><body>
+<h1>Sign up</h1><form id="f"><div><input id="email" name="email" placeholder="email" style="width:240px"></div><div class="err" id="e1"></div><div><input id="pw" type="text" name="pw" placeholder="password" style="width:240px"></div><div class="err" id="e2"></div><button type="submit">Send</button></form><div id="ok"></div>
+<script>
+var f=document.getElementById('f');
+f.addEventListener('submit',function(ev){ev.preventDefault();
+ var em=document.getElementById('email'),pw=document.getElementById('pw'),bad=false;
+ var e1=document.getElementById('e1'),e2=document.getElementById('e2');
+ if(!/^[^@\s]+@[^@\s]+\.[a-z]+$/.test(em.value)){e1.textContent='Invalid email';em.classList.add('bad');bad=true}else{e1.textContent='';em.classList.remove('bad')}
+ if(pw.value.length<6){e2.textContent='Too short';pw.classList.add('bad');bad=true}else{e2.textContent='';pw.classList.remove('bad')}
+ document.getElementById('ok').textContent=bad?'':'Welcome '+em.value;});
+</script></body></html>

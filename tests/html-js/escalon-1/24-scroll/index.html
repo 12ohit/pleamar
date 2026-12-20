@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>24-scroll</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+#box{width:300px;height:120px;overflow-y:scroll;border:1px solid #888} #box p{margin:0;padding:6px;height:30px} #info{margin-top:8px;font-family:monospace}
+</style></head><body>
+<h1>Scroll</h1><div id="box"><p>row 1</p><p>row 2</p><p>row 3</p><p>row 4</p><p>row 5</p><p>row 6</p><p>row 7</p><p>row 8</p><p>row 9</p><p>row 10</p></div><div id="info"></div><button id="b">Bottom</button>
+<script>
+var box=document.getElementById('box'),info=document.getElementById('info');
+function upd(){info.textContent='top='+Math.round(box.scrollTop)+' max='+(box.scrollHeight-box.clientHeight)}
+box.addEventListener('scroll',upd);
+document.getElementById('b').addEventListener('click',function(){box.scrollTop=box.scrollHeight;upd()});upd();
+</script></body></html>

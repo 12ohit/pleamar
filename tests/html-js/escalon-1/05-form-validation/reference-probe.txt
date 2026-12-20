@@ -1,0 +1,11 @@
+body
+ h1 "Sign up"
+ form#f
+  div
+   input#email value="a@b.com"
+  div#e1.err
+  div
+   input#pw value="secret1"
+  div#e2.err
+  button "Send"
+ div#ok "Welcome a@b.com"

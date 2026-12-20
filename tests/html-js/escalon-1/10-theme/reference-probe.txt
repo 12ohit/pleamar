@@ -1,0 +1,6 @@
+body.dark
+ h1 "Theme"
+ button#tg "Toggle theme"
+ div.card "A card a page"
+  b "on"
+ div#st "dark"

@@ -1,0 +1,17 @@
+body
+ h1 "Sort"
+ table
+  thead
+   tr
+    th "Name"
+    th "Qty"
+  tbody#tb
+   tr
+    td "apple"
+    td "12"
+   tr
+    td "fig"
+    td "3"
+   tr
+    td "pear"
+    td "7"

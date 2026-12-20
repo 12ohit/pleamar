@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>04-accordion</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+.item{border:1px solid #ccc;margin-bottom:6px} .hd{padding:8px 10px;background:#f3f4f6;cursor:pointer} .bd{padding:10px;display:none} .item.open .bd{display:block} .item.open .hd{background:#dbeafe}
+</style></head><body>
+<h1>Accordion</h1><div id="acc"><div class="item"><div class="hd">First</div><div class="bd">Body of first</div></div><div class="item"><div class="hd">Second</div><div class="bd">Body of second</div></div><div class="item"><div class="hd">Third</div><div class="bd">Body of third</div></div></div>
+<script>
+document.getElementById('acc').addEventListener('click',function(e){
+ var hd=e.target.closest('.hd');if(!hd)return;var it=hd.parentElement;var was=it.classList.contains('open');
+ Array.prototype.forEach.call(document.querySelectorAll('.item'),function(i){i.classList.remove('open')});
+ if(!was)it.classList.add('open');});
+</script></body></html>

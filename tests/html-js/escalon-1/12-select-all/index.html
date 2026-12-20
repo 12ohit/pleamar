@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>12-select-all</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+label{display:block;margin:4px 0}
+</style></head><body>
+<h1>Select</h1><label><input type="checkbox" id="all"> All</label><label><input type="checkbox" class="it"> One</label><label><input type="checkbox" class="it"> Two</label><label><input type="checkbox" class="it"> Three</label><div id="n">0 selected</div>
+<script>
+var items=document.querySelectorAll('.it'),all=document.getElementById('all'),n=document.getElementById('n');
+function upd(){var c=0;items.forEach(function(i){if(i.checked)c++});n.textContent=c+' selected';all.checked=c===items.length}
+all.addEventListener('change',function(){items.forEach(function(i){i.checked=all.checked});upd()});
+items.forEach(function(i){i.addEventListener('change',upd)});
+</script></body></html>

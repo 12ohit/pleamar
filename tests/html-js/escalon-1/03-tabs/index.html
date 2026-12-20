@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>03-tabs</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+.tabs button{background:#e5e7eb;color:#222;border-radius:6px 6px 0 0} .tabs button.on{background:#2563eb;color:#fff} .panel{display:none;border:1px solid #2563eb;padding:12px} .panel.on{display:block}
+</style></head><body>
+<h1>Tabs</h1><div class="tabs"><button data-t="a" class="on">One</button><button data-t="b">Two</button><button data-t="c">Three</button></div><div id="a" class="panel on">Panel one</div><div id="b" class="panel">Panel two</div><div id="c" class="panel">Panel three</div>
+<script>
+document.querySelector('.tabs').addEventListener('click',function(e){
+ var b=e.target.closest('button');if(!b)return;
+ document.querySelectorAll('.tabs button').forEach(function(x){x.classList.toggle('on',x===b)});
+ document.querySelectorAll('.panel').forEach(function(p){p.classList.toggle('on',p.id===b.dataset.t)});});
+</script></body></html>

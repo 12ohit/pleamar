@@ -1,0 +1,16 @@
+body
+ h1 "Cards"
+ div#root
+  div.card
+   h3 "Ada"
+   span.tag "math"
+  div.card
+   h3 "Linus"
+   span.tag "kernel"
+  div.card
+   h3 "Grace"
+   span.tag "compiler"
+  div.card
+   h3 "Alan"
+   span.tag "logic"
+ button#more "More"

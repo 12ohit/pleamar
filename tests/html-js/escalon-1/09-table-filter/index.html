@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>09-table-filter</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;font:15px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+button{font:14px sans-serif;padding:6px 12px;background:#2563eb;color:#fff;border:0;border-radius:6px}
+button.alt{background:#e5e7eb;color:#222}
+input,textarea{font:14px sans-serif;padding:6px;border:1px solid #9ca3af;border-radius:4px}
+ul{margin:8px 0;padding-left:20px}
+table{border-collapse:collapse;width:100%} td,th{border:1px solid #ddd;padding:4px 8px;text-align:left} #q{margin-bottom:8px;width:200px}
+</style></head><body>
+<h1>Fruit</h1><input id="q" placeholder="filter"><table id="tb"><tr><th>Name</th><th>Colour</th></tr><tr><td>Apple</td><td>red</td></tr><tr><td>Banana</td><td>yellow</td></tr><tr><td>Cherry</td><td>red</td></tr><tr><td>Lime</td><td>green</td></tr></table>
+<script>
+document.getElementById('q').addEventListener('input',function(e){var v=e.target.value.toLowerCase();
+ var rows=document.querySelectorAll('#tb tr');for(var i=1;i<rows.length;i++){rows[i].style.display=rows[i].textContent.toLowerCase().indexOf(v)>=0?'':'none'}});
+</script></body></html>
