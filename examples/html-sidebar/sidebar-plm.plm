@@ -39,7 +39,7 @@ scene SidebarPlm {
     text "Volume" { at: 26, 140; size: 14; color: ink; opacity: 55% }
     text "{volume * 100} %" { at: 274, 140; anchor: right top; size: 14; color: ink; opacity: 80% }
     box { from: 26, 170; size: 248, 6; corner: 3; color: #343737 }
-    box { from: 26, 170; size: 248 * volume * (1 - muted); corner: 3; color: mint }
+    box { from: 26, 170; size: 248 * volume * (1 - muted), 6; corner: 3; color: mint }
     zone box track { from: 20, 160; size: 260, 26; cursor: pointer }
     zone box silence { from: 26, 188; size: 248, 12; cursor: pointer }
     on press track { volume = clamp((local.x - 6) / 248, 0, 1); emit volume_set(clamp((local.x - 6) / 248, 0, 1)) }
@@ -51,7 +51,7 @@ scene SidebarPlm {
         text "Battery" { at: 26, 228; size: 14; color: ink; opacity: 55% }
         text "{battery.percent} %" { at: 274, 228; anchor: right top; size: 14; color: ink; opacity: 80% }
         box { from: 26, 256; size: 248, 8; corner: 4; color: #343737 }
-        box { from: 26, 256; size: 248 * battery.percent / 100; corner: 4; color: mint }
+        box { from: 26, 256; size: 248 * battery.percent / 100, 8; corner: 4; color: mint }
     }
 
     box lbtn { from: 14, screen.height - 54; size: 130, 40; corner: 9; color: #2b2d2d; cursor: pointer }

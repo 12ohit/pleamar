@@ -523,6 +523,8 @@ fn args(given: Vec<String>) -> Args {
         given.remove(k);
     }
     let print_scene = given.iter().any(|a| a == "--print-scene");
+    // `--html FILE --permissions`: what the page asks for, said and nothing run.
+    let html_permissions = given.iter().any(|a| a == "--html") && given.iter().any(|a| a == "--permissions");
     let mut it = given.into_iter();
     while let Some(op) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| { eprintln!("{HELP}"); std::process::exit(2) });
@@ -536,6 +538,9 @@ fn args(given: Vec<String>) -> Args {
                     if print_scene {
                         std::process::exit(html_js::shell::manifest::print_scene(&file));
                     }
+                    if html_permissions {
+                        std::process::exit(html_js::shell::manifest::permissions_command(&file));
+                    }
                     match html_js::shell::manifest::prepare(&file) {
                         Ok(scene) => a.scene = scene,
                         Err(e) => {
@@ -546,12 +551,13 @@ fn args(given: Vec<String>) -> Args {
                 }
                 #[cfg(not(feature = "html-js"))]
                 {
-                    let _ = print_scene;
+                    let _ = (print_scene, html_permissions);
                     eprintln!("--html {file}: this build of pleamar has no scripts for documents (built without the `html-js` feature)");
                     std::process::exit(2);
                 }
             }
             "--print-scene" => {}
+            "--permissions" if html_permissions => {}
             "--permissions" => {
                 let file = value();
                 let lower = file.to_ascii_lowercase();

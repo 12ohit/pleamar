@@ -552,5 +552,66 @@ fn a_window_picture_is_named_by_its_src() {
     assert!(r > 200 && g > 200 && b > 200, "without the service the picture is not served: {r} {g} {b}");
 }
 
+#[test]
+fn a_change_to_the_tags_of_a_page_writes_its_scene_again() {
+    let dir = std::env::temp_dir().join(format!("pleamar-tags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // SAFETY: only this test makes a shell's scene, and it points its cache at its own folder before anything reads it.
+    unsafe { std::env::set_var("XDG_CACHE_HOME", dir.join("cache")) };
+    let page = dir.join("bar.html");
+    std::fs::write(&page, "<meta name='pleamar-surface' content='size: 300, full; anchor: left'><body>hi</body>").unwrap();
+    let scene = manifest::prepare(&page.to_string_lossy()).unwrap();
+    assert!(std::fs::read_to_string(&scene).unwrap().contains("size: 300, full; anchor: left"));
+    // A later modification time, whatever the file system's clock grain.
+    std::thread::sleep(Duration::from_millis(1100));
+    std::fs::write(&page, "<meta name='pleamar-surface' content='size: 200, full; anchor: right'><body>hi</body>").unwrap();
+    let t0 = Instant::now();
+    while !std::fs::read_to_string(&scene).unwrap().contains("anchor: right") {
+        assert!(t0.elapsed() < Duration::from_secs(4), "the scene was not written again");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// «Rest = 0 % CPU» for the whole example sidebar (its clock, workspaces, volume, battery and buttons): its view thread
+/// used next to nothing in the seconds it was left alone. (The services run on their own threads of the platform.)
+#[cfg(target_os = "linux")]
+#[test]
+fn the_example_sidebar_at_rest_uses_no_cpu() {
+    fn ticks() -> u64 {
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+        let f: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
+        f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
+    }
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/html-sidebar/sidebar.html");
+    let m = manifest::read(&file.to_string_lossy()).unwrap();
+    let used = std::thread::scope(|s| {
+        s.spawn(|| {
+            let g = Grant { owner: m.name.clone(), permissions: m.permissions.clone(), system: true, view: "ui".into(), copy: 0, screen_name: String::new() };
+            let cfg = Cfg { name: "ui".into(), text: file.to_string_lossy().into_owned(), dir: file.parent().unwrap().to_owned(), clear: true, system: true, fonts: FontContext::default(), limits: Limits::for_view(true), grant: g, dry: false };
+            let sh = Shared::new("ui", Box::new(|| {}));
+            let (tx, rx) = channel::<Msg>();
+            *sh.inbox.lock().unwrap() = Some(tx.clone());
+            let t0 = Instant::now();
+            let clock: Clock = Rc::new(move || t0.elapsed().as_secs_f64() * 1000.0);
+            let mut a = Awake::boot(&cfg, &sh, Geometry { width: 300, height: 720, scale: 1.0 }, clock, false).expect("boots");
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(4));
+                let _ = tx.send(Msg::Quit);
+            });
+            a.settle();
+            let before = ticks();
+            run(&mut a, &rx, false);
+            ticks() - before
+        })
+        .join()
+        .unwrap()
+    });
+    println!("the example sidebar at rest: {used} ticks (10 ms each) in 4 s");
+    // Debug build, and the first paints and the services' first answers are inside: the rest is measured in release.
+    assert!(used <= 60, "the sidebar used {used} ticks in 4 s");
+}
+
 #[allow(dead_code)]
 fn _unused(_: Post) {}

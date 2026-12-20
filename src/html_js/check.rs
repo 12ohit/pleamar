@@ -76,12 +76,22 @@ pub fn check_file(file: &str, width: u32, seconds: f64, still: Option<&str>) -> 
             return 1;
         }
     };
+    // What comes back from the system and the network (off this thread, in real time) is delivered between steps; a
+    // step waits its own length for it, so a page that fetches has the second it was given to get its answer.
+    let (tx, rx) = std::sync::mpsc::channel::<super::live::Msg>();
+    *sh.inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     let step = 1000.0 / 60.0;
     let mut t = 0.0;
     while t < seconds.max(0.0) * 1000.0 && !a.is_stopped() {
         t += step;
         now.set(t);
         a.settle();
+        while let Ok(m) = rx.recv_timeout(std::time::Duration::from_micros((step * 1000.0) as u64)) {
+            if let super::live::Msg::Deliver(name, v) = m {
+                a.deliver(&name, v);
+                a.settle();
+            }
+        }
     }
     let (stats, logs, events, stopped, refused) = {
         let o = sh.out.lock().unwrap_or_else(|e| e.into_inner());
