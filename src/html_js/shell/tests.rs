@@ -596,21 +596,27 @@ fn the_example_sidebar_at_rest_uses_no_cpu() {
             let t0 = Instant::now();
             let clock: Clock = Rc::new(move || t0.elapsed().as_secs_f64() * 1000.0);
             let mut a = Awake::boot(&cfg, &sh, Geometry { width: 300, height: 720, scale: 1.0 }, clock, false).expect("boots");
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(4));
-                let _ = tx.send(Msg::Quit);
-            });
+            // Two seconds to start (first paints, the services' first answers), then two seconds alone, counted.
             a.settle();
-            let before = ticks();
-            run(&mut a, &rx, false);
-            ticks() - before
+            let mut phase = |wait: Duration| {
+                let quit = tx.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(wait);
+                    let _ = quit.send(Msg::Quit);
+                });
+                let before = ticks();
+                run(&mut a, &rx, false);
+                ticks() - before
+            };
+            let start = phase(Duration::from_secs(2));
+            let alone = phase(Duration::from_secs(2));
+            (start, alone)
         })
         .join()
         .unwrap()
     });
-    println!("the example sidebar at rest: {used} ticks (10 ms each) in 4 s");
-    // Debug build, and the first paints and the services' first answers are inside: the rest is measured in release.
-    assert!(used <= 60, "the sidebar used {used} ticks in 4 s");
+    println!("the example sidebar: {} ticks (10 ms each) in its first 2 s, {} in the next 2 s alone", used.0, used.1);
+    assert!(used.1 <= 3, "the sidebar left alone used {} ticks in 2 s", used.1);
 }
 
 #[allow(dead_code)]

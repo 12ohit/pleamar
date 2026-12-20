@@ -31,7 +31,7 @@ A task that goes over is **cut**: its changes to the document are undone, the pi
 
 ## Files and the network
 
-With `live`, a page reads `file:` only **inside the folder of the scene** (no `..`, no symlink that leaves it) and inside the included libraries (`$PLEAMAR_HTML_LIBS`, `~/.config/pleamar/html-libs`). Anything else is refused and listed in `--check-html`. `data:` is always fine. **Network**: none unless a host was granted; a grant is a visible permission, never a ban (this phase has the place where hosts are granted, and no client yet).
+With `live`, a page reads `file:` only **inside the folder of the scene** (no `..`, no symlink that leaves it) and inside the included libraries (`$PLEAMAR_HTML_LIBS`, `~/.config/pleamar/html-libs`). Anything else is refused and listed in `--check-html`. `data:` is always fine. **Network**: none unless a host was granted in the scene's `permissions { hosts: "api.example.com" }` (`"*"` is any host, shown with a warning); a grant is a visible permission, never a ban. With it, `fetch`, `XMLHttpRequest`, `WebSocket` and `EventSource` work against those hosts. A `system` image also gets `pleamar.sys`, `pleamar.run` and `pleamar.spawn` under the scene's other permissions: [A shell in HTML](15-html-shell.md).
 
 ## The page and the scene talk
 
@@ -62,8 +62,8 @@ The pointer, the wheel and the keys go to the page in **document coordinates**, 
 
 ## `pleamar --check-html FILE.html`
 
-Without a window: runs the page for two seconds on a manual clock and prints its size, engine memory, cuts, time to first picture, what it emitted, JS errors **with their line**, refused resources and why a view stopped. `--width N` (420), `--seconds S` (2), `--still OUT.png` for a picture. Exit 0 if clean, 1 otherwise.
+Without a window: runs the page for two seconds on a manual clock (what the network and the system answer is waited for in real time) and prints its size, engine memory, cuts, time to first picture, what it emitted, JS errors **with their line**, refused resources and why a view stopped. A page with `<meta name="pleamar-…">` tags is checked as the shell it is: a `system` view with the permissions its tags ask for, and what it asked of the system is listed (and not done). `--width N` (420), `--seconds S` (2), `--still OUT.png` for a picture. Exit 0 if clean, 1 otherwise.
 
 ## Limits of this phase
 
-No `Intl`, `TextEncoder`, `URL` or `structuredClone`; no network client; the cursor does not change over a page; the wheel is forwarded but a page does not scroll itself; typing into `<input>` and IME are not verified. Tests: `tests/html_live.rs`.
+No `Intl`, `TextEncoder`, `URL` or `structuredClone`; the cursor does not change over a page; the wheel is forwarded but a page does not scroll itself; typing into `<input>` and IME are not verified. Tests: `tests/html_live.rs`.
