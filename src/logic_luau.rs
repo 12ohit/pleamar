@@ -842,6 +842,23 @@ fn interface_names<'a>(prefix: &str, names: impl Iterator<Item = &'a str>, model
     v
 }
 
+/// The scene as one plugin is sent it. A plugin can only name what starts with its name
+/// (`named`), so a library's plugin gets that and `locale`, not a copy of every fact and text
+/// of the scene: with an html piece for each plugin, that copy was ~12 MB per piece in a chat.
+/// A scene brought in (G22) reads its neighbours' and the libraries', and is sent all of it.
+fn scene_for(p: &crate::scene::Plugin, facts: &[(&'static str, f32)], texts: &[(&'static str, String)], types: &[(String, crate::scene::FactType)], signals: &[&'static str]) -> (Vec<(&'static str, f32)>, Vec<(&'static str, String)>, Vec<(String, crate::scene::FactType)>, Vec<&'static str>) {
+    if p.brought {
+        return (facts.to_vec(), texts.to_vec(), types.to_vec(), signals.to_vec());
+    }
+    let own = format!("{}.", p.name);
+    (
+        facts.iter().filter(|(n, _)| n.starts_with(&own) || *n == "locale").cloned().collect(),
+        texts.iter().filter(|(n, _)| n.starts_with(&own)).cloned().collect(),
+        types.iter().filter(|(n, _)| n.starts_with(&own)).cloned().collect(),
+        signals.iter().filter(|n| n.starts_with(&own)).copied().collect(),
+    )
+}
+
 impl LuauScript {
     pub fn new(scene: &str, logic: &str, tx: Sender<ToRender>, to_logic: Sender<Event>, blocked: Arc<AtomicBool>) -> Self {
         LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false, shown_told: 0, interface: Vec::new(), initial_models: Vec::new() }
@@ -2538,7 +2555,8 @@ impl Script for LuauScript {
                         }).collect();
                     }
                     let live = Self::start(plugin);
-                    let learned = Event::NewScene(facts.clone(), texts.clone(), crate::permissions::effective(&p), models.clone(), types.clone(), vec![p], signals.clone(), services.clone(), translations.clone());
+                    let (f, t, ty, sg) = scene_for(&p, &facts, &texts, &types, &signals);
+                    let learned = Event::NewScene(f, t, crate::permissions::effective(&p), models.clone(), ty, vec![p], sg, services.clone(), translations.clone());
                     let _ = live.mailbox.send(learned);
                     self.plugins.push(live);
                 }
@@ -2573,7 +2591,8 @@ impl Script for LuauScript {
                         if p.deferred && !self.plugins.iter().any(|x| x.definition.name == p.name) {
                             continue;
                         }
-                        let fresh = Event::NewScene(facts.clone(), texts.clone(), crate::permissions::effective(p), models.clone(), types.clone(), vec![p.clone()], signals.clone(), services.clone(), translations.clone());
+                        let (f, t, ty, sg) = scene_for(p, &facts, &texts, &types, &signals);
+                        let fresh = Event::NewScene(f, t, crate::permissions::effective(p), models.clone(), ty, vec![p.clone()], sg, services.clone(), translations.clone());
                         let (live, arrives) = match self.plugins.iter().position(|x| x.definition.name == p.name && x.definition.logic == p.logic) {
                             Some(i) => {
                                 let mut v = self.plugins.remove(i);

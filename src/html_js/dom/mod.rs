@@ -28,11 +28,64 @@ use blitz_traits::events::UiEvent;
 use rquickjs::{CatchResultExt, Ctx, Function, Object, Persistent};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::rc::Rc;
 
 pub use canvas::use_fonts;
 pub use libs::{Cached, CHART_VERSION, last_cache_use};
 pub use events::flush_pending;
+
+/// `PLEAMAR_HTML_MEM=1`: says the memory of the process (private, and from files) at the steps of a view's making
+/// (`label`), and what each step added. For finding where a view's memory goes; it costs nothing when it is off.
+/// `PLEAMAR_HTML_MEM=smaps` adds the biggest mappings.
+pub fn mem_mark(label: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("PLEAMAR_HTML_MEM").is_some()) {
+        return;
+    }
+    thread_local!(static LAST: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) });
+    let (mut anon, mut file) = (0.0, 0.0);
+    for l in std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines() {
+        let kb = |p: &str| l.strip_prefix(p).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f64>().ok()).map(|v| v / 1024.0);
+        if let Some(v) = kb("RssAnon:") {
+            anon = v;
+        }
+        if let Some(v) = kb("RssFile:") {
+            file = v;
+        }
+    }
+    let (ba, bf) = LAST.with(|l| l.replace((anon, file)));
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let ms = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0;
+    let thread = std::thread::current();
+    eprintln!("mem    · {:<26} anon {anon:7.2} ({:+6.2})  file {file:7.2} ({:+6.2})  {ms:8.1} ms  [{}]", label, if ba > 0.0 { anon - ba } else { 0.0 }, if bf > 0.0 { file - bf } else { 0.0 }, thread.name().unwrap_or("?"));
+    if std::env::var("PLEAMAR_HTML_MEM").is_ok_and(|v| v == "smaps") {
+        smaps_summary();
+    }
+}
+
+/// The resident memory of the process by mapping (anonymous, and each file), biggest first: `PLEAMAR_HTML_MEM=smaps`.
+fn smaps_summary() {
+    let Ok(text) = std::fs::read_to_string("/proc/self/smaps") else { return };
+    let mut rows: Vec<(String, u64)> = Vec::new();
+    let mut cur = String::new();
+    for l in text.lines() {
+        if l.chars().next().is_some_and(|c| c.is_ascii_hexdigit()) && l.contains('-') && l.split_whitespace().count() >= 5 {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            cur = if f.len() >= 6 { f[5..].join(" ") } else { "[anon]".to_owned() };
+        } else if let Some(v) = l.strip_prefix("Rss:") {
+            let kb: u64 = v.trim().trim_end_matches(" kB").trim().parse().unwrap_or(0);
+            match rows.iter_mut().find(|r| r.0 == cur) {
+                Some(r) => r.1 += kb,
+                None => rows.push((cur.clone(), kb)),
+            }
+        }
+    }
+    rows.sort_by(|a, b| b.1.cmp(&a.1));
+    for (n, kb) in rows.iter().take(8) {
+        eprintln!("smaps  ·   {:8.2} MB  {n}", *kb as f64 / 1024.0);
+    }
+}
 
 const PRELUDE: &str = include_str!("prelude.js");
 const POLYFILLS: &str = include_str!("polyfills.js");

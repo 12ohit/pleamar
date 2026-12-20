@@ -59,7 +59,10 @@ pub fn check_file(file: &str, width: u32, seconds: f64, still: Option<&str>) -> 
         None => super::shell::Grant::default(),
     };
     let system = shell.is_some();
-    let cfg = Cfg { name: name.clone(), text: path.to_string_lossy().into_owned(), dir, clear: shell.as_ref().is_some_and(|m| m.transparent), system, fonts: FontContext::default(), limits: Limits::for_view(system), grant, dry: true };
+    super::dom::mem_mark("check start");
+    let fonts = crate::html_fonts::shared();
+    super::dom::mem_mark("FontContext::default");
+    let cfg = Cfg { name: name.clone(), text: path.to_string_lossy().into_owned(), dir, clear: shell.as_ref().is_some_and(|m| m.transparent), system, fonts, limits: Limits::for_view(system), grant, dry: true };
     // The time of the check is its own: a second of the document's life is as many steps as a second has frames.
     let now = Rc::new(Cell::new(0.0f64));
     let clock: Clock = {
@@ -76,6 +79,15 @@ pub fn check_file(file: &str, width: u32, seconds: f64, still: Option<&str>) -> 
             return 1;
         }
     };
+    // `PLEAMAR_HTML_MEM_VIEWS=N`: N more views of the same document, made and kept (to measure what one more costs).
+    let mut more = Vec::new();
+    for i in 0..std::env::var("PLEAMAR_HTML_MEM_VIEWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) {
+        let sh2: Arc<Shared> = Shared::new(&format!("{name}{i}"), Box::new(|| {}));
+        let c2 = { let n = now.clone(); Rc::new(move || n.get()) as Clock };
+        if let Ok(b) = Awake::boot(&cfg, &sh2, geom, c2, false) {
+            more.push((b, sh2));
+        }
+    }
     // What comes back from the system and the network (off this thread, in real time) is delivered between steps; a
     // step waits its own length for it, so a page that fetches has the second it was given to get its answer.
     let (tx, rx) = std::sync::mpsc::channel::<super::live::Msg>();

@@ -347,6 +347,11 @@ pub struct Painter {
 }
 
 impl Painter {
+    /// Lets the renderers go (a view that is quiet does not need them kept: the next paint makes one again, a few ms).
+    pub fn trim(&mut self) {
+        self.renderers = Vec::new();
+    }
+
     /// The part `rect` (`[x0, y0, x1, y1]`, device pixels of the picture) painted over white or over nothing. The
     /// document is scrolled to it for the paint (its own scroll kept and put back), so what is outside is not even
     /// walked: a small region costs what is in it.
@@ -494,6 +499,8 @@ pub struct Awake {
     style_text: Option<String>,
     /// Paint the whole document each time (`PLEAMAR_HTML_PAINT=full`; the tests set it to have the picture to compare).
     pub whole: bool,
+    /// The view did something since it last gave back what it keeps only to be quick (see `trim_if_quiet`).
+    busy: bool,
 }
 
 fn ms(t: Instant) -> f64 {
@@ -542,7 +549,9 @@ impl Awake {
                 watched.push((f.clone(), m));
             }
         }
+        dom::mem_mark("boot start");
         let rt = Runtime::new().map_err(|e| e.to_string())?;
+        dom::mem_mark("Runtime::new");
         rt.set_memory_limit(cfg.limits.memory);
         rt.set_max_stack_size(1 << 20);
         let budget = Rc::new(Budget { deadline: Cell::new(None), tripped: Cell::new(false) });
@@ -557,6 +566,7 @@ impl Awake {
             })));
         }
         let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+        dom::mem_mark("Context::full");
         let redraw = Arc::new(AtomicBool::new(true));
         let (pw, ph) = geom.viewport_px();
         let scheme = if sh.theme.lock().unwrap_or_else(|e| e.into_inner())["scheme"] == "dark" { ColorScheme::Dark } else { ColorScheme::Light };
@@ -575,6 +585,7 @@ impl Awake {
                 ..Default::default()
             },
         );
+        dom::mem_mark("document parsed");
         let doc = DocHandle::new(parsed.into());
         // Laid out, then again once what is local (pictures, styles, fonts) has arrived.
         doc.with(|d| {
@@ -582,18 +593,21 @@ impl Awake {
                 d.resolve_at_time_origin();
             }
         });
+        dom::mem_mark("document laid out");
         let wanted = Rc::new(Cell::new(false));
         let hooks = hooks_for(cfg, sh, &sandbox, &clock, &wanted, &folder, geom);
         let hooks_viewport = hooks.viewport.clone();
         // A canvas draws its text with the fonts of the document (this thread's).
         dom::use_fonts(&cfg.fonts);
         let bind = ctx.with(|c| dom::install(&c, doc.clone(), hooks)).map_err(|e| format!("the page's layer could not be installed: {e}"))?;
+        dom::mem_mark("dom::install (JS layer)");
         // What the page may reach beyond itself: `pleamar.sys`, `run`, `spawn`, `fetch`, WebSocket…
         let post: shell::sys::Post = {
             let s = sh.clone();
             Arc::new(move |v| s.post(Msg::Deliver("@sys".to_owned(), v)))
         };
         let guard = ctx.with(|c| shell::install(&c, cfg.grant.clone(), &sandbox, &folder, post, cfg.dry, sh.wanted.clone())).map_err(|e| format!("the page's system layer could not be installed: {e}"))?;
+        dom::mem_mark("shell::install");
         let mut me = Awake {
             sh: sh.clone(),
             cfg: cfg.clone(),
@@ -623,6 +637,7 @@ impl Awake {
             pending: Vec::new(),
             style_text: None,
             whole: paint_whole_always(),
+            busy: true,
         };
         me.sh.out().watched = watched;
         me.apply_theme_css();
@@ -632,10 +647,12 @@ impl Awake {
         if let Some(Err(f)) = loaded {
             me.report(&f);
         }
+        dom::mem_mark("scripts run");
         if me.stopped.is_none() {
             me.after_task();
             let _ = me.paint(true);
         }
+        dom::mem_mark("first paint");
         let boot_ms = ms(t0);
         {
             let mut o = me.sh.out();
@@ -655,6 +672,7 @@ impl Awake {
             return None;
         }
         let asked = self.redraw.load(Ordering::Acquire);
+        self.busy = true;
         self.bind.set_now((self.clock)());
         self.bind.begin_task();
         self.budget.tripped.set(false);
@@ -784,6 +802,7 @@ impl Awake {
             return false;
         }
         let t0 = Instant::now();
+        self.busy = true;
         self.redraw.store(false, Ordering::Release);
         let (w, scale, clear) = (self.geom.width.max(1), self.geom.scale, self.cfg.clear);
         let ts = self.timestamp();
@@ -1048,7 +1067,21 @@ impl Awake {
             let at = self.next_paint_ok.max(now);
             wake = Some(wake.map_or(at, |w| w.min(at)));
         }
+        self.trim_if_quiet(wake, now);
         wake
+    }
+
+    /// When nothing is due for a while, gives back what the view keeps only to be quick: the painter's renderers, the garbage
+    /// of the script engine and what the allocator holds free. Once for each stretch of work: a view that animates is not trimmed.
+    fn trim_if_quiet(&mut self, wake: Option<f64>, now: f64) {
+        const QUIET_MS: f64 = 400.0;
+        if !self.busy || wake.is_some_and(|w| w - now < QUIET_MS) {
+            return;
+        }
+        self.busy = false;
+        self.painter.trim();
+        self.rt.run_gc();
+        crate::alloc_report::give_back();
     }
 
     /// An input of the scene into the document.

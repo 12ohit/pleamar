@@ -64,6 +64,8 @@ mod picture;
 mod pixel;
 mod stream;
 mod html;
+#[cfg(feature = "html")]
+mod html_fonts;
 #[cfg(feature = "html-js")]
 mod html_js;
 /// The DOM layer of `html-js` and the types it shares with the view, for the tests and the example that run it
