@@ -3035,6 +3035,9 @@ pub struct HtmlInstr {
     pub target: (Expr, Expr, Expr, Expr),
     pub alpha: Expr,
     pub measure: Option<(PropId, PropId, PropId)>,
+    /// `style: css`: css laid over the document, a text that may change (a live document wears the change without
+    /// loading again).
+    pub style: Option<Box<Content>>,
 }
 
 /// `Instr::Shader`'s, boxed: see there.
