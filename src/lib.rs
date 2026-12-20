@@ -386,6 +386,12 @@ const HELP: &str = "pleamar [options]
                       scripts did: their mistakes with the line, what it asked for and was refused (the network, a
                       file outside its folder), the cuts, the memory, its size; `--width N` (420), `--seconds S` (2),
                       `--still OUT.png` for its picture
+  --html FILE         a shell written only in HTML: the page's `<meta name=\"pleamar-surface\" …>` tags say where it
+                      goes (`size`, `anchor`, `level`, `reserve`, `screens: each`…), `pleamar-permissions` what it
+                      asks for (`services: \"audio\"; run: \"date\"`), `pleamar-hosts` the network it may reach;
+                      with `--print-scene` it writes the .plm that means, and runs nothing
+  --permissions FILE  says, in plain words and without running anything, what a .plm or an HTML shell asks for
+                      (⚠ on what captures the person or reaches any host)
   --lib DIR           looks for installed libraries (`import \"lib:name/file\"`) in DIR first;
                       it can be said several times, anywhere, also as --lib=DIR. Then PLEAMAR_LIB_PATH, lib/ next to the scene,
                       ~/.local/share/pleamar/lib and $XDG_DATA_DIRS/pleamar/lib
@@ -399,6 +405,7 @@ const HELP: &str = "pleamar [options]
   --grammar           the words the language accepts, exactly as the compiler consults them
   --luau-types [SCENE] a definitions file for luau-lsp: the globals a logic is given, typed, and with
                       a scene its own facts, texts, models and events, so an editor completes them
+  --js-types          the types (pleamar.d.ts) of what a live HTML document is given: pleamar.sys, run, spawn, fetch…
   --docs [TOPIC]      the documentation of this version: reference, guide, recipes, logic, measuring
   --install-skill     teaches the AI agents installed (Claude Code, Codex, OpenCode) to build with
                       pleamar: writes its skill for each. It refreshes itself when pleamar updates
@@ -515,11 +522,62 @@ fn args(given: Vec<String>) -> Args {
         share = Some(given.remove(k + 1));
         given.remove(k);
     }
+    let print_scene = given.iter().any(|a| a == "--print-scene");
     let mut it = given.into_iter();
     while let Some(op) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| { eprintln!("{HELP}"); std::process::exit(2) });
         match op.as_str() {
             "--scene" => a.scene = value(),
+            // A shell that is only a page: the scene its tags mean (html_js/shell/manifest.rs).
+            "--html" => {
+                let file = value();
+                #[cfg(feature = "html-js")]
+                {
+                    if print_scene {
+                        std::process::exit(html_js::shell::manifest::print_scene(&file));
+                    }
+                    match html_js::shell::manifest::prepare(&file) {
+                        Ok(scene) => a.scene = scene,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                #[cfg(not(feature = "html-js"))]
+                {
+                    let _ = print_scene;
+                    eprintln!("--html {file}: this build of pleamar has no scripts for documents (built without the `html-js` feature)");
+                    std::process::exit(2);
+                }
+            }
+            "--print-scene" => {}
+            "--permissions" => {
+                let file = value();
+                let lower = file.to_ascii_lowercase();
+                if lower.ends_with(".html") || lower.ends_with(".htm") {
+                    #[cfg(feature = "html-js")]
+                    std::process::exit(html_js::shell::manifest::permissions_command(&file));
+                    #[cfg(not(feature = "html-js"))]
+                    {
+                        eprintln!("--permissions {file}: this build of pleamar has no scripts for documents (built without the `html-js` feature)");
+                        std::process::exit(2);
+                    }
+                }
+                std::process::exit(match scenes::from_file::read(&file) {
+                    Ok(e) => {
+                        println!("{file} · {}", permissions::describe(&e.permissions));
+                        for p in &e.plugins {
+                            println!("plugin '{}' · {}", p.name, permissions::describe(&p.permissions));
+                        }
+                        0
+                    }
+                    Err(m) => {
+                        eprintln!("{m}");
+                        1
+                    }
+                });
+            }
             // `pleamar lib vendor SCENE --to DIR`: the libraries a scene uses, copied next to it.
             "lib" => {
                 let rest: Vec<String> = it.by_ref().collect();
@@ -598,6 +656,11 @@ fn args(given: Vec<String>) -> Args {
                     None => None,
                 };
                 print!("{}", luau_types::definitions(scene.as_ref()));
+                std::process::exit(0);
+            }
+            // The page's editor: `pleamar --js-types > pleamar.d.ts`.
+            "--js-types" => {
+                print!("{}", include_str!("../editor/pleamar.d.ts"));
                 std::process::exit(0);
             }
             // A live document made and let run with no window: what its scripts said, what was refused, its size.
@@ -1149,6 +1212,9 @@ pub fn run_with(options: Vec<String>) {
     // a global compositor shortcut runs— comes in as if the logic had said it.
     {
         let name = a.answer_as.clone().unwrap_or_else(|| std::path::Path::new(&a.scene).file_stem().map_or(a.scene.clone(), |n| n.to_string_lossy().into_owned()));
+        // What the scene's live documents reach the system as (`pleamar.sys`): the same owner its logic has.
+        #[cfg(feature = "html-js")]
+        html_js::shell::set_owner(&name);
         // The same orders, for the scene and for each one it brings in (G22), which answers
         // to its own file's name and hears them said to its names: `--say bar emit rang`.
         let commands = |me: String, prefix: String| -> platform::Commands {

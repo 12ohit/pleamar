@@ -1,0 +1,63 @@
+// The same sidebar as sidebar.html, written in .plm + Luau, to measure what each way costs
+// (clock, ten workspaces, volume, battery, two buttons). Run it with: pleamar examples/html-sidebar/sidebar-plm.plm
+import "../common/palette.plm"
+
+scene SidebarPlm {
+    surface { size: 300, full; anchor: left; margin: 8; reserve: 316 }
+    permissions { services: "clock", "workspaces", "workspaces.focus", "battery", "audio", "audio.*", "apps.launch"; run: "wlogout" }
+
+    service clock { time: text = "--:--"; date: text }
+    fact active = 1
+    repeat i in 1..10 { fact ws.$i.there = false; fact ws.$i.busy = false }
+    fact volume = 0
+    fact muted = false
+    fact battery.there = false
+    fact battery.percent = 0
+    fact battery.charging = false
+    event go ->
+    event volume_set ->
+    event mute ->
+    event launcher
+    event power
+
+    component Desk(i, on: number) {
+        size: 52, 34
+        prop hot = 0 ~quick
+        box hit { from: 0, 0; size: 52, 34; corner: 9; color: if(on == i, mint, #2b2d2d); opacity: 100% - hot * 0 + hot * 0; cursor: pointer }
+        text "{i}" { at: 26, 17; anchor: center; size: 14; weight: if(on == i, 600, 400); color: if(on == i, #102019, ink) }
+        ellipse { at: 26, 29; radius: 2 * ws.$i.busy * (1 - if(on == i, 1, 0)); color: ink; opacity: 55% }
+        on press hit { emit go(i) }
+    }
+
+    box { from: 0, 0; size: 300, screen.height; color: #00000000 }
+    text clock.time { at: 14, 14; size: 38; weight: 300; color: ink }
+    text clock.date { at: 286, 34; anchor: right; size: 14; color: ink; opacity: 55% }
+
+    row desks { at: 14, 74; gap: 6; repeat i in 1..5 { Desk(i, active) { show: ws.$i.there } } }
+
+    box { from: 14, 128; size: 272, 78; corner: 12; color: #1e2423 }
+    text "Volume" { at: 26, 140; size: 14; color: ink; opacity: 55% }
+    text "{volume * 100} %" { at: 274, 140; anchor: right top; size: 14; color: ink; opacity: 80% }
+    box { from: 26, 170; size: 248, 6; corner: 3; color: #343737 }
+    box { from: 26, 170; size: 248 * volume * (1 - muted); corner: 3; color: mint }
+    zone box track { from: 20, 160; size: 260, 26; cursor: pointer }
+    zone box silence { from: 26, 188; size: 248, 12; cursor: pointer }
+    on press track { volume = clamp((local.x - 6) / 248, 0, 1); emit volume_set(clamp((local.x - 6) / 248, 0, 1)) }
+    on drag track  { volume = clamp((local.x - 6) / 248, 0, 1); emit volume_set(clamp((local.x - 6) / 248, 0, 1)) }
+    on press silence { emit mute }
+
+    group { show: battery.there
+        box { from: 14, 216; size: 272, 62; corner: 12; color: #1e2423 }
+        text "Battery" { at: 26, 228; size: 14; color: ink; opacity: 55% }
+        text "{battery.percent} %" { at: 274, 228; anchor: right top; size: 14; color: ink; opacity: 80% }
+        box { from: 26, 256; size: 248, 8; corner: 4; color: #343737 }
+        box { from: 26, 256; size: 248 * battery.percent / 100; corner: 4; color: mint }
+    }
+
+    box lbtn { from: 14, screen.height - 54; size: 130, 40; corner: 9; color: #2b2d2d; cursor: pointer }
+    text "Launcher" { at: 79, screen.height - 34; anchor: center; size: 14; color: ink }
+    box pbtn { from: 156, screen.height - 54; size: 130, 40; corner: 9; color: #2b2d2d; cursor: pointer }
+    text "Power" { at: 221, screen.height - 34; anchor: center; size: 14; color: ink }
+    on press lbtn { emit launcher }
+    on press pbtn { emit power }
+}

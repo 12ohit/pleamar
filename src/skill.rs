@@ -20,6 +20,7 @@ const DOCS: &[(&str, &str, &str)] = &[
     ("guide", "from zero to a bar, six steps", include_str!("../docs/guide.md")),
     ("recipes", "whole scenes that work", include_str!("../docs/recipes.md")),
     ("logic", "what the .luau logic can and cannot do", include_str!("../docs/10-luau-logic.md")),
+    ("html", "live HTML: a page that runs in a scene, and a whole shell written only in HTML/CSS/JS (pleamar --html)", include_str!("../docs/15-html-shell.md")),
     ("measuring", "measuring what a scene costs and how long its animations last", MEASURING),
     ("limitations", "what does not work yet, and what was fixed when and how it was checked", include_str!("../docs/08-limitations.md")),
     ("skill", "how to write scenes well: what an agent reads first (the skill itself)", SKILL),
