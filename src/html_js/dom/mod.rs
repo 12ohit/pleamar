@@ -17,8 +17,10 @@
 //! * Time is the host's: `now_ms` of [`run_due`] / [`set_now`] on any clock that starts near 0, so a
 //!   `--film` on a virtual clock gives the same pictures every time.
 
+mod canvas;
 mod events;
 mod journal;
+mod libs;
 mod natives;
 mod timers;
 
@@ -28,10 +30,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
+pub use canvas::use_fonts;
+pub use libs::{Cached, CHART_VERSION, last_cache_use};
 pub use events::flush_pending;
 
 const PRELUDE: &str = include_str!("prelude.js");
 const POLYFILLS: &str = include_str!("polyfills.js");
+const CANVAS: &str = include_str!("canvas.js");
 
 // The types shared with the view (`DocHandle`, `HostHooks`, `JsFault`, `FaultKind`, `LogLevel`) are defined once, in
 // `html_js/mod.rs`; this layer uses them as they are.
@@ -90,6 +95,8 @@ pub(crate) struct Shared {
     /// A ResizeObserver exists: look at the sizes after every task.
     pub observing: Cell<bool>,
     pub api: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The `<canvas>` elements the page has asked a context of (canvas.rs).
+    pub canvases: RefCell<canvas::Canvases>,
 }
 
 impl Shared {
@@ -134,9 +141,11 @@ pub fn install(ctx: &Ctx<'_>, doc: DocHandle, host: HostHooks) -> rquickjs::Resu
         wrapped: RefCell::new(HashSet::new()),
         observing: Cell::new(false),
         api: RefCell::new(None),
+        canvases: RefCell::new(canvas::Canvases::default()),
     });
     natives::install(ctx, &sh)?;
     ctx.eval::<(), _>(POLYFILLS).catch(ctx).map_err(|e| rquickjs::Error::new_from_js_message("polyfills", "install", e.to_string()))?;
+    ctx.eval::<(), _>(CANVAS).catch(ctx).map_err(|e| rquickjs::Error::new_from_js_message("canvas", "install", e.to_string()))?;
     let api: Object = ctx.eval(PRELUDE).catch(ctx).map_err(|e| rquickjs::Error::new_from_js_message("prelude", "install", e.to_string()))?;
     *sh.api.borrow_mut() = Some(Persistent::save(ctx, api));
     Ok(Bindings { sh })

@@ -5,6 +5,8 @@
   'use strict';
   const N = g.__n;
   delete g.__n;
+  const CV = g.__cv; // canvas.js (Canvas 2D), evaluated before this file
+  delete g.__cv;
   const EMPTY = Object.freeze([]);
   const kebab = (s) => s.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
   const camel = (s) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -786,9 +788,9 @@
   class HTMLImageElement extends HTMLElement {
     get src() { return N.getAttr(this._id, 'src') || ''; }
     set src(v) { setAttr(this, 'src', String(v)); }
-    get naturalWidth() { return 0; }
-    get naturalHeight() { return 0; }
-    get complete() { return true; }
+    get naturalWidth() { return CV.imgSize(this)[0]; }
+    get naturalHeight() { return CV.imgSize(this)[1]; }
+    get complete() { return !N.getAttr(this._id, 'src') || CV.imgSize(this)[0] > 0; }
     get width() { const w = N.getAttr(this._id, 'width'); return w != null ? parseFloat(w) : N.rect(this._id)[2]; }
     set width(v) { setAttr(this, 'width', String(v)); }
     get height() { const w = N.getAttr(this._id, 'height'); return w != null ? parseFloat(w) : N.rect(this._id)[3]; }
@@ -802,12 +804,16 @@
     set innerHTML(v) { this.content.innerHTML = v; }
   }
   class HTMLCanvasElement extends HTMLElement {
-    getContext() { throw new DOMException('HTMLCanvasElement.getContext (Canvas 2D) is not supported in pleamar yet (step 2)', 'NotSupportedError'); }
-    toDataURL() { throw new DOMException('HTMLCanvasElement.toDataURL is not supported in pleamar yet (step 2)', 'NotSupportedError'); }
+    getContext(type) { return CV.get(this, String(type)); }
+    toDataURL(type, q) { return CV.toDataURL(this, type, q); }
+    toBlob() { throw new DOMException('HTMLCanvasElement.toBlob is not supported in pleamar (no Blob yet): use toDataURL', 'NotSupportedError'); }
+    captureStream() { throw new DOMException('HTMLCanvasElement.captureStream is not supported in pleamar', 'NotSupportedError'); }
+    transferControlToOffscreen() { throw new DOMException('HTMLCanvasElement.transferControlToOffscreen is not supported in pleamar', 'NotSupportedError'); }
+    setAttribute(n, v) { super.setAttribute(n, v); if (n === 'width' || n === 'height') CV.reset(this); }
     get width() { const v = N.getAttr(this._id, 'width'); return v == null ? 300 : parseInt(v, 10) || 0; }
-    set width(v) { setAttr(this, 'width', String(v)); }
+    set width(v) { setAttr(this, 'width', String(v >>> 0)); CV.reset(this); }
     get height() { const v = N.getAttr(this._id, 'height'); return v == null ? 150 : parseInt(v, 10) || 0; }
-    set height(v) { setAttr(this, 'height', String(v)); }
+    set height(v) { setAttr(this, 'height', String(v >>> 0)); CV.reset(this); }
   }
   class HTMLDetailsElement extends HTMLElement { get open() { return N.getAttr(this._id, 'open') != null; } set open(v) { if (v) setAttr(this, 'open', ''); else N.rmAttr(this._id, 'open'); } }
   class HTMLDialogElement extends HTMLElement {

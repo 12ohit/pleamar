@@ -60,6 +60,8 @@ data-url = { version = "0.3.1", optional = true }
 # `html-js`: the live document (`image X = html from T live`): QuickJS under a Blitz document of its own, one
 # thread each (src/html_js/). Behind the `html-js` feature, which brings `html` with it.
 rquickjs = { version = "0.15", optional = true }
+# The text of a `<canvas>` (`fillText`, `measureText`): the same parley Blitz lays the document's text out with.
+parley = { version = "0.14", default-features = false, features = ["std"], optional = true }
 # The keys of the scene as a document's script reads them (`KeyboardEvent.key`), the types Blitz's events are made of.
 keyboard-types = { version = "0.8", default-features = false, optional = true }
 # The heap: mimalloc, which gives back to the system what a scene let go of (glibc kept +529 MB
@@ -140,7 +142,7 @@ html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-paint", "dep:blitz-traits"
 # `html-js`: `html` plus the scripts of a document that says `live` (QuickJS, a Blitz document alive in a thread of its
 # own), with the SVG and custom-widget parts of Blitz that a page of the web with scripts draws with (plan §13).
 # Off, the build is as before: a `live` image is accepted and says that this build has no scripts.
-html-js = ["html", "dep:rquickjs", "dep:keyboard-types", "blitz-dom/svg", "blitz-dom/custom-widget", "blitz-paint/svg", "blitz-paint/custom-widget"]
+html-js = ["html", "dep:rquickjs", "dep:parley", "dep:keyboard-types", "blitz-dom/svg", "blitz-dom/custom-widget", "blitz-paint/svg", "blitz-paint/custom-widget"]
 # The heap is mimalloc's (`alloc_report`): off, the system's (a program that links pleamar and has an allocator of its own turns it off).
 mimalloc = ["dep:mimalloc"]
 # The heap counters (examples scene-memory, allocation-profile) bring an allocator of their own,
@@ -165,6 +167,12 @@ required-features = ["html-js"]
 [[test]]
 name = "html_js_dom"
 path = "tests/html_js_dom.rs"
+required-features = ["html-js"]
+
+# Canvas 2D, ResizeObserver, the libraries brought, the bytecode cache (src/html_js/dom/canvas.rs, libs.rs).
+[[test]]
+name = "html_js_canvas"
+path = "tests/html_js_canvas.rs"
 required-features = ["html-js"]
 
 

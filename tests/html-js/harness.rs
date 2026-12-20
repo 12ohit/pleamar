@@ -114,6 +114,8 @@ impl Page {
             base_dir: Rc::from(base_dir),
             ..HostHooks::quiet()
         };
+        // The canvas draws its text with the document's fonts.
+        dom::use_fonts(&fonts());
         let b = ctx.with(|c| dom::install(&c, doc.clone(), hooks)).expect("install");
         b.set_locale("en-US");
         b.set_epoch_ms(1_800_000_000_000.0);
@@ -327,7 +329,7 @@ impl Page {
     }
 
     /// The interaction scripts of the corpus (`steps.json`): the same list drives Chromium (reference/run.mjs).
-    /// `{"click":"sel"}` `{"click":[x,y]}` `{"hover":"sel"}` `{"type":"text"}` `{"press":"Enter"}` (+`ctrl`/`shift`)
+    /// `{"click":"sel"}` `{"click":[x,y]}` `{"hover":"sel"}` `{"hover":[x,y]}` `{"type":"text"}` `{"press":"Enter"}` (+`ctrl`/`shift`)
     /// `{"wait":ms}` `{"wheel":["sel",dx,dy]}` `{"drag":["sel",dx,dy]}` `{"eval":"js"}` `{"focus":"sel"}`.
     /// Returns what went wrong (a selector that matches nothing), empty if all went well.
     pub fn run_steps(&mut self, steps: &[serde_json::Value]) -> Vec<String> {
@@ -346,12 +348,14 @@ impl Page {
                     }
                     _ => self.click(v[0].as_f64().unwrap() as f32, v[1].as_f64().unwrap() as f32),
                 },
-                "hover" => {
-                    let sel = v.as_str().unwrap();
-                    if !self.hover_sel(sel) {
-                        bad.push(format!("hover: no {sel}"));
+                "hover" => match v {
+                    serde_json::Value::String(sel) => {
+                        if !self.hover_sel(sel) {
+                            bad.push(format!("hover: no {sel}"));
+                        }
                     }
-                }
+                    _ => self.move_to(v[0].as_f64().unwrap() as f32, v[1].as_f64().unwrap() as f32),
+                },
                 "focus" => {
                     let r = self.eval(&format!("(function(){{var e=document.querySelector({});if(!e)return 'none';e.focus();return 'ok'}})()", serde_json::to_string(v.as_str().unwrap()).unwrap()));
                     if r != "ok" {
