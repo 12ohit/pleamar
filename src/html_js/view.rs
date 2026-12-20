@@ -899,4 +899,148 @@ mod tests {
         tx.send(Msg::Quit).unwrap();
         join.join().unwrap();
     }
+
+    /// A page that counts how many times it was made, remembers it in `pleamar.state`, and tells the scene what it hears.
+    const COUNTER: &str = "<body style='margin:0'><div id='b' style='width:40px;height:20px;background:#00f'></div><script>\
+        var s = pleamar.state.get() || { boots: 0 }; s.boots++; pleamar.state.set(s);\
+        pleamar.on('ping', function (d) { pleamar.emit('got', d.n); });\
+        pleamar.on('wake', function (d) { pleamar.emit('woke', d.deep ? 1 : 0); });\
+        pleamar.on('sleep', function () { pleamar.emit('slept', s.boots); });\
+        pleamar.emit('boots', s.boots);</script></body>";
+
+    fn names(sh: &Arc<Shared>) -> Vec<String> {
+        sh.out().events.iter().map(|e| e.name.clone()).collect()
+    }
+
+    /// Deep sleep ends the thread and leaves, for the next one, what the page keeps (its state), what the scene said
+    /// meanwhile and a still; the page made again gets its state back, is told it woke, and then hears what was said,
+    /// in order, in the order the docs promise (`ready`/`resume`, `wake`, the messages).
+    #[test]
+    fn a_deep_sleep_ends_the_thread_and_the_waking_gets_back_state_and_messages() {
+        let geom = Geometry { width: 100, height: 0, scale: 1.0 };
+        let (tx, sh, join) = thread_for(COUNTER, geom);
+        wait_for("the first boot", || names(&sh).iter().any(|n| n == "boots"));
+        assert_eq!(sh.state.lock().unwrap()["boots"], 1);
+        sh.out().events.clear();
+        tx.send(Msg::Suspend).unwrap();
+        wait_for("the view to sleep", || sh.out().asleep);
+        // The last word of the page, and a picture left behind.
+        assert!(names(&sh).iter().any(|n| n == "slept"), "the page was told it was going down: {:?}", names(&sh));
+        let still = sh.still.lock().unwrap().take().expect("a view that went to sleep leaves its picture");
+        assert!(still.bytes() < 4096, "a mostly flat page compresses to nothing: {} bytes", still.bytes());
+        let px = still.decode();
+        assert_eq!(px.len(), 1);
+        let (_, (w, rows), rgba) = &px[0];
+        assert_eq!(*w, 100);
+        assert_eq!(rgba.len(), (*w * *rows * 4) as usize);
+        assert_eq!(&rgba[(5 * 100 + 5) * 4..(5 * 100 + 5) * 4 + 4], &[0, 0, 255, 255], "the still is the page's picture");
+        // Said while it sleeps lightly: the thread keeps it. Then the deep sleep: the thread goes, and hands it over.
+        for n in 1..=2 {
+            tx.send(Msg::Deliver("ping".into(), serde_json::json!({ "n": n }))).unwrap();
+        }
+        tx.send(Msg::Style(":root { --x: 1 }".into())).unwrap();
+        tx.send(Msg::Deep).unwrap();
+        join.join().expect("the thread ends by itself");
+        let mut handoff = sh.handoff.lock().unwrap().take().expect("it leaves what it kept");
+        assert_eq!(handoff.waiting.messages.len(), 2);
+        assert_eq!(handoff.style.as_deref(), Some(":root { --x: 1 }"));
+        assert_eq!(sh.state.lock().unwrap()["boots"], 1, "the state is in the shared part, not in the thread");
+        // Said while it is deep: the frame thread keeps it, and gives it after.
+        let mut later = Waiting::default();
+        later.push("ping".into(), serde_json::json!({ "n": 3 }));
+        handoff.waiting.append(later);
+        sh.out().events.clear();
+        sh.out().asleep = true;
+        let (tx2, rx2) = channel::<Msg>();
+        let (sh2, cfg) = (sh.clone(), Cfg { name: "asleep".into(), text: COUNTER.to_owned(), dir: std::env::temp_dir(), clear: false, system: false, fonts: FontContext::default(), limits: Limits::for_view(false), grant: Default::default(), dry: false });
+        let join2 = std::thread::spawn(move || thread_main(cfg, rx2, sh2, None, geom, false, Start { handoff: Handoff { revive: true, ..handoff }, resumed: true, from_deep: true }));
+        wait_for("the three messages", || heard(&sh).len() >= 3);
+        assert_eq!(heard(&sh), vec![1.0, 2.0, 3.0], "in the order they were said");
+        let order = names(&sh);
+        let at = |n: &str| order.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n} in {order:?}"));
+        assert!(at("boots") < at("resume") && at("resume") < at("woke") && at("woke") < at("got"), "state, then `resume`, then `wake`, then the messages: {order:?}");
+        let woke: Vec<f64> = sh.out().events.iter().filter(|e| e.name == "woke").filter_map(|e| e.data.as_f64()).collect();
+        assert_eq!(woke, vec![1.0], "the page is told the sleep was a deep one");
+        let boots: Vec<f64> = sh.out().events.iter().filter(|e| e.name == "boots").filter_map(|e| e.data.as_f64()).collect();
+        assert_eq!(boots, vec![2.0], "its state came back: this is its second boot");
+        assert!(sh.still.lock().unwrap().is_none(), "the picture left is not wanted once the view paints its own");
+        tx2.send(Msg::Quit).unwrap();
+        join2.join().unwrap();
+        drop(tx);
+    }
+
+    /// The frame thread's side: unseen views go to light sleep, then deep sleep (the card's textures let go, the thread
+    /// ended), what the scene says to one in deep sleep waits in its entry, and a seen one wakes with its still and its
+    /// state. Times are given to `take_at`, so no waiting.
+    #[test]
+    fn views_unseen_go_down_by_stages_and_come_back_with_what_they_kept() {
+        let opts = crate::scene::HtmlOpts { live: true, name: "stages".into(), ..Default::default() };
+        let t = Timings { sleep: Duration::from_secs(3), deep: Some(Duration::from_secs(12)), end: Duration::from_secs(600) };
+        let t0 = std::time::Instant::now();
+        let stage = || stages().into_iter().find(|s| s.0 == "stages").map(|s| s.1);
+        let events: std::cell::RefCell<Vec<(String, f64)>> = Default::default();
+        let entry_is = |what: &dyn Fn(&Entry) -> bool| LIVE.get().is_some_and(|l| l.lock().unwrap().entries.values().any(|e| e.name == "stages" && what(e)));
+        let round = |at: Duration, seen: Option<&[u32]>| -> HtmlTaken {
+            let mut taken = HtmlTaken::default();
+            if let Some(pages) = seen {
+                note_drawn(pages, &[]);
+            } else {
+                note_drawn(&[], &[]);
+            }
+            take_at(&mut taken, t0 + at, &t);
+            for (_, ev) in taken.live_events.iter() {
+                events.borrow_mut().push((ev.name.clone(), ev.data.as_f64().unwrap_or(-1.0)));
+            }
+            taken
+        };
+        // The view is made, and paints.
+        let _ = view(COUNTER, &std::env::temp_dir(), &opts, 0, 100, 0, 1.0, None);
+        let mut pages = Vec::new();
+        wait_for("its first picture", || {
+            round(Duration::ZERO, None);
+            if let Answer::Live(Some(v)) = view(COUNTER, &std::env::temp_dir(), &opts, 0, 100, 0, 1.0, None) {
+                pages = v.strips.iter().map(|s| s.page).collect();
+            }
+            !pages.is_empty()
+        });
+        assert_eq!(stage(), Some(Stage::Awake));
+        // Seen: stays awake. Unseen for a while: light sleep, textures kept.
+        round(Duration::from_secs(1), Some(&pages));
+        assert_eq!(stage(), Some(Stage::Awake));
+        let r = round(Duration::from_secs(2), None);
+        assert_eq!(stage(), Some(Stage::Awake), "not yet");
+        assert!(r.dropped_textures.is_empty());
+        let r = round(Duration::from_secs(5), None);
+        assert_eq!(stage(), Some(Stage::Light), "unseen for 4 s: light sleep");
+        assert!(r.dropped_textures.is_empty(), "light sleep keeps the card's textures");
+        wait_for("the view to put its document down", || entry_is(&|e| e.sh.out().asleep));
+        // Light sleep: the scene says something, it is queued by the thread.
+        assert_eq!(post("stages", "ping", serde_json::json!({ "n": 1 })), 1);
+        // Deep sleep: the textures go with the page's numbers kept; the thread ends.
+        let r = round(Duration::from_secs(14), None);
+        assert_eq!(stage(), Some(Stage::Deep));
+        assert_eq!(r.dropped_textures, pages, "the card lets go of the strips' textures");
+        assert!(r.dropped.is_empty(), "the numbers of the pages stay with the view");
+        wait_for("the thread to end", || entry_is(&|e| e.join.as_ref().is_some_and(|j| j.is_finished())));
+        assert_eq!(post("stages", "ping", serde_json::json!({ "n": 2 })), 1, "to a view in deep sleep the scene's message is kept, and counted");
+        assert_eq!(LIVE.get().unwrap().lock().unwrap().entries.values().find(|e| e.name == "stages").map(|e| e.queue.messages.len()), Some(1));
+        // Waking: seen again.
+        events.borrow_mut().clear();
+        let r = round(Duration::from_secs(20), Some(&pages));
+        assert_eq!(stage(), Some(Stage::Awake));
+        assert_eq!(r.uploads.len(), pages.len(), "the still goes back into the textures");
+        assert_eq!(r.uploads[0].1.0, 100);
+        wait_for("the messages after the waking", || {
+            round(Duration::from_secs(20), Some(&pages));
+            events.borrow().iter().filter(|e| e.0 == "got").count() >= 2
+        });
+        let events = events.borrow().clone();
+        let got: Vec<f64> = events.iter().filter(|e| e.0 == "got").map(|e| e.1).collect();
+        assert_eq!(got, vec![1.0, 2.0], "what was said lightly asleep and what was said deep, in order");
+        let boots: Vec<f64> = events.iter().filter(|e| e.0 == "boots").map(|e| e.1).collect();
+        assert_eq!(boots, vec![2.0], "it kept its state through the deep sleep");
+        // Not asked for in ten minutes: ended, with everything it had.
+        let r = round(Duration::from_secs(20 + 700), None);
+        assert!(stage().is_none() && !r.dropped.is_empty(), "ended: its pages are let go for good");
+    }
 }

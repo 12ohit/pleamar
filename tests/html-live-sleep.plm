@@ -1,0 +1,24 @@
+// expect: ok
+language 0.17
+// A live document that is scrolled out of sight goes to sleep, then to deep sleep (its thread and textures go), and is
+// made again when it is seen: its `pleamar.state` is back (it counts how many times it was made), and what the logic
+// said while it slept reaches it in order (tests/html_live.rs films it with short sleep times).
+scene LiveSleep {
+    surface { size: 300, 200 }
+    text page = "<body style='margin:0;font:16px sans-serif;background:#2060c0;color:#fff'><div id='n' style='height:100px'>made</div><script>var s = pleamar.state.get() || { boots: 0 }; s.boots++; pleamar.state.set(s); document.getElementById('n').textContent = 'made ' + s.boots; pleamar.on('ping', function (d) { pleamar.emit('got', d); }); pleamar.emit('boots', s.boots);</script></body>"
+    image c = html from page live
+    event boots
+    event got
+    event slid ->
+    fact boots_n = 0
+    fact got_n = 0
+    fact got_sum = 0
+    box { from: 0, 0; size: 300, 200; color: #202428 }
+    column list { at: 0, 0; gap: 0; view: 300, 200; step: 100
+        image c { size: 300, 100 }
+        box { size: 300, 800; color: #404850 }
+    }
+    on change floor(list.scroll / 100) { emit slid(list.scroll) }
+    on boots(v) { boots_n = v }
+    on got(v) { got_n = got_n + 1; got_sum = got_sum * 10 + v }
+}
