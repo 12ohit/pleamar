@@ -271,7 +271,7 @@ pub struct Still {
 }
 
 /// More than this of a still and it is not kept (the place shows nothing until the view paints).
-const MOST_STILL: usize = 2 << 20;
+const MOST_STILL: usize = 512 << 10;
 
 impl Still {
     pub fn bytes(&self) -> usize {

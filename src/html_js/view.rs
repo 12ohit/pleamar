@@ -363,6 +363,9 @@ fn thread_main(cfg: Cfg, rx: std::sync::mpsc::Receiver<Msg>, sh: Arc<Shared>, re
                     // The page's last word, and the picture it leaves.
                     a.going_to_sleep();
                     let still = if timings().deep.is_some() { a.still() } else { None };
+                    if logging() {
+                        eprintln!("html   · {}: still {}", cfg.name, still.as_ref().map_or("none".to_owned(), |s| format!("{} bytes", s.bytes())));
+                    }
                     *sh.still.lock().unwrap_or_else(|e| e.into_inner()) = still;
                 }
                 // Engine and document are put down here, in the thread that made them.
