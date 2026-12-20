@@ -329,12 +329,12 @@ impl Canvas {
     fn layout(&self, text: &str) -> Option<parley::Layout<[u8; 4]>> {
         use parley::style::{FontFamily, FontStyle, FontWeight, StyleProperty};
         let (size, family, weight, italic) = self.font_parts();
-        let fonts = FONTS.with(|f| f.borrow_mut().get_or_insert_with(parley::FontContext::default).clone());
-        let mut fonts = fonts;
-        // Parley keeps a context of its own per call; the fonts are the document's (shared inside).
-        LAYOUT.with(|l| {
+        // The document's fonts, used where they are (a copy for each call forgot what the last one had learned).
+        FONTS.with(|f| LAYOUT.with(|l| {
+            let mut f = f.borrow_mut();
+            let fonts = f.get_or_insert_with(crate::html_fonts::shared);
             let mut l = l.borrow_mut();
-            let mut b = l.ranged_builder(&mut fonts, text, 1.0, true);
+            let mut b = l.ranged_builder(fonts, text, 1.0, true);
             b.push_default(StyleProperty::FontSize(size));
             b.push_default(StyleProperty::FontFamily(FontFamily::Source(family.into())));
             b.push_default(StyleProperty::FontWeight(FontWeight::new(weight)));
@@ -347,7 +347,7 @@ impl Canvas {
             let mut lay = b.build(text);
             lay.break_all_lines(None);
             Some(lay)
-        })
+        }))
     }
 
     /// `[width, ascent above the baseline, descent below, left, right, fontAscent, fontDescent]`.

@@ -45,6 +45,13 @@ mod scene_heaps {
         fn mi_heap_zalloc_aligned(heap: *mut c_void, size: usize, align: usize) -> *mut c_void;
         fn mi_heap_realloc_aligned(heap: *mut c_void, p: *mut c_void, size: usize, align: usize) -> *mut c_void;
         fn mi_heap_visit_blocks(heap: *mut c_void, visit_blocks: bool, visitor: Visitor, arg: *mut c_void) -> bool;
+        fn mi_collect(force: bool);
+    }
+
+    /// Gives back to the system what this thread's heap has free (pages, and the segments they leave empty).
+    pub fn collect_thread() {
+        // SAFETY: mimalloc's own, any thread, any time.
+        unsafe { mi_collect(true) }
     }
 
     type Visitor = extern "C" fn(heap: *const c_void, area: *const Area, block: *mut c_void, block_size: usize, arg: *mut c_void) -> bool;
@@ -172,6 +179,14 @@ mod scene_heaps {
 
 #[cfg(feature = "mimalloc")]
 pub use scene_heaps::Arena;
+
+/// What the thread has freed and mimalloc still holds, given back to the system (a live view that goes quiet).
+#[cfg(feature = "mimalloc")]
+pub(crate) fn give_back() {
+    scene_heaps::collect_thread();
+}
+#[cfg(not(feature = "mimalloc"))]
+pub(crate) fn give_back() {}
 
 /// Without mimalloc: no heap of a scene's own.
 #[cfg(not(feature = "mimalloc"))]

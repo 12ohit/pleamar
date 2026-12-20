@@ -4419,6 +4419,9 @@ impl<'a> Compiler<'a> {
                                 opts.clear = true;
                             } else if c.word("live") {
                                 opts.live = true;
+                                // The fonts the view will draw with are looked for now, in the background, not when it is first drawn.
+                                #[cfg(feature = "html-js")]
+                                crate::html_fonts::warm();
                             } else if c.word("system") {
                                 opts.system = true;
                             } else {

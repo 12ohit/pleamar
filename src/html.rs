@@ -530,7 +530,7 @@ mod make {
 
     pub fn work(rx: std::sync::mpsc::Receiver<Job>) {
         // The fonts of the system are looked for once, for every document.
-        let fonts = FontContext::default();
+        let fonts = crate::html_fonts::shared();
         while let Ok(job) = rx.recv() {
             // Only the newest of what is waiting for the same text matters: the older widths are skipped
             // when a newer one is behind them (a window being stretched asks for many).

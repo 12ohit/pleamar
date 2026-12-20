@@ -70,7 +70,6 @@ struct Registry {
     /// The pages the drawing holds now, and what of each is on the screen (its own pixels).
     drawn: HashSet<u32>,
     seen: HashMap<u32, [u32; 4]>,
-    fonts: Option<FontContext>,
     /// The theme the scene gave a view by its name, for the ones made later.
     themes: HashMap<String, serde_json::Value>,
     said_full: bool,
@@ -128,7 +127,9 @@ pub fn view(text: &str, dir: &Path, opts: &HtmlOpts, copy: u32, width: u32, heig
                 }
             }
         }
-        let fonts = r.fonts.get_or_insert_with(FontContext::default).clone();
+        // The fonts are the thread's to take from the shared ones (`html_fonts`): the frame thread never waits for them.
+        crate::html_fonts::warm();
+        let fonts = crate::html_fonts::placeholder();
         let id = r.next_id;
         r.next_id += 1;
         let grant = super::shell::Grant::of(opts, copy);
@@ -228,7 +229,8 @@ impl Waiting {
     }
 }
 
-fn thread_main(cfg: Cfg, rx: std::sync::mpsc::Receiver<Msg>, sh: Arc<Shared>, ready: Sender<()>, geom0: Geometry, virtual_clock: bool) {
+fn thread_main(mut cfg: Cfg, rx: std::sync::mpsc::Receiver<Msg>, sh: Arc<Shared>, ready: Sender<()>, geom0: Geometry, virtual_clock: bool) {
+    cfg.fonts = crate::html_fonts::shared();
     let origin = crate::clock::now();
     let clock: live::Clock = Rc::new(move || crate::clock::since(origin).as_secs_f64() * 1000.0);
     let mut geom = geom0;
@@ -261,6 +263,8 @@ fn thread_main(cfg: Cfg, rx: std::sync::mpsc::Receiver<Msg>, sh: Arc<Shared>, re
                 style = a.style_text().map(str::to_owned).or(style);
                 // Engine and document are put down here, in the thread that made them.
                 drop(a);
+                // What they left free in this thread's heap goes back to the system.
+                crate::alloc_report::give_back();
                 match exit {
                     Exit::Quit => return,
                     Exit::Reload => {
