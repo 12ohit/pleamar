@@ -165,6 +165,9 @@ pub struct Taken {
     /// Parts of textures the card has: the texture's page and size, the part (its own pixels) and what goes in it.
     pub patches: Vec<(u32, (u32, u32), [u32; 4], Vec<u8>)>,
     pub dropped: Vec<u32>,
+    /// Pages of live views in deep sleep: the card lets go of their textures, the numbers stay with the views (their
+    /// still is uploaded again when they wake).
+    pub dropped_textures: Vec<u32>,
     pub reshaped: bool,
     /// A live document painted again over the textures it already had: what is drawn is the same, the pixels are
     /// not, so the frame before says nothing (the render takes it as an upload over something in use).
@@ -437,6 +440,8 @@ pub fn take() -> Taken {
         for p in &taken.dropped {
             r.live_pages.remove(p);
         }
+        let released = std::mem::take(&mut taken.dropped_textures);
+        taken.dropped.extend(released);
     }
     taken
 }
