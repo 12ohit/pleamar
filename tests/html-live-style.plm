@@ -1,0 +1,12 @@
+// expect: ok
+language 0.17
+// A live document dressed by the scene: `style:` lays the css of a text over the page (here the page reads the
+// variable `--ola-accent`), and a new text puts it on again with no new load of the page.
+scene LiveStyle {
+    surface { size: 300, 120 }
+    text page = "<body style='margin:0;font:16px sans-serif'><div style='height:60px;background:var(--ola-accent, #888)'>accent</div></body>"
+    text css = ":root { --ola-accent: #38f }"
+    image card = html from page live
+    box { from: 0, 0; size: 300, 120; color: #202428 }
+    image card { at: 10, 10; size: 280, 0; style: css }
+}

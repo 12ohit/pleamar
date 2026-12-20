@@ -54,6 +54,8 @@ struct Entry {
     asked: std::time::Instant,
     seen: std::time::Instant,
     asleep: bool,
+    /// What of the picture the view was last told is on the screen (in its pixels), once it has been seen.
+    told: Option<Vec<[u32; 4]>>,
     looked: std::time::Instant,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -63,8 +65,9 @@ struct Registry {
     entries: HashMap<Key, Entry>,
     by_id: HashMap<u64, Sender<Msg>>,
     next_id: u64,
-    /// The pages the drawing holds now.
+    /// The pages the drawing holds now, and what of each is on the screen (its own pixels).
     drawn: HashSet<u32>,
+    seen: HashMap<u32, [u32; 4]>,
     fonts: Option<FontContext>,
     /// The theme the scene gave a view by its name, for the ones made later.
     themes: HashMap<String, serde_json::Value>,
@@ -143,7 +146,7 @@ pub fn view(text: &str, dir: &Path, opts: &HtmlOpts, width: u32, height: u32, sc
             }
         };
         r.by_id.insert(id, tx.clone());
-        r.entries.insert(key.clone(), Entry { id, name: opts.name.clone(), tx, sh, view: None, geom, style: 0, asked: now, seen: now, asleep: false, looked: now, join: Some(join) });
+        r.entries.insert(key.clone(), Entry { id, name: opts.name.clone(), tx, sh, view: None, geom, style: 0, asked: now, seen: now, asleep: false, told: None, looked: now, join: Some(join) });
         if virtual_clock {
             // A film is the same every time: its first frame has the view (waited for here, and nowhere else).
             drop(guard);
@@ -187,12 +190,49 @@ fn seen_now(e: &Entry, drawn: &HashSet<u32>) -> bool {
     e.view.as_ref().is_some_and(|v| v.strips.iter().any(|s| drawn.contains(&s.page)))
 }
 
+/// How many messages of the scene wait for a view that is asleep, at most: past it the oldest are let go (the
+/// scene's `html.post` is told nothing, the view's log says so once the view is awake).
+const MOST_QUEUED: usize = 64;
+/// ... and how many bytes of them (as json), whichever comes first.
+const MOST_QUEUED_BYTES: usize = 4 << 20;
+
+/// What a view is sent while it sleeps, kept for when it wakes: its messages in order (`html.post`), the theme (the
+/// last), and the css of its `style:` (the last).
+#[derive(Default)]
+struct Waiting {
+    messages: std::collections::VecDeque<(String, serde_json::Value, usize)>,
+    bytes: usize,
+    lost: usize,
+}
+
+impl Waiting {
+    fn push(&mut self, name: String, value: serde_json::Value) {
+        // A theme is what it last was, not every step to it.
+        if name == "theme" {
+            self.messages.retain(|m| m.0 != "theme");
+            self.bytes = self.messages.iter().map(|m| m.2).sum();
+        }
+        let size = value.to_string().len() + name.len();
+        while !self.messages.is_empty() && (self.messages.len() >= MOST_QUEUED || self.bytes + size > MOST_QUEUED_BYTES) {
+            if let Some(old) = self.messages.pop_front() {
+                self.bytes -= old.2;
+                self.lost += 1;
+            }
+        }
+        self.bytes += size;
+        self.messages.push_back((name, value, size));
+    }
+}
+
 fn thread_main(cfg: Cfg, rx: std::sync::mpsc::Receiver<Msg>, sh: Arc<Shared>, ready: Sender<()>, geom0: Geometry, virtual_clock: bool) {
     let origin = crate::clock::now();
     let clock: live::Clock = Rc::new(move || crate::clock::since(origin).as_secs_f64() * 1000.0);
     let mut geom = geom0;
     let mut resumed = false;
     let mut ready = Some(ready);
+    let mut waiting = Waiting::default();
+    // The css of the image's `style:` as last told: a view made again (woken, reloaded) wears it from its first picture.
+    let mut style: Option<String> = None;
     loop {
         let booted = live::Awake::boot(&cfg, &sh, geom, clock.clone(), resumed);
         if let Some(r) = ready.take() {
@@ -200,8 +240,21 @@ fn thread_main(cfg: Cfg, rx: std::sync::mpsc::Receiver<Msg>, sh: Arc<Shared>, re
         }
         let revive = match booted {
             Ok(mut a) => {
+                if let Some(css) = &style {
+                    a.style(css);
+                }
+                if waiting.lost > 0 {
+                    let why = format!("{} messages of the scene were let go while the view slept (it keeps the last {MOST_QUEUED})", std::mem::take(&mut waiting.lost));
+                    sh.log(LogLevel::Warn, &why);
+                }
+                // What the scene said while it was asleep, in the order it was said.
+                waiting.bytes = 0;
+                for (name, value, _) in std::mem::take(&mut waiting.messages) {
+                    a.deliver(&name, value);
+                }
                 let exit = live::run(&mut a, &rx, virtual_clock);
                 geom = a.geom;
+                style = a.style_text().map(str::to_owned).or(style);
                 // Engine and document are put down here, in the thread that made them.
                 drop(a);
                 match exit {
@@ -242,6 +295,13 @@ fn thread_main(cfg: Cfg, rx: std::sync::mpsc::Receiver<Msg>, sh: Arc<Shared>, re
                 Ok(Msg::Tick(reply)) => {
                     let _ = reply.send(());
                 }
+                Ok(Msg::Deliver(name, value)) if revive => waiting.push(name, value),
+                Ok(Msg::Theme(t)) if revive => {
+                    // The scheme and variables are the document's at its next boot; the page is told when it is up.
+                    *sh.theme.lock().unwrap_or_else(|e| e.into_inner()) = t.clone();
+                    waiting.push("theme".to_owned(), t);
+                }
+                Ok(Msg::Style(css)) => style = Some(css),
                 Ok(Msg::Quit) | Err(_) => return,
                 Ok(_) => {}
             }
@@ -288,6 +348,7 @@ pub fn take(taken: &mut HtmlTaken) {
             if let Some(p) = o.painted.take() {
                 e.view = Some(p.view);
                 taken.uploads.extend(p.pixels);
+                taken.patches.extend(p.patches.into_iter().map(|q| (q.page, q.size, q.rect, q.rgba)));
                 taken.dropped.extend(p.dropped);
                 taken.reshaped |= p.reshaped;
                 taken.repainted |= !p.reshaped;
@@ -297,6 +358,20 @@ pub fn take(taken: &mut HtmlTaken) {
             }
         }
         let seen = seen_now(e, &drawn);
+        // What of its picture is on the screen, in its own pixels: a view that paints only that is told when it changes.
+        if let Some(v) = &e.view {
+            if seen || e.told.is_some() {
+                let mut parts: Vec<[u32; 4]> = v.strips.iter().filter_map(|s| r.seen.get(&s.page).filter(|_| drawn.contains(&s.page)).map(|q| [q[0], s.top + q[1], q[2], s.top + q[3]])).collect();
+                parts.sort_unstable();
+                if e.told.as_ref() != Some(&parts) {
+                    *e.sh.visible.lock().unwrap_or_else(|x| x.into_inner()) = Some(parts.clone());
+                    e.told = Some(parts);
+                    if !e.asleep {
+                        let _ = e.tx.send(Msg::Visible);
+                    }
+                }
+            }
+        }
         if seen {
             e.seen = now;
             if e.asleep {
@@ -328,9 +403,11 @@ pub fn take(taken: &mut HtmlTaken) {
 }
 
 /// The pages the drawing holds now (`html::note_drawn`): a view with none of them in it is not seen.
-pub fn note_drawn(pages: &[u32]) {
+pub fn note_drawn(pages: &[u32], seen: &[(u32, [u32; 4])]) {
     if let Some(reg) = LIVE.get() {
-        reg.lock().unwrap_or_else(|e| e.into_inner()).drawn = pages.iter().copied().collect();
+        let mut r = reg.lock().unwrap_or_else(|e| e.into_inner());
+        r.drawn = pages.iter().copied().collect();
+        r.seen = seen.iter().copied().collect();
     }
 }
 
@@ -367,6 +444,16 @@ pub fn stats() -> Vec<(String, Stats, Option<String>, bool)> {
 /// How many views are awake now.
 pub fn awake() -> usize {
     LIVE.get().map_or(0, |r| r.lock().unwrap_or_else(|e| e.into_inner()).entries.values().filter(|e| !e.asleep).count())
+}
+
+/// What a live document holds, as `--describe` tells it: its elements (device pixels of its picture) and what it says.
+/// The thread that has the document is asked, and answers between two tasks.
+pub fn elements(id: u64) -> Option<(Vec<crate::html::ElementInfo>, String)> {
+    let (tx, rx) = channel();
+    if !send(id, Msg::Elements(tx)) {
+        return None;
+    }
+    rx.recv_timeout(Duration::from_millis(400)).ok()
 }
 
 // ----- input -----
@@ -495,6 +582,26 @@ pub fn has_keyboard(live: &[PlacedLive]) -> bool {
     pointing().focus.is_some_and(|id| live.iter().any(|v| v.id == id))
 }
 
+/// Where the text cursor is, on the scene (x, y, width, height), if the view that has the keyboard has the focus in a
+/// field: the input method's window opens beside it.
+pub fn ime_caret(live: &[PlacedLive]) -> Option<[f32; 4]> {
+    let id = pointing().focus?;
+    let v = live.iter().find(|v| v.id == id)?;
+    let c = (*registry().entries.values().find(|e| e.id == id)?.sh.caret.lock().unwrap())?;
+    let (kx, ky) = ((v.whole[2] - v.whole[0]) / v.css.0.max(0.001), (v.whole[3] - v.whole[1]) / v.css.1.max(0.001));
+    Some([v.whole[0] + c[0] * kx, v.whole[1] + c[1] * ky, c[2] * kx, c[3] * ky])
+}
+
+/// What an input method did, for the field of the view that has the keyboard: `false` if there is none, or it has no
+/// field with the focus (the scene's own fields get it then).
+pub fn ime(live: &[PlacedLive], delete: (usize, usize), commit: Option<String>, preedit: Option<(String, Option<(usize, usize)>)>) -> bool {
+    let Some(id) = pointing().focus else { return false };
+    if !live.iter().any(|v| v.id == id) || ime_caret(live).is_none() {
+        return false;
+    }
+    send(id, Msg::Input(Input::Ime { delete, commit, preedit }))
+}
+
 /// The keyboard is taken from the views (the scene lost it).
 pub fn blur() {
     let mut st = pointing();
@@ -505,3 +612,83 @@ pub fn blur() {
 
 #[allow(dead_code)]
 fn unused(_: PathBuf) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::html_js::live::{EventKind, Shared};
+
+    /// A view's thread on the real clock, with a channel to talk to it and the state it shares.
+    fn thread_for(html: &str, geom: Geometry) -> (Sender<Msg>, Arc<Shared>, std::thread::JoinHandle<()>) {
+        let cfg = Cfg { name: "asleep".into(), text: html.to_owned(), dir: std::env::temp_dir(), clear: false, system: false, fonts: FontContext::default(), limits: Limits::for_view(false) };
+        let sh = Shared::new("asleep", Box::new(|| {}));
+        let (tx, rx) = channel::<Msg>();
+        let (ready_tx, ready_rx) = channel::<()>();
+        let sh2 = sh.clone();
+        let join = std::thread::spawn(move || thread_main(cfg, rx, sh2, ready_tx, geom, false));
+        ready_rx.recv_timeout(Duration::from_secs(20)).expect("it boots");
+        (tx, sh, join)
+    }
+
+    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let t0 = std::time::Instant::now();
+        while !ok() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "waited for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn heard(sh: &Arc<Shared>) -> Vec<f64> {
+        sh.out().events.iter().filter(|e| e.name == "got" && e.kind == EventKind::Script).filter_map(|e| e.data.as_f64()).collect()
+    }
+
+    const LISTENER: &str = "<body style='margin:0'><div id='b' style='width:40px;height:20px;background:var(--accent,#00f)'></div><script>pleamar.on('ping', function (d) { pleamar.emit('got', d.n); });</script></body>";
+
+    /// `html.post` while a view sleeps is not lost: it waits (a few, the last ones) and is delivered, in order, when
+    /// the view wakes. The css of its `style:` given meanwhile is worn from its first picture.
+    #[test]
+    fn what_the_scene_says_to_a_sleeping_view_is_told_when_it_wakes() {
+        let (tx, sh, join) = thread_for(LISTENER, Geometry { width: 100, height: 0, scale: 1.0 });
+        tx.send(Msg::Suspend).unwrap();
+        wait_for("the view to sleep", || sh.out().asleep);
+        for n in 1..=3 {
+            tx.send(Msg::Deliver("ping".into(), serde_json::json!({ "n": n }))).unwrap();
+        }
+        tx.send(Msg::Style(":root { --accent: #f00 }".into())).unwrap();
+        tx.send(Msg::Resume).unwrap();
+        wait_for("the three messages", || heard(&sh).len() >= 3);
+        assert_eq!(heard(&sh), vec![1.0, 2.0, 3.0], "in the order they were said");
+        // The picture after waking wears the css: red at its corner (the one it had before sleeping is blue).
+        let corner = || {
+            let o = sh.out();
+            o.painted.as_ref().map(|p| {
+                let rgba = &p.pixels[0].2;
+                [rgba[(5 * 100 + 5) * 4], rgba[(5 * 100 + 5) * 4 + 1], rgba[(5 * 100 + 5) * 4 + 2]]
+            })
+        };
+        wait_for("the css to be worn", || corner() == Some([255, 0, 0]));
+        let px = corner().unwrap();
+        assert_eq!(px, [255, 0, 0], "the css given while it slept is worn");
+        tx.send(Msg::Quit).unwrap();
+        join.join().unwrap();
+    }
+
+    /// More than a view can hold while it sleeps: the oldest are let go, and the view says so.
+    #[test]
+    fn a_sleeping_view_keeps_the_last_messages_and_says_how_many_were_let_go() {
+        let (tx, sh, join) = thread_for(LISTENER, Geometry { width: 100, height: 0, scale: 1.0 });
+        tx.send(Msg::Suspend).unwrap();
+        wait_for("the view to sleep", || sh.out().asleep);
+        for n in 1..=100 {
+            tx.send(Msg::Deliver("ping".into(), serde_json::json!({ "n": n }))).unwrap();
+        }
+        tx.send(Msg::Resume).unwrap();
+        wait_for("the last message", || heard(&sh).last() == Some(&100.0));
+        let said = heard(&sh);
+        assert_eq!(said.len(), MOST_QUEUED, "it kept the last {MOST_QUEUED}");
+        assert_eq!(said[0], (100 - MOST_QUEUED + 1) as f64, "the oldest were the ones let go");
+        assert!(sh.out().logs.iter().any(|l| l.1.contains("let go while the view slept")), "and it says so");
+        tx.send(Msg::Quit).unwrap();
+        join.join().unwrap();
+    }
+}

@@ -280,6 +280,18 @@ pub fn run_due(ctx: &Ctx<'_>, b: &Bindings, now_ms: f64) -> Result<Option<f64>, 
     Ok(b.next_wake())
 }
 
+/// Where a round of timers starts, for [`run_one`]: what is made after it waits for the next round.
+pub fn timer_mark(b: &Bindings) -> u64 {
+    timers::mark(&b.sh)
+}
+
+/// Run one callback of those due at `now_ms` (see [`timer_mark`]) and say whether one ran. The host calls it once per
+/// callback, each in a task of its own, so that a slow callback is cut alone: [`run_due`] runs them all in one call.
+pub fn run_one(ctx: &Ctx<'_>, b: &Bindings, now_ms: f64, mark: u64) -> Result<bool, JsFault> {
+    b.sh.now.set(now_ms.max(b.sh.now.get()));
+    timers::run_one(ctx, &b.sh, now_ms, mark)
+}
+
 /// A message of the scene to the page (`html.post(name, data)`): what `pleamar.on(name, fn)` listens to.
 /// The names `theme` and `resume` are the engine's own.
 pub fn deliver(ctx: &Ctx<'_>, b: &Bindings, name: &str, msg: serde_json::Value) -> Result<(), JsFault> {

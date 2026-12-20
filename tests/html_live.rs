@@ -166,7 +166,7 @@ fn clean(scene: &str) {
 #[test]
 fn the_live_scenes_check() {
     let dir = sandbox_home("scenes");
-    for scene in ["tests/html-live-counter.plm", "tests/html-live-loop.plm", "tests/html-live-post.plm", "tests/html-live-tick.plm"] {
+    for scene in ["tests/html-live-counter.plm", "tests/html-live-loop.plm", "tests/html-live-post.plm", "tests/html-live-tick.plm", "tests/html-live-input.plm", "tests/html-live-style.plm"] {
         let done = pleamar(&dir, &[]).arg("--check").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(scene)).output().unwrap();
         assert!(done.status.success(), "{scene} did not check: {}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
     }
@@ -235,4 +235,22 @@ fn a_page_and_the_logic_talk_both_ways() {
     clean(scene);
     let last = rows.last().expect("--record printed its rows");
     assert_eq!(last[1].trim().parse::<f32>().unwrap(), 14.0, "ping 7 went to the logic, pong 14 came back to the page, and it told the scene: {last:?}\n{log}");
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn typing_in_a_field_of_the_page_reaches_its_value() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // The field is at (10, 10), 200 × 30; the text area under it at (10, 50), 200 × 60. A press on the field gives it the
+    // keyboard: «hello», then a Backspace (`hell`), then a press on the text area and «ab».
+    let scene = "tests/html-live-input.plm";
+    let (rows, _, log) = film(scene, "60,25@500 click@600 type:hello@1000 key:BackSpace@2500 60,80@3000 click@3100 type:ab@3500", "5", "length,total,area_length", &[]);
+    clean(scene);
+    let last = rows.last().expect("--record printed its rows");
+    let (length, total, area) = (last[1].trim().parse::<f32>().unwrap(), last[2].trim().parse::<f32>().unwrap(), last[3].trim().parse::<f32>().unwrap());
+    // «hell» is 104 + 101 + 108 + 108 = 421.
+    assert_eq!((length, total, area), (4.0, 421.0, 2.0), "the field says what was typed in it (hello, then Backspace), the text area what was typed in it (ab): {last:?}\n{log}");
 }

@@ -18,6 +18,8 @@ Each live image is **one thread** that holds the document and its JavaScript eng
 - **Created** when the scene first draws it; **asleep** (0 % CPU, memory kept) after 3 s without being seen, awake again when seen; **ended** after a minute of not being asked for. At most 8 are awake at once (`PLEAMAR_LIVE_VIEWS`); the oldest unseen sleeps first.
 - **Hot reload**: when a `file:` the page was made from changes on disk, or the text changes, the view is made again.
 - **Painted only when something changed** (a mutation, a focus, an animation), at most once per frame, into strips of 4096 rows like a static document.
+- **Painted in parts**: Blitz has no damage of its own for painting, so the view compares the document with what it was at the last paint (every node: its attributes, text, computed style, box, and the shadows and outlines it bleeds out) and paints only the rectangles that differ, only what is on the screen (plus a margin), and uploads only those sub-rectangles to the texture. Anything it cannot follow — a scroll, a selection, a new style sheet, a different scale, a transform, filter, `position: fixed|sticky`, a canvas, an image still loading — repaints everything: it is never wrong, sometimes wide. What was out of sight is painted when it comes into sight. `PLEAMAR_HTML_PAINT=full` paints the whole document each time (to compare, or as an escape hatch). Not followed (it paints whole, assuming nothing): `mix-blend-mode`, `clip-path` and `mask` that reach beyond the box.
+- **Timers**: every callback that is due runs as a task of its own with its own budget (up to 200 in a round), so one slow callback is cut alone, and what the ones before it did to the page stays.
 
 ## Budgets
 
@@ -60,10 +62,24 @@ A link the page does not stop reaches the scene as a markdown text's does (`on("
 
 The pointer, the wheel and the keys go to the page in **document coordinates**, whatever the scene does to the picture. A press on a live image gives it the keyboard until something else is pressed; its keys do not reach the scene's own shortcuts meanwhile.
 
+The keys that type reach `<input>` and `<textarea>` as Blitz takes them (the field edits itself, the page hears `keydown`, `input` and `keyup`; filmed in `tests/html_live.rs`). An **input method** (Wayland text-input) writes into the field the keyboard is in: the view tells the system where the text cursor is, and what the method composes (shown at the cursor, not written), writes and takes back goes to the field. What is left: the method is not told the text around the cursor (so it cannot correct what is already there), and composing is not verified with a real input method.
+
+## Dressing the page: `style:`
+
+`image app = html from page live` + `style: css` lays the text `css` over the document (a `<style>` at the end of `<head>`); when the text changes, the page is dressed again with no new load, and the script keeps its state. A page reads `var(--ola-accent)` and the like.
+
+## Messages while it sleeps
+
+What the scene says with `html.post` to a view that is asleep is kept, in order, and given when it wakes (after `ready`). At most 64 messages and 4 MB per view: past that the oldest are let go, and the view is told with a warning in its log («N messages of the scene were let go while the view slept»). `html.theme` is kept as the last one only.
+
+## `--describe`
+
+A document drawn (live or static) shows up in `pleamar --describe` as a node with the role `document`: its **elements** (tag, `id`, classes, a short own text and the box on the scene, up to 600), and its **visible text** as one block for a screen reader (`value` in the accessibility tree). The text of a live view is asked of its own thread, so the first answer may take up to 400 ms.
+
 ## `pleamar --check-html FILE.html`
 
 Without a window: runs the page for two seconds on a manual clock and prints its size, engine memory, cuts, time to first picture, what it emitted, JS errors **with their line**, refused resources and why a view stopped. `--width N` (420), `--seconds S` (2), `--still OUT.png` for a picture. Exit 0 if clean, 1 otherwise.
 
 ## Limits of this phase
 
-No `Intl`, `TextEncoder`, `URL` or `structuredClone`; no network client; the cursor does not change over a page; the wheel is forwarded but a page does not scroll itself; typing into `<input>` and IME are not verified. Tests: `tests/html_live.rs`.
+No `Intl`, `TextEncoder`, `URL` or `structuredClone`; no network client; the cursor does not change over a page; the wheel is forwarded but a page does not scroll itself; composing with a real input method is not verified. Tests: `tests/html_live.rs`.

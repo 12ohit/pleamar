@@ -61,6 +61,86 @@ pub struct Link {
     pub href: Arc<str>,
 }
 
+/// An element of the document as `--describe` tells it: where it is, what it is and what it says.
+#[derive(Debug, Clone)]
+pub struct ElementInfo {
+    /// `[x0, y0, x1, y1]` in the picture's pixels (what is painted), from its top left corner.
+    pub rect: [f32; 4],
+    pub tag: String,
+    pub id: String,
+    pub classes: String,
+    /// The words it holds itself (not those of its children), cut short.
+    pub text: String,
+}
+
+/// Most elements a document tells of itself to `--describe`.
+pub const MOST_ELEMENTS: usize = 600;
+
+/// The elements of a laid-out document, in document order, and everything it says as one block of text (a line for
+/// each block of words): for an agent to say «the circle is over `<button id=buy>`» and for a reader of the screen.
+#[cfg_attr(not(feature = "html"), allow(dead_code))]
+pub fn collect_elements(doc: &blitz_dom::BaseDocument, scale: f32) -> (Vec<ElementInfo>, String) {
+    use blitz_dom::NodeData;
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let mut last_block: Option<blitz_dom::NodeId> = None;
+    doc.visit(|_, node| {
+        match &node.data {
+            NodeData::Text(t) => {
+                let words = t.content.split_whitespace().collect::<Vec<_>>().join(" ");
+                if words.is_empty() {
+                    return;
+                }
+                let block = node.inline_root_ancestor().map(|n| n.id);
+                if !text.is_empty() {
+                    text.push(if block.is_some() && block == last_block { ' ' } else { '\n' });
+                }
+                last_block = block;
+                text.push_str(&words);
+            }
+            NodeData::Element(e) => {
+                let tag = &*e.name.local;
+                if out.len() >= MOST_ELEMENTS || (matches!(tag, "html" | "head" | "style" | "script" | "meta" | "link" | "title" | "noscript" | "template" | "body") && e.id.is_none()) {
+                    return;
+                }
+                // What it takes: its box, or for words that run on (`<b>` in a line) the boxes of its lines.
+                let (o, size) = (node.absolute_position(0.0, 0.0), node.final_layout().size);
+                let mut rect = [o.x, o.y, o.x + size.width, o.y + size.height];
+                if let (Some(boxes), Some(root)) = (node.inline_fragment_boxes(), node.inline_root_ancestor()) {
+                    let ro = root.absolute_position(0.0, 0.0);
+                    let mut any = false;
+                    for b in boxes {
+                        let r = [ro.x + b.left, ro.y + b.top, ro.x + b.right, ro.y + b.bottom];
+                        rect = if any { [rect[0].min(r[0]), rect[1].min(r[1]), rect[2].max(r[2]), rect[3].max(r[3])] } else { r };
+                        any = true;
+                    }
+                }
+                if rect[2] - rect[0] <= 0.0 || rect[3] - rect[1] <= 0.0 {
+                    return;
+                }
+                let own: String = node
+                    .children
+                    .iter()
+                    .filter_map(|c| doc.get_node(*c))
+                    .filter_map(|c| c.text_data().map(|t| t.content.split_whitespace().collect::<Vec<_>>().join(" ")))
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let own = if own.chars().count() > 60 { own.chars().take(59).collect::<String>() + "…" } else { own };
+                out.push(ElementInfo {
+                    rect: [rect[0] * scale, rect[1] * scale, rect[2] * scale, rect[3] * scale],
+                    tag: tag.to_owned(),
+                    id: e.id.as_ref().map(|a| a.to_string()).unwrap_or_default(),
+                    classes: e.classes.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" "),
+                    text: own,
+                });
+            }
+            _ => {}
+        }
+    });
+    (out, text)
+}
+
 /// A document made: as many pixels as the card has, at the scale it was made for.
 #[derive(Debug)]
 pub struct View {
@@ -72,6 +152,9 @@ pub struct View {
     pub cut: bool,
     pub strips: Vec<Strip>,
     pub links: Vec<Link>,
+    /// Its elements and the words it says (only for a document that is not live: a live one is asked, see `html_js`).
+    pub elements: Vec<ElementInfo>,
+    pub text: String,
 }
 
 /// What `take` hands the render: the textures to upload, those to let go, and whether a document
@@ -79,6 +162,8 @@ pub struct View {
 #[derive(Default)]
 pub struct Taken {
     pub uploads: Vec<(u32, (u32, u32), Vec<u8>)>,
+    /// Parts of textures the card has: the texture's page and size, the part (its own pixels) and what goes in it.
+    pub patches: Vec<(u32, (u32, u32), [u32; 4], Vec<u8>)>,
     pub dropped: Vec<u32>,
     pub reshaped: bool,
     /// A live document painted again over the textures it already had: what is drawn is the same, the pixels are
@@ -91,7 +176,7 @@ pub struct Taken {
 
 impl Taken {
     pub fn is_empty(&self) -> bool {
-        self.uploads.is_empty() && self.dropped.is_empty()
+        self.uploads.is_empty() && self.patches.is_empty() && self.dropped.is_empty()
     }
 }
 
@@ -358,12 +443,14 @@ pub fn take() -> Taken {
 
 /// The pages the drawing holds now: a document with none of them in it may be let go when the
 /// textures kept are too many.
-pub fn note_drawn(pages: &[u32]) {
+pub fn note_drawn(pages: &[u32], seen: &[(u32, [u32; 4])]) {
     if let Some(reg) = REGISTRY.get() {
         reg.lock().unwrap_or_else(|e| e.into_inner()).drawn = pages.iter().copied().collect();
     }
     #[cfg(feature = "html-js")]
-    crate::html_js::view::note_drawn(pages);
+    crate::html_js::view::note_drawn(pages, seen);
+    #[cfg(not(feature = "html-js"))]
+    let _ = seen;
 }
 
 /// The pages the drawing may name that are a document's.
@@ -590,7 +677,8 @@ mod make {
             pixels.push((page, (width, rows), rgba));
             top += rows;
         }
-        Ok(Made { view: View { width, height, scale, cut, strips, links }, pixels })
+        let (elements, text) = collect_elements(&doc, scale);
+        Ok(Made { view: View { width, height, scale, cut, strips, links, elements, text }, pixels })
     }
 }
 
@@ -687,6 +775,37 @@ pub struct PlacedLive {
     pub css: (f32, f32),
 }
 
+/// A document drawn, as `--describe` tells it: its elements placed on the scene (through the transform it was drawn with).
+pub fn seen_document(d: &crate::gpu::SeenDocument) -> crate::agent::SeenDoc {
+    let (elements, text) = match d.live_view {
+        Some(id) => live_elements(id).unwrap_or_else(|| (d.view.elements.clone(), d.view.text.clone())),
+        None => (d.view.elements.clone(), d.view.text.clone()),
+    };
+    let vs = d.per_pixel.max(0.01);
+    let placed = elements
+        .into_iter()
+        .map(|e| {
+            let own = [d.origin.0 + e.rect[0] / vs, d.origin.1 + e.rect[1] / vs, d.origin.0 + e.rect[2] / vs, d.origin.1 + e.rect[3] / vs];
+            crate::agent::DocElement { at: d.affine.bounds(own), tag: e.tag, id: e.id, classes: e.classes, text: e.text }
+        })
+        .collect();
+    crate::agent::SeenDoc { at: d.at, name: d.name.clone(), live: d.live_view.is_some(), bounds: d.bounds, text, elements: placed }
+}
+
+/// The elements and the words of a live document, asked of its own thread (it holds the document): `None` if it is
+/// asleep, stopped, or does not answer in a moment.
+pub fn live_elements(id: u64) -> Option<(Vec<ElementInfo>, String)> {
+    #[cfg(feature = "html-js")]
+    {
+        crate::html_js::view::elements(id)
+    }
+    #[cfg(not(feature = "html-js"))]
+    {
+        let _ = id;
+        None
+    }
+}
+
 /// The live documents among the placed links, in the order they were drawn.
 pub fn live_placed(links: &[crate::gpu::PlacedLink]) -> Vec<PlacedLive> {
     links.iter().filter_map(|l| l.live.map(|(id, css)| PlacedLive { id, whole: l.whole, visible: l.rect, css })).collect()
@@ -711,6 +830,13 @@ pub mod input {
     }
     pub fn has_keyboard(live: &[PlacedLive]) -> bool {
         v::has_keyboard(live)
+    }
+    /// The text cursor of the field a live view has the focus in, on the scene: where an input method opens its window.
+    pub fn ime_caret(live: &[PlacedLive]) -> Option<[f32; 4]> {
+        v::ime_caret(live)
+    }
+    pub fn ime(live: &[PlacedLive], delete: (usize, usize), commit: Option<String>, preedit: Option<(String, Option<(usize, usize)>)>) -> bool {
+        v::ime(live, delete, commit, preedit)
     }
     #[allow(dead_code)]
     pub fn blur() {
@@ -740,6 +866,12 @@ pub mod input {
         false
     }
     pub fn has_keyboard(_: &[PlacedLive]) -> bool {
+        false
+    }
+    pub fn ime_caret(_: &[PlacedLive]) -> Option<[f32; 4]> {
+        None
+    }
+    pub fn ime(_: &[PlacedLive], _: (usize, usize), _: Option<String>, _: Option<(String, Option<(usize, usize)>)>) -> bool {
         false
     }
     #[allow(dead_code)]

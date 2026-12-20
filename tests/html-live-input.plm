@@ -1,0 +1,21 @@
+// expect: ok
+language 0.17
+// A live document with a text field (`<input>`) and a text area: the scene's keys go to the field the pointer pressed
+// last, what is typed reaches the page as `input` events with the field's value, and the page tells the scene its
+// length and the sum of its letters (tests/html_live.rs films it with `type:` and `key:BackSpace`).
+scene LiveInput {
+    surface { size: 300, 160 }
+    text page = "<body style='margin:0;font:16px sans-serif'><input id='i' type='text' style='display:block;width:200px;height:30px;margin:0;font:16px sans-serif;box-sizing:border-box'><textarea id='t' style='display:block;width:200px;height:60px;margin:10px 0 0 0;font:16px sans-serif;box-sizing:border-box'></textarea><script>function sum(v) { let s = 0; for (const c of v) s += c.charCodeAt(0); return s; } document.getElementById('i').addEventListener('input', function (e) { pleamar.emit('typed', e.target.value.length); pleamar.emit('letters', sum(e.target.value)); }); document.getElementById('t').addEventListener('input', function (e) { pleamar.emit('area', e.target.value.length); });</script></body>"
+    image form = html from page live
+    event typed
+    event letters
+    event area
+    fact length = 0
+    fact total = 0
+    fact area_length = 0
+    box { from: 0, 0; size: 300, 160; color: #202428 }
+    image form { at: 10, 10; size: 280, 0 }
+    on typed(n) { length = n }
+    on letters(n) { total = n }
+    on area(n) { area_length = n }
+}

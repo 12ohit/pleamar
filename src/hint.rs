@@ -492,6 +492,7 @@ pub fn role_word(r: Role) -> &'static str {
         Role::Region => "region",
         Role::Window => "window",
         Role::Text => "text",
+        Role::Document => "document",
     }
 }
 

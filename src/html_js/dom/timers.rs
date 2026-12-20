@@ -69,6 +69,67 @@ impl Timers {
     }
 }
 
+/// The sequence number the next timer will have: timers made after this are not part of the round that asked.
+pub(crate) fn mark(sh: &Shared) -> u64 {
+    sh.timers.borrow().seq
+}
+
+/// Run one callback due at `now` and no more: the earliest timer (those made after `mark` wait for the next round),
+/// or the frame round if no timer is due. `Ok(true)` if one ran. The host gives each its own task, so a callback that
+/// takes too long is cut alone (what the others did stays), and so is its undo.
+pub(crate) fn run_one(ctx: &Ctx<'_>, sh: &Shared, now: f64, mark: u64) -> Result<bool, JsFault> {
+    let id = {
+        let mut t = sh.timers.borrow_mut();
+        let next = t.items.iter().filter(|x| x.due <= now && x.seq <= mark).min_by(|a, b| a.due.partial_cmp(&b.due).unwrap().then(a.seq.cmp(&b.seq))).map(|x| x.id);
+        if let Some(id) = next {
+            // As in `run_due`: an interval is armed again before it runs, a one-shot is taken (and comes back if cut).
+            let at = t.items.iter().position(|x| x.id == id).unwrap_or(0);
+            let timer = t.items[at].clone();
+            match timer.repeat {
+                Some(r) => t.items[at].due = now + r,
+                None => {
+                    t.items.remove(at);
+                }
+            }
+            t.inflight = vec![timer];
+        }
+        next
+    };
+    if let Some(id) = id {
+        super::call_api(ctx, sh, "fireTimer", (id,)).map(|_| ())?;
+        super::natives::finish_task(ctx, sh)?;
+        let mut t = sh.timers.borrow_mut();
+        t.inflight.clear();
+        t.ran += 1;
+        drop(t);
+        sh.flush_wake();
+        return Ok(true);
+    }
+    let run_raf = {
+        let mut t = sh.timers.borrow_mut();
+        if t.raf_pending && now >= t.raf_due {
+            t.raf_pending = false;
+            t.last_raf = now;
+            t.raf_inflight = true;
+            true
+        } else {
+            false
+        }
+    };
+    if run_raf {
+        super::call_api(ctx, sh, "fireRaf", (now,)).map(|_| ())?;
+        super::natives::finish_task(ctx, sh)?;
+        let mut t = sh.timers.borrow_mut();
+        t.raf_inflight = false;
+        t.ran += 1;
+        drop(t);
+        sh.flush_wake();
+        return Ok(true);
+    }
+    sh.flush_wake();
+    Ok(false)
+}
+
 /// Run what is due at `now`: every timer whose time came (the ones they create wait for the next call, so a
 /// `setTimeout(f, 0)` chain cannot trap the thread here), then the frame round if its time came.
 pub(crate) fn run_due(ctx: &Ctx<'_>, sh: &Shared, now: f64) -> Result<(), JsFault> {

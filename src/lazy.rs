@@ -989,6 +989,7 @@ impl<'a> ProtoReloc<'a> {
                 target: (self.expr(&h.target.0), self.expr(&h.target.1), self.expr(&h.target.2), self.expr(&h.target.3)),
                 alpha: self.expr(&h.alpha),
                 measure: h.measure.map(|(a, b, c)| (self.prop(a), self.prop(b), self.prop(c))),
+                style: h.style.as_ref().map(|c| Box::new(self.content(c))),
             })),
             Instr::Window { .. } | Instr::Terminal(_) => i.clone(),
         }
@@ -2046,6 +2047,9 @@ impl IdCollector {
                     self.props.insert(a.0);
                     self.props.insert(b.0);
                     self.props.insert(c.0);
+                }
+                if let Some(c) = &h.style {
+                    self.content(c);
                 }
             }
             Instr::Window { .. } | Instr::Terminal(_) => {}

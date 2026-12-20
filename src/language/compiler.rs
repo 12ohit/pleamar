@@ -6896,8 +6896,40 @@ impl<'a> Compiler<'a> {
                 let seen = Expr::Mix(Kid::from(mh.e()), Kid::from(h.clone().min(mh.e())), Kid::from(Expr::Gt(Kid::from(h.clone()), Kid::from(Expr::K(0.0)))));
                 self.last_size = Some((w.clone(), seen));
             }
-            self.e.paint(Instr::Html(Box::new(HtmlInstr { image, target: (x, y, w, h), alpha, measure })));
+            // `style: css`: the css of a text, laid over the document (live ones wear it changed, with no new load).
+            let style = match p.get_mut("style") {
+                Some(c) => Some(Box::new(match c.peek() {
+                    Some(TokenKind::Str(s)) => {
+                        let s = s.clone();
+                        let token = c.tokens[c.i].clone();
+                        c.i += 1;
+                        c.expect_end()?;
+                        self.content_of(&s, &token)?
+                    }
+                    Some(TokenKind::Id(name)) => {
+                        let name = name.clone();
+                        c.i += 1;
+                        c.expect_end()?;
+                        if let Some(k) = self.kept_text(&name) {
+                            k.clone()
+                        } else if let Some(s) = self.scopes.iter().rev().find_map(|e| e.strings.get(&name)) {
+                            Content::Literal(s.clone())
+                        } else {
+                            match self.texts.get(&self.global(&name)) {
+                                Some(t) => Content::Live(*t),
+                                None => return self.unknown(c, "no text", &name, self.texts.keys().collect()),
+                            }
+                        }
+                    }
+                    _ => return c.error("`style:` is css in quotes (holes too: \"--accent: {accent}\") or a text"),
+                })),
+                None => None,
+            };
+            self.e.paint(Instr::Html(Box::new(HtmlInstr { image, target: (x, y, w, h), alpha, measure, style })));
             return Ok(());
+        }
+        if let Some(c) = p.get_mut("style") {
+            return c.error("`style:` is for an image that is a document (`image ui = html from page live`): a picture has no css");
         }
         if let Some(c) = p.get_mut("measure") {
             return c.error("`measure:` is for an image that is a document (`image mail = html from body`): a picture is as big as its `size:`");

@@ -20,6 +20,7 @@ pub mod live;
 pub mod view;
 
 mod check;
+mod damage;
 mod doc;
 pub(crate) mod keys;
 mod sandbox;
