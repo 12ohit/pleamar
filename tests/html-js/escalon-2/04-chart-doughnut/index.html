@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Budget</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:12px;font:14px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:16px;margin:0 0 8px}
+#wrap{position:relative;width:456px;height:300px}
+</style></head><body>
+<h1>Budget</h1>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.js"></script>
+<script>
+var chart = new Chart(document.getElementById('c'), {
+  type: 'doughnut',
+  data: { labels: ['Rent','Food','Fun','Savings'], datasets: [{ data: [900,450,200,350], backgroundColor: ['#3b82f6','#ef4444','#10b981','#f59e0b','#8b5cf6','#06b6d4'], borderWidth: 2, borderColor: '#fff', hoverOffset: 6 }] },
+  options: { animation: false, maintainAspectRatio: false, cutout: '62%', plugins: { legend: { position: 'bottom' } } }
+});
+</script></body></html>

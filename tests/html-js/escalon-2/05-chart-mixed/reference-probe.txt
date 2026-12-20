@@ -1,0 +1,4 @@
+body
+ h1 "Sales and target"
+ div#wrap
+  canvas#c

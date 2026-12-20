@@ -36,9 +36,38 @@ impl EventHandler for JsHandler<'_, '_> {
             return;
         }
         let name = event.name();
-        if !needs(self.sh, name) {
+        // Blitz hands a custom widget (a canvas) the pointer but never makes the `click` of it: made here, from the
+        // press and the release on the same canvas.
+        let canvas_click = self.canvas_click(chain, event);
+        if !needs(self.sh, name) && !canvas_click {
             return;
         }
+        if needs(self.sh, name) {
+            self.send(chain, event, name, state);
+        }
+        if canvas_click && needs(self.sh, "click") {
+            self.send(chain, event, "click", state);
+        }
+    }
+}
+
+impl<'js> JsHandler<'_, 'js> {
+    /// Is this the release (`mouseup`) of a press that began on the same canvas, with the main button?
+    fn canvas_click(&self, chain: &[NodeId], event: &DomEvent) -> bool {
+        match &event.data {
+            D::PointerDown(e) if e.button == blitz_traits::events::MouseEventButton::Main => {
+                self.sh.canvas_down.set(chain.first().copied().filter(|n| super::canvas::has(self.sh, *n)));
+                false
+            }
+            D::MouseUp(e) if e.button == blitz_traits::events::MouseEventButton::Main => {
+                let down = self.sh.canvas_down.take();
+                down.is_some() && down == chain.first().copied()
+            }
+            _ => false,
+        }
+    }
+
+    fn send(&self, chain: &[NodeId], event: &mut DomEvent, name: &str, state: &mut EventState) {
         let ids: Vec<f64> = chain.iter().map(|c| c.as_u64() as f64).collect();
         let props = match self.props(event) {
             Ok(p) => p,
@@ -60,9 +89,7 @@ impl EventHandler for JsHandler<'_, '_> {
             Err(e) => *self.fault.borrow_mut() = Some(e),
         }
     }
-}
 
-impl<'js> JsHandler<'_, 'js> {
     fn props(&self, event: &DomEvent) -> rquickjs::Result<Object<'js>> {
         let p = Object::new(self.ctx.clone())?;
         p.set("bubbles", event.bubbles)?;

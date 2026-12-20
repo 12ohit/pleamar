@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Responsive</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:12px;font:14px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:16px;margin:0 0 8px}
+#wrap{position:relative;width:456px;height:300px}
+</style></head><body>
+<h1>Responsive</h1>
+<div id="wrap"><canvas id="c"></canvas></div>
+<p id="w"></p><script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.js"></script>
+<script>
+var chart = new Chart(document.getElementById('c'), {
+  type: 'bar',
+  data: { labels: ['a','b','c','d','e'], datasets: [{ label: 'v', data: [4,9,6,11,7], backgroundColor: '#3b82f6' }] },
+  options: { animation: false, maintainAspectRatio: false, plugins: { legend: { display: false } } }
+});
+function report() { document.getElementById('w').textContent = 'canvas ' + document.getElementById('c').width + 'x' + document.getElementById('c').height; }
+window.addEventListener('load', report);
+</script></body></html>

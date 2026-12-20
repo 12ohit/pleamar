@@ -19,6 +19,11 @@ file-level copyleft that asks that the source of *those files* stays available (
 in `Cargo.lock`) and does not reach pleamar's own code. A build with `--no-default-features` (or without
 `html`) has none of them. The table below is the inventory without that feature.
 
+**The `html-js` feature** also carries one JavaScript library inside the binary, unmodified: **Chart.js 4.6.3**
+(`src/html_js/libs/chart.umd.js`, MIT, © 2014-2024 Chart.js Contributors; the licence text is in
+`src/html_js/libs/LICENSE-chartjs.md`). Pages that ask for it from a CDN address get this copy, with no network.
+It also uses `parley` (MIT OR Apache-2.0) for canvas text.
+
 301 crates, by licence:
 
 | Licence | Crates |

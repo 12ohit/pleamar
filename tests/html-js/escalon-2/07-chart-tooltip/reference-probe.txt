@@ -1,0 +1,4 @@
+body
+ h1 "Hover a bar"
+ div#wrap
+  canvas#c

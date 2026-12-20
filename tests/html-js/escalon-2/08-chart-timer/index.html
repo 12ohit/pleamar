@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>A chart updated by a timer</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:12px;font:14px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:16px;margin:0 0 8px}
+#wrap{position:relative;width:456px;height:300px}
+</style></head><body>
+<h1>A chart updated by a timer</h1>
+<div id="wrap"><canvas id="c"></canvas></div>
+<p id="n">updates: 0</p><script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.js"></script>
+<script>
+var chart = new Chart(document.getElementById('c'), {
+  type: 'line',
+  data: { labels: ['1','2','3','4','5'], datasets: [{ label: 'live', data: [3,5,4,6,5], borderColor: '#06b6d4', backgroundColor: '#06b6d4', tension: 0.3 }] },
+  options: { animation: false, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { min: 0, max: 12 } } }
+});
+var n = 0;
+var t = setInterval(function () {
+  n++;
+  chart.data.datasets[0].data.push(2 + n * 2);
+  chart.data.datasets[0].data.shift();
+  chart.data.labels.push(String(5 + n)); chart.data.labels.shift();
+  chart.update('none');
+  document.getElementById('n').textContent = 'updates: ' + n;
+  if (n === 4) clearInterval(t);
+}, 250);
+</script></body></html>

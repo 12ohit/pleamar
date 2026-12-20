@@ -398,6 +398,8 @@ impl Awake {
         let wanted = Rc::new(Cell::new(false));
         let hooks = hooks_for(cfg, sh, &sandbox, &clock, &wanted, &folder, geom);
         let hooks_viewport = hooks.viewport.clone();
+        // A canvas draws its text with the fonts of the document (this thread's).
+        dom::use_fonts(&cfg.fonts);
         let bind = ctx.with(|c| dom::install(&c, doc.clone(), hooks)).map_err(|e| format!("the page's layer could not be installed: {e}"))?;
         let mut me = Awake {
             sh: sh.clone(),

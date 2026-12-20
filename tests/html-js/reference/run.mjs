@@ -80,7 +80,7 @@ try {
         const c = typeof v === 'string' ? await centre(v) : v;
         if (!c) bad.push('click: no ' + v); else { await mouse('mouseMoved', c[0], c[1]); await mouse('mousePressed', c[0], c[1]); await mouse('mouseReleased', c[0], c[1]); }
       } else if (verb === 'hover') {
-        const c = await centre(v); if (!c) bad.push('hover: no ' + v); else await mouse('mouseMoved', c[0], c[1]);
+        const c = typeof v === 'string' ? await centre(v) : v; if (!c) bad.push('hover: no ' + v); else await mouse('mouseMoved', c[0], c[1]);
       } else if (verb === 'focus') await ev(`document.querySelector(${JSON.stringify(v)}).focus()`);
       else if (verb === 'type') for (const ch of v) { await S('Input.dispatchKeyEvent', { type: 'keyDown', key: ch, text: ch }); await S('Input.dispatchKeyEvent', { type: 'keyUp', key: ch }); }
       else if (verb === 'press') {

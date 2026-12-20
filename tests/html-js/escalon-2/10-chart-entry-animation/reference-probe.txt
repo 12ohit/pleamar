@@ -1,0 +1,4 @@
+body
+ h1 "Entry animation"
+ div#wrap
+  canvas#c

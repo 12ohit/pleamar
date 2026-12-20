@@ -1,0 +1,5 @@
+body
+ h1 "Responsive"
+ div#wrap
+  canvas#c
+ p#w "canvas 300x200"

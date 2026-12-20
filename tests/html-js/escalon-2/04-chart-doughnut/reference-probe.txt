@@ -1,0 +1,4 @@
+body
+ h1 "Budget"
+ div#wrap
+  canvas#c

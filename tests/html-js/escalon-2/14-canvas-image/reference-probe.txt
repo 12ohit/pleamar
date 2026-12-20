@@ -1,0 +1,5 @@
+body
+ h1 "Images"
+ canvas#c
+ p#px "pixel 40,40,128,255"
+ p#img "img 24x18"

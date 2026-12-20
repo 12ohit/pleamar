@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Legend toggles a dataset</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:12px;font:14px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:16px;margin:0 0 8px}
+#wrap{position:relative;width:456px;height:300px}
+</style></head><body>
+<h1>Legend toggles a dataset</h1>
+<div id="wrap"><canvas id="c"></canvas></div>
+<p id="state">visible</p><script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.js"></script>
+<script>
+var chart = new Chart(document.getElementById('c'), {
+  type: 'bar',
+  data: { labels: ['A','B','C','D'], datasets: [
+    { label: 'First', data: [10,20,15,5], backgroundColor: '#3b82f6' },
+    { label: 'Second', data: [8,12,18,9], backgroundColor: '#ef4444' } ] },
+  options: { animation: false, maintainAspectRatio: false, plugins: { legend: { onClick: function (e, item, legend) {
+    Chart.defaults.plugins.legend.onClick(e, item, legend);
+    document.getElementById('state').textContent = chart.isDatasetVisible(0) ? 'visible' : 'hidden';
+  } } } }
+});
+</script></body></html>

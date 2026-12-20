@@ -1,0 +1,4 @@
+body
+ h1 "Visits per day"
+ div#wrap
+  canvas#c

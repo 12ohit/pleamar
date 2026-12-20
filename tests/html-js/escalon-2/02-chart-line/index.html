@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Temperature</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:12px;font:14px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:16px;margin:0 0 8px}
+#wrap{position:relative;width:456px;height:300px}
+</style></head><body>
+<h1>Temperature</h1>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.js"></script>
+<script>
+var chart = new Chart(document.getElementById('c'), {
+  type: 'line',
+  data: { labels: ['Jan','Feb','Mar','Apr','May','Jun','Jul'], datasets: [
+    { label: 'Madrid', data: [6,8,12,15,20,26,30], borderColor: '#ef4444', backgroundColor: 'rgba(239,68,68,0.2)', fill: true, tension: 0.35 },
+    { label: 'Oslo', data: [-4,-3,1,6,12,16,19], borderColor: '#3b82f6', borderDash: [5,4], tension: 0 } ] },
+  options: { animation: false, maintainAspectRatio: false }
+});
+</script></body></html>

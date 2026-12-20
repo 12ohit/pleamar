@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Shapes</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:12px;font:14px/1.35 sans-serif;background:#fff;color:#222}
+h1{font-size:16px;margin:0 0 8px}
+#wrap{position:relative;width:456px;height:300px}
+canvas{display:block;border:1px solid #d1d5db}</style></head><body>
+<h1>Shapes</h1>
+<canvas id="c" width="456" height="300"></canvas>
+<script>
+var c = document.getElementById('c'), x = c.getContext('2d');
+x.fillStyle = '#3b82f6'; x.fillRect(10, 10, 80, 50);
+x.strokeStyle = '#ef4444'; x.lineWidth = 4; x.strokeRect(110, 10, 80, 50);
+x.beginPath(); x.arc(250, 35, 28, 0, Math.PI * 2); x.fillStyle = '#10b981'; x.fill();
+x.beginPath(); x.arc(330, 35, 28, 0.3, Math.PI * 1.6); x.lineWidth = 6; x.lineCap = 'round'; x.strokeStyle = '#f59e0b'; x.stroke();
+x.beginPath(); x.moveTo(10, 100); x.bezierCurveTo(60, 60, 110, 140, 160, 100); x.quadraticCurveTo(200, 70, 240, 110);
+x.lineWidth = 3; x.lineCap = 'butt'; x.strokeStyle = '#8b5cf6'; x.stroke();
+x.setLineDash([8, 5]); x.beginPath(); x.moveTo(10, 150); x.lineTo(240, 150); x.lineWidth = 2; x.strokeStyle = '#222'; x.stroke(); x.setLineDash([]);
+x.beginPath(); x.moveTo(270, 90); x.lineTo(320, 150); x.lineTo(370, 90); x.lineWidth = 12; x.lineJoin = 'round'; x.strokeStyle = '#06b6d4'; x.stroke();
+x.beginPath(); x.moveTo(390, 90); x.lineTo(420, 150); x.lineTo(450, 90); x.lineWidth = 12; x.lineJoin = 'miter'; x.strokeStyle = '#ec4899'; x.stroke();
+x.beginPath(); x.rect(10, 170, 100, 60); x.rect(30, 185, 60, 30); x.fillStyle = '#f97316'; x.fill('evenodd');
+x.fillStyle = 'rgba(59,130,246,0.5)'; x.fillRect(150, 170, 80, 60); x.fillStyle = 'rgba(239,68,68,0.5)'; x.fillRect(190, 190, 80, 60);
+x.beginPath(); x.ellipse(350, 210, 50, 25, Math.PI / 6, 0, Math.PI * 2); x.fillStyle = '#84cc16'; x.fill(); x.lineWidth = 2; x.strokeStyle = '#365314'; x.stroke();
+x.beginPath(); x.roundRect(290, 245, 150, 40, 12); x.fillStyle = '#e5e7eb'; x.fill(); x.strokeStyle = '#6b7280'; x.lineWidth = 1; x.stroke();
+</script></body></html>

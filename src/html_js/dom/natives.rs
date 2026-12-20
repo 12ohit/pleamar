@@ -34,7 +34,7 @@ fn in_doc(d: &BaseDocument, n: NodeId) -> bool {
     d.get_node(n).is_some_and(|n| n.flags.is_in_document())
 }
 
-fn qual(ns_uri: &str, tag: &str) -> QualName {
+pub(super) fn qual(ns_uri: &str, tag: &str) -> QualName {
     let ns = match ns_uri {
         "" | "html" | "http://www.w3.org/1999/xhtml" => ns!(html),
         "svg" | "http://www.w3.org/2000/svg" => ns!(svg),
@@ -936,6 +936,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, sh: &Rc<Shared>) -> rquickjs::Result<
             }
         }
     });
+    super::canvas::install(ctx, sh, &n)?;
     ctx.globals().set("__n", n)?;
     Ok(())
 }
@@ -1022,6 +1023,10 @@ pub(crate) fn run_scripts(ctx: &Ctx<'_>, sh: &Shared) -> Result<(), JsFault> {
 /// The text of a `<script src>`: only through the host's `read_text` (its sandbox: the document's folder and the
 /// libraries), never with `std::fs` straight.
 fn read_src(sh: &Shared, src: &str) -> Result<String, String> {
+    // The libraries pleamar brings answer to the CDN addresses they are named by (libs.rs): no network, no permission.
+    if let Some(lib) = super::libs::bundled(src) {
+        return Ok(lib.to_owned());
+    }
     if src.starts_with("data:") {
         return Err("data: scripts are not supported".into());
     }
@@ -1035,10 +1040,9 @@ fn read_src(sh: &Shared, src: &str) -> Result<String, String> {
 
 fn run_one(ctx: &Ctx<'_>, sh: &Shared, name: &str, code: String) -> Result<(), JsFault> {
     // Named, so the line of a mistake is told as `app.js:12` / `inline#0:3`; sloppy mode, like a classic script.
-    let mut o = rquickjs::context::EvalOptions::default();
-    o.strict = false;
-    o.filename = Some(name.to_owned());
-    match ctx.eval_with_options::<(), _>(code, o).catch(ctx) {
+    // A script of a library's size goes through the bytecode cache (libs.rs); the others are evaluated from the text.
+    let lib = super::libs::bundled(name).is_some();
+    match super::libs::eval_script(ctx, name, &code, lib).catch(ctx) {
         Ok(()) => {}
         Err(e) => {
             let mut f = JsFault::from_caught(e);
