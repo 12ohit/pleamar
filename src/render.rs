@@ -912,6 +912,7 @@ pub fn run(
     // The live sources (`stream:`) the drawing held last round, by their pictures' numbers.
     let mut streams_drawn: Vec<u32> = Vec::new();
     let mut documents_drawn: Vec<u32> = Vec::new();
+    let mut documents_seen: Vec<(u32, [u32; 4])> = Vec::new();
     // What of the program captures now —camera, screen, microphone—: pleamar's own pilot light
     // is drawn over the scene while any is (`gpu::Pilot`).
     let mut capturing_now = [false; 3];
@@ -3000,6 +3001,7 @@ pub fn run(
             let sight = crate::agent::Sight {
                 shown: sheets.iter().filter(|s| s.open).map(|s| crate::agent::Shown { surface: s.view.surface, popup: s.view.popup, bounds: s.view.bounds(), scale: s.scale }).collect(),
                 texts_seen: &[],
+                documents: &[],
                 gone: &gone,
                 rank: rank.as_ref().map(|r| r.as_slice()),
                 zones: None,
@@ -3316,6 +3318,11 @@ pub fn run(
         }
         // What an input method wrote or composes, in the field drawn now that is being written in.
         for input in ime_inputs.drain(..) {
+            // A live document that has the keyboard and has a field in focus is the one written in.
+            if crate::html::input::ime(&crate::html::live_placed(&draw.links), input.delete, input.commit.clone(), input.preedit.clone()) {
+                last_activity = crate::clock::now();
+                continue;
+            }
             let Some(ed) = editing.as_mut().filter(|e| draw.fields.iter().any(|f| f.text == e.field && !f.passive)) else { continue };
             let k = ed.field;
             let secret = draw.fields.iter().any(|f| f.text == k && f.secret);
@@ -6883,7 +6890,16 @@ pub fn run(
             stretches_made += draw.copied.1 as u64;
             // The input method is told which field is being written in and where its
             // cursor is on its surface, so that its window opens beside it.
-            let ime = editing.as_ref().and_then(|e| {
+            let live_caret = crate::html::input::ime_caret(&crate::html::live_placed(&draw.links));
+            let ime = live_caret.map(|c| {
+                // A live document's field: where its cursor is, in the system's measure; its text stays with it.
+                let (origin, z) = sheets.iter().filter(|s| s.open).map(|s| (s.view.bounds(), s.zoom)).find(|(b, _)| c[0] >= b[0] && c[0] <= b[2] && c[1] >= b[1] && c[1] <= b[3]).map_or(((0.0, 0.0), 1.0), |(b, z)| ((b[0], b[1]), z));
+                crate::platform::ImeField {
+                    caret: [((c[0] - origin.0) * z).round() as i32, ((c[1] - origin.1) * z).round() as i32, (c[2] * z).round().max(1.0) as i32, (c[3] * z).round().max(1.0) as i32],
+                    around: None,
+                    secret: false,
+                }
+            }).or_else(|| editing.as_ref().and_then(|e| {
                 let f = draw.fields.iter().find(|f| f.text == e.field && !f.passive)?;
                 let c = f.caret?;
                 let (origin, z) = sheets.iter().filter(|s| s.open).map(|s| (s.view.bounds(), s.zoom)).find(|(b, _)| c[0] >= b[0] && c[0] <= b[2] && c[1] >= b[1] && c[1] <= b[3]).map_or(((0.0, 0.0), 1.0), |(b, z)| ((b[0], b[1]), z));
@@ -6893,7 +6909,7 @@ pub fn run(
                     around: (!f.secret).then(|| (texts[e.field].clone(), e.cursor.min(texts[e.field].len()), e.anchor.min(texts[e.field].len()))),
                     secret: f.secret,
                 })
-            });
+            }));
             if ime != ime_told {
                 crate::platform::ime_field(ime.clone());
                 ime_told = ime;
@@ -6924,9 +6940,12 @@ pub fn run(
                 zone_memo.update(&scene, &mut facts, &mut props, (&draw.hidden, draw.hidden_version), &absent, check_shortcuts);
                 let c = Ctx { props: &props, facts: &facts, seen: None };
                 let index = agent_index.get_or_insert_with(|| crate::agent::Index::new(&scene));
+                // The html documents drawn: their elements, where the scene shows them.
+                let documents: Vec<crate::agent::SeenDoc> = draw.documents_seen.iter().map(crate::html::seen_document).collect();
                 let sight = crate::agent::Sight {
                     shown: sheets.iter().filter(|s| s.open).map(|s| crate::agent::Shown { surface: s.view.surface, popup: s.view.popup, bounds: s.view.bounds(), scale: s.scale }).collect(),
                     texts_seen: &draw.texts_seen,
+                    documents: &documents,
                     gone: &gone,
                     rank: zone_rank.as_ref().map(|r| r.as_slice()),
                     zones: Some((&zone_memo.live, &zone_memo.bounds)),
@@ -6981,6 +7000,7 @@ pub fn run(
                 }
                 draw.collect_texts = false;
                 draw.texts_seen.clear();
+                draw.documents_seen.clear();
                 let took = crate::clock::since(composed_at).as_secs_f64() * 1000.0;
                 if timing && took > 5.0 {
                     println!("timing · telling an agent what the window shows took {took:.1} ms");
@@ -7297,7 +7317,7 @@ pub fn run(
             previous.forget();
         }
         // (What is written to the card waits in memory for the next thing submitted to it.)
-        let mut wrote = !letters.pending_upload.is_empty() || !letters.pending_masks.is_empty() || !letters.pending_pictures.is_empty() || !streams.is_empty() || !documents.is_empty();
+        let mut wrote = !documents.patches.is_empty() || !letters.pending_upload.is_empty() || !letters.pending_masks.is_empty() || !letters.pending_pictures.is_empty() || !streams.is_empty() || !documents.is_empty();
         let (rows, letter_rows) = letters.rows_used();
         g.fit_atlas(rows);
         g.fit_glyphs(letter_rows);
@@ -7305,6 +7325,7 @@ pub fn run(
         g.upload_glyphs(&mut letters.pending_masks);
         g.upload_pictures(&mut letters.pending_pictures, &mut letters.dropped_pictures);
         g.upload_pictures(&mut documents.uploads, &mut documents.dropped);
+        g.upload_patches(&mut documents.patches);
         let streams_shown = if streams.is_empty() { Vec::new() } else { g.upload_streams(streams) };
         #[cfg(target_os = "linux")]
         g.fit_thumbnails(&mut letters.pending_fit);
@@ -7385,9 +7406,12 @@ pub fn run(
         // Which sources the drawing holds: one not drawn is not decoded until it is again.
         // And which documents' strips: one that is not drawn may be let go when too many are kept.
         let drawn_documents: Vec<u32> = draw.picture_marks.iter().map(|m| m.1).filter(|p| crate::html::is_page(*p)).collect();
-        if drawn_documents != documents_drawn {
-            crate::html::note_drawn(&drawn_documents);
+        // (And what of each is on the screen: a live document paints only that, and what is near it.)
+        let seen_documents = draw.pictures_seen(crate::html::is_page);
+        if drawn_documents != documents_drawn || seen_documents != documents_seen {
+            crate::html::note_drawn(&drawn_documents, &seen_documents);
             documents_drawn = drawn_documents;
+            documents_seen = seen_documents;
         }
         let drawn_streams: Vec<u32> = draw.picture_marks.iter().map(|m| m.1).filter(|p| *p > crate::stream::PAGE_BASE).collect();
         if drawn_streams != streams_drawn {

@@ -99,6 +99,8 @@ pub struct DrawList {
     /// plane. Only then: it is a copy of every text.
     pub collect_texts: bool,
     pub texts_seen: Vec<SeenText>,
+    /// The html documents drawn, for whoever asks what the scene shows (only while the drawing collects texts).
+    pub documents_seen: Vec<SeenDocument>,
     /// What is selected of one of them: its instruction and the bytes from and to.
     pub selected: Option<(usize, usize, usize)>,
     /// Groups painted separately: which elements, and on which layer.
@@ -1015,6 +1017,21 @@ impl PlacedText {
     }
 }
 
+/// An html document as it was drawn: where, and how its own pixels map to the scene (`--describe` tells its elements).
+pub struct SeenDocument {
+    pub at: usize,
+    pub name: String,
+    pub live_view: Option<u64>,
+    pub view: std::sync::Arc<crate::html::View>,
+    /// Where its top left corner is on the scene, how many of its pixels make a pixel of the scene, and how the scene
+    /// moves what it draws.
+    pub origin: (f32, f32),
+    pub per_pixel: f32,
+    pub affine: Affine,
+    /// What shows of it, cut by the clips.
+    pub bounds: [f32; 4],
+}
+
 /// A text as it was painted, for whoever asks what the scene says.
 pub struct SeenText {
     pub at: usize,
@@ -1886,7 +1903,12 @@ fn texts_named(i: &Instr, tip: &Texts, out: &mut Vec<u32>) {
             out.extend(style.family_from.map(|t| t.0));
         }
         Instr::Image { image, .. } => out.extend(tip.image_text(image.0 as usize)),
-        Instr::Html(h) => out.extend(tip.image_text(h.image.0 as usize)),
+        Instr::Html(h) => {
+            out.extend(tip.image_text(h.image.0 as usize));
+            if let Some(k) = &h.style {
+                content(k, out);
+            }
+        }
         Instr::Terminal(t) => {
             for c in [&t.folder, &t.env].into_iter().flatten() {
                 content(c, out);
@@ -2457,6 +2479,31 @@ impl Pending {
 impl DrawList {
     /// The boxes (in the scene's plane) where these pictures of their own are drawn now: what a
     /// live source's new frame changes, and nothing else.
+    /// What of each picture of `pages` (a document's strip) is on the screen, in the picture's own pixels: what the
+    /// element is drawn as (its box cut by the surface and the clips) taken back through its transform. Not a
+    /// picture drawn inside a `pixel:` group, nor one with a transform that cannot be inverted: all of it.
+    pub fn pictures_seen(&self, pages: impl Fn(u32) -> bool) -> Vec<(u32, [u32; 4])> {
+        let mut out: Vec<(u32, [u32; 4])> = Vec::new();
+        for (at, page) in self.picture_marks.iter().filter(|(_, p)| pages(*p)) {
+            let Some(e) = self.elements.get(*at as usize * PER_ELEMENT..*at as usize * PER_ELEMENT + 52) else { continue };
+            let (d, uv, c) = ([e[36], e[37], e[38], e[39]], [e[40], e[41], e[42], e[43]], [e[4], e[5], e[6], e[7]]);
+            let whole = [uv[0] as u32, uv[1] as u32, (uv[0] + uv[2]).ceil() as u32, (uv[1] + uv[3]).ceil() as u32];
+            // The inverse is what the element carries: from the surface back to the box it was made in.
+            let inv = Affine { m: [e[44], e[45], e[46], e[47]], t: [e[48], e[49]] };
+            let own = inv.bounds(c);
+            let (sx, sy) = (uv[2] / d[2].max(0.001), uv[3] / d[3].max(0.001));
+            let mut r = [((own[0] - d[0]) * sx + uv[0]).floor(), ((own[1] - d[1]) * sy + uv[1]).floor(), ((own[2] - d[0]) * sx + uv[0]).ceil(), ((own[3] - d[1]) * sy + uv[1]).ceil()];
+            r = [r[0].max(whole[0] as f32), r[1].max(whole[1] as f32), r[2].min(whole[2] as f32), r[3].min(whole[3] as f32)];
+            let r = if r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] > r[1] { [r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32] } else { whole };
+            // The same strip drawn twice: what is seen of either.
+            match out.iter_mut().find(|o| o.0 == *page) {
+                Some(o) => o.1 = [o.1[0].min(r[0]), o.1[1].min(r[1]), o.1[2].max(r[2]), o.1[3].max(r[3])],
+                None => out.push((*page, r)),
+            }
+        }
+        out
+    }
+
     pub fn picture_boxes(&self, pages: &[u32]) -> Vec<[f32; 4]> {
         // One inside a `pixel:` group changes the group's picture: where that is drawn.
         let inner = pixel_spans(&self.offscreen_groups, &self.elements);
@@ -5181,6 +5228,7 @@ impl DrawList {
         self.measure_waiting = false;
         self.terminals.clear();
         self.texts_seen.clear();
+        self.documents_seen.clear();
         let w = Walk { instrs, c, texts, field: field.as_ref(), plan: &plan, copying };
         // Only what changed put together again, in its place; or else all of it walked.
         if copying && same_key && self.patch(&w, tip) {
@@ -5221,6 +5269,7 @@ impl DrawList {
         self.selectable.clear();
         self.links.clear();
         self.texts_seen.clear();
+        self.documents_seen.clear();
         self.shapes.clear();
         self.shape_bounds.clear();
         self.points.clear();
@@ -6207,14 +6256,15 @@ impl DrawList {
                 // width it is drawn at and the card's own pixels, in strips (`crate::html`). Until it is
                 // ready it measures 0 and shows nothing; while another width is made, the one before stays.
                 Instr::Html(h) => {
-                    let HtmlInstr { image, target, alpha, measure } = &**h;
+                    let HtmlInstr { image, target, alpha, measure, style } = &**h;
                     let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     let d = [target.0.eval(c), target.1.eval(c), target.2.eval(c), target.3.eval(c)];
                     self.placing.sized = true;
                     let Some((t, dir, opts)) = tip.html_source(image.0 as usize) else { continue };
                     let source = texts.get(t as usize).map_or("", |s| s.as_str());
                     let s = tip_scale;
-                    let Some(view) = crate::html::view(source, dir, opts, (d[2].max(1.0) * s).round() as u32, (d[3].max(0.0) * s).round() as u32, s, None) else { continue };
+                    let css = style.as_ref().map(|k| content_text(k, c, texts));
+                    let Some(view) = crate::html::view(source, dir, opts, (d[2].max(1.0) * s).round() as u32, (d[3].max(0.0) * s).round() as u32, s, css.as_deref()) else { continue };
                     let vs = view.scale.max(0.01);
                     if let Some((w, h, cut)) = measure {
                         self.measurements.push((*w, view.width as f32 / vs));
@@ -6241,6 +6291,17 @@ impl DrawList {
                             self.elements[at * PER_ELEMENT + 1] = strip.page as f32;
                             self.picture_marks.push((at as u32, strip.page));
                         }
+                    }
+                    if self.collect_texts {
+                        let own = [x0, y0, x0 + width, y0 + seen as f32 / vs];
+                        let limit = clips.iter().map(|k| k.1).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+                        let whole = affine.bounds(own);
+                        let bounds = limit.map_or(whole, |l| [whole[0].max(l[0]), whole[1].max(l[1]), whole[2].min(l[2]), whole[3].min(l[3])]);
+                        #[cfg(feature = "html-js")]
+                        let live_view = if opts.live { crate::html_js::view::id_of(source, dir, opts) } else { None };
+                        #[cfg(not(feature = "html-js"))]
+                        let live_view = None;
+                        self.documents_seen.push(SeenDocument { at: idx, name: opts.name.clone(), live_view, view: view.clone(), origin: (x0, y0), per_pixel: vs, affine, bounds });
                     }
                     // A live document: where it is on the scene, for the pointer, the wheel and the keys.
                     #[cfg(feature = "html-js")]
@@ -9531,6 +9592,27 @@ impl Gpu {
                 &rgba,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: None },
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+        }
+    }
+
+    /// Parts of the pictures the card has already, painted again: each written where it goes. A picture the card does
+    /// not have (it was let go, or the device is new) is made blank, and the part written in it.
+    pub fn upload_patches(&mut self, patches: &mut Vec<(u32, (u32, u32), [u32; 4], Vec<u8>)>) {
+        for (page, (w, h), rect, rgba) in patches.drain(..) {
+            *self.picture_versions.entry(page).or_default() += 1;
+            if self.pictures.get(&page).is_none_or(|(t, ..)| (t.width(), t.height()) != (w, h)) {
+                let (t, v) = Self::picture_texture(&self.device, (w, h));
+                let g = Self::build_scene_group(&self.device, &self.pipeline, &self.shapes_buffer, &self.elements_buffer, &self.points_buffer, &self.stops_buffer, &self.atlas_view, &self.glyphs_view, &self.sampler, &self.windows_view, &v);
+                self.pictures.insert(page, (t, v, g));
+            }
+            let (t, ..) = &self.pictures[&page];
+            let (pw, ph) = (rect[2] - rect[0], rect[3] - rect[1]);
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: t, mip_level: 0, origin: wgpu::Origin3d { x: rect[0], y: rect[1], z: 0 }, aspect: wgpu::TextureAspect::All },
+                &rgba,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * pw), rows_per_image: None },
+                wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
             );
         }
     }
