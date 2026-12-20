@@ -2846,6 +2846,7 @@ pub enum ImageSource {
 /// What an `html` image says after its text: `html from body live system transparent`. `name` is the
 /// image's own name, which a live document's events carry (`on("html:NAME", …)`).
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(bound(deserialize = "'de: 'static"))]
 pub struct HtmlOpts {
     /// `transparent`: painted over nothing, not over white.
     pub clear: bool,
@@ -2854,6 +2855,10 @@ pub struct HtmlOpts {
     /// `system`: its scripts may use what the scene's `permissions { }` allow.
     pub system: bool,
     pub name: String,
+    /// With `system`: what the scene's `permissions { }` say, as the compiler found them (src/html_js/sys.rs reads them
+    /// through `permissions::granted`, so `--no-permissions` still takes them away).
+    #[serde(default)]
+    pub permissions: Permissions,
 }
 
 pub fn color(r: f32, g: f32, b: f32) -> Color {
@@ -4567,7 +4572,7 @@ pub struct Popup {
 /// What this scene's logic can touch of the system. **Undeclared,
 /// nothing**: not a command, not a service. It is in the scene and not in the script
 /// so it can be read at a glance, before running anything, what it will be able to do.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct Permissions {
     /// The commands that `run` and `spawn` can launch, by their exact name.

@@ -158,6 +158,105 @@ pub fn approve(p: &Plugin) -> Result<(), String> {
     std::fs::write(&path, serde_json::to_string_pretty(&all).unwrap()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+// ---- the checks both scripting languages go through (Luau's `sys`/`run`/`spawn`, and the `pleamar.sys` of a live
+// ---- document): one table of services, one comparison, one text for a refusal.
+
+/// Why a call is refused, in the words that say what to declare. Told to the right party by `denied_text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// Not declared: what was wanted (`ask the system for 'audio.volume'`) and what declares it (`services: "audio.volume"`).
+    Declare { what_for: String, how: String },
+    /// Declared, but not like this (a command allowed only with other arguments): a message of its own.
+    Plain(String),
+}
+
+/// Why not, told to the right party: the scene declares it; a plugin declares it and also has it approved.
+/// `plugin` is the plugin's name (none: the scene's own logic or document), `unapproved` that nobody has approved it.
+pub fn denied_text(plugin: Option<&str>, unapproved: bool, what_for: &str, how: &str) -> String {
+    match plugin {
+        None => format!("the scene gives no permission to {what_for}. If it should be able to, declare it in the .plm: permissions {{ {how} }}"),
+        Some(p) if unapproved => format!("plugin '{p}' wants to {what_for}, but nobody has approved its permissions: it runs with none. To see them and decide: pleamar --approve SCENE"),
+        Some(p) => format!("plugin '{p}' has no permission to {what_for}. If it should be able to, declare it in its own .plm (the scene's do not count): permissions {{ {how} }}"),
+    }
+}
+
+impl Refused {
+    pub fn text(&self, plugin: Option<&str>, unapproved: bool) -> String {
+        match self {
+            Refused::Declare { what_for, how } => denied_text(plugin, unapproved, what_for, how),
+            Refused::Plain(m) => m.clone(),
+        }
+    }
+}
+
+/// Whether a declared command allows this one. A bare name (`"date"`) allows
+/// the program with any arguments; with words after it (`"node tools/usage.js"`)
+/// it allows the program only when its arguments begin with those words: an
+/// interpreter, declared with its script, runs that script and nothing else.
+pub fn command_allowed(declared: &[String], command: &str, args: &[String]) -> bool {
+    declared.iter().any(|d| {
+        let mut words = d.split_whitespace();
+        if words.next() != Some(command) {
+            return false;
+        }
+        let rest: Vec<&str> = words.collect();
+        rest.len() <= args.len() && rest.iter().zip(args).all(|(w, a)| *w == a)
+    })
+}
+
+/// `run` and `spawn`: may this program be started with these arguments?
+pub fn command_refused(declared: &[String], command: &str, args: &[String]) -> Option<Refused> {
+    if command_allowed(declared, command, args) {
+        return None;
+    }
+    // Declared with other arguments: said, so the fix is plain.
+    if let Some(d) = declared.iter().find(|d| d.split_whitespace().next() == Some(command)) {
+        return Some(Refused::Plain(format!("'{command}' is allowed only as `{d}…`, not with {:?}", args)));
+    }
+    Some(Refused::Declare { what_for: format!("run '{command}'"), how: format!("run: \"{command}\"") })
+}
+
+/// A service, listened to or commanded. **Listening is not commanding**: `services: "audio"` lets you know the
+/// volume (`sys.watch`, `sys.ask`); changing it takes `"audio.volume"`, or `"audio.*"`.
+pub fn service_refused(p: &Permissions, name: &str, commands: bool) -> Option<Refused> {
+    let service = name.split(['.', ':']).next().unwrap_or(name);
+    let has = |what: &str| p.services.iter().any(|s| s == what);
+    if commands {
+        if has(name) || has(&format!("{service}.*")) {
+            return None;
+        }
+        // Saving the copied picture to a file is reading the clipboard, as
+        // `sys.ask("clipboard.image")` is: the same permission covers both.
+        if name == "clipboard.image.save" && has("clipboard") {
+            return None;
+        }
+        return Some(Refused::Declare { what_for: format!("ask the system for '{name}'"), how: format!("services: \"{name}\"  (or \"{service}.*\" for everything of {service})") });
+    }
+    if has(service) || has(&format!("{service}.*")) {
+        return None;
+    }
+    Some(Refused::Declare { what_for: format!("use the '{service}' service"), how: format!("services: \"{service}\"") })
+}
+
+/// May this logic tell that scene something? `services: "say:bar"` lets it
+/// talk to `bar`, `"say:*"` to any. By the scene, not by the command: what a
+/// scene does with an order is up to it, as it is with `--say`.
+pub fn say_allowed(declared: &[String], scene: &str) -> bool {
+    declared.iter().any(|d| d == "say:*" || d.strip_prefix("say:") == Some(scene))
+}
+
+pub fn say_refused(declared: &[String], scene: &str) -> Option<Refused> {
+    if say_allowed(declared, scene) {
+        return None;
+    }
+    Some(Refused::Declare { what_for: format!("talk to the scene '{scene}'"), how: format!("services: \"say:{scene}\"  (or \"say:*\" for any scene)") })
+}
+
+/// A variable a program may be given: why not, or nothing (`env_refused`, said as a refusal to declare).
+pub fn env_denied(declared: &[String], plugin: bool, name: &str) -> Option<Refused> {
+    env_refused(declared, plugin, name).map(|why| Refused::Declare { what_for: format!("set {name} for a program ({why})"), how: format!("env: \"{name}\"") })
+}
+
 /// Whether a host may be written in `hosts:`: a name or an address, with a port or without
 /// (`cam.local`, `192.168.1.50:554`, `[fe80::1]:8080`, `fe80::1`; `:*` is any port, as no port
 /// is). Said wrong, why.
@@ -235,6 +334,9 @@ pub fn describe(p: &Permissions) -> String {
     }
     if p.services.iter().any(|x| says_to_all(x)) {
         s.push_str(" · ⚠ say:* tells any running scene anything --say can, quit included");
+    }
+    if p.hosts.iter().any(|h| h == "*") {
+        s.push_str(" · ⚠ hosts: * reaches any machine on the network");
     }
     if p.services.iter().any(|x| x == "microphone" || x == "microphone.*") {
         s.push_str(" · 🎙 microphone: it can listen, record and hand what it hears to its programs");

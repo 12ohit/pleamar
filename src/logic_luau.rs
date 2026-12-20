@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 /// Everything the logic has left running. When the program exits it has to be
 /// stopped: a child does not die with its parent, and an orphaned `pactl subscribe`
 /// would stay there forever.
-static CHILDREN: Mutex<Vec<Arc<Mutex<Option<std::process::Child>>>>> = Mutex::new(Vec::new());
+pub(crate) static CHILDREN: Mutex<Vec<Arc<Mutex<Option<std::process::Child>>>>> = Mutex::new(Vec::new());
 
 pub fn stop_children() {
     for h in CHILDREN.lock().unwrap().drain(..) {
@@ -328,14 +328,10 @@ fn describe(p: &crate::scene::Permissions) -> String {
     crate::permissions::describe(p)
 }
 
-/// Why not, told to the right party: the scene declares it; a plugin declares it and also has it approved.
-fn denied(c: &Mutex<Shared>, what_for: &str, how: &str) -> mlua::Error {
+/// A refusal of the shared checks, told as `denied` tells it.
+fn refusal(c: &Mutex<Shared>, r: crate::permissions::Refused) -> mlua::Error {
     let c = c.lock().unwrap();
-    mlua::Error::runtime(match &c.plugin {
-        None => format!("the scene gives no permission to {what_for}. If it should be able to, declare it in the .plm: permissions {{ {how} }}"),
-        Some(p) if c.unapproved => format!("plugin '{p}' wants to {what_for}, but nobody has approved its permissions: it runs with none. To see them and decide: pleamar --approve SCENE"),
-        Some(p) => format!("plugin '{p}' has no permission to {what_for}. If it should be able to, declare it in its own .plm (the scene's do not count): permissions {{ {how} }}"),
-    })
+    mlua::Error::runtime(r.text(c.plugin.as_deref(), c.unapproved))
 }
 
 /// `{ env = { LC_ALL = "C" } }`: variables for that program only, on top of
@@ -357,8 +353,8 @@ fn environment(c: &Mutex<Shared>, how: Option<&mlua::Table>) -> mlua::Result<Vec
         (c.permissions.env.clone(), c.plugin.is_some())
     };
     for (name, _) in &vars {
-        if let Some(why) = crate::permissions::env_refused(&declared, plugin, name) {
-            return Err(denied(c, &format!("set {name} for a program ({why})"), &format!("env: \"{name}\"")));
+        if let Some(r) = crate::permissions::env_denied(&declared, plugin, name) {
+            return Err(refusal(c, r));
         }
     }
     Ok(vars)
@@ -371,8 +367,8 @@ fn environment(c: &Mutex<Shared>, how: Option<&mlua::Table>) -> mlua::Result<Vec
 /// over goes to a thread of its own, which writes it while the logic goes on.
 /// Written with the logic's lock held, a program that stopped reading filled
 /// its pipe (64 KiB) and froze the logic (M24).
-struct Writer {
-    queue: std::sync::mpsc::Sender<Vec<u8>>,
+pub(crate) struct Writer {
+    pub(crate) queue: std::sync::mpsc::Sender<Vec<u8>>,
     /// Bytes handed over and not yet written.
     waiting: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -381,7 +377,7 @@ struct Writer {
 const MOST_WAITING: usize = 8 << 20;
 
 impl Writer {
-    fn new(mut stdin: std::process::ChildStdin) -> Writer {
+    pub(crate) fn new(mut stdin: std::process::ChildStdin) -> Writer {
         let (queue, rx) = std::sync::mpsc::channel::<Vec<u8>>();
         let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let left = waiting.clone();
@@ -402,7 +398,7 @@ impl Writer {
     }
 
     /// Hands it over; false if the program is gone or has too much waiting already.
-    fn write(&self, bytes: Vec<u8>) -> bool {
+    pub(crate) fn write(&self, bytes: Vec<u8>) -> bool {
         use std::sync::atomic::Ordering;
         if self.waiting.load(Ordering::Relaxed) + bytes.len() > MOST_WAITING {
             return false;
@@ -412,8 +408,6 @@ impl Writer {
     }
 }
 
-/// Where a program the logic starts runs: the scene's folder, or `{ cwd = "tools" }`
-/// (relative to it, or absolute).
 /// A connection to a feeder, made on the source's own thread: `unix:/path` (where there are
 /// Unix sockets), or `host:port`, on this machine (127.0.0.1, ::1, localhost) or on another the
 /// scene declares in `hosts:`. Tried again for `wait` while nobody answers: a feeder started just
@@ -515,8 +509,15 @@ fn capture_feed(kind: &str, how: Value) -> Result<crate::stream::Feed, String> {
     Ok(crate::platform::screen::feed(ask))
 }
 
+/// Where a program the logic starts runs: the scene's folder, or `{ cwd = "tools" }`
+/// (relative to it, or absolute).
 fn working_folder(scene: &std::path::Path, how: Option<&mlua::Table>) -> std::path::PathBuf {
-    match how.and_then(|t| t.get::<Option<String>>("cwd").ok().flatten()) {
+    working_dir(scene, how.and_then(|t| t.get::<Option<String>>("cwd").ok().flatten()))
+}
+
+/// Where a program runs: the `cwd` it was given (absolute, or from the scene's folder), or the scene's folder.
+pub(crate) fn working_dir(scene: &std::path::Path, cwd: Option<String>) -> std::path::PathBuf {
+    match cwd {
         Some(d) if std::path::Path::new(&d).is_absolute() => std::path::PathBuf::from(d),
         Some(d) => scene.join(d),
         None => scene.to_path_buf(),
@@ -528,7 +529,7 @@ fn working_folder(scene: &std::path::Path, how: Option<&mlua::Table>) -> std::pa
 /// where that is how it is looked for; on Windows Rust looks for it from pleamar's
 /// own folder instead, so there it is joined to that folder (and `.exe` is added
 /// as usual). A bare name is still looked for on PATH, an absolute path is as it is.
-fn program_in(command: &str, cwd: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn program_in(command: &str, cwd: &std::path::Path) -> std::path::PathBuf {
     #[cfg(windows)]
     {
         let path = std::path::Path::new(command);
@@ -547,7 +548,7 @@ const LONGEST_LINE: usize = 16 << 20;
 /// that is not UTF-8 is a replacement character, not the end of the reading —it
 /// stopped there in silence, the program alive and nothing more arriving (M25)—, and
 /// a line longer than `LONGEST_LINE` keeps its beginning.
-fn each_line(from: impl std::io::Read, mut each: impl FnMut(String) -> bool) {
+pub(crate) fn each_line(from: impl std::io::Read, mut each: impl FnMut(String) -> bool) {
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(from);
     let mut line: Vec<u8> = Vec::new();
@@ -602,7 +603,7 @@ fn each_line(from: impl std::io::Read, mut each: impl FnMut(String) -> bool) {
     }
 }
 
-fn give_input(child: &mut std::process::Child, text: Option<String>) {
+pub(crate) fn give_input(child: &mut std::process::Child, text: Option<String>) {
     let (Some(text), Some(mut stdin)) = (text, child.stdin.take()) else { return };
     std::thread::spawn(move || {
         use std::io::Write;
@@ -610,67 +611,33 @@ fn give_input(child: &mut std::process::Child, text: Option<String>) {
     });
 }
 
-/// Whether a declared command allows this one. A bare name (`"date"`) allows
-/// the program with any arguments; with words after it (`"node tools/usage.js"`)
-/// it allows the program only when its arguments begin with those words: an
-/// interpreter, declared with its script, runs that script and nothing else.
-pub(crate) fn command_allowed(declared: &[String], command: &str, args: &[String]) -> bool {
-    declared.iter().any(|d| {
-        let mut words = d.split_whitespace();
-        if words.next() != Some(command) {
-            return false;
-        }
-        let rest: Vec<&str> = words.collect();
-        rest.len() <= args.len() && rest.iter().zip(args).all(|(w, a)| *w == a)
-    })
-}
+#[cfg(test)]
+pub(crate) use crate::permissions::{command_allowed, say_allowed};
 
 fn check_command_permission(c: &Mutex<Shared>, command: &str, args: &[String]) -> mlua::Result<()> {
-    let declared = c.lock().unwrap().permissions.commands.clone();
-    if command_allowed(&declared, command, args) {
-        return Ok(());
+    let refused = crate::permissions::command_refused(&c.lock().unwrap().permissions.commands, command, args);
+    match refused {
+        None => Ok(()),
+        Some(r) => Err(refusal(c, r)),
     }
-    // Declared with other arguments: said, so the fix is plain.
-    if let Some(d) = declared.iter().find(|d| d.split_whitespace().next() == Some(command)) {
-        return Err(mlua::Error::runtime(format!("'{command}' is allowed only as `{d}…`, not with {:?}", args)));
-    }
-    Err(denied(c, &format!("run '{command}'"), &format!("run: \"{command}\"")))
 }
 
-/// The same for a service. **Listening is not commanding**: `services: "audio"` lets you know the
-/// volume (`sys.watch`, `sys.ask`); changing it takes `"audio.volume"`, or `"audio.*"`.
+/// The same for a service (`crate::permissions::service_refused`). **Listening is not commanding**: `services: "audio"`
+/// lets you know the volume (`sys.watch`, `sys.ask`); changing it takes `"audio.volume"`, or `"audio.*"`.
 fn check_service_permission(c: &Mutex<Shared>, name: &str, commands: bool) -> mlua::Result<()> {
-    let service = name.split(['.', ':']).next().unwrap_or(name);
-    let has = |what: &str| c.lock().unwrap().permissions.services.iter().any(|s| s == what);
-    if commands {
-        if has(name) || has(&format!("{service}.*")) {
-            return Ok(());
-        }
-        // Saving the copied picture to a file is reading the clipboard, as
-        // `sys.ask("clipboard.image")` is: the same permission covers both.
-        if name == "clipboard.image.save" && has("clipboard") {
-            return Ok(());
-        }
-        return Err(denied(c, &format!("ask the system for '{name}'"), &format!("services: \"{name}\"  (or \"{service}.*\" for everything of {service})")));
+    let refused = crate::permissions::service_refused(&c.lock().unwrap().permissions, name, commands);
+    match refused {
+        None => Ok(()),
+        Some(r) => Err(refusal(c, r)),
     }
-    if has(service) || has(&format!("{service}.*")) {
-        return Ok(());
-    }
-    Err(denied(c, &format!("use the '{service}' service"), &format!("services: \"{service}\"")))
-}
-
-/// May this logic tell that scene something? `services: "say:bar"` lets it
-/// talk to `bar`, `"say:*"` to any. By the scene, not by the command: what a
-/// scene does with an order is up to it, as it is with `--say`.
-pub(crate) fn say_allowed(declared: &[String], scene: &str) -> bool {
-    declared.iter().any(|d| d == "say:*" || d.strip_prefix("say:") == Some(scene))
 }
 
 fn check_say_permission(c: &Mutex<Shared>, scene: &str) -> mlua::Result<()> {
-    if say_allowed(&c.lock().unwrap().permissions.services, scene) {
-        return Ok(());
+    let refused = crate::permissions::say_refused(&c.lock().unwrap().permissions.services, scene);
+    match refused {
+        None => Ok(()),
+        Some(r) => Err(refusal(c, r)),
     }
-    Err(denied(c, &format!("talk to the scene '{scene}'"), &format!("services: \"say:{scene}\"  (or \"say:*\" for any scene)")))
 }
 
 /// What the logic hands to the system: numbers, texts and tables. A table with

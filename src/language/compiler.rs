@@ -1533,6 +1533,12 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
     if o.e.surfaces.is_empty() {
         o.e.surfaces.push(Surface::default());
     }
+    // A `system` document may use what the scene's `permissions { }` say: they go with it, where its view finds them.
+    for (src, _) in o.e.images.iter_mut() {
+        if let ImageSource::Html(_, _, opts) = src && opts.system {
+            opts.permissions = o.e.permissions.clone();
+        }
+    }
     // A library with a `.luau` next to it is a plugin: its logic, with its permissions.
     for b in libraries {
         if let Some(logic) = &b.logic {
