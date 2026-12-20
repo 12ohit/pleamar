@@ -57,6 +57,11 @@ anyrender_vello_cpu = { version = "0.20.0", optional = true }
 peniko = { version = "0.6.0", optional = true }
 # The `data:` addresses a document's pictures may be.
 data-url = { version = "0.3.1", optional = true }
+# `html-js`: the live document (`image X = html from T live`): QuickJS under a Blitz document of its own, one
+# thread each (src/html_js/). Behind the `html-js` feature, which brings `html` with it.
+rquickjs = { version = "0.15", optional = true }
+# The keys of the scene as a document's script reads them (`KeyboardEvent.key`), the types Blitz's events are made of.
+keyboard-types = { version = "0.8", default-features = false, optional = true }
 # The heap: mimalloc, which gives back to the system what a scene let go of (glibc kept +529 MB
 # after each reload of a large scene, +80 with another allocator). Linux, Windows (gnu and msvc), macOS.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
@@ -132,6 +137,10 @@ alloc-report = []
 # The `html` element (docs/11-language-reference.md): Blitz lays a document out and paints it, on the CPU, off the
 # frame thread. Off, the scene is still accepted and the element draws nothing (and says so once). Not for wasm32.
 html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-paint", "dep:blitz-traits", "dep:anyrender", "dep:anyrender_vello_cpu", "dep:peniko", "dep:data-url"]
+# `html-js`: `html` plus the scripts of a document that says `live` (QuickJS, a Blitz document alive in a thread of its
+# own), with the SVG and custom-widget parts of Blitz that a page of the web with scripts draws with (plan §13).
+# Off, the build is as before: a `live` image is accepted and says that this build has no scripts.
+html-js = ["html", "dep:rquickjs", "dep:keyboard-types", "blitz-dom/svg", "blitz-dom/custom-widget", "blitz-paint/svg", "blitz-paint/custom-widget"]
 # The heap is mimalloc's (`alloc_report`): off, the system's (a program that links pleamar and has an allocator of its own turns it off).
 mimalloc = ["dep:mimalloc"]
 # The heap counters (examples scene-memory, allocation-profile) bring an allocator of their own,

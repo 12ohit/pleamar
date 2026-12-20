@@ -1073,6 +1073,11 @@ pub const COPY_LINK: &str = "\u{1}copy:";
 pub struct PlacedLink {
     pub rect: [f32; 4],
     pub href: std::sync::Arc<str>,
+    /// The box before any clip (a live document's pointer maps from it).
+    pub whole: [f32; 4],
+    /// A live document (`image x = html from y live`): its view and its size in CSS pixels. Not a link: the
+    /// pointer, the wheel and the keys over it go to the document.
+    pub live: Option<(u64, (f32, f32))>,
 }
 
 /// A terminal as the drawing laid it out: where its cells are, how many and
@@ -3596,6 +3601,7 @@ impl DrawList {
                 return false;
             }
             l.rect = r;
+            l.whole = turned[place.turn as usize].0.bounds(*own);
         }
         if made[0] + made[1] > 0 {
             self.changes.moved.push(Moved { elements: at.elements..at.elements + made[0], shapes: at.shapes..at.shapes + made[1], bounds: painted.unwrap_or([0.0; 4]) });
@@ -6205,10 +6211,10 @@ impl DrawList {
                     let a = alpha.eval_shown(c).clamp(0.0, 1.0) * mult;
                     let d = [target.0.eval(c), target.1.eval(c), target.2.eval(c), target.3.eval(c)];
                     self.placing.sized = true;
-                    let Some((t, dir, clear)) = tip.html_source(image.0 as usize) else { continue };
+                    let Some((t, dir, opts)) = tip.html_source(image.0 as usize) else { continue };
                     let source = texts.get(t as usize).map_or("", |s| s.as_str());
                     let s = tip_scale;
-                    let Some(view) = crate::html::view(source, dir, clear, (d[2].max(1.0) * s).round() as u32, s) else { continue };
+                    let Some(view) = crate::html::view(source, dir, opts, (d[2].max(1.0) * s).round() as u32, (d[3].max(0.0) * s).round() as u32, s, None) else { continue };
                     let vs = view.scale.max(0.01);
                     if let Some((w, h, cut)) = measure {
                         self.measurements.push((*w, view.width as f32 / vs));
@@ -6236,6 +6242,22 @@ impl DrawList {
                             self.picture_marks.push((at as u32, strip.page));
                         }
                     }
+                    // A live document: where it is on the scene, for the pointer, the wheel and the keys.
+                    #[cfg(feature = "html-js")]
+                    if opts.live {
+                        if let Some(id) = crate::html_js::view::id_of(source, dir, opts) {
+                            let own = [x0, y0, x0 + width, y0 + seen as f32 / vs];
+                            let whole = affine.bounds(own);
+                            let limit = clips.iter().map(|k| k.1).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+                            let r = limit.map_or(whole, |l| [whole[0].max(l[0]), whole[1].max(l[1]), whole[2].min(l[2]), whole[3].min(l[3])]);
+                            if r[2] > r[0] && r[3] > r[1] {
+                                self.links.push(PlacedLink { rect: r, href: "".into(), whole, live: Some((id, (width, view.height as f32 / vs))) });
+                                self.placing.links.push((self.placing.here(Source::Dest(0.0, false)), own));
+                            } else {
+                                self.placing.lose(whole, clips, true);
+                            }
+                        }
+                    }
                     // Its links, where they are, for a press on them: as a markdown text's (`on("link", …)`).
                     if !view.links.is_empty() {
                         let limit = clips.iter().map(|k| k.1).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
@@ -6251,7 +6273,7 @@ impl DrawList {
                                 r = [r[0].max(l[0]), r[1].max(l[1]), r[2].min(l[2]), r[3].min(l[3])];
                             }
                             if r[2] > r[0] && r[3] > r[1] {
-                                self.links.push(PlacedLink { rect: r, href: link.href.clone() });
+                                self.links.push(PlacedLink { rect: r, href: link.href.clone(), whole, live: None });
                                 self.placing.links.push((self.placing.here(Source::Dest(0.0, false)), own));
                             } else {
                                 self.placing.lose(whole, clips, true);
@@ -6791,7 +6813,7 @@ impl DrawList {
                                     r = [r[0].max(l[0]), r[1].max(l[1]), r[2].min(l[2]), r[3].min(l[3])];
                                 }
                                 if r[2] > r[0] && r[3] > r[1] {
-                                    self.links.push(PlacedLink { rect: r, href: href.clone() });
+                                    self.links.push(PlacedLink { rect: r, href: href.clone(), whole, live: None });
                                     self.placing.links.push((self.placing.here(Source::Dest(0.0, false)), own));
                                 } else {
                                     self.placing.lose(whole, clips, true);

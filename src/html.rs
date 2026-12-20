@@ -11,6 +11,10 @@
 //! uploads each strip as a texture of its own (`GpuTarget::upload_pictures`) and draws it 1:1, so
 //! it is as sharp as the card is, at any scale.
 //!
+//! A document that says `live` (`html from body live`) is not made once: it is a live view (`html_js`), with a thread of
+//! its own that holds the document and its scripts and paints it again when something changes. `view` hands it back
+//! the same way, and `take` collects what it painted with the rest.
+//!
 //! Nothing here reaches the network, ever: the address of each picture, style sheet or font a
 //! document asks for is looked at, and only `data:` and `file:` (and the relative paths that make)
 //! are served; the rest is refused, so a tracking pixel is never loaded. There is no script, no
@@ -77,6 +81,9 @@ pub struct Taken {
     pub uploads: Vec<(u32, (u32, u32), Vec<u8>)>,
     pub dropped: Vec<u32>,
     pub reshaped: bool,
+    /// What the live documents said since the last round: the image's name and the event.
+    #[cfg(feature = "html-js")]
+    pub live_events: Vec<(String, crate::html_js::live::LiveEvent)>,
 }
 
 impl Taken {
@@ -124,6 +131,9 @@ struct Registry {
     /// The pages the drawing holds now (`note_drawn`): never let go.
     drawn: HashSet<u32>,
     next_page: u32,
+    /// The textures that live views paint into: numbered among the documents' own, never given twice.
+    #[cfg_attr(not(feature = "html-js"), allow(dead_code))]
+    live_pages: HashSet<u32>,
     round: u64,
     #[cfg_attr(not(feature = "html"), allow(dead_code))]
     jobs: Option<std::sync::mpsc::Sender<Job>>,
@@ -155,7 +165,7 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 }
 
 /// A quick hash of a whole text, in two lanes: it is made every time the element is drawn.
-fn hash(text: &[u8]) -> (u64, u64) {
+pub(crate) fn hash(text: &[u8]) -> (u64, u64) {
     let (mut a, mut b) = (0x243f_6a88_85a3_08d3_u64 ^ text.len() as u64, 0x1319_8a2e_0370_7344_u64);
     let mut words = text.chunks_exact(8);
     for w in &mut words {
@@ -175,9 +185,30 @@ fn hash(text: &[u8]) -> (u64, u64) {
 /// made (the first time, or after the text or the width changed) and when it cannot be. Meanwhile
 /// the one made for another width of the same text, if there is one, is the answer: it stays
 /// where it was until the new one is there. Never waits.
-pub fn view(text: &str, dir: &Path, clear: bool, width: u32, scale: f32) -> Option<Arc<View>> {
+pub fn view(text: &str, dir: &Path, opts: &crate::scene::HtmlOpts, width: u32, height: u32, scale: f32, style: Option<&str>) -> Option<Arc<View>> {
     if text.trim().is_empty() {
         return None;
+    }
+    let clear = opts.clear;
+    let _ = (height, style);
+    if opts.live {
+        #[cfg(feature = "html-js")]
+        {
+            let width = width.clamp(1, MOST_WIDTH);
+            let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+            match crate::html_js::view::view(text, dir, opts, width, height, scale, style) {
+                crate::html_js::view::Answer::Live(v) => return v,
+                // No room for one more: it is drawn as the document it is, with no scripts.
+                crate::html_js::view::Answer::Static => {}
+            }
+        }
+        #[cfg(not(feature = "html-js"))]
+        {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("html   · this build of pleamar has no scripts for a `live` document (built without the `html-js` feature): it is drawn with none");
+            }
+        }
     }
     let width = width.clamp(1, MOST_WIDTH);
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
@@ -310,6 +341,15 @@ pub fn take() -> Taken {
         }
     }
     taken.dropped = std::mem::take(&mut r.gone);
+    drop(guard);
+    #[cfg(feature = "html-js")]
+    {
+        crate::html_js::view::take(&mut taken);
+        let mut r = registry();
+        for p in &taken.dropped {
+            r.live_pages.remove(p);
+        }
+    }
     taken
 }
 
@@ -319,11 +359,22 @@ pub fn note_drawn(pages: &[u32]) {
     if let Some(reg) = REGISTRY.get() {
         reg.lock().unwrap_or_else(|e| e.into_inner()).drawn = pages.iter().copied().collect();
     }
+    #[cfg(feature = "html-js")]
+    crate::html_js::view::note_drawn(pages);
 }
 
 /// The pages the drawing may name that are a document's.
 pub fn is_page(page: u32) -> bool {
     (PAGE_BASE..=PAGE_END).contains(&page)
+}
+
+/// A number for a texture of a live view, kept until the view lets it go (`take` drops it with the view's).
+#[cfg(feature = "html-js")]
+pub fn alloc_live_page() -> u32 {
+    let mut r = registry();
+    let p = page(&mut r);
+    r.live_pages.insert(p);
+    p
 }
 
 /// The next free number for a texture: wrapping, past those that are still in use.
@@ -332,7 +383,7 @@ fn page(r: &mut Registry) -> u32 {
     loop {
         let p = if r.next_page < PAGE_BASE || r.next_page >= PAGE_END { PAGE_BASE } else { r.next_page + 1 };
         r.next_page = p;
-        let used = r.entries.values().any(|e| matches!(&e.state, State::Ready(v) if v.strips.iter().any(|s| s.page == p)));
+        let used = r.entries.values().any(|e| matches!(&e.state, State::Ready(v) if v.strips.iter().any(|s| s.page == p))) || r.live_pages.contains(&p);
         if !used {
             return p;
         }
@@ -342,7 +393,7 @@ fn page(r: &mut Registry) -> u32 {
 #[cfg(feature = "html")]
 mod make {
     use super::*;
-    use anyrender::{AntiAliasing, PaintScene as _, render_to_buffer};
+    use anyrender::{AntiAliasing, ImageRenderer as _, PaintScene as _};
     use anyrender_vello_cpu::VelloCpuImageRenderer;
     use blitz_dom::{DocumentConfig, FontContext, Point, local_name, util::Color};
     use blitz_html::HtmlDocument;
@@ -379,6 +430,12 @@ mod make {
                 _ => handler.error(url.to_string(), "pleamar's documents reach no network: only data: and file: are served".into()),
             }
         }
+    }
+
+    // The painter of this thread, kept from one strip to the next: made again for each one it cost 2.7 ms of a 840×600
+    // document, reset and reused 0.8 (a card's strips are of two or three sizes at most).
+    thread_local! {
+        static PAINTER: std::cell::RefCell<Vec<((u32, u32), VelloCpuImageRenderer)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     pub fn work(rx: std::sync::mpsc::Receiver<Job>) {
@@ -498,16 +555,33 @@ mod make {
         while top < height {
             let rows = STRIP_ROWS.min(height - top);
             doc.set_viewport_scroll(Point { x: 0.0, y: top as f64 / scale as f64 });
-            let rgba = render_to_buffer::<VelloCpuImageRenderer, _>(
-                |scene| {
-                    if !clear {
-                        scene.fill(Fill::NonZero, Default::default(), Color::WHITE, Default::default(), &Rect::new(0.0, 0.0, width as f64, rows as f64), AntiAliasing::Enabled);
+            let rgba = PAINTER.with(|p| {
+                let mut p = p.borrow_mut();
+                let at = match p.iter().position(|(k, _)| *k == (width, rows)) {
+                    Some(i) => i,
+                    None => {
+                        if p.len() >= 3 {
+                            p.remove(0);
+                        }
+                        p.push(((width, rows), VelloCpuImageRenderer::new(width, rows)));
+                        p.len() - 1
                     }
-                    paint_scene(scene, &mut doc, scale as f64, width, rows, 0, 0);
-                },
-                width,
-                rows,
-            );
+                };
+                let renderer = &mut p[at].1;
+                // Its commands from the strip before are let go, or they pile up and each paint takes longer.
+                renderer.reset();
+                let mut buf = Vec::new();
+                renderer.render_to_vec(
+                    |scene| {
+                        if !clear {
+                            scene.fill(Fill::NonZero, Default::default(), Color::WHITE, Default::default(), &Rect::new(0.0, 0.0, width as f64, rows as f64), AntiAliasing::Enabled);
+                        }
+                        paint_scene(scene, &mut doc, scale as f64, width, rows, 0, 0);
+                    },
+                    &mut buf,
+                );
+                buf
+            });
             let page = page(&mut registry());
             strips.push(Strip { page, top, height: rows });
             pixels.push((page, (width, rows), rgba));
@@ -596,5 +670,84 @@ mod tests {
         assert_eq!(at(&paper, 10, 5), [255, 0, 0, 255]);
         // The same text drawn both ways is two documents.
         assert_ne!(job(true).key, job(false).key);
+    }
+}
+
+/// Where the live documents are drawn this round: for the pointer, the wheel and the keys.
+#[derive(Debug, Clone)]
+pub struct PlacedLive {
+    pub id: u64,
+    /// The whole picture on the scene, and what of it is seen (clipped).
+    pub whole: [f32; 4],
+    pub visible: [f32; 4],
+    /// Its size in CSS pixels.
+    pub css: (f32, f32),
+}
+
+/// The live documents among the placed links, in the order they were drawn.
+pub fn live_placed(links: &[crate::gpu::PlacedLink]) -> Vec<PlacedLive> {
+    links.iter().filter_map(|l| l.live.map(|(id, css)| PlacedLive { id, whole: l.whole, visible: l.rect, css })).collect()
+}
+
+/// What the scene's input does for live documents; without scripts in the build, nothing.
+#[cfg(feature = "html-js")]
+pub mod input {
+    use super::PlacedLive;
+    use crate::html_js::view as v;
+    pub fn pointer(live: &[PlacedLive], p: Option<(f32, f32)>) {
+        v::pointer(live, p)
+    }
+    pub fn button(live: &[PlacedLive], p: Option<(f32, f32)>, b: u8, down: bool) -> bool {
+        v::button(live, p, b, down)
+    }
+    pub fn wheel(live: &[PlacedLive], p: Option<(f32, f32)>, dx: f32, dy: f32) -> bool {
+        v::wheel(live, p, dx, dy)
+    }
+    pub fn key(live: &[PlacedLive], name: &str, typed: Option<&str>, m: crate::scene::Mods, down: bool) -> bool {
+        v::key(live, crate::html_js::keys::KeyInput { name: name.to_owned(), typed: typed.map(str::to_owned), ctrl: m.ctrl, alt: m.alt, shift: m.shift, logo: m.logo, down })
+    }
+    pub fn has_keyboard(live: &[PlacedLive]) -> bool {
+        v::has_keyboard(live)
+    }
+    #[allow(dead_code)]
+    pub fn blur() {
+        v::blur()
+    }
+    pub fn post(name: &str, event: &str, data: serde_json::Value) -> usize {
+        v::post(name, event, data)
+    }
+    pub fn theme(name: &str, theme: serde_json::Value) -> usize {
+        v::theme(name, theme)
+    }
+    pub fn restart(name: &str) -> usize {
+        v::restart(name)
+    }
+}
+#[cfg(not(feature = "html-js"))]
+pub mod input {
+    use super::PlacedLive;
+    pub fn pointer(_: &[PlacedLive], _: Option<(f32, f32)>) {}
+    pub fn button(_: &[PlacedLive], _: Option<(f32, f32)>, _: u8, _: bool) -> bool {
+        false
+    }
+    pub fn wheel(_: &[PlacedLive], _: Option<(f32, f32)>, _: f32, _: f32) -> bool {
+        false
+    }
+    pub fn key(_: &[PlacedLive], _: &str, _: Option<&str>, _: crate::scene::Mods, _: bool) -> bool {
+        false
+    }
+    pub fn has_keyboard(_: &[PlacedLive]) -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    pub fn blur() {}
+    pub fn post(_: &str, _: &str, _: serde_json::Value) -> usize {
+        0
+    }
+    pub fn theme(_: &str, _: serde_json::Value) -> usize {
+        0
+    }
+    pub fn restart(_: &str) -> usize {
+        0
     }
 }

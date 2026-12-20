@@ -4404,15 +4404,26 @@ impl<'a> Compiler<'a> {
                         }
                         let t = self.global(&c.id("the name of a text")?);
                         let dir = self.dirs.get(n.line / super::PER_FILE).cloned().unwrap_or_default();
-                        // `html from body transparent`: no white paper under it, what is behind the document shows.
-                        let clear = !c.at_end() && {
-                            if !c.word("transparent") {
-                                return c.error("after the text an html image may say `transparent` (no white paper under the document): `image note = html from body transparent`");
+                        // After the text, in any order: `transparent` (no white paper under it, what is behind the
+                        // document shows), `live` (its scripts run, and it answers to the pointer and the keyboard)
+                        // and `system` (what its scripts may use is what this scene's `permissions { }` allow).
+                        let mut opts = crate::scene::HtmlOpts { name: name.clone(), ..Default::default() };
+                        while !c.at_end() {
+                            if c.word("transparent") {
+                                opts.clear = true;
+                            } else if c.word("live") {
+                                opts.live = true;
+                            } else if c.word("system") {
+                                opts.system = true;
+                            } else {
+                                return c.error("after the text an html image may say `transparent` (no white paper under the document), `live` (its scripts run) and `system` (they may use the scene's permissions): `image note = html from body live transparent`");
                             }
-                            true
-                        };
+                        }
+                        if opts.system && !opts.live {
+                            return c.error("`system` is for a document that is `live`: `image panel = html from body live system`");
+                        }
                         match self.texts.get(&t) {
-                            Some(t) => ImageSource::Html(*t, dir, clear),
+                            Some(t) => ImageSource::Html(*t, dir, opts),
                             None => return self.unknown(&c, "no text", &t, self.texts.keys().collect()),
                         }
                     } else {

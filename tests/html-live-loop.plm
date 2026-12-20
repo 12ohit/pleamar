@@ -1,0 +1,13 @@
+// expect: ok
+language 0.17
+// A page whose timer never ends: each task is cut, and after three cuts its view stops, as it was last painted
+// (the reason goes to the log); the scene goes on (tests/html_live.rs films it).
+scene LiveLoop {
+    surface { size: 300, 160 }
+    text page = "<body style='margin:0;background:#2a8;font:16px sans-serif'><p id='p'>hello</p><script>document.getElementById('p').textContent = 'alive'; setInterval(function () { while (true) {} }, 40);</script></body>"
+    image loop = html from page live
+    fact seen = 0
+    box { from: 0, 0; size: 300, 160; color: #202428 }
+    box { from: 10, 120; size: 20, 20; color: #ff4020 }
+    image loop { at: 10, 10; size: 280, 80 }
+}

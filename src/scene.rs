@@ -2839,8 +2839,21 @@ pub enum ImageSource {
     /// An HTML document, laid out and painted off the frame thread (`image mail = html from body`,
     /// src/html.rs): the text says a path to a `.html` file, or is the HTML itself if it starts with
     /// `<`. The folder is the one of the file that declares it, where a relative path starts. The
-    /// last is `transparent` (`html from body transparent`): painted over nothing, not over white.
-    Html(TextId, std::path::PathBuf, bool),
+    /// last says `transparent` (painted over nothing, not over white), `live` and `system`.
+    Html(TextId, std::path::PathBuf, HtmlOpts),
+}
+
+/// What an `html` image says after its text: `html from body live system transparent`. `name` is the
+/// image's own name, which a live document's events carry (`on("html:NAME", …)`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HtmlOpts {
+    /// `transparent`: painted over nothing, not over white.
+    pub clear: bool,
+    /// `live`: its scripts run, and it answers to the pointer and the keyboard (src/html_js/).
+    pub live: bool,
+    /// `system`: its scripts may use what the scene's `permissions { }` allow.
+    pub system: bool,
+    pub name: String,
 }
 
 pub fn color(r: f32, g: f32, b: f32) -> Color {

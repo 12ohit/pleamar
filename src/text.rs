@@ -2446,9 +2446,9 @@ impl Texts {
 
     /// The text a document image (`image mail = html from body`) is made from, and the folder its
     /// relative paths start at, and whether it is painted over nothing (`transparent`) and not white.
-    pub fn html_source(&self, k: usize) -> Option<(u32, &std::path::Path, bool)> {
+    pub fn html_source(&self, k: usize) -> Option<(u32, &std::path::Path, &crate::scene::HtmlOpts)> {
         match self.sources.get(k) {
-            Some((ImageSource::Html(t, dir, clear), _)) => Some((t.0, dir.as_path(), *clear)),
+            Some((ImageSource::Html(t, dir, opts), _)) => Some((t.0, dir.as_path(), opts)),
             _ => None,
         }
     }

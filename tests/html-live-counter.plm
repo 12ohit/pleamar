@@ -1,0 +1,14 @@
+// expect: ok
+language 0.17
+// A live document (`image NAME = html from TEXT live`, src/html_js): a button that counts, told to the scene
+// with `pleamar.emit`, and the scene's own press on it (tests/html_live.rs films it with a simulated click).
+scene LiveCounter {
+    surface { size: 300, 160 }
+    text page = "<body style='margin:0;font:16px sans-serif'><button id='b' style='display:block;width:200px;height:50px;margin:0;font:20px sans-serif'>0</button><script>let n = 0; document.getElementById('b').addEventListener('click', function () { n++; document.getElementById('b').textContent = String(n); pleamar.emit('counted', n); });</script></body>"
+    image counter = html from page live
+    event counted
+    fact clicks = 0
+    box { from: 0, 0; size: 300, 160; color: #202428 }
+    image counter { at: 10, 10; size: 280, 0 }
+    on counted(n) { clicks = n }
+}

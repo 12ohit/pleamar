@@ -64,6 +64,8 @@ mod picture;
 mod pixel;
 mod stream;
 mod html;
+#[cfg(feature = "html-js")]
+mod html_js;
 mod microphone;
 mod platform;
 mod laps;
@@ -372,6 +374,10 @@ const HELP: &str = "pleamar [options]
   --check FILE        reads a scene, says whether it is fine (and which installed libraries
                       it uses, from where), and exits; a unit (a library with its component) is
                       checked alone, with `--share SHARED.plm` for the names a host shares with it
+  --check-html FILE   makes a live HTML document (one with scripts), lets it run, and says, with no window, what its
+                      scripts did: their mistakes with the line, what it asked for and was refused (the network, a
+                      file outside its folder), the cuts, the memory, its size; `--width N` (420), `--seconds S` (2),
+                      `--still OUT.png` for its picture
   --lib DIR           looks for installed libraries (`import \"lib:name/file\"`) in DIR first;
                       it can be said several times, anywhere, also as --lib=DIR. Then PLEAMAR_LIB_PATH, lib/ next to the scene,
                       ~/.local/share/pleamar/lib and $XDG_DATA_DIRS/pleamar/lib
@@ -585,6 +591,20 @@ fn args(given: Vec<String>) -> Args {
                 };
                 print!("{}", luau_types::definitions(scene.as_ref()));
                 std::process::exit(0);
+            }
+            // A live document made and let run with no window: what its scripts said, what was refused, its size.
+            "--check-html" => {
+                let file = value();
+                #[cfg(feature = "html-js")]
+                {
+                    let rest: Vec<String> = it.by_ref().collect();
+                    std::process::exit(html_js::check_cli(&file, &rest));
+                }
+                #[cfg(not(feature = "html-js"))]
+                {
+                    eprintln!("--check-html {file}: this build of pleamar has no scripts for documents (built without the `html-js` feature)");
+                    std::process::exit(2);
+                }
             }
             "--check" => {
                 let path = value();

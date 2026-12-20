@@ -1,0 +1,187 @@
+//! Live documents (`image NAME = html from TEXT live`, src/html_js): scripts that run in an html image. The
+//! `--check-html` ones need no window and no card; the filmed ones (`--film`, a click simulated with `--mouse`)
+//! say so and pass without a graphics card: `cargo test --features html-js --test html_live -- --ignored`.
+#![cfg(feature = "html-js")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn has_card() -> bool {
+    let instance = wgpu::Instance::default();
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).is_ok()
+}
+
+fn sandbox_home(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("html-live-{}-{}", std::process::id(), name));
+    let home = dir.join("home");
+    for d in [".config", ".cache", ".local/share", ".local/state", "run"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    dir
+}
+
+fn pleamar(dir: &Path, extra_env: &[(&str, &str)]) -> Command {
+    let home = dir.join("home");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_pleamar"));
+    c.env_clear();
+    for keep in ["PATH", "LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "LIBGL_ALWAYS_SOFTWARE", "WGPU_BACKEND", "WGPU_ADAPTER_NAME"] {
+        if let Some(v) = std::env::var_os(keep) {
+            c.env(keep, v);
+        }
+    }
+    c.env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("PLEAMAR_SOCKETS", home.join("run"))
+        .env("PLEAMAR_NO_SKILL_REFRESH", "1");
+    for (k, v) in extra_env {
+        c.env(k, v);
+    }
+    c
+}
+
+/// `--check-html` on a page written to a folder of its own; with the folder, what it printed.
+fn check_page(name: &str, html: &str, env: &[(&str, &str)], extra_files: &[(&str, &str)]) -> (Output, String, PathBuf) {
+    let dir = sandbox_home(name);
+    let site = dir.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    for (f, text) in extra_files {
+        std::fs::write(dir.join(f), text).unwrap();
+    }
+    let file = site.join("page.html");
+    std::fs::write(&file, html).unwrap();
+    let done = pleamar(&dir, env).arg("--check-html").arg(&file).args(["--seconds", "1"]).output().expect("pleamar runs");
+    let said = format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+    (done, said, dir)
+}
+
+#[test]
+fn a_page_that_runs_checks_clean_and_says_what_it_emitted() {
+    let (done, said, dir) = check_page("clean", "<body><p id='p'>hi</p><script>document.getElementById('p').textContent = 'there'; pleamar.emit('up', 7);</script></body>", &[], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(done.status.success(), "a clean page failed its check: {said}");
+    assert!(said.contains("emitted") && said.contains("up"), "what it emitted is listed: {said}");
+}
+
+#[test]
+fn a_script_error_is_reported_with_its_line() {
+    let (done, said, dir) = check_page("error", "<body>\n<p>x</p>\n<script>\nlet a = 1;\nundefinedFunction();\n</script></body>", &[], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!done.status.success(), "an error is a failed check: {said}");
+    let line = said.lines().find(|l| l.contains("error") && l.contains("undefinedFunction")).unwrap_or_else(|| panic!("the error is said: {said}"));
+    assert!(line.chars().any(|c| c.is_ascii_digit()), "it says where: {line}");
+}
+
+#[test]
+fn a_script_that_never_ends_is_cut_and_the_check_ends() {
+    let (done, said, dir) = check_page("loop", "<body><script>while (true) {}</script></body>", &[("PLEAMAR_HTML_PATIENCE", "150")], &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!done.status.success(), "a page that never ends fails its check: {said}");
+    assert!(said.contains("interrupt") || said.contains("cut") || said.contains("stopped"), "the cut is said: {said}");
+}
+
+#[test]
+fn a_file_outside_the_documents_folder_is_refused() {
+    let (done, said, dir) = check_page(
+        "escape",
+        "<body><p>x</p><img src='file:///etc/hostname' width='4' height='4'><img src='../secret.png' width='4' height='4'><img src='http://example.invalid/t.gif' width='1' height='1'></body>",
+        &[],
+        &[("secret.png", "not an image")],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!done.status.success(), "refused resources fail the check: {said}");
+    assert!(said.matches("refused").count() >= 3, "the three were refused and listed: {said}");
+}
+
+#[test]
+fn a_file_inside_the_folder_is_read() {
+    let (done, said, dir) = check_page("inside", "<body><p>x</p><img src='dot.svg' width='4' height='4'></body>", &[], &[]);
+    // The page above has no `dot.svg` next to it: written now and checked again.
+    std::fs::write(dir.join("site").join("dot.svg"), "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><rect width='4' height='4' fill='red'/></svg>").unwrap();
+    let again = pleamar(&dir, &[]).arg("--check-html").arg(dir.join("site/page.html")).args(["--seconds", "1"]).output().unwrap();
+    let said_again = format!("{}{}", String::from_utf8_lossy(&again.stdout), String::from_utf8_lossy(&again.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = (done, said);
+    assert!(again.status.success() && !said_again.contains("refused"), "a file beside the page is its own: {said_again}");
+}
+
+/// Films `scene` with a mouse script and returns what `--record names` printed, a row of values per frame, with the log.
+fn film(scene: &str, mouse: &str, seconds: &str, names: &str, env: &[(&str, &str)]) -> (Vec<Vec<String>>, Vec<PathBuf>, String) {
+    let dir = sandbox_home(Path::new(scene).file_stem().unwrap().to_str().unwrap());
+    let frames = dir.join("frames");
+    std::fs::create_dir_all(&frames).unwrap();
+    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join(scene);
+    let mut c = pleamar(&dir, env);
+    c.arg("--scene").arg(&scene).arg("--film").arg(&frames).args(["--no-hud", "--mouse", mouse, "--seconds", seconds, "--record", names]);
+    let done = c.output().expect("pleamar runs");
+    let log = String::from_utf8_lossy(&done.stderr).into_owned();
+    assert!(done.status.success(), "the film failed: {log}");
+    let said = String::from_utf8_lossy(&done.stdout).into_owned();
+    let rows = said.lines().map(|l| l.split('\t').map(str::to_owned).collect::<Vec<_>>()).filter(|r| r.len() > 1 && r[0].trim().parse::<f64>().is_ok()).collect();
+    let mut names: Vec<PathBuf> = std::fs::read_dir(&frames).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+    names.sort();
+    (rows, names, log)
+}
+
+fn clean(scene: &str) {
+    let _ = std::fs::remove_dir_all(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("html-live-{}-{}", std::process::id(), Path::new(scene).file_stem().unwrap().to_str().unwrap())));
+}
+
+#[test]
+fn the_live_scenes_check() {
+    let dir = sandbox_home("scenes");
+    for scene in ["tests/html-live-counter.plm", "tests/html-live-loop.plm", "tests/html-live-post.plm"] {
+        let done = pleamar(&dir, &[]).arg("--check").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(scene)).output().unwrap();
+        assert!(done.status.success(), "{scene} did not check: {}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_live_counter_counts_a_simulated_click() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // The button is at (10, 10) of the scene, 200 × 50: two clicks on it, one beside it.
+    let scene = "tests/html-live-counter.plm";
+    let (rows, frames, log) = film(scene, "60,30@1500 click@1600 60,35@2000 click@2100 270,140@2500 click@2600", "3.5", "clicks", &[]);
+    clean(scene);
+    let last = rows.last().expect("--record printed its rows");
+    assert_eq!(last[1].trim().parse::<f32>().unwrap(), 2.0, "two presses on the button were counted, the third was beside it: {last:?}\n{log}");
+    assert!(frames.len() > 10, "the film has frames");
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_page_that_never_ends_is_stopped_and_the_scene_goes_on() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    let scene = "tests/html-live-loop.plm";
+    let started = std::time::Instant::now();
+    let (_, frames, log) = film(scene, "0,0@100", "3", "seen", &[("PLEAMAR_HTML_PATIENCE", "100")]);
+    clean(scene);
+    assert!(started.elapsed().as_secs() < 60, "the scene did not freeze behind the page");
+    assert!(frames.len() >= 60, "the scene kept making frames: {}", frames.len());
+    assert!(log.contains("stopped") || log.contains("parada"), "the reason is in the log: {log}");
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn a_page_and_the_logic_talk_both_ways() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    let scene = "tests/html-live-post.plm";
+    let (rows, _, log) = film(scene, "0,0@100", "2", "heard_it", &[]);
+    clean(scene);
+    let last = rows.last().expect("--record printed its rows");
+    assert_eq!(last[1].trim().parse::<f32>().unwrap(), 14.0, "ping 7 went to the logic, pong 14 came back to the page, and it told the scene: {last:?}\n{log}");
+}

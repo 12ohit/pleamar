@@ -14,6 +14,7 @@
 | [The logic, in Luau](10-luau-logic.md) | The boundary seen from the logic: what a `.luau` can do, and its sandbox |
 | [Scenes an agent can read](12-agents.md) | The scene as a tree, acting by name, `wait`, and `agent: no` |
 | [Screen readers](13-screen-readers.md) | The same tree to Orca over AT-SPI (AccessKit): what it is told, what it can do, and that it costs nothing without one |
+| [Live documents](14-live-html.md) | `image x = html from page live`: JavaScript in an html image, its budgets, its sandbox, `pleamar.emit`/`html.post`, `--check-html` |
 
 ## How it is made, and how it got here
 

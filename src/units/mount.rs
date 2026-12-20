@@ -374,7 +374,7 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
             let source = match source {
                 // An image that shows a text: the text as the scene has it.
                 ImageSource::Live(t) => ImageSource::Live(TextId(row_texts.binary_search_by_key(&t.0, |&(a, _)| a).map_or(t.0, |k| row_texts[k].1))),
-                ImageSource::Html(t, dir, clear) => ImageSource::Html(TextId(row_texts.binary_search_by_key(&t.0, |&(a, _)| a).map_or(t.0, |k| row_texts[k].1)), dir.clone(), *clear),
+                ImageSource::Html(t, dir, opts) => ImageSource::Html(TextId(row_texts.binary_search_by_key(&t.0, |&(a, _)| a).map_or(t.0, |k| row_texts[k].1)), dir.clone(), opts.clone()),
                 other => other.clone(),
             };
             scene.images.push((source, *size));
@@ -516,7 +516,7 @@ fn inner_unit(scene: &mut Scene, unit: &UnitProto) -> (u32, u32, u32) {
         for (_, source, size) in &unit.own_images {
             let source = match source {
                 ImageSource::Live(t) if (t.0 as usize) < unit.own_texts.len() => ImageSource::Live(TextId(text_at + t.0)),
-                ImageSource::Html(t, dir, clear) if (t.0 as usize) < unit.own_texts.len() => ImageSource::Html(TextId(text_at + t.0), dir.clone(), *clear),
+                ImageSource::Html(t, dir, opts) if (t.0 as usize) < unit.own_texts.len() => ImageSource::Html(TextId(text_at + t.0), dir.clone(), opts.clone()),
                 other => other.clone(),
             };
             scene.images.push((source, *size));

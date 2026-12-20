@@ -2753,6 +2753,32 @@ pub fn run(
             draw.forget_kept();
             previous.forget();
         }
+        // What the live documents said: to the logic (`on("html:NAME", …)`), and a script's `pleamar.emit` to the
+        // rules of the scene too, if it declares an event of that name.
+        #[cfg(feature = "html-js")]
+        for (image, ev) in std::mem::take(&mut documents.live_events) {
+            use crate::html_js::live::EventKind;
+            match ev.kind {
+                EventKind::Link => {
+                    if let Some(href) = ev.data.as_str() {
+                        let _ = to_logic.send(Event::Link(href.to_owned()));
+                        if let Some(i) = scene.signals.iter().position(|s| s.0 == "link") {
+                            signals.push((i, false, None));
+                        }
+                    }
+                }
+                kind => {
+                    let payload = ev.data.as_f64().map(|n| n as f32);
+                    let value = crate::platform::SysValue::List(vec![crate::platform::SysValue::Text(ev.name.clone()), crate::platform::files::from_json(ev.data.clone())]);
+                    let _ = to_logic.send(Event::Data(format!("html:{image}"), value));
+                    if kind == EventKind::Script {
+                        if let Some(i) = scene.signals.iter().position(|s| s.0 == ev.name) {
+                            signals.push((i, false, payload));
+                        }
+                    }
+                }
+            }
+        }
         for (name, values) in &streams.states {
             for (reading, v) in crate::stream::READINGS.iter().zip(values) {
                 if let Some(k) = names.fact(&scene, &format!("stream.{name}.{reading}")) {
@@ -3449,7 +3475,13 @@ pub fn run(
             hint_surface = None;
             hint_keys_gone = None;
         }
+        let live_keys = crate::html::live_placed(&draw.links);
         for (name, typed, mods, code) in key_presses {
+            // A live document that has the keyboard (it was pressed last) hears the keys: the scene's own are not.
+            if !live_keys.is_empty() && crate::html::input::has_keyboard(&live_keys) && crate::html::input::key(&live_keys, &name, typed.as_deref(), mods, true) {
+                last_activity = crate::clock::now();
+                continue;
+            }
             if walking.on() {
                 match walking.answer(&scene, &name, typed.as_deref(), mods) {
                     crate::hint::Answer::Pass => {}
@@ -4014,7 +4046,15 @@ pub fn run(
         let mut release_caught = false;
         let held_shift = keys_held.iter().any(|(_, n)| n.starts_with("Shift"));
         let held_ctrl = keys_held.iter().any(|(_, n)| n.starts_with("Control"));
+        // The live documents drawn (`image x = html from y live`): they hear the pointer, the wheel and the keys.
+        let live_placed = crate::html::live_placed(&draw.links);
+        if !live_placed.is_empty() || crate::html::input::has_keyboard(&live_placed) {
+            crate::html::input::pointer(&live_placed, pointer);
+        }
         for (button, down) in &buttons {
+            if !live_placed.is_empty() && crate::html::input::button(&live_placed, pointer.or(pointer_seen), *button, *down) {
+                continue;
+            }
             match (*button, *down) {
                 (0, true) => {
                     // On a terminal: it takes the keys, and the press selects in it (or is its program's).
@@ -4066,7 +4106,7 @@ pub fn run(
                     // On a link of a text (`[words](where)`, `@name`): it is told to the logic,
                     // `on("link", function(href) … end)`, and to the rules if the scene has an
                     // `event link`; the press goes no further, as a button's would not.
-                    if let Some(l) = pointer.and_then(|p| draw.links.iter().rev().find(|l| p.0 >= l.rect[0] && p.0 < l.rect[2] && p.1 >= l.rect[1] && p.1 < l.rect[3])) {
+                    if let Some(l) = pointer.and_then(|p| draw.links.iter().rev().find(|l| l.live.is_none() && p.0 >= l.rect[0] && p.0 < l.rect[2] && p.1 >= l.rect[1] && p.1 < l.rect[3])) {
                         match l.href.strip_prefix(crate::gpu::COPY_LINK) {
                             // A code block's «Copy»: its code to the clipboard, and to the logic.
                             Some(code) => {
@@ -4306,7 +4346,8 @@ pub fn run(
         last_pointer = pointer;
         // The wheel is not only for the topmost zone: it works for any zone it has
         // underneath, because a whole pill wants the wheel even if there is a button inside.
-        if wheel != 0.0 {
+        let live_wheel = wheel != 0.0 && !live_placed.is_empty() && crate::html::input::wheel(&live_placed, pointer, wheel_x, wheel - wheel_x);
+        if wheel != 0.0 && !live_wheel {
             if let Some(k) = hovered {
                 match (draw.terminals.iter().find(|t| t.zone == scene.zones[k].id), pointer) {
                     (Some(t), Some(p)) => crate::terminal::wheel(t, p, wheel),
@@ -4670,7 +4711,7 @@ pub fn run(
         // The cursor, the one of the zone it is over.
         let wanted = drag.map(|a| a.0).or(hovered).and_then(|k| scene.zones.get(k)).map_or(Cursor::Normal, |z| z.cursor_in(Ctx { props: &props, facts: &facts, seen: None }));
         // Over a link of a text, the hand: it can be pressed.
-        let wanted = if drag.is_none() && pointer.is_some_and(|p| draw.links.iter().any(|l| p.0 >= l.rect[0] && p.0 < l.rect[2] && p.1 >= l.rect[1] && p.1 < l.rect[3])) { Cursor::Hand } else { wanted };
+        let wanted = if drag.is_none() && pointer.is_some_and(|p| draw.links.iter().any(|l| l.live.is_none() && p.0 >= l.rect[0] && p.0 < l.rect[2] && p.1 >= l.rect[1] && p.1 < l.rect[3])) { Cursor::Hand } else { wanted };
         // Over letters that can be selected, or selecting them, the text one.
         let wanted = if selection.as_ref().is_some_and(|s| s.dragging)
             || (wanted == Cursor::Normal && drag.is_none() && pointer.is_some_and(|p| draw.selectable.iter().any(|t| t.contains(p.0, p.1))))

@@ -1,0 +1,14 @@
+// expect: ok
+language 0.17
+// emit / post round trip: the page tells the logic, the logic answers with `html.post`, and the page tells the
+// scene what it heard.
+scene LivePost {
+    surface { size: 300, 160 }
+    text page = "<body style='margin:0;font:16px sans-serif'><p id='p'>waiting</p><script>pleamar.on('pong', function (v) { document.getElementById('p').textContent = 'got ' + v; pleamar.emit('heard', v); }); pleamar.emit('ping', 7);</script></body>"
+    image talk = html from page live
+    event heard
+    fact heard_it = 0
+    box { from: 0, 0; size: 300, 160; color: #202428 }
+    image talk { at: 10, 10; size: 280, 0 }
+    on heard(v) { heard_it = v }
+}

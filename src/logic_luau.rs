@@ -1370,6 +1370,20 @@ impl LuauScript {
             frontier.cross(&n, || crate::scene::Crossing::Signal(n.clone(), lua_to_value(&data, 0)));
             Ok(tx.send(ToRender::Signal(intern(&n))).is_ok())
         })?)?;
+        // The live documents (`image x = html from y live`): `html.post("x", "event", data)` reaches the page's
+        // `pleamar.on("event", …)`; `html.theme("x", { scheme = "dark", vars = { accent = "#fff" } })` is its
+        // `pleamar.theme`; `html.restart("x")` starts it again. Each answers how many views heard it.
+        {
+            let h = lua.create_table()?;
+            h.set("post", lua.create_function(|_, (name, event, data): (String, String, Value)| {
+                Ok(crate::html::input::post(&name, &event, crate::platform::files::to_json(&lua_to_value(&data, 0))))
+            })?)?;
+            h.set("theme", lua.create_function(|_, (name, theme): (String, Value)| {
+                Ok(crate::html::input::theme(&name, crate::platform::files::to_json(&lua_to_value(&theme, 0))))
+            })?)?;
+            h.set("restart", lua.create_function(|_, name: String| Ok(crate::html::input::restart(&name)))?)?;
+            g.set("html", h)?;
+        }
         // focus("query") puts the text cursor in a field; focus() removes it.
         let tx = self.tx.clone();
         let pre = self.prefix.clone();
@@ -1406,7 +1420,7 @@ impl LuauScript {
             // A scene brought in hears the keyboard and the rest as it would alone: they are nobody's.
             let input = brought && matches!(what.as_str(), "key" | "key_down" | "key_up" | "focus" | "blur" | "link" | "copy" | "demo");
             // A live source's news (`stream:NAME`) is heard by the name it was opened with; the microphone's, as `microphone`.
-            let source = what.starts_with("stream:") || what == "microphone";
+            let source = what.starts_with("stream:") || what.starts_with("html:") || what == "microphone";
             let what = if input || source || neighbor_of(&c, theirs).is_some() || library_of(&c, theirs) { what.clone() } else { qualified_listener(&pre, &what) };
             c.handlers.entry(what).or_default().push(f);
             // Listening to every frame is what keeps them coming: the render
@@ -2672,6 +2686,21 @@ impl Script for LuauScript {
                     return self.spread_service(alias, &value);
                 }
                 let Some(lua) = &self.lua else { return };
+                // A live document's news (`on("html:NAME", function(event, data) … end)`): the event's name and its data.
+                if name.starts_with("html:") {
+                    let listeners = self.c.lock().unwrap().handlers.get(&name).cloned().unwrap_or_default();
+                    if let crate::platform::SysValue::List(mut parts) = value {
+                        if parts.len() == 2 {
+                            let data = parts.pop().unwrap_or(crate::platform::SysValue::Null);
+                            let event = parts.pop().unwrap_or(crate::platform::SysValue::Null);
+                            match (value_to_lua(lua, &event), value_to_lua(lua, &data)) {
+                                (Ok(e), Ok(d)) => listeners.iter().for_each(|f| self.call_handler(f, (e.clone(), d.clone()))),
+                                (Err(e), _) | (_, Err(e)) => eprintln!("logic  · {e}"),
+                            }
+                        }
+                    }
+                    return;
+                }
                 // A live source's news goes to its `on("stream:NAME", …)`.
                 let listeners = if name.starts_with("stream:") || name == "microphone" {
                     self.c.lock().unwrap().handlers.get(&name).cloned().unwrap_or_default()
