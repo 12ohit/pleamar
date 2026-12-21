@@ -468,10 +468,36 @@ struct Component<'a> {
     node: &'a Node,
 }
 
+impl Scope {
+    /// Whether this scope has a value called so: a number, a colour, a text or a spring.
+    fn holds(&self, name: &str) -> bool {
+        self.exprs.contains_key(name) || self.colors.contains_key(name) || self.strings.contains_key(name) || self.contents.contains_key(name) || self.springs.contains_key(name)
+    }
+
+    /// Whether it says what `name` is called further in: a property, a fact, a zone, a
+    /// live text, an event. As `global` reads an alias: the whole name, or the beginning
+    /// of one with parts.
+    fn renames(&self, name: &str) -> bool {
+        let mut until = name.len();
+        loop {
+            if self.alias.contains_key(&name[..until]) && (until == name.len() || self.with_parts.contains(&name[..until])) {
+                return true;
+            }
+            match name[..until].rfind('.') {
+                Some(p) => until = p,
+                None => return false,
+            }
+        }
+    }
+}
+
 /// An imported library: which file it comes from, what it is called, and its logic if it has any.
 pub struct Library {
     pub file: usize,
     pub name: String,
+    /// The `let`s, springs and values of enums it declares, and those of what it imports:
+    /// what has no `Name.` in front, and is its components' before it is their user's.
+    pub names: std::collections::HashSet<String>,
     pub logic: Option<std::path::PathBuf>,
 }
 
@@ -1568,6 +1594,10 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
     }
     // What a component of a `strict` library read from the scene without asking for it.
     for (component, name, pos) in o.unrequested.take() {
+        // Where the scene has nothing called so either, that is what was already said there.
+        if o.errors.iter().any(|e| (e.line, e.col) == pos) {
+            continue;
+        }
         o.scopes.clear();
         o.push_error(CompileError::at(pos.0, pos.1, format!("'{component}' belongs to a `strict` library and reads '{name}', which is the scene\'s, without asking for it. Take it as a parameter, or declare it in the library")));
     }
@@ -1949,7 +1979,7 @@ impl<'a> Compiler<'a> {
         }
         n.split('.')
             .map(|segment| match segment.strip_prefix('$') {
-                Some(var) => match self.scopes.iter().rev().find_map(|e| e.exprs.get(var)).map(Expr::settled_ref).as_deref() {
+                Some(var) => match self.visible(var).find_map(|e| e.exprs.get(var)).map(Expr::settled_ref).as_deref() {
                     Some(Expr::K(v)) => format!("{}", *v as i64),
                     _ => segment.to_owned(),
                 },
@@ -2162,6 +2192,65 @@ impl<'a> Compiler<'a> {
         self.e.paint(Instr::Transform(None));
     }
 
+    /// Where the lookup of `name` may begin, counting scopes from the outside: it walks
+    /// out one component at a time and stops at the first one that has it, itself or in its
+    /// library. A component of a `strict` library stops at its own: it never reads its user's.
+    ///
+    /// `named`: what is looked for is something with a name (`global`): a property or a fact
+    /// to write, an event, a zone, a live text. A value is none of those, so a parameter
+    /// `more` does not hide its user's fact `more` from `toggle more`; it does hide it
+    /// from whoever reads `more`.
+    fn visible_from(&self, name: &str, named: bool) -> usize {
+        let mut end = self.scopes.len();
+        while let Some(start) = self.scopes[..end].iter().rposition(|e| e.instance.is_some()) {
+            let component = &self.scopes[start];
+            // The innermost one is where the name is written: it is its strictness that counts.
+            let shut = component.strict && self.scopes[end..].iter().all(|e| e.instance.is_none());
+            if shut || self.scopes[start..end].iter().any(|e| e.renames(name) || !named && e.holds(name)) || component.library.is_some_and(|k| self.library_has(k, name, named)) {
+                return start;
+            }
+            end = start;
+        }
+        0
+    }
+
+    /// The scopes that may answer for the value `name` here, the innermost first. What is
+    /// found in none of them is the library's or the scene's (`global`).
+    fn visible(&self, name: &str) -> impl Iterator<Item = &Rc<Scope>> {
+        self.scopes_for(name, false)
+    }
+
+    fn scopes_for(&self, name: &str, named: bool) -> impl Iterator<Item = &Rc<Scope>> {
+        let name = if name.contains('$') { std::borrow::Cow::Owned(self.interpolate(name)) } else { std::borrow::Cow::Borrowed(name) };
+        let from = self.visible_from(&name, named);
+        // Where a monitor's copy is and what its pointer reads are every scene's, `strict` or not.
+        let monitor = from > 0 && (name == "screen" || name.starts_with("screen.") || ALWAYS.contains(&name.as_ref()));
+        let outside = if monitor { from } else { 0 };
+        self.scopes[from..].iter().rev().chain(self.scopes[..outside].iter().rev().filter(|e| e.suffix.starts_with("#screen")))
+    }
+
+    /// Whether `name` is, here, a number or a colour: then it is not also a live text of
+    /// whoever is outside (what is a text parameter is looked at before).
+    fn a_value(&self, name: &str) -> bool {
+        self.visible(name).any(|e| e.exprs.contains_key(name) || e.colors.contains_key(name))
+    }
+
+    /// The live text called `name` from here.
+    fn live_text(&self, name: &str) -> Option<TextId> {
+        if self.a_value(name) {
+            return None;
+        }
+        self.texts.get(&self.global(name)).copied()
+    }
+
+    /// Whether the library of this file (if it is one) has a name called so.
+    fn library_has(&self, file: usize, name: &str, named: bool) -> bool {
+        let Some(library) = self.libraries.iter().find(|b| b.file == file) else { return false };
+        // `a.3` is an element of the `let a[N]`.
+        let base = name.rsplit_once('.').filter(|(_, k)| k.parse::<usize>().is_ok()).map_or(name, |(a, _)| a);
+        !named && library.names.contains(base) || self.boundary_of.get(&file).is_some_and(|own| Self::boundary_name(own, name).is_some())
+    }
+
     fn global(&self, n: &str) -> String {
         // Where this has been named: it is what the editor shows in "where is it used".
         if self.symbols && !self.unwatched.get() {
@@ -2171,7 +2260,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let n = self.interpolate(n);
-        for e in self.scopes.iter().rev() {
+        for e in self.scopes_for(&n, true) {
             let mut until = n.len();
             loop {
                 // The whole name always holds; its beginning, only if it belongs to something with
@@ -2202,21 +2291,13 @@ impl<'a> Compiler<'a> {
         }
         // Inside a component of a library, `now` is the `Clock.now` of its boundary.
         // (Or at the library's own level: a gesture of its own that moves a pose of its own.)
-        let from_library = self.scopes.iter().rev().find_map(|e| e.library).or_else(|| {
+        // The component's own library first; one that is not `strict`, those of its users too.
+        let outside = || {
             let k = PEEKED.with(|m| m.get().0) / super::PER_FILE;
             (self.scopes.is_empty() && k > 0).then_some(k)
-        });
-        if let Some(own) = from_library.and_then(|k| self.boundary_of.get(&k)) {
-            let mut until = n.len();
-            loop {
-                if let Some(g) = own.get(&n[..until]) {
-                    return format!("{g}{}", &n[until..]);
-                }
-                match n[..until].rfind('.') {
-                    Some(p) => until = p,
-                    None => break,
-                }
-            }
+        };
+        if let Some(g) = self.scopes_for(&n, true).filter_map(|e| e.library).chain(outside()).find_map(|k| self.boundary_of.get(&k).and_then(|own| Self::boundary_name(own, &n))) {
+            return g;
         }
         // A component of a library that is not `strict` reads the names of whoever uses it:
         // used in a scene brought in, that scene's (`cv[k].color` is `Calima.cv.0.color`).
@@ -2259,17 +2340,21 @@ impl<'a> Compiler<'a> {
         if self.unwatched.get() {
             return;
         }
-        let Some(e) = self.scopes.iter().rev().find(|e| e.instance.is_some()) else { return };
+        let Some(at) = self.scopes.iter().rposition(|e| e.instance.is_some()) else { return };
+        let e = &self.scopes[at];
         if !e.strict || self.from_library.contains(name) || self.values.contains_key(name) {
             return;
         }
         // A parameter, or a `let` of the component: it is its own even though it has no suffix.
-        if self.scopes.iter().any(|e| e.exprs.contains_key(name) || e.colors.contains_key(name) || e.strings.contains_key(name) || e.springs.contains_key(name)) {
+        // (Unless the scene has something with that very name: a value is not a fact to write,
+        // nor an event, so what was resolved is then the scene's.)
+        let namesake = self.facts.contains_key(name) || self.props.contains_key(name) || self.signals.contains_key(name) || self.texts.contains_key(name);
+        if !namesake && self.visible(name).any(|e| e.holds(name)) {
             return;
         }
         let builtin = ["screen.", "pointer.", "local.", "drag.", "wheel.", "key.", "pinch."].iter().any(|p| name.starts_with(p)) || name == "wheel";
         // What the copy itself declared carries its suffix; what did not, is from outside.
-        let own = self.scopes.iter().any(|e| !e.suffix.is_empty() && name.ends_with(&e.suffix));
+        let own = self.scopes[at..].iter().any(|e| !e.suffix.is_empty() && name.ends_with(&e.suffix));
         if !builtin && !own {
             let component = e.instance.as_ref().unwrap().0.clone();
             let mut v = self.unrequested.borrow_mut();
@@ -2601,7 +2686,7 @@ impl<'a> Compiler<'a> {
             Some(TokenKind::Id(name)) => {
                 let name = name.clone();
                 c.i += 1;
-                if let Some(s) = self.scopes.iter().rev().find_map(|e| e.strings.get(&name)) {
+                if let Some(s) = self.visible(&name).find_map(|e| e.strings.get(&name)) {
                     (Some(interned(s)).filter(|s| !s.is_empty()), None)
                 } else if let Some(k) = self.kept_text(&name) {
                     match k {
@@ -2609,8 +2694,8 @@ impl<'a> Compiler<'a> {
                         Content::Live(t) => (None, Some(*t)),
                         _ => return c.error("a family is a name in quotes or a text: `family: \"Inter\"`, or `text face = \"Inter\"` and `family: face`"),
                     }
-                } else if let Some(t) = self.texts.get(&self.global(&name)) {
-                    (None, Some(*t))
+                } else if let Some(t) = self.live_text(&name) {
+                    (None, Some(t))
                 } else {
                     return self.unknown(c, "no text", &name, self.texts.keys().collect());
                 }
@@ -2855,7 +2940,7 @@ impl<'a> Compiler<'a> {
             c.expect_sym(")")?;
             return Ok(Spring { stiffness, damping });
         }
-        if let Some(m) = self.scopes.iter().rev().find_map(|e| e.springs.get(&n)) {
+        if let Some(m) = self.visible(&n).find_map(|e| e.springs.get(&n)) {
             return Ok(*m);
         }
         if !vocab::SPRINGS.contains(&n.as_str()) {
@@ -3058,7 +3143,7 @@ impl<'a> Compiler<'a> {
                     }
                     "letter" if self.in_letters.get() => return Ok(Expr::Letter(0)),
                     "letters" if self.in_letters.get() => return Ok(Expr::Letter(1)),
-                    "letter" | "letters" if !self.scopes.iter().any(|e| e.exprs.contains_key(n.as_str())) && !self.lets.contains_key(n.as_str()) && !self.props.contains_key(n.as_str()) && !self.facts.contains_key(n.as_str()) => {
+                    "letter" | "letters" if !self.visible(n).any(|e| e.exprs.contains_key(n.as_str())) && !self.lets.contains_key(n.as_str()) && !self.props.contains_key(n.as_str()) && !self.facts.contains_key(n.as_str()) => {
                         return c.error(format!("there is nothing called '{n}' here: `letter` (which letter, from 0) and `letters` (how many) only exist inside a text's `letter_move`, `letter_opacity` and `letter_scale`"));
                     }
                     _ => {}
@@ -3138,7 +3223,7 @@ impl<'a> Compiler<'a> {
             };
             return k >= 0 && self.present(&format!("{base}.{k}{rest}"), more);
         }
-        if self.scopes.iter().any(|e| e.exprs.contains_key(base)) {
+        if self.visible(base).any(|e| e.exprs.contains_key(base)) {
             return true;
         }
         let g = self.global_quiet(base);
@@ -3150,7 +3235,7 @@ impl<'a> Compiler<'a> {
     fn resolve(&self, c: &Cur, n: &str) -> R<Expr> {
         let noting = self.noting.take();
         // First what is inside —parameters and `let`s of the component—, then what is outside.
-        if let Some((s, e)) = self.scopes.iter().rev().find_map(|s| s.exprs.get(n).map(|e| (s, e))) {
+        if let Some((s, e)) = self.visible(n).find_map(|s| s.exprs.get(n).map(|e| (s, e))) {
             stamp::read_from(s, n);
             return Ok(e.clone());
         }
@@ -3165,7 +3250,7 @@ impl<'a> Compiler<'a> {
         }
         let r = self.resolve_global(c, &g);
         // A text parameter of the component, read as a number.
-        if r.is_err() && self.scopes.iter().any(|s| s.strings.contains_key(n)) {
+        if r.is_err() && self.visible(n).any(|s| s.strings.contains_key(n)) {
             return c.error(format!("'{n}' is a text, not a number. {TEXT_AS_NUMBER}"));
         }
         if let Some((tokens, at)) = noting {
@@ -3470,7 +3555,7 @@ impl<'a> Compiler<'a> {
                 _ => Expr::K(k[3]),
             }),
             Some(TokenKind::Id(n)) if !matches!(c.tokens.get(c.i + 1).map(|x| &x.kind), Some(TokenKind::Sym("("))) => {
-                Some(self.scopes.iter().rev().find_map(|e| e.color_alpha.get(n)).or_else(|| self.color_alpha.get(&self.colored(n))).cloned().unwrap_or(Expr::K(1.0)))
+                Some(self.visible(n).find_map(|e| e.color_alpha.get(n)).or_else(|| self.color_alpha.get(&self.colored(n))).cloned().unwrap_or(Expr::K(1.0)))
             }
             // `mix`, `if`, `pick`, `rgb`: it is worked out from theirs, inside.
             _ => None,
@@ -3516,14 +3601,14 @@ impl<'a> Compiler<'a> {
                 c.i += 1;
                 Ok([Expr::K(k[0]), Expr::K(k[1]), Expr::K(k[2])])
             }
-            Some(TokenKind::Id(n)) if self.scopes.iter().any(|e| e.colors.contains_key(n)) || self.colors.contains_key(&self.colored(n)) => {
+            Some(TokenKind::Id(n)) if self.visible(n).any(|e| e.colors.contains_key(n)) || self.colors.contains_key(&self.colored(n)) => {
                 c.i += 1;
                 // A scene brought in calls its own colours by their short name (issue 149).
                 let m = self.colored(n);
-                if !self.scopes.iter().any(|e| e.colors.contains_key(n)) {
+                if !self.visible(n).any(|e| e.colors.contains_key(n)) {
                     self.watch(&m);
                 }
-                Ok(expr_color(self.scopes.iter().rev().find_map(|e| e.colors.get(n)).unwrap_or_else(|| &self.colors[&m])))
+                Ok(expr_color(self.visible(n).find_map(|e| e.colors.get(n)).unwrap_or_else(|| &self.colors[&m])))
             }
             Some(TokenKind::Id(m)) if m == "mix" => {
                 c.i += 1;
@@ -4830,7 +4915,7 @@ impl<'a> Compiler<'a> {
                             Some(TokenKind::Color(_)) => true,
                             Some(TokenKind::Id(n)) if n == "rgb" && matches!(c.tokens.get(k + 1).map(|x| &x.kind), Some(TokenKind::Sym("("))) => true,
                             Some(TokenKind::Id(n)) => {
-                                (self.colors.contains_key(&self.colored(n)) || self.scopes.iter().any(|e| e.colors.contains_key(n)))
+                                (self.colors.contains_key(&self.colored(n)) || self.visible(n).any(|e| e.colors.contains_key(n)))
                                     && (!in_choice || matches!(c.tokens.get(k + 1).map(|x| &x.kind), Some(TokenKind::Sym(",")) | Some(TokenKind::Sym(")"))))
                             }
                             _ => false,
@@ -5741,13 +5826,13 @@ impl<'a> Compiler<'a> {
                 c.i += 1;
                 if let Some(k) = self.kept_text(&name) {
                     k.clone()
-                } else if let Some(t) = self.scopes.iter().rev().find_map(|e| e.strings.get(&name)).cloned() {
+                } else if let Some(t) = self.visible(&name).find_map(|e| e.strings.get(&name)).cloned() {
                     match (self.e.locale, self.versions_of(&t)) {
                         (Some(locale), Some(v)) => Content::Translated { locale, versions: v.into_iter().map(Content::Literal).collect() },
                         _ => Content::Literal(t),
                     }
-                } else if let Some(t) = self.texts.get(&self.global(&name)) {
-                    Content::Live(*t)
+                } else if let Some(t) = self.live_text(&name) {
+                    Content::Live(t)
                 } else {
                     return self.unknown(c, "no text", &name, self.texts.keys().collect());
                 }
@@ -5761,7 +5846,7 @@ impl<'a> Compiler<'a> {
     /// What was kept of the text parameter called `name`: the nearest one, so that a whole text
     /// given to a component inside another is not taken for the other's, which has holes.
     fn kept_text(&self, name: &str) -> Option<&Content> {
-        self.scopes.iter().rev().find(|e| e.strings.contains_key(name) || e.contents.contains_key(name))?.contents.get(name)
+        self.visible(name).find(|e| e.strings.contains_key(name) || e.contents.contains_key(name))?.contents.get(name)
     }
 
     fn content_of_one(&self, s: &str, token: &Token) -> R<Content> {
@@ -5849,7 +5934,7 @@ impl<'a> Compiler<'a> {
         if tokens.is_empty() {
             return c.error("an empty hole: inside goes the name of a text or an expression");
         }
-        let text_of = |o: &Self, n: &str| o.texts.get(&o.global(n)).copied();
+        let text_of = |o: &Self, n: &str| o.live_text(n);
         // upper(name) · lower(name)
         if let (Some(TokenKind::Id(f)), Some(TokenKind::Sym("("))) = (c.peek(), tokens.get(1).map(|x| &x.kind)) {
             let case = vocab::TEXT_FUNCTIONS.contains(&f.as_str()).then(|| match f.as_str() {
@@ -5868,7 +5953,7 @@ impl<'a> Compiler<'a> {
                     return Ok(p);
                 }
                 // First what is inside: a text parameter beats a text of the scene with the same name.
-                if let Some(e) = self.scopes.iter().rev().find(|e| e.strings.contains_key(&name)) {
+                if let Some(e) = self.visible(&name).find(|e| e.strings.contains_key(&name)) {
                     if e.contents.contains_key(&name) {
                         return c.error(format!("'{name}' arrived with holes, and `{f}` only knows whole texts: put the `{f}` inside those holes, where it was written"));
                     }
@@ -5902,7 +5987,7 @@ impl<'a> Compiler<'a> {
         }
         if let (Some(TokenKind::Id(n)), 1) = (c.peek(), tokens.len()) {
             // A text parameter of the component where this string is: what was passed to it.
-            if let Some(e) = self.scopes.iter().rev().find(|e| e.strings.contains_key(n)) {
+            if let Some(e) = self.visible(n).find(|e| e.strings.contains_key(n)) {
                 // Inside another text a translated one goes as it was written, with holes or without.
                 let kept = match e.contents.get(n) {
                     Some(Content::Translated { versions, .. }) => versions.first(),
@@ -6027,7 +6112,7 @@ impl<'a> Compiler<'a> {
                     let p = self.text_at(name, &mut c, LetterCase::AsIs).ok()??;
                     return Some((vec![p], c.i, false));
                 }
-                if let Some(e) = self.scopes.iter().rev().find(|e| e.strings.contains_key(name)) {
+                if let Some(e) = self.visible(name).find(|e| e.strings.contains_key(name)) {
                     let kept = match e.contents.get(name) {
                         Some(Content::Translated { versions, .. }) => versions.first(),
                         k => k,
@@ -6039,7 +6124,7 @@ impl<'a> Compiler<'a> {
                     };
                     return Some((vec![p], i + 1, false));
                 }
-                let t = self.texts.get(&self.global(name)).copied()?;
+                let t = self.live_text(name)?;
                 Some((vec![Piece::Live(t, LetterCase::AsIs)], i + 1, false))
             }
             _ => None,
@@ -6103,13 +6188,13 @@ impl<'a> Compiler<'a> {
                     c.i += 1;
                     if let Some(k) = self.kept_text(&name) {
                         k.clone()
-                    } else if let Some(t) = self.scopes.iter().rev().find_map(|e| e.strings.get(&name)).cloned() {
+                    } else if let Some(t) = self.visible(&name).find_map(|e| e.strings.get(&name)).cloned() {
                         match (self.e.locale, self.versions_of(&t)) {
                             (Some(locale), Some(v)) => Content::Translated { locale, versions: v.into_iter().map(Content::Literal).collect() },
                             _ => Content::Literal(t),
                         }
-                    } else if let Some(t) = self.texts.get(&self.global(&name)) {
-                        Content::Live(*t)
+                    } else if let Some(t) = self.live_text(&name) {
+                        Content::Live(t)
                     } else {
                         return c.error(format!("in a text's `pick`, '{name}' is not a text: each option is a quoted text, a live text or a component's text"));
                     }
@@ -6153,15 +6238,15 @@ impl<'a> Compiler<'a> {
             Some(TokenKind::Id(_)) if matches!(c.tokens.get(c.i + 1).map(|x| &x.kind), Some(TokenKind::Sym("["))) => self.text_content_at(&mut c)?,
             // A component parameter that is worth a quoted text.
             Some(TokenKind::Id(name)) if self.kept_text(name).is_some() => self.kept_text(name).unwrap().clone(),
-            Some(TokenKind::Id(name)) if self.scopes.iter().any(|e| e.strings.contains_key(name)) => {
-                let s = self.scopes.iter().rev().find_map(|e| e.strings.get(name)).unwrap().clone();
+            Some(TokenKind::Id(name)) if self.visible(name).any(|e| e.strings.contains_key(name)) => {
+                let s = self.visible(name).find_map(|e| e.strings.get(name)).unwrap().clone();
                 match (self.e.locale, self.versions_of(&s)) {
                     (Some(locale), Some(v)) => Content::Translated { locale, versions: v.into_iter().map(Content::Literal).collect() },
                     _ => Content::Literal(s),
                 }
             }
-            Some(TokenKind::Id(name)) => match self.texts.get(&{ c.mark_name(); self.global(name) }) {
-                Some(t) => Content::Live(*t),
+            Some(TokenKind::Id(name)) => match { c.mark_name(); self.live_text(name) } {
+                Some(t) => Content::Live(t),
                 None => {
                     c.i += 1;
                     return self.unknown(&c, "no text", name, self.texts.keys().collect());
@@ -6492,11 +6577,11 @@ impl<'a> Compiler<'a> {
                     c.expect_end()?;
                     if let Some(k) = self.kept_text(&name) {
                         k.clone()
-                    } else if let Some(s) = self.scopes.iter().rev().find_map(|e| e.strings.get(&name)) {
+                    } else if let Some(s) = self.visible(&name).find_map(|e| e.strings.get(&name)) {
                         Content::Literal(s.clone())
                     } else {
-                        match self.texts.get(&self.global(&name)) {
-                            Some(t) => Content::Live(*t),
+                        match self.live_text(&name) {
+                            Some(t) => Content::Live(t),
                             None => return self.unknown(c, "no text", &name, self.texts.keys().collect()),
                         }
                     }
@@ -6921,11 +7006,11 @@ impl<'a> Compiler<'a> {
                         c.expect_end()?;
                         if let Some(k) = self.kept_text(&name) {
                             k.clone()
-                        } else if let Some(s) = self.scopes.iter().rev().find_map(|e| e.strings.get(&name)) {
+                        } else if let Some(s) = self.visible(&name).find_map(|e| e.strings.get(&name)) {
                             Content::Literal(s.clone())
                         } else {
-                            match self.texts.get(&self.global(&name)) {
-                                Some(t) => Content::Live(*t),
+                            match self.live_text(&name) {
+                                Some(t) => Content::Live(t),
                                 None => return self.unknown(c, "no text", &name, self.texts.keys().collect()),
                             }
                         }
@@ -8113,21 +8198,21 @@ impl<'a> Compiler<'a> {
                     env.strings.insert(name.clone(), t.clone());
                     c.i += 1;
                 }
-                Some(TokenKind::Id(x)) if self.texts.contains_key(&self.global(x)) => {
-                    env.alias.insert(name.clone(), self.global(x));
-                    c.i += 1;
-                }
                 // `Tile("Language", pick(mode, "System", "English"), …)`: a text chosen by place.
                 Some(TokenKind::Id(x)) if (x == "pick" || x == "if") && matches!(c.tokens.get(c.i + 1).map(|t| &t.kind), Some(TokenKind::Sym("("))) => {
                     let k = self.text_pick(c)?;
                     env.contents.insert(name.clone(), k);
                 }
-                Some(TokenKind::Id(x)) if self.scopes.iter().any(|e| e.strings.contains_key(x)) => {
-                    let from_outside = self.scopes.iter().rev().find(|e| e.strings.contains_key(x)).unwrap();
+                Some(TokenKind::Id(x)) if self.visible(x).any(|e| e.strings.contains_key(x)) => {
+                    let from_outside = self.visible(x).find(|e| e.strings.contains_key(x)).unwrap();
                     env.strings.insert(name.clone(), from_outside.strings[x].clone());
                     if let Some(k) = from_outside.contents.get(x) {
                         env.contents.insert(name.clone(), k.clone());
                     }
+                    c.i += 1;
+                }
+                Some(TokenKind::Id(x)) if self.live_text(x).is_some() => {
+                    env.alias.insert(name.clone(), self.global(x));
                     c.i += 1;
                 }
                 _ => return Err(expected(c, "a text: quoted, the name of a live text, or pick(…)")),
@@ -8199,7 +8284,7 @@ impl<'a> Compiler<'a> {
             Some(TokenKind::Id(x)) if x == "rgb" && matches!(c.tokens.get(c.i + 1).map(|y| &y.kind), Some(TokenKind::Sym("("))) => {
                 env.colors.insert(p.clone(), self.color(c)?);
             }
-            Some(TokenKind::Id(x)) if alone && (self.colors.contains_key(&self.colored(x)) || self.scopes.iter().any(|e| e.colors.contains_key(x))) => {
+            Some(TokenKind::Id(x)) if alone && (self.visible(x).any(|e| e.colors.contains_key(x)) || self.colors.contains_key(&self.colored(x)) && !self.a_value(x)) => {
                 env.colors.insert(p.clone(), self.color(c)?);
                 let said = self.take_alpha();
                 if !opaque(&said) {
@@ -8207,7 +8292,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             // A record of a model —the one from a `for`, or `rows.3`—: inside, `p.label` is its field.
-            Some(TokenKind::Id(x)) if alone && self.row(x).is_some() => {
+            Some(TokenKind::Id(x)) if alone && !self.a_value(x) && !self.visible(x).any(|e| e.strings.contains_key(x)) && self.row(x).is_some() => {
                 let (row, index) = self.row(x).unwrap();
                 env.alias.insert(p.clone(), row);
                 env.with_parts.insert(p.clone());
@@ -8215,12 +8300,12 @@ impl<'a> Compiler<'a> {
                 c.i += 1;
             }
             // The name of a text, an image or a gesture: the parameter is another name for it.
-            Some(TokenKind::Id(x)) if alone && { let g = self.global(x); self.texts.contains_key(&g) || self.images.contains_key(&g) || self.gestures.contains_key(&g) || self.signals.contains_key(&g) } => {
+            Some(TokenKind::Id(x)) if alone && !self.a_value(x) && !self.visible(x).any(|e| e.strings.contains_key(x)) && { let g = self.global(x); self.texts.contains_key(&g) || self.images.contains_key(&g) || self.gestures.contains_key(&g) || self.signals.contains_key(&g) } => {
                 env.alias.insert(p.clone(), self.global(x));
                 c.i += 1;
             }
-            Some(TokenKind::Id(x)) if alone && self.scopes.iter().any(|e| e.strings.contains_key(x)) => {
-                let from_outside = self.scopes.iter().rev().find(|e| e.strings.contains_key(x)).unwrap();
+            Some(TokenKind::Id(x)) if alone && self.visible(x).any(|e| e.strings.contains_key(x)) => {
+                let from_outside = self.visible(x).find(|e| e.strings.contains_key(x)).unwrap();
                 env.strings.insert(p.clone(), from_outside.strings[x].clone());
                 if let Some(k) = from_outside.contents.get(x) {
                     env.contents.insert(p.clone(), k.clone());
@@ -8325,7 +8410,18 @@ impl<'a> Compiler<'a> {
                 return Err(CompileError::at(n.line, n.col, format!("'{name}' is missing '{}'{what}: it is {name}({})", p.name, signature())));
             };
             let mut d = Cur::new(tokens, n.line, n.col);
-            self.argument(&name, p, &mut d, &mut env)?;
+            // It is the component's own writing, so it is read as from inside it: with the
+            // parameters it already has, then its library's names (and, if not `strict`, its user's).
+            let component = &self.components[&name];
+            let file = component.node.line / super::PER_FILE;
+            let mut inside = env.clone();
+            inside.instance = Some((name.clone(), n.line));
+            inside.strict = component.strict;
+            inside.library = Some(file).filter(|k| *k > 0);
+            self.scopes.push(Rc::new(inside));
+            let read = self.argument(&name, p, &mut d, &mut env);
+            self.scopes.pop();
+            read?;
             d.expect_end()?;
         }
         c.expect_end()?;
@@ -8574,7 +8670,8 @@ impl<'a> Compiler<'a> {
         c.expect_sym("=")?;
         // A `let` of the turn or the block it is in (not the scene's): each
         // link takes its place there, and what comes after reads that one.
-        let local = self.scopes.iter().rposition(|e| e.exprs.contains_key(&name)).filter(|k| !self.scopes[*k].folds);
+        let from = self.visible_from(&name, false);
+        let local = self.scopes[from..].iter().rposition(|e| e.exprs.contains_key(&name)).map(|k| from + k).filter(|k| !self.scopes[*k].folds);
         let k = match local {
             Some(k) => k,
             None => {

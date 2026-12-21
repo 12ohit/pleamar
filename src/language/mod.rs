@@ -89,6 +89,9 @@ struct Reader {
     strict: Vec<usize>,
     /// Each library: its file number, its name, and its logic if it has a `.luau` next to it.
     libraries: Vec<compiler::Library>,
+    /// Who imports whom, and what each library declares with no `Name.` in front.
+    imports: Vec<(PathBuf, PathBuf)>,
+    declared: Vec<(PathBuf, Vec<String>)>,
     /// What an editor has open and has not saved yet: it wins over the disk.
     unsaved: Vec<(PathBuf, String)>,
     /// The name each library was imported with, `as menu`, if any.
@@ -130,6 +133,24 @@ impl Reader {
         }
         // Every file says which version it needs, a library too.
         check_version(tree::parse(&tokens).map_err(|f| if f.line < PER_FILE { here(f) } else { f })?)
+    }
+
+    /// Each library is given the names it declares and those of what it imports, however
+    /// far down (`Library::names`).
+    fn give_names(&mut self) {
+        for library in &mut self.libraries {
+            let mut reached = vec![self.files[library.file].0.clone()];
+            let mut k = 0;
+            while k < reached.len() {
+                for (by, what) in &self.imports {
+                    if *by == reached[k] && !reached.contains(what) {
+                        reached.push(what.clone());
+                    }
+                }
+                k += 1;
+            }
+            library.names = self.declared.iter().filter(|(file, _)| reached.contains(file)).flat_map(|(_, names)| names.iter().cloned()).collect();
+        }
     }
 
     /// `include "pages/wifi.plm"`: a piece of the scene kept in a file of its
@@ -352,6 +373,9 @@ impl Reader {
                     libs.push(target.clone());
                 }
             }
+            if let Some(by) = self.open_stack.last() {
+                self.imports.push((by.clone(), target.clone()));
+            }
             if self.files.iter().any(|(r, _)| r == &target) {
                 continue;
             }
@@ -379,7 +403,8 @@ impl Reader {
                 return Err(CompileError::at(b.line, b.col, "this library is missing its name: `library Name { … }`"));
             };
             let logic = target.with_extension("luau");
-            self.libraries.push(compiler::Library { file: number, name: library_name.clone(), logic: inputs::is_file(&logic).then_some(logic) });
+            self.declared.push((target.clone(), bare_names(b.body.as_deref().unwrap_or(&[]))));
+            self.libraries.push(compiler::Library { file: number, name: library_name.clone(), logic: inputs::is_file(&logic).then_some(logic), names: Default::default() });
             // `library Menu strict { … }`: its components only read what they ask for.
             match b.head.get(2).map(|f| &f.kind) {
                 None => {}
@@ -858,6 +883,7 @@ fn load_entries(path: &str, unsaved: Vec<(PathBuf, String)>) -> Result<(Reader, 
         let mut brought = Vec::new();
         let mut rest = l.resolve_imports(&main, entries, &mut brought).map_err(|f| vec![f])?;
         l.settle_uses().map_err(|f| vec![f])?;
+        l.give_names();
         // What is imported goes before the scene's own, as if it were written there.
         // And the scenes it brings in, after its own (each on surfaces of its own).
         if let [tree::Entry::Node(scene)] = rest.as_mut_slice() {
@@ -915,6 +941,36 @@ pub fn could_be_declared(path: &str, name: &str) -> bool {
         })
     }
     walk(&rest, base)
+}
+
+/// What a library's body declares that goes by its bare name: its `let`s, its springs and
+/// the values of its enums. (The rest of what it declares goes as `Library.name`.)
+fn bare_names(body: &[tree::Entry]) -> Vec<String> {
+    use tokens::TokenKind;
+    let mut names = Vec::new();
+    for e in body {
+        let tree::Entry::Node(n) = e else { continue };
+        match n.head.first().map(|t| &t.kind) {
+            Some(TokenKind::Id(w)) if w == "let" || w == "spring" => {
+                if let Some(TokenKind::Id(name)) = n.head.get(1).map(|t| &t.kind) {
+                    names.push(name.clone());
+                }
+            }
+            // `fact mode: calm | critical`: each word beside a `|` is a value.
+            Some(TokenKind::Id(w)) if w == "fact" => {
+                let bar = |k: usize| matches!(n.head.get(k).map(|t| &t.kind), Some(TokenKind::Sym("|")));
+                for (k, t) in n.head.iter().enumerate() {
+                    if let TokenKind::Id(value) = &t.kind {
+                        if k > 0 && (bar(k - 1) || bar(k + 1)) {
+                            names.push(value.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 /// The name a statement declares, if it declares one, for `declares_anywhere`. Generous on
@@ -1022,6 +1078,195 @@ mod tests {
             }
         }
         props
+    }
+
+    /// What each text of a scene says as it opens, its files written in a folder of its own.
+    fn said(tag: &str, files: &[(&str, &str)]) -> Result<Vec<String>, String> {
+        use crate::scene::{Content, Instr, Piece};
+        let d = std::env::temp_dir().join(format!("pleamar-names-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for (name, source) in files {
+            std::fs::write(d.join(name), source).unwrap();
+        }
+        let read = super::read_file(d.join(files[0].0).to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+        let (scene, _) = read?;
+        let props = settled(&scene, &scene.facts.iter().map(|f| f.1).collect::<Vec<_>>());
+        let facts: Vec<f32> = scene.facts.iter().map(|f| f.1).collect();
+        let c = Ctx { props: &props, facts: &facts, seen: None };
+        fn words(pieces: &[Piece], c: Ctx) -> String {
+            pieces.iter().map(|p| match p {
+                Piece::Literal(t) => t.clone(),
+                Piece::Number(e, _) => format!("{}", e.eval(c)),
+                Piece::Span(inside) => words(inside, c),
+                other => format!("{other:?}"),
+            }).collect()
+        }
+        Ok(scene.instrs.iter().filter_map(|i| match i {
+            Instr::Text { content, .. } => Some(match &**content {
+                Content::Literal(t) => t.clone(),
+                Content::Template(pieces) => words(pieces, Ctx { ..c }),
+                other => format!("{other:?}"),
+            }),
+            _ => None,
+        }).collect())
+    }
+
+    const KIT: &str = "library Kit strict {
+    component Child() {
+        prop level = 1
+        text \"strict={level}\" { at: 10, 10 }
+    }
+    component Reader() { text \"reader={level}\" { at: 10, 10 } }
+    component Fallback(shown = level) { text \"fallback={shown}\" { at: 10, 10 } }
+}
+";
+
+    fn with_kit(tag: &str, body: &str) -> Result<Vec<String>, String> {
+        let scene = format!("import \"kit.plm\"\nscene Strict {{\n    surface {{ size: 300, 60 }}\n{body}\n}}\n");
+        said(tag, &[("s.plm", &scene), ("kit.plm", KIT)])
+    }
+
+    /// Issue 199: what a component declares comes before what its caller calls the same.
+    #[test]
+    fn a_components_own_prop_comes_before_its_callers_names() {
+        let scene = "scene Own {
+    surface { size: 300, 60 }
+    component Child() {
+        prop level = 1
+        text \"own={level}\" { at: 10, 20 }
+    }
+    component Parent(level: number) { Child() }
+    component Holder() {
+        let level = 50
+        Child()
+    }
+    Parent(99)
+    Holder()
+}
+";
+        assert_eq!(said("own", &[("s.plm", scene)]).unwrap(), ["own=1", "own=1"]);
+    }
+
+    /// Issue 199: a `strict` component never reads its caller's names.
+    #[test]
+    fn a_strict_component_reads_nothing_of_its_callers() {
+        assert_eq!(with_kit("strict", "component Parent(level: number) { Child() }\nParent(99)").unwrap(), ["strict=1"]);
+        for (tag, body) in [
+            ("reader", "component Parent(level: number) { Reader() }\nParent(99)"),
+            ("alone", "Reader()"),
+            ("default", "component Parent(level: number) { Fallback() }\nParent(99)"),
+            ("through", "component Parent(level: number) { Middle() }\ncomponent Middle() { Reader() }\nParent(99)"),
+        ] {
+            let e = with_kit(tag, body).unwrap_err();
+            assert!(e.contains("there is nothing called 'level'"), "{tag}: {e}");
+        }
+        // The scene's, without asking, is the error it already was.
+        let e = with_kit("snoops", "fact level = 3\ncomponent Parent(level: number) { Reader() }\nParent(99)").unwrap_err();
+        assert!(e.contains("reads 'level', which is the scene's, without asking"), "{e}");
+    }
+
+    /// Issue 199: a library's own `fact`, `prop`, `let` and colour come before the caller's
+    /// names, and so does what it imports.
+    #[test]
+    fn a_librarys_names_come_before_the_callers() {
+        let base = "library Base {\n    let deep = 4\n}\n";
+        for strict in ["", " strict"] {
+            let lib = format!("import \"base.plm\"
+library Own{strict} {{
+    fact now = 1
+    prop high = 2
+    let wide = 3
+    let ink = #112233
+    component A() {{ text \"{{now}} {{high}} {{wide}} {{deep}}\" {{ at: 10, 10; color: ink }} }}
+}}
+");
+            let scene = "import \"own.plm\"
+scene S {
+    surface { size: 300, 60 }
+    component P(now: number, high: number, wide: number, deep: number, ink: text) { A() }
+    P(77, 77, 77, 77, \"no colour\")
+}
+";
+            assert_eq!(said(&format!("lib{}", strict.len()), &[("s.plm", scene), ("own.plm", &lib), ("base.plm", base)]).unwrap(), ["1 2 3 4"]);
+        }
+    }
+
+    /// A component that is not `strict` reads its caller's name, before the scene's, when it
+    /// has none of its own.
+    #[test]
+    fn a_component_with_no_name_of_its_own_reads_its_callers() {
+        let lib = "library Loose {\n    component Read() { text \"{level} {mood}\" { at: 10, 10 } }\n}\n";
+        let scene = "import \"loose.plm\"
+scene S {
+    surface { size: 300, 60 }
+    fact level = 5
+    fact mood = 6
+    component Child() { text \"{level} {mood}\" { at: 10, 10 } }
+    component Parent(level: number) { Child(); Read() }
+    component Proud() {
+        prop mood = 8
+        Parent(99)
+    }
+    component Deep(n: number = level) { text \"{n}\" { at: 10, 10 } }
+    component Asks(level: number) { Deep() }
+    component Own(level: number, twice: number = level * 2) { text \"{twice}\" { at: 10, 10 } }
+    Parent(99)
+    Proud()
+    Child()
+    Asks(9)
+    Own(21)
+}
+";
+        assert_eq!(said("loose", &[("s.plm", scene), ("loose.plm", lib)]).unwrap(), ["99 6", "99 6", "99 8", "99 8", "5 6", "9", "42"]);
+    }
+
+    /// Its parameters come before what is outside also where a name is taken as a text: in a
+    /// hole, as a text, and passed on to another component.
+    #[test]
+    fn a_components_values_come_before_the_texts_outside() {
+        let scene = "scene S {
+    surface { size: 300, 60 }
+    text n = \"outside\"
+    text title = \"outside\"
+    component Show(shown) { text \"{shown}\" { at: 10, 10 } }
+    component Text(shown: text) { text shown { at: 10, 10 } }
+    component Number(n: number) { text \"{n}\" { at: 10, 10 }; Show(n) }
+    component Words(title: text) { Text(title); Show(title) }
+    Number(7)
+    Words(\"mine\")
+}
+";
+        assert_eq!(said("texts", &[("s.plm", scene)]).unwrap(), ["7", "7", "mine", "mine"]);
+    }
+
+    /// A parameter is a value: a rule that writes a fact of that name writes its user's, if the
+    /// component is not `strict`, and is refused if it is.
+    #[test]
+    fn a_parameter_is_no_fact_to_write() {
+        let loose = "scene S {
+    surface { size: 300, 60 }
+    fact more = 0
+    component Card(more) {
+        zone box z { from: 0, 0; size: 10, 10 }
+        on press z { toggle more }
+        text \"{more}\" { at: 10, 10 }
+    }
+    Card(more: 5)
+}
+";
+        assert_eq!(said("write", &[("s.plm", loose)]).unwrap(), ["5"]);
+        let lib = "library Shut strict {
+    component Card(more) {
+        zone box z { from: 0, 0; size: 10, 10 }
+        on press z { toggle more }
+    }
+}
+";
+        let scene = "import \"shut.plm\"\nscene S {\n    surface { size: 300, 60 }\n    fact more = 0\n    Card(more: 5)\n}\n";
+        let e = said("shut", &[("s.plm", scene), ("shut.plm", lib)]).unwrap_err();
+        assert!(e.contains("reads 'more', which is the scene's, without asking"), "{e}");
     }
 
     /// Language 0.11: `import "lib:name/file"` from a `lib/` next to the scene, with its logic,
