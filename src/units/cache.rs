@@ -243,6 +243,7 @@ impl UnitCache {
 
     fn load_keyed(&self, path: &Path, component: Option<&str>, key: Option<UnitKey>, compile: impl FnOnce(&Path, Option<&str>) -> Result<UnitProto, String>) -> Result<(Arc<UnitProto>, Came), String> {
         let Some(base) = key else {
+            let _purging = crate::alloc_report::PurgeAtOnce::new();
             return compile(path, component).map(|mut u| {
                 fill_assets(&mut u);
                 (Arc::new(u), Came::Compiled)
@@ -263,6 +264,7 @@ impl UnitCache {
             Some(u) => (u, Came::Disk),
             None => {
                 let t0 = std::time::Instant::now();
+                let _purging = crate::alloc_report::PurgeAtOnce::new();
                 let mut u = compile(path, component)?;
                 fill_assets(&mut u);
                 u.files_key = Some(base);

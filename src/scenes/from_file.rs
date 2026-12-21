@@ -472,10 +472,13 @@ fn read_on_scenes_thread(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>),
                 (e, files)
             })
         };
+        // (Let go before the `collect` below: see `PurgeAtOnce`.)
+        let purging = crate::alloc_report::PurgeAtOnce::new();
         let r = match &heap {
             Some(h) => h.within(read),
             None => read(),
         };
+        drop(purging);
         if let Some(h) = heap {
             match r.as_ref().ok().and_then(|(e, _)| heap_key(e)) {
                 Some(k) => {

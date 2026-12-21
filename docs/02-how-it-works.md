@@ -190,8 +190,7 @@ A round of a big scene costs what changed in it, not how big it is. Each result 
 
 If no property is moving and no behavior is alive, the renderer does not paint: it waits for a message, for a delay to come due, or for the next blink. Zero frames.
 
-**Memory goes back once the window is quiet** (`alloc_report::IdlePurge`). The heap (mimalloc) gives freed pages back to the system only when something allocates again, so a window that stopped after a start or a scroll kept tens of MB it was not using. After 1.5 s with no input and nothing moving (a frame on its own, a clock's tick, is not moving) the render collects the heap, and glibc's (`malloc_trim`, the card's driver frees through it). What never stops moving does not put it off: then it is 5 s after the person stopped. Once per busy stretch, never twice within 10 s. `PLEAMAR_IDLE_PURGE` is the quiet time in ms (`off` never). With `PLEAMAR_MEMORY=1`, what is resident before and after is said, with what wgpu's allocator holds on the card; `PLEAMAR_MEMORY_EVERY=s` says both every `s` seconds.
-
+**What a compile frees goes back at once** (`alloc_report::PurgeAtOnce`). The heap (mimalloc) waits a second before giving freed memory back to the system, and what is taken again within that second stays resident under whatever is made in it: a scene's reading frees many times what it keeps, so ola's window held 24–46 MB that nothing could give back later. While a scene or a unit is compiled the wait is zero; the rest of the time it is as it was, because at once all the time costs four times the page faults while the window is busy. `PLEAMAR_PURGE_COMPILING=off` leaves the wait as it is. With `PLEAMAR_MEMORY=1`, what wgpu's allocator holds on the card is said beside the heap; `PLEAMAR_MEMORY_EVERY=s` says both every `s` seconds.
 
 ## How it is tested
 
