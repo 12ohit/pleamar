@@ -3211,7 +3211,7 @@ mod tests {
                 "local ok, e = pcall(function() text[\"{other}.got\"] = \"mine\" end)\n",
                 "text.peek = tostring(fact[\"{other}.n\"]) .. \" \" .. tostring(text[\"{other}.got\"]) .. \" \" .. tostring(text.title) .. \" \" .. tostring(ok)\n",
                 "on(\"fact:{other}.n\", function() text.seen = \"heard the other\" end)\n",
-            ), name = name, other = if name == "PieceA" {{ "PieceB" }} else {{ "PieceA" }})).unwrap();
+            ), name = name, other = if name == "PieceA" { "PieceB" } else { "PieceA" })).unwrap();
         }
         let scene = dir.join("owner.plm");
         std::fs::write(&scene, "import \"lib/PieceA.plm\"\nimport \"lib/PieceB.plm\"\nscene Owner {\n    surface { size: 10, 10 }\n    text title = \"scene's\"\n    text told = \"\"\n    translations es { \"Hello\" = \"Hola\" }\n}\n").unwrap();
