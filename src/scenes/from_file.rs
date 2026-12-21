@@ -1370,7 +1370,7 @@ pub static RELOAD_SEEN: std::sync::Mutex<Option<std::time::Instant>> = std::sync
 
 /// What the logic is told when the scene it runs with has been reloaded.
 pub fn new_scene(e: &Scene) -> Event {
-    Event::NewScene(e.facts.clone(), e.texts.clone(), e.permissions.clone(), e.models.clone(), e.types.clone(), e.plugins.clone(), e.signals.iter().map(|s| s.0).collect(), e.services.clone(), e.translations.clone())
+    Event::NewScene(e.facts.clone(), e.texts.clone(), e.permissions.clone(), std::sync::Arc::new(e.models.clone()), e.types.clone(), e.plugins.clone(), e.signals.iter().map(|s| s.0).collect(), std::sync::Arc::new(e.services.clone()), std::sync::Arc::new(e.translations.clone()))
 }
 
 fn modified(file: &std::path::Path) -> Option<std::time::SystemTime> {

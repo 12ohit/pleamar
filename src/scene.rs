@@ -5230,7 +5230,9 @@ pub enum Event {
     /// what they had running.
     ReloadLogicOf(std::sync::Arc<[std::path::PathBuf]>),
     /// The scene has been reloaded: these are now its facts and its texts.
-    NewScene(Vec<(&'static str, f32)>, Vec<(&'static str, String)>, Permissions, Vec<Model>, Vec<(String, FactType)>, Vec<Plugin>, Vec<&'static str>, Vec<Service>, Translations),
+    /// (The models, services and translations are read and never changed: one copy, shared by
+    /// the scene's logic and every plugin's.)
+    NewScene(Vec<(&'static str, f32)>, Vec<(&'static str, String)>, Permissions, std::sync::Arc<Vec<Model>>, Vec<(String, FactType)>, Vec<Plugin>, Vec<&'static str>, std::sync::Arc<Vec<Service>>, std::sync::Arc<Translations>),
     /// Start a selected mount’s plugins with the live interface snapshot.
     MountPlugins(Box<Event>),
     /// A layer has changed hands: (layer, who wins now).
