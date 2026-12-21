@@ -448,7 +448,7 @@ impl<'a> Compiler<'a> {
             brought, scenes, libraries, props, instrs, behaviors, prop_aliases, zones, sources, zblocks, hints, zone_springs, nest: _, texts, images, fonts, facts,
             signals, layers, gestures, pose, postures, rules, surfaces, attachments, shaders, blur: _, blur_values, lens_image: _, lens_image_while: _, lens_every: _,
             lens_hold_while: _, keyboard_while: _, permissions: _, popups, models, types, locale: _, translations, text_versions, plugins, services, spans, copy_rules,
-            pages, twin_of, wants_cursor: _, shader_clock: _, clock: _, rows: _, lazy: _, origin: _, live: _,
+            pages, twin_of, wants_cursor: _, shader_clock: _, clock: _, rows: _, lazy: _, origin: _, ready: _, live: _,
         } = &self.e;
         let others = vec![
             brought.len(), scenes.len(), libraries.len(), zones.len(), sources.len(), hints.len(), zone_springs.len(), fonts.len(), signals.len(), layers.len(),

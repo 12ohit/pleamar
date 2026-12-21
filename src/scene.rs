@@ -4365,6 +4365,11 @@ pub struct Scene {
     /// (`scenes::from_file`). None for a scene not read from a file.
     #[serde(skip)]
     pub origin: Option<Box<crate::language::inputs::Origin>>,
+    /// What the render works out of a scene in its first round, worked out where it was read
+    /// (`render::ready_up`) so that putting a scene in place of another holds the render less.
+    /// The render takes it when the scene arrives; None is worked out there.
+    #[serde(skip)]
+    pub ready: Option<Box<crate::render::Ready>>,
 }
 
 /// The rows not made yet of a scene read from a file (`language::rows`).

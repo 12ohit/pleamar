@@ -631,7 +631,7 @@ pub(crate) fn prepare_deferred(scene: &mut Scene, unit: &UnitProto, slot: &LazyS
 }
 
 /// The bare names of what `unit` reads of its host's shared names (`shared.NAME` in its `ext_*`).
-pub fn shared_read(unit: &UnitProto) -> std::collections::HashSet<&str> {
+pub fn shared_read(unit: &UnitProto) -> crate::names::NameSet<&str> {
     let p = &unit.proto;
     let names = p.ext_props.iter().map(|x| x.1.as_str()).chain(p.ext_facts.iter().map(|x| x.1.as_str())).chain(p.ext_texts.iter().map(|x| x.1.as_str()));
     let names = names.chain(p.ext_images.iter().map(|x| x.1.as_str())).chain(unit.ext_signals.iter().map(|x| x.1.as_str()));
@@ -639,7 +639,7 @@ pub fn shared_read(unit: &UnitProto) -> std::collections::HashSet<&str> {
 }
 
 /// The entries of a shared list that `reads` names, in its order.
-pub fn only_read<T: Copy>(list: &[(String, T)], reads: &std::collections::HashSet<&str>) -> Vec<(String, T)> {
+pub fn only_read<T: Copy>(list: &[(String, T)], reads: &crate::names::NameSet<&str>) -> Vec<(String, T)> {
     list.iter().filter(|(n, _)| reads.contains(n.as_str())).cloned().collect()
 }
 

@@ -518,6 +518,7 @@ fn prepare_on_scenes_thread(e: Scene) -> Scene {
         }
         drop(heaps);
         carry_if_kept(&mut e);
+        crate::render::ready_up(&mut e);
         e
     })
 }
@@ -544,6 +545,16 @@ fn drop_scene(e: Scene) {
 /// the render, which does not wait for it.
 pub fn let_go(scene: Scene) {
     later_on_scenes_thread(move || keep(scene));
+}
+
+/// `let_go`, of one that was on screen: first back to how it was read, without the branches
+/// stamped while it showed (`lazy::back_to_base`), there too: a chat's thousands took the render
+/// tens of milliseconds in the very frame that put the next scene in place.
+pub fn let_go_shown(mut scene: Scene) {
+    later_on_scenes_thread(move || {
+        crate::lazy::back_to_base(&mut scene);
+        keep(scene);
+    });
 }
 
 /// Threads that own pages a scene let go of may hold some of its blocks (the render's own
@@ -1132,9 +1143,11 @@ fn read_again(path: String, what: &'static str, said: Vec<String>, to_render: Se
                 Ok((mut e, _)) => {
                     e.rows.grown = true;
                     println!("rows   · {what} ({}): read again in {:.0} ms", said.join(", "), t0.elapsed().as_secs_f32() * 1000.0);
-                    let _ = to_logic.send(new_scene(&e));
+                    let told = new_scene(&e);
                     let e = prepare_on_scenes_thread(e);
+                    // The scene first: what the logic writes of its new names reaches a render that has them.
                     let _ = to_render.send(ToRender::Scene(e));
+                    let _ = to_logic.send(told);
                     busy_now();
                 }
                 Err(m) => eprintln!("rows   · the scene could not be read again ({what}: {}):\n{m}", said.join(", ")),
@@ -1649,7 +1662,9 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                         // It may import other things now.
                         watched = files;
                         let _ = to_render.send(ToRender::ReloadError(None));
-                        let _ = to_the_logic.send(new_scene(&e));
+                        // Told after the scene is sent (below): until then the old scene is the one
+                        // on screen, and what the logic wrote of the new one's names was lost there.
+                        let told = new_scene(&e);
                         // What the render would work out when it arrives, worked out here instead
                         // (or put in place again, for a scene given back).
                         let t1 = std::time::Instant::now();
@@ -1662,6 +1677,7 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                         if to_render.send(ToRender::Scene(e)).is_err() {
                             return;
                         }
+                        let _ = to_the_logic.send(told);
                     }
                     Err(m) => {
                         eprintln!("reload · the scene stays as it was:\n{m}");
@@ -2823,7 +2839,7 @@ scene Headed {
             Ok(crate::scene::ToRender::Scene(e)) => e,
             _ => panic!("no scene with more rows came"),
         };
-        assert!(matches!(logic.try_recv(), Ok(crate::scene::Event::NewScene(..))));
+        assert!(matches!(logic.recv_timeout(std::time::Duration::from_secs(5)), Ok(crate::scene::Event::NewScene(..))));
         let made = |asked: &str| grown.rows.cut.iter().find(|r| r.asked == asked).map(|r| r.made);
         assert_eq!(made("said"), Some(crate::language::rows::FIRST));
         assert_eq!(made("said.*.opts"), Some(crate::language::rows::grown_inner(inner, 7, 12)));
@@ -2862,7 +2878,7 @@ scene Headed {
             Ok(crate::scene::ToRender::Scene(e)) => e,
             _ => panic!("no scene with more rows came"),
         };
-        assert!(matches!(logic.try_recv(), Ok(crate::scene::Event::NewScene(..))));
+        assert!(matches!(logic.recv_timeout(std::time::Duration::from_secs(5)), Ok(crate::scene::Event::NewScene(..))));
         assert!(grown.rows.grown);
         let made: Vec<(&str, usize)> = grown.rows.cut.iter().map(|r| (r.model.as_str(), r.made)).collect();
         // `said` (100 records) grew by a step that is most of it: all of it, so it is no longer cut.
