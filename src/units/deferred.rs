@@ -61,13 +61,6 @@ impl Loader {
         self.translations = None;
     }
 
-    /// A drawing already loaded before the scene came (`preload`): there in the frame that asks.
-    pub fn prime(&mut self, index: u32, unit: Arc<UnitProto>) {
-        if let Some(state) = self.states.get_mut(index as usize) {
-            *state = State::Ready(unit);
-        }
-    }
-
     pub fn begin_frame(&mut self) {
         self.patience = if crate::platform::film::on() { FILM_WAITS } else { FRAME_WAITS };
     }
@@ -260,34 +253,6 @@ impl Loader {
             }
         }
     }
-}
-
-/// What `preload` may add to the time a scene read again takes to be on screen.
-const PRELOAD_FOR: Duration = Duration::from_millis(600);
-
-/// The drawings of `scene`'s units among those `shown` (the ones the scene on screen has loaded),
-/// loaded here, on the thread that read the scene: by its place in `deferred_units`. Loaded after
-/// the scene arrived, as they are asked for, they came one by one over many frames, and what they
-/// draw was missing until then. In the order they were first shown —what is in sight before what is
-/// opened later—, and no longer than `PRELOAD_FOR`: the scene on screen goes on until this one is
-/// sent, and the rest are read as they are asked for. One that does not load is left to be asked
-/// for too, which says why.
-pub(crate) fn preload(scene: &Scene, shown: &[super::UnitSource]) -> Vec<(u32, Arc<UnitProto>)> {
-    let translations = (!scene.translations.is_empty()).then(|| Arc::new(scene.translations.clone()));
-    let began = Instant::now();
-    let mut out = Vec::new();
-    for s in shown {
-        if began.elapsed() >= PRELOAD_FOR {
-            break;
-        }
-        let same = |d: &DeferredUnit| s.path == d.path && s.component == d.component && s.shared == d.shared;
-        for (k, source) in scene.lazy.deferred_units.iter().enumerate().filter(|(_, d)| same(d)) {
-            if let Ok((unit, _)) = super::with_host_translations(translations.clone(), || load(source)) {
-                out.push((k as u32, unit));
-            }
-        }
-    }
-    out
 }
 
 fn load(source: &DeferredUnit) -> Result<(Arc<UnitProto>, super::cache::Came), String> {

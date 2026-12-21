@@ -495,14 +495,9 @@ fn read_on_scenes_thread(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>),
     })
 }
 
-/// The units the scene of `path` on screen has loaded so far (`deferred::preload`).
-fn shown_units(path: &str) -> Vec<crate::units::UnitSource> {
-    mounted(path).map(|m| m.sources).unwrap_or_default()
-}
-
 /// `prepare` on the scenes thread, in the scene's heap. Its prototypes cut as the first scene's
 /// are: a scene read again (a save, its rows grown) stamped every row's parts whole.
-fn prepare_on_scenes_thread(e: Scene, shown: Vec<crate::units::UnitSource>) -> Scene {
+fn prepare_on_scenes_thread(e: Scene) -> Scene {
     on_scenes_thread(move || {
         let mut e = e;
         let key = heap_key(&e);
@@ -520,7 +515,7 @@ fn prepare_on_scenes_thread(e: Scene, shown: Vec<crate::units::UnitSource>) -> S
         }
         drop(heaps);
         carry_if_kept(&mut e);
-        crate::render::ready_up(&mut e, &shown);
+        crate::render::ready_up(&mut e);
         e
     })
 }
@@ -1146,7 +1141,7 @@ fn read_again(path: String, what: &'static str, said: Vec<String>, to_render: Se
                     e.rows.grown = true;
                     println!("rows   · {what} ({}): read again in {:.0} ms", said.join(", "), t0.elapsed().as_secs_f32() * 1000.0);
                     let told = new_scene(&e);
-                    let e = prepare_on_scenes_thread(e, shown_units(&path));
+                    let e = prepare_on_scenes_thread(e);
                     // The scene first: what the logic writes of its new names reaches a render that has them.
                     let _ = to_render.send(ToRender::Scene(e));
                     let _ = to_logic.send(told);
@@ -1651,7 +1646,6 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                 stale_in_a_row = 0;
                 match read {
                     Ok((e, files)) => {
-                        let shown = shown_units(&path);
                         note_plugins(&path, &e);
                         println!(
                             "reload · {path} {} in {:.1} ms{}",
@@ -1671,7 +1665,7 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                         // What the render would work out when it arrives, worked out here instead
                         // (or put in place again, for a scene given back).
                         let t1 = std::time::Instant::now();
-                        let e = prepare_on_scenes_thread(e, shown);
+                        let e = prepare_on_scenes_thread(e);
                         if crate::gpu::timing_enabled() {
                             println!("timing · reload: who reads what worked out in {:.0} ms", t1.elapsed().as_secs_f32() * 1000.0);
                         }
@@ -2571,7 +2565,7 @@ scene Headed {
     #[test]
     fn a_kept_scene_weighs_what_it_holds() {
         let (e, _) = super::read_on_scenes_thread("tests/styles-kept-once.plm").unwrap();
-        let mut e = super::prepare_on_scenes_thread(e, Vec::new());
+        let mut e = super::prepare_on_scenes_thread(e);
         let lists = std::mem::size_of_val(&e.instrs[..]) + std::mem::size_of_val(&e.zones[..]);
         let weight = super::scene_bytes(&e);
         assert!(weight > lists, "{weight} bytes, and two of its lists are {lists}");

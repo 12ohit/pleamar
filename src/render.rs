@@ -1304,12 +1304,12 @@ pub fn run(
                 }
                 ToRender::Scene(mut fresh) => {
                     *crate::scene::LOGIC_HEARS.lock().unwrap() = fresh.signals.iter().filter(|s| s.1).map(|s| s.0).collect();
-                    let Ready { names: fresh_names, props: fresh_props, doubled_props, doubled_facts, said_facts: said, units: ready_units } = match fresh.ready.take() {
+                    let Ready { names: fresh_names, props: fresh_props, doubled_props, doubled_facts, said_facts: said } = match fresh.ready.take() {
                         Some(ready) => *ready,
                         None => {
                             let mut names = NameIndex::default();
                             names.fresh(&fresh);
-                            ready_of(&fresh, names, Vec::new())
+                            ready_of(&fresh, names)
                         }
                     };
                     *crate::scene::SAID_FACTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = said;
@@ -1604,9 +1604,6 @@ pub fn run(
                         lazy_rt.ahead.settle();
                     }
                     unit_loader.reset(scene.lazy.deferred_units.len());
-                    for (k, unit) in ready_units {
-                        unit_loader.prime(k, unit);
-                    }
                     idle_paced = IdlePaced::default();
                     z_memo = None;
                     window_instrs = Placed::default();
@@ -10734,8 +10731,6 @@ pub struct Ready {
     doubled_props: Vec<(usize, usize)>,
     doubled_facts: Vec<(usize, usize)>,
     said_facts: SaidFacts,
-    /// The units the scene on screen had loaded, loaded again for this one (`deferred::preload`).
-    units: Vec<(u32, std::sync::Arc<crate::units::UnitProto>)>,
 }
 
 type SaidFacts = Vec<(&'static str, Option<crate::scene::FactType>)>;
@@ -10756,22 +10751,21 @@ fn said_facts(scene: &Scene) -> SaidFacts {
 /// Works out, on the thread that read the scene, what the render would work out of it in its
 /// first round: its names (the render's and the units'). It is for the scene as it is: a list
 /// of it that moves after (a scene kept and made exact) is indexed again where it is used.
-pub fn ready_up(scene: &mut Scene, shown: &[crate::units::UnitSource]) {
-    let units = crate::units::deferred::preload(scene, shown);
+pub fn ready_up(scene: &mut Scene) {
     if !scene.lazy.deferred_units.is_empty() {
         let Scene { lazy, facts, texts, props, signals, .. } = scene;
         lazy.names.update(facts, texts, props, signals);
     }
     let mut names = NameIndex::default();
     names.fresh(scene);
-    scene.ready = Some(Box::new(ready_of(scene, names, units)));
+    scene.ready = Some(Box::new(ready_of(scene, names)));
 }
 
-fn ready_of(scene: &Scene, names: NameIndex, units: Vec<(u32, std::sync::Arc<crate::units::UnitProto>)>) -> Ready {
+fn ready_of(scene: &Scene, names: NameIndex) -> Ready {
     let props: NameMap<&'static str, usize> = scene.props.iter().enumerate().map(|(k, p)| (p.0, k)).collect();
     let doubled_props = doubled(scene.props.len(), |k| scene.props[k].0, &props);
     let doubled_facts = doubled(scene.facts.len(), |k| scene.facts[k].0, &names.facts);
-    Ready { names, props, doubled_props, doubled_facts, said_facts: said_facts(scene), units }
+    Ready { names, props, doubled_props, doubled_facts, said_facts: said_facts(scene) }
 }
 
 /// The places of a name that has more than one, as (another place, the one `named` has): a scene
