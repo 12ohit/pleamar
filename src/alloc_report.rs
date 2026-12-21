@@ -374,6 +374,222 @@ pub fn peak_take() -> Option<usize> {
     None
 }
 
+/// Memory given back to the system once a window goes quiet. mimalloc keeps what is freed for
+/// a while and gives it back only when something allocates again: a window that stops after a
+/// busy stretch (a start, a scroll, a reading) kept tens of MB it was not using. The render
+/// tells it what happens (`frame`, `input`, `freed`), waits for `deadline` as one more
+/// appointment of its rest, and calls `run` when it comes and after painting.
+///
+/// Owed after the person does something, after something starts moving and at the start; due
+/// after `PLEAMAR_IDLE_PURGE` milliseconds (1500; `off` or `0`: never) with no input and nothing
+/// moving. A frame on its own (a clock's tick, a caret's blink) is not moving: a bar that shows
+/// the seconds is quiet between them. What never stops moving (a spinner, a figure that
+/// breathes) does not put it off for ever: it is given back `ANYWAY` after it was owed, once,
+/// and the motion going on does not owe it again. Never twice within `APART`.
+pub struct IdlePurge {
+    quiet: Option<std::time::Duration>,
+    last_frame: Option<std::time::Instant>,
+    /// The last frame that was part of something moving.
+    moved: std::time::Instant,
+    /// The last thing the person did.
+    acted: std::time::Instant,
+    /// Since when it is owed: the last thing that owed it.
+    armed: std::time::Instant,
+    owed: bool,
+    done: Option<std::time::Instant>,
+}
+
+/// Frames closer than this to each other are something moving.
+const MOVING: std::time::Duration = std::time::Duration::from_millis(400);
+/// What has not stopped moving after this long is not waited for.
+const ANYWAY: std::time::Duration = std::time::Duration::from_secs(5);
+/// The least between two.
+const APART: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl IdlePurge {
+    /// Owed from the start: starting allocates far more than the window then holds.
+    pub fn new(now: std::time::Instant) -> IdlePurge {
+        let asked = std::env::var("PLEAMAR_IDLE_PURGE").ok();
+        let quiet = match asked.as_deref().map(str::trim) {
+            Some("off" | "0") => None,
+            v => Some(std::time::Duration::from_millis(v.and_then(|v| v.parse().ok()).unwrap_or(1500))),
+        };
+        IdlePurge { quiet, last_frame: None, moved: now, acted: now, armed: now, owed: true, done: None }
+    }
+
+    /// A frame was painted.
+    pub fn frame(&mut self, now: std::time::Instant) {
+        if self.last_frame.replace(now).is_some_and(|at| now.saturating_duration_since(at) < MOVING) {
+            // Something that starts to move, not something that goes on moving.
+            if now.saturating_duration_since(self.moved) >= MOVING {
+                self.armed = now;
+                self.owed = true;
+            }
+            self.moved = now;
+        }
+    }
+
+    /// The person did something.
+    pub fn input(&mut self, now: std::time::Instant) {
+        self.acted = now;
+        self.armed = now;
+        self.owed = true;
+    }
+
+    /// Something big was let go while quiet (a sheet's textures): owed again.
+    pub fn freed(&mut self) {
+        self.owed = true;
+    }
+
+    /// When it is due, if it is owed.
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        let quiet = self.quiet.filter(|_| self.owed)?;
+        let still = self.acted.max(self.moved) + quiet;
+        let at = still.min(self.armed + ANYWAY.max(quiet)).max(self.acted + quiet);
+        Some(self.done.map_or(at, |d| at.max(d + APART)))
+    }
+
+    /// Gives it back if it is due by `now`; whether it did.
+    pub fn run(&mut self, now: std::time::Instant) -> bool {
+        if self.deadline().is_none_or(|at| at > now) {
+            return false;
+        }
+        self.owed = false;
+        self.done = Some(now);
+        // Only when said: the system's clock is not everywhere there is a window.
+        let started = on().then(std::time::Instant::now);
+        let before = on().then(resident).flatten();
+        // The heap's alone, not `collect`: a scene may be being read meanwhile, and huge pages
+        // are its business (`huge_pages`).
+        give_back();
+        // What the C libraries (the card's driver among them) freed and glibc keeps.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: glibc's own, any thread, any time.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+        if let (Some(started), Some(before)) = (started, before) {
+            println!("memory · given back at rest in {:.1} ms\nmemory ·   before: {before}", started.elapsed().as_secs_f64() * 1000.0);
+            if let Some(after) = resident() {
+                println!("memory ·   after:  {after}");
+            }
+        }
+        true
+    }
+}
+
+/// While this lives, and only with `PLEAMAR_PURGE_COMPILING=on`, what the heap frees goes back to
+/// the system at once, not after mimalloc's wait (a second). For compiling: a reading's
+/// temporaries are many times what it makes, and memory taken again within the wait stays
+/// resident under the pages made in it, where no later collect reaches it. Off unless asked
+/// for: in ola's window it saved up to some 40 MB at rest (measured once) and cost about 2 s
+/// more of CPU each start (nearly three times the page faults). A delay said by the user
+/// (`MIMALLOC_PURGE_DELAY=-1`: never) is left as said. Not to be held across `collect`, which
+/// then would leave what was already waiting.
+#[must_use]
+pub struct PurgeAtOnce(bool);
+
+impl PurgeAtOnce {
+    pub fn new() -> PurgeAtOnce {
+        static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::asked(*ASKED.get_or_init(|| matches!(std::env::var("PLEAMAR_PURGE_COMPILING").as_deref().map(str::trim), Ok("on" | "1"))))
+    }
+
+    fn asked(on: bool) -> PurgeAtOnce {
+        #[cfg(feature = "mimalloc")]
+        if on {
+            purge::hold();
+        }
+        PurgeAtOnce(on)
+    }
+}
+
+impl Default for PurgeAtOnce {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PurgeAtOnce {
+    fn drop(&mut self) {
+        #[cfg(feature = "mimalloc")]
+        if self.0 {
+            purge::release();
+        }
+    }
+}
+
+#[cfg(feature = "mimalloc")]
+mod purge {
+    use std::ffi::{c_int, c_long};
+    use std::sync::{Mutex, PoisonError};
+
+    unsafe extern "C" {
+        fn mi_option_get(option: c_int) -> c_long;
+        fn mi_option_set(option: c_int, value: c_long);
+    }
+    /// `mi_option_purge_delay` in mimalloc's `mi_option_t` (the same in its v2 and v3).
+    const DELAY: c_int = 15;
+
+    /// How many hold it, and the delay to put back.
+    static HELD: Mutex<(usize, c_long)> = Mutex::new((0, 0));
+
+    pub fn hold() {
+        let mut h = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if h.0 == 0 {
+            // SAFETY: mimalloc's own, linked with it; an option of its, read and written whole.
+            h.1 = unsafe { mi_option_get(DELAY) };
+            if h.1 > 0 {
+                // SAFETY: as above.
+                unsafe { mi_option_set(DELAY, 0) };
+            }
+        }
+        h.0 += 1;
+    }
+
+    pub fn release() {
+        let mut h = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        h.0 -= 1;
+        if h.0 == 0 && h.1 > 0 {
+            // SAFETY: as above.
+            unsafe { mi_option_set(DELAY, h.1) };
+        }
+    }
+
+    #[cfg(test)]
+    pub fn delay() -> c_long {
+        // SAFETY: as above.
+        unsafe { mi_option_get(DELAY) }
+    }
+}
+
+/// `PLEAMAR_MEMORY_EVERY=s` (with `PLEAMAR_MEMORY`): where the memory is, said every so often,
+/// at rest too: what changes long after the last frame (a view going to sleep) is seen.
+pub struct Every(Option<(std::time::Duration, std::time::Instant)>);
+
+impl Every {
+    pub fn new(now: std::time::Instant) -> Every {
+        let s = std::env::var("PLEAMAR_MEMORY_EVERY").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s > 0.0 && on());
+        Every(s.map(std::time::Duration::from_secs_f64).map(|d| (d, now + d)))
+    }
+
+    /// When the next one is due.
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        self.0.map(|(_, at)| at)
+    }
+
+    /// Whether one is due by `now` (and the next is put down).
+    pub fn due(&mut self, now: std::time::Instant) -> bool {
+        match &mut self.0 {
+            Some((every, at)) if *at <= now => {
+                *at = now + *every;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Gives the system back what the heap holds free: after a scene is compiled (its reading's
 /// temporaries are many times the scene) and after one is let go. Without it, mimalloc keeps
 /// pages that a few live blocks pin, and ola's window kept some 150 MB of them.
@@ -554,4 +770,80 @@ fn pages() -> String {
     worst.sort_by(|x, y| y.0.cmp(&x.0));
     let top: Vec<String> = worst.iter().take(12).map(|(w, b, e)| format!("{b} B: {} pages {:.1}/{:.1} MB used, {:.1} free, {} under 1/4", e.0, mb(e.2), mb(e.1), mb(*w), e.3)).collect();
     format!("mimalloc pages {p}: {:.0} MB ready, {:.0} MB in blocks used, {:.0} MB free in them ({q} pages under a quarter used)\nmemory ·     {}", mb(c), mb(u), mb(c.saturating_sub(u)), top.join("\nmemory ·     "))
+}
+
+#[cfg(test)]
+mod idle_purge {
+    use super::IdlePurge;
+    use std::time::{Duration, Instant};
+
+    const QUIET: Duration = Duration::from_millis(1500);
+
+    #[test]
+    fn owed_once_after_the_start_and_after_each_busy_stretch() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let mut p = IdlePurge::new(t);
+        assert_eq!(p.deadline(), Some(t + QUIET));
+        assert!(!p.run(ms(1000)));
+        assert!(p.run(ms(1500)));
+        assert_eq!(p.deadline(), None, "once");
+        // Frames on their own (a clock that shows the seconds) are not something moving.
+        for n in 3..8 {
+            p.frame(ms(n * 1000));
+        }
+        assert_eq!(p.deadline(), None);
+        // Something moving is, and the quiet counts from its last frame (no two within 10 s).
+        for n in [20_000, 20_016, 20_032] {
+            p.frame(ms(n));
+        }
+        assert_eq!(p.deadline(), Some(ms(20_032) + QUIET));
+        p.input(ms(21_000));
+        assert_eq!(p.deadline(), Some(ms(21_000) + QUIET));
+        assert!(p.run(ms(22_500)));
+        p.input(ms(23_000));
+        assert_eq!(p.deadline(), Some(ms(32_500)), "not twice within 10 s");
+        // What was let go while quiet is given back too.
+        assert!(p.run(ms(40_000)));
+        p.freed();
+        assert!(p.run(ms(60_000)));
+    }
+
+    /// A figure that breathes for ever: given back once, 5 s after the person stopped.
+    #[test]
+    fn what_never_stops_moving_does_not_put_it_off() {
+        let t = Instant::now();
+        let ms = |n: u64| t + Duration::from_millis(n);
+        let mut p = IdlePurge::new(t);
+        let mut given = Vec::new();
+        for n in (0..60_000).step_by(33) {
+            p.frame(ms(n));
+            if p.run(ms(n)) {
+                given.push(n);
+            }
+        }
+        assert_eq!(given.len(), 1, "{given:?}");
+        assert!((5000..5100).contains(&given[0]), "{given:?}");
+    }
+}
+
+#[cfg(all(test, feature = "mimalloc"))]
+mod purge_at_once {
+    use super::{PurgeAtOnce, purge};
+
+    /// Nested and across threads, the delay comes back when the last one lets go; one not asked
+    /// for changes nothing.
+    #[test]
+    fn at_once_while_held_and_as_before_after() {
+        let before = purge::delay();
+        let unasked = PurgeAtOnce::asked(false);
+        assert_eq!(purge::delay(), before);
+        drop(unasked);
+        let outer = PurgeAtOnce::asked(true);
+        assert_eq!(purge::delay(), 0);
+        std::thread::spawn(|| drop(PurgeAtOnce::asked(true))).join().unwrap();
+        assert_eq!(purge::delay(), 0, "still held");
+        drop(outer);
+        assert_eq!(purge::delay(), before, "as before");
+    }
 }

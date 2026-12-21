@@ -854,6 +854,9 @@ pub fn run(
     let mut cycle = Cycle::default();
     let mut last = crate::clock::now();
     let mut resting = false;
+    // Memory given back once the window goes quiet (`alloc_report::IdlePurge`).
+    let mut purge = crate::alloc_report::IdlePurge::new(crate::clock::now());
+    let mut memory_every = crate::alloc_report::Every::new(crate::clock::now());
     let mut next_appointment: Option<Instant> = None;
     // The scene's `time`, read by what is drawn only in steps (`floor(time * 12)`), rested
     // till its next step: from when (the `seen` of the round that rested). The next round
@@ -1105,8 +1108,19 @@ pub fn run(
                 let idle_at = gpu.as_ref().and_then(|_| sheets.iter().filter_map(Gpu::idle_deadline).min());
                 if let (Some(g), Some(at)) = (&gpu, idle_at) {
                     if at <= crate::clock::now() {
-                        sheets.iter_mut().for_each(|l| g.release_idle(l));
+                        sheets.iter_mut().for_each(|l| {
+                            if g.release_idle(l) {
+                                purge.freed();
+                            }
+                        });
                     }
+                }
+                if purge.run(crate::clock::now()) {
+                    say_card(gpu.as_ref());
+                }
+                if memory_every.due(crate::clock::now()) {
+                    crate::alloc_report::say("now", &[]);
+                    say_card(gpu.as_ref());
                 }
                 // A program's buffer still on loan is looked at every couple of
                 // milliseconds, without a round: it goes back as soon as it is copied.
@@ -1124,6 +1138,7 @@ pub fn run(
                     });
                 }
                 let wake = idle_at.filter(|at| *at > crate::clock::now()).map_or(until, |at| at.min(until));
+                let wake = [purge.deadline(), memory_every.deadline()].into_iter().flatten().fold(wake, Ord::min);
                 let wait = wake.saturating_duration_since(crate::clock::now());
                 let wait = if nest_lent.is_empty() { wait } else { wait.min(Duration::from_millis(2)) };
                 match aside.next().map_or_else(|| rx.recv_timeout(wait), Ok) {
@@ -1162,7 +1177,11 @@ pub fn run(
         // The same on the rounds that do paint: a sheet that is not painted (a closed surface)
         // would otherwise hold what it had for ever.
         if let Some(g) = &gpu {
-            sheets.iter_mut().for_each(|l| g.release_idle(l));
+            sheets.iter_mut().for_each(|l| {
+                if g.release_idle(l) {
+                    purge.freed();
+                }
+            });
         }
         let rested_at = crate::clock::now();
         sec_before[0] = (rested_at - top).as_secs_f64() * 1000.0;
@@ -3499,6 +3518,9 @@ pub fn run(
             hint_keys_gone = None;
         }
         let live_keys = crate::html::live_placed(&draw.links);
+        if !buttons.is_empty() || wheel != 0.0 || wheel_x != 0.0 || !key_presses.is_empty() {
+            purge.input(crate::clock::now());
+        }
         for (name, typed, mods, code) in key_presses {
             // A live document that has the keyboard (it was pressed last) hears the keys: the scene's own are not.
             if !live_keys.is_empty() && crate::html::input::has_keyboard(&live_keys) && crate::html::input::key(&live_keys, &name, typed.as_deref(), mods, true) {
@@ -8496,6 +8518,17 @@ pub fn run(
                 send(ToNest::FrameDone);
             }
         }
+        if painted > 0 {
+            purge.frame(crate::clock::now());
+        }
+        // Here too: a window with something always moving never gets to rest.
+        if purge.run(crate::clock::now()) {
+            say_card(gpu.as_ref());
+        }
+        if memory_every.due(crate::clock::now()) {
+            crate::alloc_report::say("now", &[]);
+            say_card(gpu.as_ref());
+        }
         if painted + up_to_date == 0 {
             // Nothing could be painted —the screen has not handed a buffer back
             // yet—: try again soon. Eight milliseconds were more than a whole
@@ -8510,6 +8543,7 @@ pub fn run(
                 let at = std::env::var("PLEAMAR_MEMORY_AT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s >= 0.0).unwrap_or(3.0);
                 memory_again_at = Some(crate::clock::now() + Duration::from_secs_f64(at));
                 crate::alloc_report::say("the first frame", &memory_parts(&draw, &props, &facts, &texts, compose_memo.as_ref(), &zone_memo));
+                say_card(gpu.as_ref());
             }
         }
         // A scene is on screen when a frame of it has been painted with nothing more asked of
@@ -8538,6 +8572,7 @@ pub fn run(
                     // `PLEAMAR_MEMORY=1`: what is live once the new scene is on screen, and the old one let go.
                     if crate::alloc_report::on() {
                         crate::alloc_report::say("a reload", &memory_parts(&draw, &props, &facts, &texts, compose_memo.as_ref(), &zone_memo));
+                        say_card(gpu.as_ref());
                         memory_after_reload_at = Some(crate::clock::now() + Duration::from_secs(15));
                     }
                 }
@@ -8552,6 +8587,7 @@ pub fn run(
         if memory_again_at.is_some_and(|at| crate::clock::now() >= at) {
             memory_again_at = None;
             crate::alloc_report::say("at rest, 3 s after the first frame", &memory_parts(&draw, &props, &facts, &texts, compose_memo.as_ref(), &zone_memo));
+            say_card(gpu.as_ref());
             // `PLEAMAR_MEMORY=owners` (to measure only): the render lets go of what it holds, one
             // owner at a time, says what went with each, and the window ends. What is left is
             // other threads' (the text workshop, the logic, the card's driver) and statics.
@@ -13795,6 +13831,15 @@ enum Step {
 
 /// How often a sheet that no card can show on yet asks again (`Gpu::new`, R6).
 const CARD_AGAIN: Duration = Duration::from_millis(250);
+
+/// The card's memory beside the heap's, for `PLEAMAR_MEMORY=1`.
+fn say_card(gpu: Option<&Gpu>) {
+    if crate::alloc_report::on()
+        && let Some(said) = gpu.and_then(Gpu::card_memory)
+    {
+        println!("memory ·   {said}");
+    }
+}
 
 /// What the render's own parts hold, for `PLEAMAR_MEMORY=1` (pleamar#153).
 fn memory_parts(draw: &crate::gpu::DrawList, props: &[Animated], facts: &[f32], texts: &[String], memo: Option<&ComposeMemo>, zones: &ZoneMemo) -> Vec<(&'static str, usize)> {

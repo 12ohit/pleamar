@@ -8652,6 +8652,24 @@ impl Gpu {
         format!("{buffers} programs' buffers on the card · windows' texture {w}×{h}×{n}")
     }
 
+    /// What the card holds for this process, as wgpu's allocator counts it (`PLEAMAR_MEMORY`):
+    /// in use and reserved, and the names that take most. Vulkan and DirectX 12 have it;
+    /// the driver's own (the swapchain, the pipelines) is not in it.
+    pub fn card_memory(&self) -> Option<String> {
+        let r = self.device.generate_allocator_report()?;
+        let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let mut by: std::collections::BTreeMap<&str, (usize, u64)> = Default::default();
+        for a in &r.allocations {
+            let e = by.entry(a.name.as_str()).or_default();
+            e.0 += 1;
+            e.1 += a.size;
+        }
+        let mut top: Vec<_> = by.into_iter().collect();
+        top.sort_by_key(|(_, (_, bytes))| std::cmp::Reverse(*bytes));
+        let top: Vec<String> = top.iter().take(6).map(|(name, (n, bytes))| format!("{n} × {} {:.1} MB", if name.is_empty() { "unnamed" } else { name }, mb(*bytes))).collect();
+        Some(format!("card {:.1} MB in use ({:.1} MB reserved): {}", mb(r.total_allocated_bytes), mb(r.total_reserved_bytes), top.join(" · ")))
+    }
+
     pub fn describe(&self) -> String {
         let i = self.adapter.get_info();
         let kind = match i.device_type {
@@ -8903,7 +8921,7 @@ impl Gpu {
     /// Gives back what a sheet holds for a while and has gone unused for long
     /// enough, without painting: a scene at rest paints nothing, and counting
     /// painted frames it would keep them for ever (#147).
-    pub fn release_idle(&self, l: &mut Sheet) {
+    pub fn release_idle(&self, l: &mut Sheet) -> bool {
         let now = crate::clock::now();
         let mut gave = false;
         if l.layers > 0 && now.saturating_duration_since(l.layers_used) >= IDLE_LAYER_FOR {
@@ -8924,6 +8942,7 @@ impl Gpu {
         if gave {
             let _ = self.device.poll(wgpu::PollType::Poll);
         }
+        gave
     }
 
     /// When `release_idle` will have something to give back, if the sheet holds anything for a while.
