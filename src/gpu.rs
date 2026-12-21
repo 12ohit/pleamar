@@ -8874,7 +8874,7 @@ impl Gpu {
     /// Gives back what a sheet holds for a while and has gone unused for long
     /// enough, without painting: a scene at rest paints nothing, and counting
     /// painted frames it would keep them for ever (#147).
-    pub fn release_idle(&self, l: &mut Sheet) {
+    pub fn release_idle(&self, l: &mut Sheet) -> bool {
         let now = crate::clock::now();
         let mut gave = false;
         if l.layers > 0 && now.saturating_duration_since(l.layers_used) >= IDLE_LAYER_FOR {
@@ -8895,6 +8895,7 @@ impl Gpu {
         if gave {
             let _ = self.device.poll(wgpu::PollType::Poll);
         }
+        gave
     }
 
     /// When `release_idle` will have something to give back, if the sheet holds anything for a while.

@@ -2,10 +2,9 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
-- **Memory given back when quiet, and big scenes read faster.** A window that goes quiet gives
-  back what its heap held free (30–75 MB in ola), once per busy stretch and at no cost while it
-  is busy. And a scene that mounts many units with a model (twenty tables in a chat) is compiled
-  several times faster: each mount looked for its model's fields among all the facts of the scene.
+- **Big scenes read faster.** A scene that mounts many units with a model (twenty tables in a
+  chat) is compiled several times faster: each mount looked for its model's fields among all the
+  facts of the scene. And `PLEAMAR_MEMORY=1` says what the card holds, beside the heap.
 
 - **The pen: `pointer.pressure`, `pointer.kind`, `mouse.trail`.** A scene reads how hard the
   pointer presses (0 to 1; 1 for a mouse button) and what it is (0 mouse, 1 finger, 2 pen) like

@@ -851,6 +851,8 @@ pub fn run(
     let mut cycle = Cycle::default();
     let mut last = crate::clock::now();
     let mut resting = false;
+    // Memory given back once the window goes quiet (`alloc_report::IdlePurge`).
+    let mut purge = crate::alloc_report::IdlePurge::new(crate::clock::now());
     let mut memory_every = crate::alloc_report::Every::new(crate::clock::now());
     let mut next_appointment: Option<Instant> = None;
     // The scene's `time`, read by what is drawn only in steps (`floor(time * 12)`), rested
@@ -1103,8 +1105,15 @@ pub fn run(
                 let idle_at = gpu.as_ref().and_then(|_| sheets.iter().filter_map(Gpu::idle_deadline).min());
                 if let (Some(g), Some(at)) = (&gpu, idle_at) {
                     if at <= crate::clock::now() {
-                        sheets.iter_mut().for_each(|l| g.release_idle(l));
+                        sheets.iter_mut().for_each(|l| {
+                            if g.release_idle(l) {
+                                purge.freed();
+                            }
+                        });
                     }
+                }
+                if purge.run(crate::clock::now()) {
+                    say_card(gpu.as_ref());
                 }
                 if memory_every.due(crate::clock::now()) {
                     crate::alloc_report::say("now", &[]);
@@ -1126,7 +1135,7 @@ pub fn run(
                     });
                 }
                 let wake = idle_at.filter(|at| *at > crate::clock::now()).map_or(until, |at| at.min(until));
-                let wake = memory_every.deadline().map_or(wake, |at| at.min(wake));
+                let wake = [purge.deadline(), memory_every.deadline()].into_iter().flatten().fold(wake, Ord::min);
                 let wait = wake.saturating_duration_since(crate::clock::now());
                 let wait = if nest_lent.is_empty() { wait } else { wait.min(Duration::from_millis(2)) };
                 match aside.next().map_or_else(|| rx.recv_timeout(wait), Ok) {
@@ -1165,7 +1174,11 @@ pub fn run(
         // The same on the rounds that do paint: a sheet that is not painted (a closed surface)
         // would otherwise hold what it had for ever.
         if let Some(g) = &gpu {
-            sheets.iter_mut().for_each(|l| g.release_idle(l));
+            sheets.iter_mut().for_each(|l| {
+                if g.release_idle(l) {
+                    purge.freed();
+                }
+            });
         }
         let rested_at = crate::clock::now();
         sec_before[0] = (rested_at - top).as_secs_f64() * 1000.0;
@@ -3501,6 +3514,9 @@ pub fn run(
             hint_keys_gone = None;
         }
         let live_keys = crate::html::live_placed(&draw.links);
+        if !buttons.is_empty() || wheel != 0.0 || wheel_x != 0.0 || !key_presses.is_empty() {
+            purge.input(crate::clock::now());
+        }
         for (name, typed, mods, code) in key_presses {
             // A live document that has the keyboard (it was pressed last) hears the keys: the scene's own are not.
             if !live_keys.is_empty() && crate::html::input::has_keyboard(&live_keys) && crate::html::input::key(&live_keys, &name, typed.as_deref(), mods, true) {
@@ -8487,7 +8503,13 @@ pub fn run(
                 send(ToNest::FrameDone);
             }
         }
+        if painted > 0 {
+            purge.frame(crate::clock::now());
+        }
         // Here too: a window with something always moving never gets to rest.
+        if purge.run(crate::clock::now()) {
+            say_card(gpu.as_ref());
+        }
         if memory_every.due(crate::clock::now()) {
             crate::alloc_report::say("now", &[]);
             say_card(gpu.as_ref());
