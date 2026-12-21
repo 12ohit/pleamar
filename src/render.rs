@@ -1304,10 +1304,13 @@ pub fn run(
                 }
                 ToRender::Scene(mut fresh) => {
                     *crate::scene::LOGIC_HEARS.lock().unwrap() = fresh.signals.iter().filter(|s| s.1).map(|s| s.0).collect();
-                    let ready = fresh.ready.take();
-                    let (ready_names, said, ready_units) = match ready {
-                        Some(r) => (Some(r.names), r.said_facts, r.units),
-                        None => (None, said_facts(&fresh), Vec::new()),
+                    let Ready { names: fresh_names, props: fresh_props, doubled_props, doubled_facts, said_facts: said, units: ready_units } = match fresh.ready.take() {
+                        Some(ready) => *ready,
+                        None => {
+                            let mut names = NameIndex::default();
+                            names.fresh(&fresh);
+                            ready_of(&fresh, names, Vec::new())
+                        }
                     };
                     *crate::scene::SAID_FACTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = said;
                     let swapping = crate::clock::now();
@@ -1321,7 +1324,6 @@ pub fn run(
                     // a table: looked for along the old list, a scene of 57 000 properties
                     // compared names three billion times, and its window stood still ten
                     // seconds each time a plugin came or went.
-                    let old: NameMap<&str, Animated> = scene.props.iter().map(|p| p.0).zip(props.iter().copied()).collect();
                     // A list kept where it was (`keep: visible`) or stuck to its end (`stick: end`)
                     // carries on as it was, found by its scroll's name: taken for a list seen for the
                     // first time, it jumped to its end and every text in sight came in a frame late.
@@ -1348,27 +1350,61 @@ pub fn run(
                     let bound: std::collections::HashSet<usize> =
                         fresh.behaviors.iter().filter_map(|b| match b { Behavior::Bind { prop, .. } => Some(prop.0 as usize), _ => None }).collect();
                     let constant_copy = |k: usize, name: &str| name.starts_with("\u{b7}marg") && !bound.contains(&k);
-                    props = Props::new(
-                        fresh
-                            .props
-                            .iter()
-                            .enumerate()
-                            .map(|(k, (name, initial, spring))| {
-                                if constant_copy(k, name) {
-                                    return Animated::at(*initial, *spring);
+                    let mut next: Vec<Animated> = fresh.props.iter().map(|(_, initial, spring)| Animated::at(*initial, *spring)).collect();
+                    {
+                        let next = std::cell::RefCell::new(&mut next);
+                        carry_by_name(
+                            scene.props.len().min(props.len()),
+                            |j| scene.props[j].0,
+                            fresh.props.len(),
+                            |k| fresh.props[k].0,
+                            |name| fresh_props.get(name).copied(),
+                            &doubled_props,
+                            |k, j| {
+                                if !constant_copy(k, fresh.props[k].0) {
+                                    next.borrow_mut()[k] = props[j];
                                 }
-                                old.get(name).copied().unwrap_or(Animated::at(*initial, *spring))
-                            })
-                            .collect(),
-                    );
+                            },
+                            |k, c| {
+                                if !constant_copy(k, fresh.props[k].0) {
+                                    let v = next.borrow()[c];
+                                    next.borrow_mut()[k] = v;
+                                }
+                            },
+                        );
+                    }
+                    props = Props::new(next);
                     // What was true and what the texts said also survives: on a
                     // hot reload, the scene carries on where it was.
                     let hot = !scene.props.is_empty();
                     // Whoever follows names finds them again in the new one.
                     tails.iter_mut().for_each(crate::agent::Follow::lost);
-                    let old_facts: NameMap<&str, f32> = scene.facts.iter().map(|h| h.0).zip(facts.iter().copied()).collect();
                     // (A live colour's facts are what its files say now: never what the scene before had.)
-                    facts = Facts::new(fresh.facts.iter().map(|(n, initial)| if n.starts_with(crate::language::LIVE_PREFIX) { *initial } else { old_facts.get(n).copied().unwrap_or(*initial) }).collect());
+                    let live = |k: usize| fresh.facts[k].0.starts_with(crate::language::LIVE_PREFIX);
+                    let mut next: Vec<f32> = fresh.facts.iter().map(|f| f.1).collect();
+                    {
+                        let next = std::cell::RefCell::new(&mut next);
+                        carry_by_name(
+                            scene.facts.len().min(facts.len()),
+                            |j| scene.facts[j].0,
+                            fresh.facts.len(),
+                            |k| fresh.facts[k].0,
+                            |name| fresh_names.facts.get(name).copied(),
+                            &doubled_facts,
+                            |k, j| {
+                                if !live(k) {
+                                    next.borrow_mut()[k] = facts[j];
+                                }
+                            },
+                            |k, c| {
+                                if !live(k) {
+                                    let v = next.borrow()[c];
+                                    next.borrow_mut()[k] = v;
+                                }
+                            },
+                        );
+                    }
+                    facts = Facts::new(next);
                     // What is held by a zone's, a text's or an instruction's place —pressed,
                     // dragged, typed in, selected— is found again by its name: a scene read
                     // again with more rows (`language::rows`) has the places after those rows
@@ -1461,8 +1497,22 @@ pub fn run(
                             if fresh.surface().height == 0 { size.1 } else { fresh.surface().height as f32 + hud },
                         );
                     }
-                    let mut old_texts: NameMap<&str, String> = scene.texts.iter().map(|t| t.0).zip(std::mem::take(&mut texts.all)).collect();
-                    texts.all = fresh.texts.iter().map(|(n, initial)| old_texts.remove(n).unwrap_or_else(|| initial.clone())).collect();
+                    let mut old_texts = std::mem::take(&mut texts.all);
+                    let mut next: Vec<Option<String>> = vec![None; fresh.texts.len()];
+                    {
+                        let next = std::cell::RefCell::new(&mut next);
+                        carry_by_name(
+                            scene.texts.len().min(old_texts.len()),
+                            |j| scene.texts[j].0,
+                            fresh.texts.len(),
+                            |k| fresh.texts[k].0,
+                            |name| fresh_names.texts.get(name).copied(),
+                            &[],
+                            |k, j| next.borrow_mut()[k] = Some(std::mem::take(&mut old_texts[j])),
+                            |_, _| {},
+                        );
+                    }
+                    texts.all = next.into_iter().zip(&fresh.texts).map(|(v, t)| v.unwrap_or_else(|| t.1.clone())).collect();
                     texts.said += 1;
                     shown_locale = None;
                     // Read again with more rows, its pictures and fonts are the ones it had: what the
@@ -1510,7 +1560,7 @@ pub fn run(
                     // instructions with their sums) took a quarter of a second here, on the thread that paints.
                     let grown = fresh.rows.grown;
                     let gone = std::mem::replace(&mut scene, fresh);
-                    names = ready_names.unwrap_or_default();
+                    names = fresh_names;
                     // A page asked for (`include … while`): how long it took to come.
                     if let Some((at, def)) = let_go.asked_at
                         && let Some(p) = scene.pages.iter().find(|p| p.def == def && !p.out)
@@ -10678,6 +10728,11 @@ struct NameIndex {
 /// What a scene arrives with, worked out where it was read (`ready_up`).
 pub struct Ready {
     names: NameIndex,
+    /// Its properties by name.
+    props: NameMap<&'static str, usize>,
+    /// The places of a property or a fact whose name another place has too (`doubled`).
+    doubled_props: Vec<(usize, usize)>,
+    doubled_facts: Vec<(usize, usize)>,
     said_facts: SaidFacts,
     /// The units the scene on screen had loaded, loaded again for this one (`deferred::preload`).
     units: Vec<(u32, std::sync::Arc<crate::units::UnitProto>)>,
@@ -10709,7 +10764,68 @@ pub fn ready_up(scene: &mut Scene, shown: &[crate::units::UnitSource]) {
     }
     let mut names = NameIndex::default();
     names.fresh(scene);
-    scene.ready = Some(Box::new(Ready { names, said_facts: said_facts(scene), units }));
+    scene.ready = Some(Box::new(ready_of(scene, names, units)));
+}
+
+fn ready_of(scene: &Scene, names: NameIndex, units: Vec<(u32, std::sync::Arc<crate::units::UnitProto>)>) -> Ready {
+    let props: NameMap<&'static str, usize> = scene.props.iter().enumerate().map(|(k, p)| (p.0, k)).collect();
+    let doubled_props = doubled(scene.props.len(), |k| scene.props[k].0, &props);
+    let doubled_facts = doubled(scene.facts.len(), |k| scene.facts[k].0, &names.facts);
+    Ready { names, props, doubled_props, doubled_facts, said_facts: said_facts(scene), units }
+}
+
+/// The places of a name that has more than one, as (another place, the one `named` has): a scene
+/// read again carries the same to all of them.
+fn doubled<'a>(len: usize, name: impl Fn(usize) -> &'a str, named: &NameMap<&'static str, usize>) -> Vec<(usize, usize)> {
+    if named.len() == len {
+        return Vec::new();
+    }
+    (0..len).filter_map(|k| named.get(name(k)).filter(|&&c| c != k).map(|&c| (k, c))).collect()
+}
+
+/// Carries over to a scene read again what the one before had, by name: `put(k, j)` for each of its
+/// `old_len` names (`old(j)`) that the new one has, at `k` of its `new_len` (`new(k)`). Nearly all
+/// are where they were, or as far off as the one before: that is tried first, and only the rest are
+/// looked up in `named`, the new names (made where the scene was read). Then `same(to, from)` for
+/// each other place of a name carried (`doubled`). (A map of the old names made here, and every new one looked up in
+/// it, took a tenth of a second and more of a big scene's swap.)
+fn carry_by_name<'a>(
+    old_len: usize,
+    old: impl Fn(usize) -> &'a str,
+    new_len: usize,
+    new: impl Fn(usize) -> &'a str,
+    named: impl Fn(&str) -> Option<usize>,
+    doubled: &[(usize, usize)],
+    mut put: impl FnMut(usize, usize),
+    mut same: impl FnMut(usize, usize),
+) {
+    let mut carried = vec![false; new_len];
+    let mut off = 0isize;
+    for j in 0..old_len {
+        let name = old(j);
+        let k = match j.checked_add_signed(off).filter(|&k| k < new_len && new(k) == name) {
+            Some(k) => k,
+            None => {
+                let Some(k) = named(name) else { continue };
+                off = k as isize - j as isize;
+                k
+            }
+        };
+        carried[k] = true;
+        put(k, j);
+    }
+    // Each to the place `named` has, and from there to every other.
+    for &(k, c) in doubled {
+        if carried[k] && !carried[c] {
+            carried[c] = true;
+            same(c, k);
+        }
+    }
+    for &(k, c) in doubled {
+        if carried[c] && !carried[k] {
+            same(k, c);
+        }
+    }
 }
 
 /// What the render writes every round from the pointer, the wheel and the keyboard.
@@ -15650,6 +15766,58 @@ fn rows_coming(scene: &Scene, rt: &mut crate::lazy::LazyRuntime, props: &Props, 
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     rows.into_iter().map(|r| r.2).collect()
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::{carry_by_name, Ahead};
+    use std::time::Duration;
+
+    /// What a scene read again takes from the one before, as a map of the old names would give it.
+    fn carried<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Option<usize>> {
+        let got = std::cell::RefCell::new(vec![None; new.len()]);
+        let named = |n: &str| new.iter().rposition(|x| *x == n);
+        let doubled: Vec<(usize, usize)> = (0..new.len()).filter_map(|k| named(new[k]).filter(|&c| c != k).map(|c| (k, c))).collect();
+        carry_by_name(old.len(), |j| old[j], new.len(), |k| new[k], named, &doubled, |k, j| got.borrow_mut()[k] = Some(j), |k, c| {
+            let v = got.borrow()[c];
+            got.borrow_mut()[k] = v;
+        });
+        got.into_inner()
+    }
+
+    #[test]
+    fn what_was_is_found_by_name_wherever_it_went() {
+        let same = |old: &[&str], new: &[&str]| {
+            let want: Vec<Option<usize>> = new.iter().map(|n| old.iter().rposition(|o| o == n)).collect();
+            assert_eq!(carried(old, new), want, "{old:?} -> {new:?}");
+        };
+        same(&["a", "b", "c"], &["a", "b", "c"]);
+        same(&["a", "b", "c"], &["x", "y", "a", "b", "c"]);
+        same(&["a", "b", "c", "d"], &["b", "d"]);
+        same(&["a", "b", "c", "d"], &["d", "c", "new", "b", "a"]);
+        same(&["a", "b", "a"], &["a", "b"]);
+        same(&["a", "b"], &["a", "b", "a"]);
+        same(&[], &["a"]);
+        same(&["a"], &[]);
+    }
+
+    #[test]
+    fn after_a_reload_a_round_takes_one_at_least_and_ends_when_none_is_left() {
+        let mut a = Ahead::default();
+        let period = Duration::from_millis(16);
+        a.begin(period);
+        assert!(!a.settle_full(), "not after a reload: all that is in sight");
+        a.settle();
+        a.begin(period);
+        assert!(!a.settle_full(), "the first of the round, whatever it takes");
+        a.settle_came = true;
+        a.settle_until = Some(std::time::Instant::now());
+        assert!(a.settle_full(), "the round's share is spent");
+        a.begin(period);
+        assert!(a.settling, "one was left: on it goes");
+        a.begin(period);
+        assert!(!a.settling, "a round left none: over");
+    }
 }
 
 #[cfg(test)]

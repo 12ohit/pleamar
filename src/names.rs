@@ -14,9 +14,12 @@ pub struct NameHasher(u64);
 const K: u64 = 0x517c_c1b7_2722_0a95;
 
 impl NameHasher {
+    /// A folded multiply: every bit of a word reaches every bit of what comes of it (a plain
+    /// product carries only upwards, and names that end in counters met in the whole hash).
     #[inline]
     fn add(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(K);
+        let r = u128::from(self.0 ^ word) * u128::from(K);
+        self.0 = (r as u64) ^ ((r >> 64) as u64);
     }
 }
 
@@ -50,11 +53,9 @@ impl Hasher for NameHasher {
         self.add(i as u64);
     }
 
-    /// The bits mixed once more: names that differ only in their last digits land far apart.
     #[inline]
     fn finish(&self) -> u64 {
-        let h = (self.0 ^ (self.0 >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-        h ^ (h >> 32)
+        self.0
     }
 }
 
