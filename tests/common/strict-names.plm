@@ -1,0 +1,5 @@
+library Kit strict {
+    component Reader() {
+        text "reader={level}" { at: 10, 10 }
+    }
+}

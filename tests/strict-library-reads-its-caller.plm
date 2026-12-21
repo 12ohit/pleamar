@@ -1,0 +1,10 @@
+// expect: error «there is nothing called 'level'»
+// A `strict` component never reads its caller's names, not even through a parameter (#199).
+import "common/strict-names.plm"
+scene StrictCaller {
+    surface { size: 300, 60 }
+    component Parent(level: number) {
+        Reader()
+    }
+    Parent(99)
+}
