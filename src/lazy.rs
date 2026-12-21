@@ -13,6 +13,7 @@
 //! re-preparing the whole scene. When the condition stops holding for the grace time, the
 //! instance is detached and its storage block returned to the prototype's free list.
 
+use crate::names::NameMap;
 use crate::scene::*;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -148,17 +149,17 @@ pub struct LazyBranches {
 /// shorter (let go back to as read) is read again.
 #[derive(Clone, Debug, Default)]
 pub struct NameIndex {
-    pub facts: HashMap<&'static str, u32>,
-    pub texts: HashMap<&'static str, u32>,
-    pub props: HashMap<&'static str, u32>,
-    pub signals: HashMap<&'static str, u32>,
+    pub facts: NameMap<&'static str, u32>,
+    pub texts: NameMap<&'static str, u32>,
+    pub props: NameMap<&'static str, u32>,
+    pub signals: NameMap<&'static str, u32>,
     read: [usize; 4],
 }
 
 impl NameIndex {
     /// Brought up to `scene`'s lists (cheap when nothing changed).
     pub fn update(&mut self, facts: &[(&'static str, f32)], texts: &[(&'static str, String)], props: &[(&'static str, f32, Spring)], signals: &[(&'static str, bool)]) {
-        fn grow<'a>(map: &mut HashMap<&'static str, u32>, read: &mut usize, names: impl ExactSizeIterator<Item = &'static str>) {
+        fn grow<'a>(map: &mut NameMap<&'static str, u32>, read: &mut usize, names: impl ExactSizeIterator<Item = &'static str>) {
             let len = names.len();
             if len < *read {
                 map.clear();

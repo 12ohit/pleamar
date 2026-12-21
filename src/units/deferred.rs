@@ -61,6 +61,13 @@ impl Loader {
         self.translations = None;
     }
 
+    /// A drawing already loaded before the scene came (`preload`): there in the frame that asks.
+    pub fn prime(&mut self, index: u32, unit: Arc<UnitProto>) {
+        if let Some(state) = self.states.get_mut(index as usize) {
+            *state = State::Ready(unit);
+        }
+    }
+
     pub fn begin_frame(&mut self) {
         self.patience = if crate::platform::film::on() { FILM_WAITS } else { FRAME_WAITS };
     }
@@ -253,6 +260,24 @@ impl Loader {
             }
         }
     }
+}
+
+/// The drawings of `scene`'s units among those `shown` (the ones the scene on screen has loaded),
+/// loaded here, on the thread that read the scene: by its place in `deferred_units`. Loaded after
+/// the scene arrived, as they are asked for, they came one by one over many frames, and what they
+/// draw was missing until then. One that does not load is left to be asked for, which says why.
+pub(crate) fn preload(scene: &Scene, shown: &[super::UnitSource]) -> Vec<(u32, Arc<UnitProto>)> {
+    let translations = (!scene.translations.is_empty()).then(|| Arc::new(scene.translations.clone()));
+    let mut out = Vec::new();
+    for (k, source) in scene.lazy.deferred_units.iter().enumerate() {
+        if !shown.iter().any(|s| s.path == source.path && s.component == source.component && s.shared == source.shared) {
+            continue;
+        }
+        if let Ok((unit, _)) = super::with_host_translations(translations.clone(), || load(source)) {
+            out.push((k as u32, unit));
+        }
+    }
+    out
 }
 
 fn load(source: &DeferredUnit) -> Result<(Arc<UnitProto>, super::cache::Came), String> {

@@ -2,6 +2,7 @@
 //! walks through them at the screen's cadence and, when everything is still, stops
 //! painting altogether.
 
+use crate::names::NameMap;
 use crate::scene::*;
 use crate::gpu::{DrawList, Gpu, Sheet, HUD_HEIGHT, N_UNIFORMS};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1301,20 +1302,14 @@ pub fn run(
                         with_warning.extend(banner.iter().cloned());
                     }
                 }
-                ToRender::Scene(fresh) => {
+                ToRender::Scene(mut fresh) => {
                     *crate::scene::LOGIC_HEARS.lock().unwrap() = fresh.signals.iter().filter(|s| s.1).map(|s| s.0).collect();
-                    // Each fact's type found in a table: looked for along the list of types, a scene of
-                    // 57 000 facts compared names for seconds at every scene it was sent (a film's
-                    // still, a theme switch's reload).
-                    let types: std::collections::HashMap<&str, &crate::scene::FactType> = {
-                        let mut m = std::collections::HashMap::with_capacity(fresh.types.len());
-                        for (t, ty) in &fresh.types {
-                            m.entry(t.as_str()).or_insert(ty);
-                        }
-                        m
+                    let ready = fresh.ready.take();
+                    let (ready_names, said, ready_units) = match ready {
+                        Some(r) => (Some(r.names), r.said_facts, r.units),
+                        None => (None, said_facts(&fresh), Vec::new()),
                     };
-                    *crate::scene::SAID_FACTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        fresh.facts.iter().map(|(n, _)| (*n, types.get(n).map(|t| (*t).clone()))).collect();
+                    *crate::scene::SAID_FACTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = said;
                     let swapping = crate::clock::now();
                     let swapping_real = std::time::Instant::now();
                     crate::platform::release_memory();
@@ -1326,8 +1321,7 @@ pub fn run(
                     // a table: looked for along the old list, a scene of 57 000 properties
                     // compared names three billion times, and its window stood still ten
                     // seconds each time a plugin came or went.
-                    let old: std::collections::HashMap<&str, Animated> =
-                        scene.props.iter().map(|p| p.0).zip(props.iter().copied()).collect();
+                    let old: NameMap<&str, Animated> = scene.props.iter().map(|p| p.0).zip(props.iter().copied()).collect();
                     // A list kept where it was (`keep: visible`) or stuck to its end (`stick: end`)
                     // carries on as it was, found by its scroll's name: taken for a list seen for the
                     // first time, it jumped to its end and every text in sight came in a frame late.
@@ -1372,7 +1366,7 @@ pub fn run(
                     let hot = !scene.props.is_empty();
                     // Whoever follows names finds them again in the new one.
                     tails.iter_mut().for_each(crate::agent::Follow::lost);
-                    let old_facts: std::collections::HashMap<&str, f32> = scene.facts.iter().map(|h| h.0).zip(facts.iter().copied()).collect();
+                    let old_facts: NameMap<&str, f32> = scene.facts.iter().map(|h| h.0).zip(facts.iter().copied()).collect();
                     // (A live colour's facts are what its files say now: never what the scene before had.)
                     facts = Facts::new(fresh.facts.iter().map(|(n, initial)| if n.starts_with(crate::language::LIVE_PREFIX) { *initial } else { old_facts.get(n).copied().unwrap_or(*initial) }).collect());
                     // What is held by a zone's, a text's or an instruction's place —pressed,
@@ -1381,7 +1375,7 @@ pub fn run(
                     // moved, and a saved one may have them moved too. Not found, it is let go.
                     {
                         let held = drag.is_some() || handle_held.is_some() || carry_tried.is_some() || last_click.is_some() || wheel_latch.is_some() || (fresh.rows.grown && inside.contains(&true));
-                        let zone_named: std::collections::HashMap<&str, usize> =
+                        let zone_named: NameMap<&str, usize> =
                             if held { fresh.zones.iter().enumerate().rev().map(|(k, z)| (z.id, k)).collect() } else { Default::default() };
                         let zone_again = |k: usize| scene.zones.get(k).and_then(|z| zone_named.get(z.id).copied());
                         drag = drag.and_then(|(k, p, t)| Some((zone_again(k)?, p, t)));
@@ -1467,7 +1461,7 @@ pub fn run(
                             if fresh.surface().height == 0 { size.1 } else { fresh.surface().height as f32 + hud },
                         );
                     }
-                    let mut old_texts: std::collections::HashMap<&str, String> = scene.texts.iter().map(|t| t.0).zip(std::mem::take(&mut texts.all)).collect();
+                    let mut old_texts: NameMap<&str, String> = scene.texts.iter().map(|t| t.0).zip(std::mem::take(&mut texts.all)).collect();
                     texts.all = fresh.texts.iter().map(|(n, initial)| old_texts.remove(n).unwrap_or_else(|| initial.clone())).collect();
                     texts.said += 1;
                     shown_locale = None;
@@ -1516,7 +1510,7 @@ pub fn run(
                     // instructions with their sums) took a quarter of a second here, on the thread that paints.
                     let grown = fresh.rows.grown;
                     let gone = std::mem::replace(&mut scene, fresh);
-                    names = NameIndex::default();
+                    names = ready_names.unwrap_or_default();
                     // A page asked for (`include … while`): how long it took to come.
                     if let Some((at, def)) = let_go.asked_at
                         && let Some(p) = scene.pages.iter().find(|p| p.def == def && !p.out)
@@ -1540,9 +1534,7 @@ pub fn run(
                     // Or kept, to be given back if its files say the same again (`from_file::keep`).
                     // On the scenes thread, where it was read: what it held goes back to the system.
                     // (As it was read: without the branches stamped at run time.)
-                    let mut gone = gone;
-                    crate::lazy::back_to_base(&mut gone);
-                    crate::scenes::from_file::let_go(gone);
+                    crate::scenes::from_file::let_go_shown(gone);
                     if !grown {
                         scenes_placed += 1;
                         shown_pending = Some((scenes_placed, crate::clock::now(), swapping_real));
@@ -1555,7 +1547,16 @@ pub fn run(
                     own_screens = OwnScreens::of(&scene);
                     card_wants = crate::gpu::Wants::of(&scene);
                     lazy_rt.reset(&scene);
+                    // Read again (not grown with more rows, whose list is drawn as it was, nor in a
+                    // film): unless what is being written in is one of the instances to come.
+                    let written_in = editing.as_ref().is_none_or(|e| scene.instrs.iter().any(|x| matches!(x, Instr::Field(f) if f.text.0 as usize == e.field)));
+                    if hot && !grown && written_in && (!filming || *row_size::SLOWLY) {
+                        lazy_rt.ahead.settle();
+                    }
                     unit_loader.reset(scene.lazy.deferred_units.len());
+                    for (k, unit) in ready_units {
+                        unit_loader.prime(k, unit);
+                    }
                     idle_paced = IdlePaced::default();
                     z_memo = None;
                     window_instrs = Placed::default();
@@ -10666,12 +10667,49 @@ struct NameIndex {
     /// branch attached adds its own at the end, and only those are looked at.
     of: (usize, usize),
     known: usize,
-    facts: std::collections::HashMap<&'static str, usize>,
-    texts: std::collections::HashMap<&'static str, usize>,
+    facts: NameMap<&'static str, usize>,
+    texts: NameMap<&'static str, usize>,
     /// The facts the render writes every round from the mouse and the keys
     /// (`pointer.x`, `wheel`, `key.ctrl`…), where they are: not looked for
     /// among all the others each round.
     pointer: Vec<(usize, &'static str)>,
+}
+
+/// What a scene arrives with, worked out where it was read (`ready_up`).
+pub struct Ready {
+    names: NameIndex,
+    said_facts: SaidFacts,
+    /// The units the scene on screen had loaded, loaded again for this one (`deferred::preload`).
+    units: Vec<(u32, std::sync::Arc<crate::units::UnitProto>)>,
+}
+
+type SaidFacts = Vec<(&'static str, Option<crate::scene::FactType>)>;
+
+/// Each fact and what its words mean (`scene::SAID_FACTS`).
+fn said_facts(scene: &Scene) -> SaidFacts {
+    // Each fact's type found in a table: looked for along the list of types, a scene of
+    // 57 000 facts compared names for seconds at every scene it was sent (a film's
+    // still, a theme switch's reload).
+    let mut types: NameMap<&str, &crate::scene::FactType> = NameMap::default();
+    types.reserve(scene.types.len());
+    for (t, ty) in &scene.types {
+        types.entry(t.as_str()).or_insert(ty);
+    }
+    scene.facts.iter().map(|(n, _)| (*n, types.get(n).map(|t| (*t).clone()))).collect()
+}
+
+/// Works out, on the thread that read the scene, what the render would work out of it in its
+/// first round: its names (the render's and the units'). It is for the scene as it is: a list
+/// of it that moves after (a scene kept and made exact) is indexed again where it is used.
+pub fn ready_up(scene: &mut Scene, shown: &[crate::units::UnitSource]) {
+    let units = crate::units::deferred::preload(scene, shown);
+    if !scene.lazy.deferred_units.is_empty() {
+        let Scene { lazy, facts, texts, props, signals, .. } = scene;
+        lazy.names.update(facts, texts, props, signals);
+    }
+    let mut names = NameIndex::default();
+    names.fresh(scene);
+    scene.ready = Some(Box::new(Ready { names, said_facts: said_facts(scene), units }));
 }
 
 /// What the render writes every round from the pointer, the wheel and the keyboard.
@@ -15132,6 +15170,11 @@ fn sync_lazy_branches(
             rt.look_again(slot_idx);
             continue;
         }
+        if holds && !attached && !force.contains(&slot_idx) && rt.ahead.settle_full() {
+            left_ahead = true;
+            rt.look_again(slot_idx);
+            continue;
+        }
         if holds && !attached {
             let t0 = std::time::Instant::now();
             let lap_resolve = crate::laps::lap(crate::laps::RESOLVE);
@@ -15325,6 +15368,7 @@ fn sync_lazy_branches(
                 _ => if let Some((kind, time)) = taking.replace((kind, t0.elapsed())) { rt.ahead.took(kind, time); },
             }
             rt.total_attaches += 1;
+            rt.ahead.settle_came = true;
             *unit_measured |= use_slot.deferred.is_some();
             changed = true;
         } else if !holds && attached {
@@ -15478,11 +15522,40 @@ pub(crate) struct Ahead {
     cost: std::collections::HashMap<u32, Duration>,
     /// Where each list was and which way it last went, by its scroll.
     heading: std::collections::HashMap<u32, (f32, f32)>,
+    /// Just after a scene read again (`settle`): when this round's share of what is in sight ends,
+    /// and whether one was left for the next round, or came in this one.
+    settling: bool,
+    settle_until: Option<Instant>,
+    settle_left: bool,
+    settle_came: bool,
 }
 
+/// What a round takes of the instances in sight just after a scene read again, past the first one.
+const SETTLE_SHARE: Duration = Duration::from_millis(24);
+
 impl Ahead {
+    /// A scene read again is on screen: what it shows comes in over several rounds, one or what
+    /// fits in `SETTLE_SHARE` each, and keys and presses are heard between them. All in one round,
+    /// a window with many pieces did not answer for as long as they all took.
+    fn settle(&mut self) {
+        self.settling = true;
+        self.settle_left = true;
+    }
+
+    /// Whether one in sight is left for the next round.
+    fn settle_full(&mut self) -> bool {
+        let full = self.settling && self.settle_came && self.settle_until.is_some_and(|until| Instant::now() >= until);
+        self.settle_left |= full;
+        full
+    }
+
     /// A round starts: half of it at most is for what is ahead, the rest is for drawing.
     fn begin(&mut self, period: Duration) {
+        // (Over once a round left nothing.)
+        self.settling &= std::mem::take(&mut self.settle_left);
+        if self.settling {
+            (self.settle_until, self.settle_came) = (Instant::now().checked_add(SETTLE_SHARE), false);
+        }
         self.share = period / 2;
         self.until = Instant::now().checked_add(self.share);
         (self.came_before, self.came) = (self.came, false);
