@@ -7,6 +7,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 /// A map keyed by names of a scene.
 pub type NameMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<NameHasher>>;
+/// A set of names of a scene.
+pub type NameSet<K> = std::collections::HashSet<K, BuildHasherDefault<NameHasher>>;
 
 #[derive(Default, Clone, Copy)]
 pub struct NameHasher(u64);
