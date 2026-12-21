@@ -262,19 +262,29 @@ impl Loader {
     }
 }
 
+/// What `preload` may add to the time a scene read again takes to be on screen.
+const PRELOAD_FOR: Duration = Duration::from_millis(600);
+
 /// The drawings of `scene`'s units among those `shown` (the ones the scene on screen has loaded),
 /// loaded here, on the thread that read the scene: by its place in `deferred_units`. Loaded after
 /// the scene arrived, as they are asked for, they came one by one over many frames, and what they
-/// draw was missing until then. One that does not load is left to be asked for, which says why.
+/// draw was missing until then. In the order they were first shown —what is in sight before what is
+/// opened later—, and no longer than `PRELOAD_FOR`: the scene on screen goes on until this one is
+/// sent, and the rest are read as they are asked for. One that does not load is left to be asked
+/// for too, which says why.
 pub(crate) fn preload(scene: &Scene, shown: &[super::UnitSource]) -> Vec<(u32, Arc<UnitProto>)> {
     let translations = (!scene.translations.is_empty()).then(|| Arc::new(scene.translations.clone()));
+    let began = Instant::now();
     let mut out = Vec::new();
-    for (k, source) in scene.lazy.deferred_units.iter().enumerate() {
-        if !shown.iter().any(|s| s.path == source.path && s.component == source.component && s.shared == source.shared) {
-            continue;
+    for s in shown {
+        if began.elapsed() >= PRELOAD_FOR {
+            break;
         }
-        if let Ok((unit, _)) = super::with_host_translations(translations.clone(), || load(source)) {
-            out.push((k as u32, unit));
+        let same = |d: &DeferredUnit| s.path == d.path && s.component == d.component && s.shared == d.shared;
+        for (k, source) in scene.lazy.deferred_units.iter().enumerate().filter(|(_, d)| same(d)) {
+            if let Ok((unit, _)) = super::with_host_translations(translations.clone(), || load(source)) {
+                out.push((k as u32, unit));
+            }
         }
     }
     out
