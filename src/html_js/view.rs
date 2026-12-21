@@ -116,6 +116,8 @@ struct Entry {
     stage: Stage,
     /// Since when it has been in sight without a break.
     visible_since: Option<std::time::Instant>,
+    /// It has been in sight for that long at least once.
+    was_seen: bool,
     /// How many windows away it is (`LivePlace::gap`), when that last changed, where it last stayed put, and since when
     /// it has been nearer than that: it is coming.
     gap: f32,
@@ -212,7 +214,7 @@ pub fn view(text: &str, dir: &Path, opts: &HtmlOpts, copy: u32, width: u32, heig
             }
         };
         r.by_id.insert(id, tx.clone());
-        r.entries.insert(key.clone(), Entry { id, name: opts.name.clone(), cfg, tx, sh, view: None, geom, style: 0, asked: now, seen: now, stage: Stage::Awake, visible_since: None, gap: f32::INFINITY, moved: now, rest: None, coming_since: None, blank: false, queue: Waiting::default(), style_text: None, told: None, looked: now, join: Some(join) });
+        r.entries.insert(key.clone(), Entry { id, name: opts.name.clone(), cfg, tx, sh, view: None, geom, style: 0, asked: now, seen: now, stage: Stage::Awake, visible_since: None, was_seen: false, gap: f32::INFINITY, moved: now, rest: None, coming_since: None, blank: false, queue: Waiting::default(), style_text: None, told: None, looked: now, join: Some(join) });
         if logging() {
             eprintln!("html   · {}: made", opts.name);
         }
@@ -591,7 +593,10 @@ fn take_at(taken: &mut HtmlTaken, now: std::time::Instant, t: &Timings) {
         let (visible, gap) = r.places.get(&e.id).copied().unwrap_or((false, f32::INFINITY));
         if visible {
             e.visible_since.get_or_insert(now);
-        } else {
+        }
+        // (In a still scene there are no rounds meanwhile: how long it was in sight is known when it leaves.)
+        e.was_seen |= e.visible_since.is_some_and(|s| now.saturating_duration_since(s) >= t.dwell);
+        if !visible {
             e.visible_since = None;
         }
         if gap != e.gap {
@@ -633,7 +638,10 @@ fn take_at(taken: &mut HtmlTaken, now: std::time::Instant, t: &Timings) {
                     eprintln!("html   · {}: light sleep", e.name);
                 }
             }
-            if t.deep.is_some_and(|d| unseen > d) && (e.stage == Stage::Light || (e.stage == Stage::Deep && !e.blank)) {
+            // One never seen goes all the way down as soon as it goes down at all: a list put together again makes
+            // the views of rows far from here, and they are not to stay for the long wait.
+            let deep = t.deep.map(|d| if e.was_seen { d } else { t.sleep });
+            if deep.is_some_and(|d| unseen > d) && (e.stage == Stage::Light || (e.stage == Stage::Deep && !e.blank)) {
                 // The textures the card holds for it go (the numbers of its pages stay): a still comes back with it.
                 if let Some(v) = &e.view {
                     taken.dropped_textures.extend(v.strips.iter().map(|s| s.page));
@@ -1224,6 +1232,21 @@ mod tests {
         // Not asked for in ten minutes: ended, with everything it had.
         let taken = r.go(20.0 + 700.0, &[]);
         assert!(stage("stages").is_none() && !taken.dropped.is_empty(), "ended: its pages are let go for good");
+    }
+
+    /// A view made out of sight (a list that stamps its far rows) is not kept for the long wait before the deep sleep:
+    /// it goes all the way down when it would go down at all. One that stayed in sight, even in a scene with no rounds
+    /// meanwhile, waits the whole time.
+    #[test]
+    fn a_view_never_seen_goes_all_the_way_down_at_once() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = Rounds::new(8);
+        r.made(&["far", "near", "glimpsed"]);
+        r.go(1.0, &[("far", false, 2.0), ("near", true, 0.0), ("glimpsed", true, 0.0)]);
+        r.go(1.1, &[("far", false, 2.0), ("near", true, 0.0), ("glimpsed", false, 2.0)]);
+        r.go(5.0, &[("far", false, 2.0), ("near", false, 2.0), ("glimpsed", false, 2.0)]);
+        assert_eq!((stage("far"), stage("glimpsed"), stage("near")), (Some(Stage::Deep), Some(Stage::Deep), Some(Stage::Light)));
+        r.end();
     }
 
     /// Only what stays in sight, or keeps coming towards it, is woken: not what a list shows elsewhere for a moment
