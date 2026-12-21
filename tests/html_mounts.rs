@@ -58,13 +58,14 @@ fn film(plm: &str, tag: &str, mouse: &str) -> (String, Vec<(String, String)>) {
     std::fs::create_dir_all(&frames).unwrap();
     let described = dir.join("described.json");
     let mut c = command(&dir);
-    c.arg("--scene").arg(tests().join(plm)).arg("--film").arg(&frames).args(["--no-hud", "--seconds", "2", "--fps", "10", "--mouse", mouse, "--describe"]).arg(&described);
+    // (A film does not wait for the static documents, made on a thread of their own: enough frames for them.)
+    c.arg("--scene").arg(tests().join(plm)).arg("--film").arg(&frames).args(["--no-hud", "--seconds", "6", "--fps", "30", "--mouse", mouse, "--describe"]).arg(&described);
     let done = c.output().expect("pleamar runs");
     let said = format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
     assert!(done.status.success(), "the film failed ({plm}): {said}");
     let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&described).unwrap_or_else(|e| panic!("nothing described ({e}): {said}"))).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let documents = json
+    let mut documents: Vec<(String, String)> = json
         .as_array()
         .unwrap()
         .iter()
@@ -72,11 +73,19 @@ fn film(plm: &str, tag: &str, mouse: &str) -> (String, Vec<(String, String)>) {
         .filter(|n| n["role"] == "document")
         .map(|n| (n["name"].as_str().unwrap().to_owned(), n["elements"][0]["text"].as_str().unwrap_or_default().to_owned()))
         .collect();
+    // (A candidate swapped in is described last: the order is not what is tested.)
+    documents.sort();
     (said, documents)
 }
 
 fn owned(list: &[(&str, &str)]) -> Vec<(String, String)> {
     list.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect()
+}
+
+/// `list` as `film` gives the documents: in order of name.
+fn sorted(mut list: Vec<(String, String)>) -> Vec<(String, String)> {
+    list.sort();
+    list
 }
 
 #[test]
@@ -111,7 +120,7 @@ fn each_mount_shows_its_own_page_and_is_heard_as_itself() {
         // Without scripts the live ones are drawn as the documents they are.
         expected.extend(owned(&[("PageLive.doc@d", "before script A"), ("PageLive.doc@e", "before script B"), ("PageLive.doc@f", "before script C")]));
     }
-    assert_eq!(documents, expected, "{said}");
+    assert_eq!(documents, sorted(expected), "{said}");
 }
 
 #[test]
@@ -129,7 +138,7 @@ fn mounts_in_rows_by_value_and_inside_a_unit_show_their_own() {
     let mut expected = owned(&rows);
     expected.extend(owned(&[("Page.doc@vone", "static page D")]));
     expected.extend(owned(&nested));
-    assert_eq!(documents, expected, "{said}");
+    assert_eq!(documents, sorted(expected), "{said}");
 
     // The value changes: the other candidate, a live one, with its own page.
     let (said, documents) = film("html-mounts-more.plm", "switched", "emit:fill@300 emit:step@600");
@@ -137,5 +146,5 @@ fn mounts_in_rows_by_value_and_inside_a_unit_show_their_own() {
     let live = if cfg!(feature = "html-js") { "live page E" } else { "before script E" };
     expected.extend(owned(&[("PageLive.doc@vtwo", live)]));
     expected.extend(owned(&nested));
-    assert_eq!(documents, expected, "{said}");
+    assert_eq!(documents, sorted(expected), "{said}");
 }
