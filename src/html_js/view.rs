@@ -9,7 +9,7 @@
 use super::live::{self, Cfg, Exit, Geometry, Input, Msg, Shared, Stats};
 use super::{Limits, LogLevel};
 use crate::html::{Taken as HtmlTaken, View};
-use crate::scene::HtmlOpts;
+use crate::scene::{HtmlOpts, image_answers};
 use blitz_dom::FontContext;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -188,7 +188,7 @@ pub fn view(text: &str, dir: &Path, opts: &HtmlOpts, copy: u32, width: u32, heig
         let grant = super::shell::Grant::of(opts, copy);
         let cfg = Cfg { name: opts.name.clone(), text: text.to_owned(), dir: dir.to_owned(), clear: opts.clear, system: opts.system, fonts, limits: Limits::for_view(opts.system), grant, dry: false };
         let sh = Shared::new(&opts.name, Box::new(crate::stream::wake_render));
-        if let Some(t) = r.themes.get(&opts.name) {
+        if let Some(t) = r.themes.get(&opts.name).or_else(|| r.themes.get(crate::scene::base_image_name(&opts.name))) {
             *sh.theme.lock().unwrap_or_else(|e| e.into_inner()) = t.clone();
         }
         let (ready_tx, ready_rx) = channel::<()>();
@@ -604,7 +604,7 @@ pub fn post(name: &str, event: &str, data: serde_json::Value) -> usize {
     let mut r = reg.lock().unwrap_or_else(|e| e.into_inner());
     r.entries
         .values_mut()
-        .filter(|e| e.name == name)
+        .filter(|e| image_answers(&e.name, name))
         .filter_map(|e| match e.stage {
             // In deep sleep nobody is there to keep it: it waits here, for the thread of the waking.
             Stage::Deep => Some(e.queue.push(event.to_owned(), data.clone())),
@@ -616,10 +616,12 @@ pub fn post(name: &str, event: &str, data: serde_json::Value) -> usize {
 /// `html.theme(name, { scheme, vars })`: the scheme of the document and the variables of its theme.
 pub fn theme(name: &str, theme: serde_json::Value) -> usize {
     let mut r = registry();
+    // The image's theme is all its mounts': one given to a mount before goes.
+    r.themes.retain(|k, _| k == name || crate::scene::base_image_name(k) != name);
     r.themes.insert(name.to_owned(), theme.clone());
     r.entries
         .values_mut()
-        .filter(|e| e.name == name)
+        .filter(|e| image_answers(&e.name, name))
         .filter_map(|e| match e.stage {
             // (As the thread does when it is down: the theme is the document's at its next boot.)
             Stage::Deep => {
@@ -634,7 +636,7 @@ pub fn theme(name: &str, theme: serde_json::Value) -> usize {
 /// `html.restart(name)`: a view that was stopped is let to try again.
 pub fn restart(name: &str) -> usize {
     let r = registry();
-    r.entries.values().filter(|e| e.name == name).filter(|e| e.tx.send(Msg::Restart).is_ok()).count()
+    r.entries.values().filter(|e| image_answers(&e.name, name)).filter(|e| e.tx.send(Msg::Restart).is_ok()).count()
 }
 
 /// What each view is doing, for `html.stats` and the measurements.

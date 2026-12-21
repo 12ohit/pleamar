@@ -160,6 +160,91 @@ pub enum KeyValue {
     Text(String),
 }
 
+/// An image of a unit that shows a text of its interface or a parameter: every mount of the unit has
+/// one of its own (`own_images_for`). Numbers are the unit's own, but `own`, the scene's.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountImage {
+    pub image: u32,
+    pub text: u32,
+    /// The scene's image for it, made once per unit: what a mount maps it to unless the host gave another.
+    pub own: u32,
+}
+
+/// Notes the images of `unit` (added to the scene at `own_image_at`) that each mount of its proto
+/// `proto` has to have its own of.
+pub(crate) fn note_mount_images(scene: &mut Scene, unit: &UnitProto, proto: u32, own_image_at: u32) {
+    let per_mount = |t: TextId| {
+        let name = unit.proto.ext_texts.iter().find(|(x, _)| *x == t).map(|(_, n)| n.as_str());
+        name.is_some_and(|n| n.starts_with("iface.") || n.starts_with("param."))
+    };
+    let reads: Vec<MountImage> = unit
+        .own_images
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (_, source, _))| match source {
+            ImageSource::Live(t) | ImageSource::Html(t, _, _) if t.0 as usize >= unit.own_texts.len() && per_mount(*t) => {
+                Some(MountImage { image: k as u32, text: t.0, own: own_image_at + k as u32 })
+            }
+            _ => None,
+        })
+        .collect();
+    if !reads.is_empty() {
+        scene.lazy.mount_images.insert(proto, reads);
+    }
+}
+
+/// Gives one mount (`tag`: `mount_tag` of its site's name) its own images of those `reads`: each
+/// shows the text this mount maps it to (`row_texts`). An html image is named `Lib.doc@tag`, so that its
+/// view, its `pleamar.state` and what it says are this mount's (`html.post("Lib.doc", …)` still reaches
+/// them all); any other image (a canvas, `from some_text`) is shared by the mounts that show the same
+/// text. An image the host gave the mount is left as it is.
+pub(crate) fn own_images_for(scene: &mut Scene, reads: &[MountImage], tag: &str, row_texts: &[(u32, u32)], row_images: &mut [(u32, u32)]) {
+    for r in reads {
+        let Ok(t) = row_texts.binary_search_by_key(&r.text, |&(a, _)| a) else { continue };
+        let mine = TextId(row_texts[t].1);
+        let Ok(i) = row_images.binary_search_by_key(&r.image, |&(a, _)| a) else { continue };
+        let now = row_images[i].1;
+        if now != r.own && !scene.lazy.mount_made.contains(&now) {
+            continue;
+        }
+        let Some((source, size)) = scene.images.get(now as usize) else { continue };
+        let size = *size;
+        let wanted = match source {
+            ImageSource::Live(_) => ImageSource::Live(mine),
+            ImageSource::Html(_, dir, opts) => {
+                let name = format!("{}@{tag}", base_image_name(&opts.name));
+                ImageSource::Html(mine, dir.clone(), HtmlOpts { name, ..opts.clone() })
+            }
+            _ => continue,
+        };
+        let same = |source: &ImageSource| match (source, &wanted) {
+            (ImageSource::Live(a), ImageSource::Live(b)) => a == b,
+            (ImageSource::Html(a, ad, ao), ImageSource::Html(b, bd, bo)) => a == b && ad == bd && ao == bo,
+            _ => false,
+        };
+        if same(source) {
+            continue;
+        }
+        let shows = |(s, z): &(ImageSource, (u32, u32))| *z == size && same(s);
+        let at = match scene.images.iter().position(shows) {
+            Some(at) => at,
+            None => {
+                scene.images.push((wanted.clone(), size));
+                scene.lazy.mount_made.insert(scene.images.len() as u32 - 1);
+                scene.images.len() - 1
+            }
+        };
+        row_images[i].1 = at as u32;
+    }
+}
+
+/// A mount's name in its images': its site's, without the rows' marks (`outer@2.x` is `outer.x`). The
+/// rows of one mount have one interface, so they read the same text and share its image; where their
+/// texts do differ, so do their images (`own_images_for` looks for the text and the name).
+pub(crate) fn mount_tag(name: &str) -> String {
+    name.split('.').map(|part| part.split_once('@').map_or(part, |(n, _)| n)).collect::<Vec<_>>().join(".")
+}
+
 /// Adds one instance of `unit` at `site` without pushing a slot: its proto (added once per scene),
 /// its own texts and images, and the names it maps. Used by `add_instance` (a plain mount) and by
 /// `add_value_instance` (one slot over several candidates).
@@ -209,6 +294,7 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
     let given = |list: &[(String, u32)], bare: &str| list.iter().find(|(n, _)| n == bare).map(|&(_, id)| id);
     let at_site = |bare: &str| format!("{}.{bare}", site.name);
 
+    let tag = mount_tag(&site.name);
     let site_facts: Vec<(String, u32)> = site.facts.iter().map(|(n, f)| (n.clone(), f.0)).collect();
     let site_texts: Vec<(String, u32)> = site.texts.iter().map(|(n, t)| (n.clone(), t.0)).collect();
     let site_params: Vec<(String, u32)> = site.params.iter().map(|(n, q)| (n.clone(), q.0)).collect();
@@ -394,30 +480,6 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
     for (n, v) in new_texts {
         scene.texts.push((intern(&n), v));
     }
-    // An image of its own that shows a text of its interface (a canvas, `image x = canvas "hero"`, whose
-    // logic is this site's) is this site's: the unit's images are made once per scene, with the first
-    // site's texts, and another site of the same unit (the same file, or a copy of it: the same key)
-    // would show the first one's canvas. It gets an image showing its own text (rows of one site share it).
-    for (k, (_, source, size)) in unit.own_images.iter().enumerate() {
-        let ImageSource::Live(t) = source else { continue };
-        if (t.0 as usize) < unit.own_texts.len() {
-            continue;
-        }
-        let Ok(at) = row_texts.binary_search_by_key(&t.0, |&(a, _)| a) else { continue };
-        let mine = TextId(row_texts[at].1);
-        let shows = |i: usize, scene: &Scene| scene.images.get(i).is_some_and(|(s, z)| matches!(s, ImageSource::Live(x) if *x == mine) && z == size);
-        let Some(slot) = row_images.iter_mut().find(|(a, b)| *a == k as u32 && *b == own_image_at + k as u32) else { continue };
-        if shows(slot.1 as usize, scene) {
-            continue;
-        }
-        slot.1 = match (0..scene.images.len()).find(|i| shows(*i, scene)) {
-            Some(i) => i as u32,
-            None => {
-                scene.images.push((ImageSource::Live(mine), *size));
-                scene.images.len() as u32 - 1
-            }
-        };
-    }
     let l = &mut scene.lazy;
     let made_facts = new_facts.len();
     for (n, v) in new_facts {
@@ -449,10 +511,18 @@ pub(crate) fn prepare_with(scene: &mut Scene, unit: &UnitProto, site: Site, late
             let proto = unit.numbered(shader_map, l.cut);
             let k = l.push_proto(proto);
             l.units.push((unit.key, k));
+            note_mount_images(scene, unit, k, own_image_at);
             nested_sites(scene, unit, k);
             k
         }
     };
+    // Its own images, where they show a text of its interface or a parameter: the unit's are made
+    // once per scene, with the first mount's texts, and every mount would show that one's. (Not while
+    // a unit that mounts it is compiled: its prototype names the inner unit's own, and each of its
+    // instances makes them when it is attached, `LazyRuntime::make_sites`.)
+    if !own && let Some(reads) = scene.lazy.mount_images.get(&proto).cloned() {
+        own_images_for(scene, &reads, &tag, &row_texts, &mut row_images);
+    }
     Ok(Prepared { proto, row_facts, row_texts, row_props, row_images, row_signals })
 }
 
@@ -535,6 +605,7 @@ fn inner_unit(scene: &mut Scene, unit: &UnitProto) -> (u32, u32, u32) {
     let l = &mut scene.lazy;
     let k = l.push_proto(unit.numbered(shader_map, l.cut));
     l.units.push((unit.key, k));
+    note_mount_images(scene, unit, k, image_at);
     nested_sites(scene, unit, k);
     (k, text_at, image_at)
 }
@@ -677,3 +748,18 @@ pub fn add_value_instance(
     Ok(())
 }
 
+#[cfg(test)]
+mod mount_name_tests {
+    use super::mount_tag;
+    use crate::scene::{base_image_name, image_answers};
+
+    #[test]
+    fn a_mount_s_images_are_named_after_it_without_its_row() {
+        assert_eq!(mount_tag("a"), "a");
+        assert_eq!(mount_tag("outer@2.x"), "outer.x");
+        assert_eq!(base_image_name("Page.doc@outer.x"), "Page.doc");
+        assert_eq!(base_image_name("Page.doc"), "Page.doc");
+        assert!(image_answers("Page.doc@a", "Page.doc") && image_answers("Page.doc@a", "Page.doc@a"));
+        assert!(!image_answers("Page.doc@a", "Page.doc@b") && !image_answers("Page.doc", "Page.doc@a"));
+    }
+}

@@ -2775,7 +2775,7 @@ pub fn run(
                         for slot in ev.data.as_array().into_iter().flatten() {
                             let Some(id) = slot.get("id").and_then(|v| v.as_str()) else { continue };
                             for key in ["x", "y", "width", "height"] {
-                                if let (Some(v), Some(k)) = (slot.get(key).and_then(|v| v.as_f64()), names.fact(&scene, &format!("{image}.slot.{id}.{key}"))) {
+                                if let (Some(v), Some(k)) = (slot.get(key).and_then(|v| v.as_f64()), names.fact(&scene, &format!("{}.slot.{id}.{key}", crate::scene::base_image_name(&image)))) {
                                     facts[k] = v as f32;
                                 }
                             }
@@ -2889,7 +2889,7 @@ pub fn run(
                 if scene.signals.len() != $resources.1 {
                     crate::scene::LOGIC_HEARS.lock().unwrap().extend(scene.signals[$resources.1..].iter().filter(|s| s.1).map(|s| s.0));
                 }
-                atlas_stale |= $resources.2 != scene.images.len() || $resources.3 != scene.fonts.len();
+                atlas_stale |= $resources.3 != scene.fonts.len() || ($resources.2 != scene.images.len() && !letters.add_documents(&scene.images));
                 if $resources.4 != scene.shaders.len() || scene.lazy.protos[$resources.5..].iter().flat_map(|p| &p.instrs).any(|i| matches!(i,
                     Instr::Fill { glass_spec: Some(_), .. } | Instr::Solid { glass_spec: Some(_), .. }))
                 {

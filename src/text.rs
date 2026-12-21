@@ -2436,6 +2436,18 @@ impl Texts {
         (Some(a.frames[i]), Some(lap * total + a.ends[i]))
     }
 
+    /// Images added to the scene since the last reset that are all documents (`html from …`, one for
+    /// each mount of a unit): they take nothing of the atlas nor of the workshop, so they are only made
+    /// known, with nothing laid out again. `false` if one of them is not, and all has to be reset.
+    pub fn add_documents(&mut self, images: &[(ImageSource, (u32, u32))]) -> bool {
+        let known = self.sources.len();
+        if images.len() < known || !images[known..].iter().all(|(s, _)| matches!(s, ImageSource::Html(..))) {
+            return false;
+        }
+        self.sources.extend_from_slice(&images[known..]);
+        true
+    }
+
     /// The text image number `k` of the scene is drawn from (`source:` a text), if it is.
     pub fn image_text(&self, k: usize) -> Option<u32> {
         match self.sources.get(k) {

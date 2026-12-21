@@ -1,0 +1,12 @@
+language 0.14
+// A unit whose document is its own interface's (tests/html_mounts.rs): each mount shows its own `page_file`.
+library Page {
+    text page_file = ""
+    text page_style = ""
+    image doc = html from page_file transparent
+    component Piece(width: number = 200) {
+        size: width, hoja.height
+        measure hoja
+        image doc { at: 0, 0; size: width, 0; measure: hoja; style: page_style }
+    }
+}

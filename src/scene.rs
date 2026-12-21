@@ -2861,6 +2861,18 @@ pub struct HtmlOpts {
     pub permissions: Permissions,
 }
 
+/// The name of an html image without the mount it was made for (`Lib.doc@a` is `Lib.doc`): a unit's
+/// image that shows a text of its interface is one per mount (`units::mount::own_images_for`).
+pub fn base_image_name(name: &str) -> &str {
+    name.split_once('@').map_or(name, |(base, _)| base)
+}
+
+/// Whether what the logic asks for (`html.post(asked, …)`) reaches the view of image `name`: by its
+/// whole name, or by the image's, which is every mount's.
+pub fn image_answers(name: &str, asked: &str) -> bool {
+    name == asked || base_image_name(name) == asked
+}
+
 pub fn color(r: f32, g: f32, b: f32) -> Color {
     [r.into(), g.into(), b.into()]
 }

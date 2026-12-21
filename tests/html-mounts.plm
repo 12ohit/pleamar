@@ -1,0 +1,15 @@
+// expect: ok
+language 0.14
+// The same unit mounted three times, each with its own `page_file` (tests/html_mounts.rs): non-live and live.
+scene HtmlMounts {
+    surface { size: 240, 320 }
+    box { from: 0, 0; size: 240, 320; color: #ffffff }
+    column { at: 10, 10; gap: 4
+        mount "units/html_page.plm" Piece(width: 200) as a
+        mount "units/html_page.plm" Piece(width: 200) as b
+        mount "units/html_page.plm" Piece(width: 200) as c
+        mount "units/html_page_live.plm" Piece(width: 200) as d
+        mount "units/html_page_live.plm" Piece(width: 200) as e
+        mount "units/html_page_live.plm" Piece(width: 200) as f
+    }
+}
