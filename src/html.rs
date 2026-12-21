@@ -78,7 +78,7 @@ pub const MOST_ELEMENTS: usize = 600;
 
 /// The elements of a laid-out document, in document order, and everything it says as one block of text (a line for
 /// each block of words): for an agent to say «the circle is over `<button id=buy>`» and for a reader of the screen.
-#[cfg_attr(not(feature = "html"), allow(dead_code))]
+#[cfg(feature = "html")]
 pub fn collect_elements(doc: &blitz_dom::BaseDocument, scale: f32) -> (Vec<ElementInfo>, String) {
     use blitz_dom::NodeData;
     let mut out = Vec::new();

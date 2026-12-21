@@ -61,6 +61,7 @@ data-url = { version = "0.3.1", optional = true }
 # thread each (src/html_js/). Behind the `html-js` feature, which brings `html` with it.
 rquickjs = { version = "0.15", optional = true }
 # The text of a `<canvas>` (`fillText`, `measureText`): the same parley Blitz lays the document's text out with.
+# Also the fonts every html document shares (src/html_fonts.rs), static ones too: so `html` needs it, not only `html-js`.
 parley = { version = "0.14", default-features = false, features = ["std"], optional = true }
 # The keys of the scene as a document's script reads them (`KeyboardEvent.key`), the types Blitz's events are made of.
 keyboard-types = { version = "0.8", default-features = false, optional = true }
@@ -144,7 +145,7 @@ luau = ["dep:mlua"]
 alloc-report = []
 # The `html` element (docs/11-language-reference.md): Blitz lays a document out and paints it, on the CPU, off the
 # frame thread. Off, the scene is still accepted and the element draws nothing (and says so once). Not for wasm32.
-html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-paint", "dep:blitz-traits", "dep:anyrender", "dep:anyrender_vello_cpu", "dep:peniko", "dep:data-url"]
+html = ["dep:blitz-dom", "dep:blitz-html", "dep:blitz-paint", "dep:blitz-traits", "dep:anyrender", "dep:anyrender_vello_cpu", "dep:peniko", "dep:data-url", "dep:parley"]
 # `html-js`: `html` plus the scripts of a document that says `live` (QuickJS, a Blitz document alive in a thread of its
 # own), with the SVG and custom-widget parts of Blitz that a page of the web with scripts draws with (plan §13).
 # Off, the build is as before: a `live` image is accepted and says that this build has no scripts.

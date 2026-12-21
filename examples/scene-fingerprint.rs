@@ -63,7 +63,7 @@ fn main() {
         // disk (`scene_cache`) is compared with the one compiled by.
         if std::env::var_os("FINGERPRINT_ALL").is_some() {
             let pleamar::scene::Scene {
-                brought, scenes, libraries, props, instrs, behaviors, prop_aliases, zones, sources, live, zblocks, hints, zone_springs, nest, texts, images, fonts, facts, signals, layers, gestures, pose, postures, rules, surfaces, attachments, shaders, blur, blur_values, lens_image, lens_image_while, lens_every, lens_hold_while, keyboard_while, permissions, popups, models, types, locale, translations, text_versions, plugins, services, spans, copy_rules, pages, twin_of, wants_cursor, shader_clock, clock, rows, origin: _, lazy: _,
+                brought, scenes, libraries, props, instrs, behaviors, prop_aliases, zones, sources, live, zblocks, hints, zone_springs, nest, texts, images, fonts, facts, signals, layers, gestures, pose, postures, rules, surfaces, attachments, shaders, blur, blur_values, lens_image, lens_image_while, lens_every, lens_hold_while, keyboard_while, permissions, popups, models, types, locale, translations, text_versions, plugins, services, spans, copy_rules, pages, twin_of, wants_cursor, shader_clock, clock, rows, origin: _, lazy: _, ready: _,
             } = s;
             let live = live.as_ref().map(|l| (l.colors.iter().collect::<std::collections::BTreeMap<_, _>>(), &l.files, &l.fonts));
             let translations: Vec<_> = translations.iter().map(|(k, m)| (k, m.iter().collect::<std::collections::BTreeMap<_, _>>())).collect();
