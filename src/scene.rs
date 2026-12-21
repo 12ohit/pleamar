@@ -2893,8 +2893,11 @@ pub enum Instr {
     /// Starts a body: from here on, shapes accumulate.
     Group { shadow: Option<Box<Shadow>> },
     /// Adds a shape to the body, merged with what it already has (`fusion` is the
-    /// radius of the smooth minimum; 0 is a hard union).
-    Shape { shape: Box<Shape>, fusion: Expr },
+    /// radius of the smooth minimum; 0 is a hard union). With `show` under 0.5 it is not
+    /// there: not painted, not merged with the others and not counted in the body's bounds
+    /// (pleamar#197: inside a body a shape's `show:` was read and then lost).
+    /// (`show` is boxed, and `None` when the shape has none: `Instr` stays 64 bytes.)
+    Shape { shape: Box<Shape>, fusion: Expr, show: Option<Box<Expr>> },
     /// Paints the accumulated body: shadow, fill, light and rim. With `glass_spec`, from
     /// 0 to 1, the fill turns into glass: translucent, and with the light on the edges.
     Fill { paint: Box<Paint>, alpha: Kid, rim: Kid, light: Option<Box<Light>>, border: Option<Box<(Expr, Color, Expr)>>, glass_spec: Option<Box<Glass>> },
@@ -2982,7 +2985,16 @@ impl std::fmt::Debug for Instr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Instr::Group { shadow } => f.debug_struct("Group").field("shadow", shadow).finish(),
-            Instr::Shape { shape, fusion } => f.debug_struct("Shape").field("shape", shape).field("fusion", fusion).finish(),
+            // A `show` that is always there is not printed: the `{:?}` of a scene without one
+            // stays as it was.
+            Instr::Shape { shape, fusion, show } => {
+                let mut d = f.debug_struct("Shape");
+                d.field("shape", shape).field("fusion", fusion);
+                if let Some(show) = show.as_deref().filter(|s| !matches!(s, Expr::K(k) if *k == 1.0)) {
+                    d.field("show", show);
+                }
+                d.finish()
+            }
             Instr::Fill { paint, alpha, rim, light, border, glass_spec } => {
                 f.debug_struct("Fill").field("paint", paint).field("alpha", alpha).field("rim", rim).field("light", light).field("border", border).field("glass_spec", glass_spec).finish()
             }

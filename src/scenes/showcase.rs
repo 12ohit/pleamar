@@ -25,7 +25,7 @@ impl Script for Showcase {
 
         // A dark background so everything reads on any desktop.
         e.paint(Instr::Group { shadow: Some(Box::new(Shadow { offset: (0.0.into(), 8.0.into()), blur: 24.0.into(), alpha: 0.3.into(), color: None })) });
-        e.paint(Instr::Shape { shape: Box::new(Shape::rect((360.0.into(), 186.0.into()), (350.0.into(), 176.0.into()), 22.0.into())), fusion: 0.0.into() });
+        e.paint(Instr::Shape { shape: Box::new(Shape::rect((360.0.into(), 186.0.into()), (350.0.into(), 176.0.into()), 22.0.into())), fusion: 0.0.into(), show: None });
         e.paint(Instr::Fill { paint: ink.clone().into(), alpha: 0.94.into(), rim: 0.04.into(), light: None, border: None, glass_spec: None });
 
         // 1 · gradient and border, on a box that spins on itself.
@@ -33,6 +33,7 @@ impl Script for Showcase {
         e.paint(Instr::Shape {
             shape: Box::new(Shape::rect((95.0.into(), 108.0.into()), (56.0.into(), 38.0.into()), 16.0.into()).rotated(angle * 0.35)),
             fusion: 0.0.into(),
+            show: None,
         });
         e.paint(Instr::Fill {
             paint: Box::new(Paint::Gradient { radial: false, from: Box::new((45.0.into(), 70.0.into())), to: Box::new((145.0.into(), 146.0.into())), stops: vec![(0.0.into(), color(0.62, 0.84, 0.74)), (1.0.into(), color(0.55, 0.42, 0.92))].into() }),
@@ -136,7 +137,7 @@ impl Script for Showcase {
         let box_w = e.prop_with("tag.box", 60.0, Spring::LIVELY);
         e.behaviors.push(Behavior::Follow { prop: box_w, to: tag_w + 32.0 });
         e.paint(Instr::Group { shadow: None });
-        e.paint(Instr::Shape { shape: Box::new(Shape::rect((360.0.into(), 326.0.into()), (box_w * 0.5, tag_h * 0.5 + 7.0), 16.0.into())), fusion: 0.0.into() });
+        e.paint(Instr::Shape { shape: Box::new(Shape::rect((360.0.into(), 326.0.into()), (box_w * 0.5, tag_h * 0.5 + 7.0), 16.0.into())), fusion: 0.0.into(), show: None });
         e.paint(Instr::Fill { paint: color(0.62, 0.84, 0.74).into(), alpha: 1.0.into(), rim: 0.0.into(), light: None, border: None, glass_spec: None });
         e.paint(Instr::Text { content: Box::new(Content::Live(tag)), at: Box::new((360.0.into(), 326.0.into())), anchor: (0.5, 0.5), width: None, style: (Style::new(15.0, color(0.07, 0.12, 0.10)).weight(500)).into(), alpha: 1.0.into(), measure: Some((tag_w, tag_h)) });
 

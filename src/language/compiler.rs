@@ -3951,7 +3951,7 @@ impl<'a> Compiler<'a> {
             let name = &self.declare_zone(name);
             self.candidates.push(Candidate { line: n.line, name: name.clone(), at: self.e.instrs.len(), zblock: self.zblock, shape: shape.clone(), active, visible: None, under: self.under.clone(), forced: carries.is_some() || handle.is_some(), cursor, cursor_when, carries, carry_icon, label, reach, within: None, told, handle, yields });
         }
-        Ok(ParsedShape { shape, color, opacity, blend, size: extent, glass_spec })
+        Ok(ParsedShape { shape, color, opacity, blend, size: extent, glass_spec, show: visible })
     }
 
     // ── what gets painted ───────────────────────────────────────
@@ -5552,6 +5552,7 @@ impl<'a> Compiler<'a> {
                 self.in_slot = in_slot && shapes == 0;
                 // A figure brings its layers, which can be several shapes: they
                 // blend with the rest like any other.
+                self.note_opacity_in_body(h);
                 if matches!(h.head.first().map(|f| &f.kind), Some(TokenKind::Id(x)) if x == "figure") {
                     shapes += self.figure_in_body(h)?;
                     continue;
@@ -5560,7 +5561,7 @@ impl<'a> Compiler<'a> {
                 if shapes == 0 {
                     size = f.size;
                 }
-                self.e.paint(Instr::Shape { shape: Box::new(f.shape), fusion: f.blend.unwrap_or(Expr::K(0.0)) });
+                self.e.paint(Instr::Shape { shape: Box::new(f.shape), fusion: f.blend.unwrap_or(Expr::K(0.0)), show: f.show.map(Box::new) });
                 shapes += 1;
             }
         }
@@ -6826,7 +6827,7 @@ impl<'a> Compiler<'a> {
     /// lets one rotate and the other not. And `pivot:` is the point of the piece
     /// that rests on `at` and around which it rotates: the brim of a hat rotates
     /// around where it rests, not around its centre.
-    fn placed_figure(&mut self, n: &Node) -> R<(Transform, Vec<(Shape, Color, Expr)>, Expr)> {
+    fn placed_figure(&mut self, n: &Node) -> R<(Transform, Vec<(Shape, Color, Expr)>, Expr, Option<Expr>)> {
         let mut c = Cur::new(&n.head[1..], n.line, n.col);
         let written = c.id("the name of a figure")?;
         let name = self.global(&written);
@@ -6902,8 +6903,12 @@ impl<'a> Compiler<'a> {
             Some(c) => self.expr(c)?,
             None => Expr::K(1.0),
         };
-        let alpha = match p.get_mut("show") {
-            Some(c) => alpha * self.expr(c)?.clamp(0.0, 1.0),
+        let show = match p.get_mut("show") {
+            Some(c) => Some(self.expr(c)?),
+            None => None,
+        };
+        let alpha = match &show {
+            Some(v) => alpha * v.clone().clamp(0.0, 1.0),
             None => alpha,
         };
         // `color:` overrides the SVG's: the same piece in another tone.
@@ -6938,12 +6943,12 @@ impl<'a> Compiler<'a> {
             at.0 + pivot.0.clone() * (scale.0.clone() - Expr::K(1.0)),
             at.1 + pivot.1.clone() * (scale.1.clone() - Expr::K(1.0)),
         );
-        Ok((Transform { pivot: kid_point(pivot), rotate: rotate.into(), scale: kid_point(scale), translate: kid_point(translate) }, placed_items, blend))
+        Ok((Transform { pivot: kid_point(pivot), rotate: rotate.into(), scale: kid_point(scale), translate: kid_point(translate) }, placed_items, blend, show))
     }
 
     /// Loose: each stroke, a solid shape.
     fn figure(&mut self, n: &Node) -> R<()> {
-        let (affine, strokes, _) = self.placed_figure(n)?;
+        let (affine, strokes, _, _) = self.placed_figure(n)?;
         self.e.paint(Instr::Transform(Some(affine)));
         for (shape, color, alpha) in strokes {
             self.e.paint(Instr::Solid { shape: Box::new(shape), color, alpha: alpha.into(), glass_spec: None });
@@ -6952,14 +6957,33 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// A shape (or a figure) inside a `body` with an `opacity:`: it is read and checked, but
+    /// what a body paints is one silhouette with one opacity, the body's. Said once per place,
+    /// not refused: scenes that have one went on drawing (pleamar#197).
+    fn note_opacity_in_body(&self, h: &Node) {
+        let Some((line, col)) = h.body.as_deref().unwrap_or(&[]).iter().find_map(|e| match e {
+            Entry::Prop { name, line, col, .. } if name == "opacity" => Some((*line, *col)),
+            _ => None,
+        }) else {
+            return;
+        };
+        // (The same set as the arguments too many: each place is said once, not once per copy.)
+        if self.extra_noted.borrow_mut().insert((line, col)) {
+            let file = self.files.get(line / super::PER_FILE).map_or("", String::as_str);
+            say(format!("note   · {file}:{}: inside a body the body decides the opacity: this `opacity:` is not read. Give it to the `body`, or leave the shape out with `show:`", line % super::PER_FILE));
+        }
+    }
+
     /// Inside a body: its strokes blend with the rest, which is what
     /// makes an accessory part of her and not something stuck on top.
     fn figure_in_body(&mut self, n: &Node) -> R<usize> {
-        let (affine, strokes, blend) = self.placed_figure(n)?;
+        // Its `show:`, which loose goes in each stroke's opacity: here it leaves them all out.
+        let (affine, strokes, blend, show) = self.placed_figure(n)?;
+        let show = show.map(Box::new);
         let how_many = strokes.len();
         self.e.paint(Instr::Transform(Some(affine)));
         for (shape, _, _) in strokes {
-            self.e.paint(Instr::Shape { shape: Box::new(shape), fusion: blend.clone() });
+            self.e.paint(Instr::Shape { shape: Box::new(shape), fusion: blend.clone(), show: show.clone() });
         }
         self.e.paint(Instr::Transform(None));
         Ok(how_many)
@@ -12446,6 +12470,9 @@ struct ParsedShape {
     blend: Option<Expr>,
     /// Loose, a shape can also be glass. Inside a `body`, the body says so.
     glass_spec: Option<Glass>,
+    /// Its `show:`, as written. Loose it is already in `opacity`; inside a `body`, whose
+    /// opacity is the body's, it is what leaves the shape out (pleamar#197).
+    show: Option<Expr>,
 }
 
 /// For each rule, the first one of the copies that came out exactly like it

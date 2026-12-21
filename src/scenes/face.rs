@@ -80,7 +80,7 @@ impl Script for Face {
         let cy = CY + rise * S;
         let body = Shape::ellipse((CX.into(), cy.clone()), R.into(), (sx.e(), sy.e()));
         e.paint(Instr::Group { shadow: Some(Box::new(Shadow { offset: (0.0.into(), 12.0.into()), blur: 34.0.into(), alpha: 0.34.into(), color: None })) });
-        e.paint(Instr::Shape { shape: Box::new(body.clone()), fusion: 0.0.into() });
+        e.paint(Instr::Shape { shape: Box::new(body.clone()), fusion: 0.0.into(), show: None });
         e.paint(Instr::Fill { paint: color(0.082, 0.086, 0.086).into(),
             alpha: 1.0.into(),
             rim: 0.05.into(),
