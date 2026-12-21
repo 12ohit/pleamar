@@ -56,6 +56,7 @@ impl FxHasher {
         self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
     }
 }
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -76,12 +77,15 @@ pub(crate) fn reset_twin_rebuilds() {
 }
 
 /// One of the compiler's maps, with what is written into it noted while a `for`'s row is read
-/// (`stamp`): reading is as with the map itself, and every write goes through here.
-struct JMap<K, V, const M: u8>(HashMap<K, V>);
+/// (`stamp`): reading is as with the map itself, and every write goes through here. The second
+/// field is the same keys in order, kept only once somebody has asked for the names under a
+/// prefix (`under`): a scene with many rows holds some hundred thousand facts, and every mount of
+/// a unit with a model asks for that model's fields.
+struct JMap<K, V, const M: u8>(HashMap<K, V>, Option<BTreeSet<K>>);
 
 impl<K, V, const M: u8> Default for JMap<K, V, M> {
     fn default() -> Self {
-        JMap(HashMap::default())
+        JMap(HashMap::default(), None)
     }
 }
 
@@ -92,9 +96,19 @@ impl<K, V, const M: u8> std::ops::Deref for JMap<K, V, M> {
     }
 }
 
-impl<K: std::hash::Hash + Eq + stamp::Journaled, V, const M: u8> JMap<K, V, M> {
+impl<K: std::hash::Hash + Eq + Ord + Clone + stamp::Journaled, V, const M: u8> JMap<K, V, M> {
+    /// A key written: into the order too, if it is kept. A key removed stays there, and is
+    /// left out by looking it up.
+    fn ordered(&mut self, k: &K) {
+        if let Some(order) = &mut self.1
+            && !order.contains(k)
+        {
+            order.insert(k.clone());
+        }
+    }
     fn insert(&mut self, k: K, v: V) -> Option<V> {
         stamp::wrote(M, &k);
+        self.ordered(&k);
         self.0.insert(k, v)
     }
     fn remove<Q: ?Sized + std::hash::Hash + Eq + stamp::Journaled>(&mut self, k: &Q) -> Option<V>
@@ -106,18 +120,36 @@ impl<K: std::hash::Hash + Eq + stamp::Journaled, V, const M: u8> JMap<K, V, M> {
     }
     fn entry(&mut self, k: K) -> std::collections::hash_map::Entry<'_, K, V> {
         stamp::wrote(M, &k);
+        self.ordered(&k);
         self.0.entry(k)
     }
     /// A write nobody reads while a row is being read: not noted (and so not a reason to refuse
     /// carrying it, for a key that is not a name).
     fn entry_unnoted(&mut self, k: K) -> std::collections::hash_map::Entry<'_, K, V> {
+        self.ordered(&k);
         self.0.entry(k)
+    }
+}
+
+impl<V: Copy, const M: u8> JMap<String, V, M> {
+    /// The entries whose name starts with `prefix`, as (the rest of the name, the value), added
+    /// to `out` with `named` before each rest. Found in the order of the keys, without going
+    /// through all of them.
+    fn under(&mut self, prefix: &str, named: &str, out: &mut Vec<(String, V)>) {
+        let map = &self.0;
+        let order = self.1.get_or_insert_with(|| map.keys().cloned().collect());
+        for k in order.range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded)) {
+            let Some(rest) = k.strip_prefix(prefix) else { break };
+            if let Some(&v) = map.get(k) {
+                out.push((format!("{named}{rest}"), v));
+            }
+        }
     }
 }
 
 impl<K: std::hash::Hash + Eq, V, const M: u8> FromIterator<(K, V)> for JMap<K, V, M> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(it: I) -> Self {
-        JMap(it.into_iter().collect())
+        JMap(it.into_iter().collect(), None)
     }
 }
 
@@ -596,6 +628,9 @@ struct Param {
 
 struct Compiler<'a> {
     e: Scene,
+    /// Room to work out a branch's `show:` with the facts as written (`row_branch`): only the
+    /// ones it reads are filled in.
+    as_written: Vec<f32>,
     /// A layout with `view:` working out its own window (see `stack`): the fact
     /// its `for` starts from (`feed.first`), and the model that `for` walks.
     auto_window: Option<(FactId, FactId, Option<String>)>,
@@ -1009,6 +1044,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
         _ => return (Err(vec![CompileError::at(1, 1, "a file is a scene: as many `import`s as you want, then `scene Name { … }`")]), Vec::new()),
     };
     let mut o = Compiler {
+        as_written: Vec::new(),
         e: Scene::default(),
         group_depth: 0,
         hint_names: Default::default(),
@@ -9985,8 +10021,13 @@ impl<'a> Compiler<'a> {
         }
         // (It reads no property: so none is copied for it, a copy of them all in every row was most of
         // the reading's time.)
-        let written: Vec<f32> = self.e.facts.iter().map(|f| f.1).collect();
-        if show.is_true(Ctx { props: &[], facts: &written, seen: None }) {
+        // Only the facts it reads are put down: a scene holds some hundred thousand, and every
+        // branch of every row asks this.
+        self.as_written.resize(self.e.facts.len(), 0.0);
+        for &f in &facts {
+            self.as_written[f as usize] = self.e.facts[f as usize].1;
+        }
+        if show.is_true(Ctx { props: &[], facts: &self.as_written, seen: None }) {
             if telling {
                 eprintln!("branch · {}: shown for a record as written", super::location(self.files, child.line));
             }

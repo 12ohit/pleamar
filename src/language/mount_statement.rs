@@ -1312,21 +1312,9 @@ impl<'a> Compiler<'a> {
             for model in &iface.models {
                 let prefix = format!("{model}.");
                 let host = format!("{}.", self.global(&format!("{iname}.{model}")));
-                for (n, &id) in self.facts.iter() {
-                    if let Some(field) = n.strip_prefix(&host) {
-                        facts.push((format!("{prefix}{field}"), id));
-                    }
-                }
-                for (n, &id) in self.texts.iter() {
-                    if let Some(field) = n.strip_prefix(&host) {
-                        texts.push((format!("{prefix}{field}"), id));
-                    }
-                }
-                for (n, &id) in self.images.iter() {
-                    if let Some(field) = n.strip_prefix(&host) {
-                        images.push((format!("{prefix}{field}"), id));
-                    }
-                }
+                self.facts.under(&host, &prefix, &mut facts);
+                self.texts.under(&host, &prefix, &mut texts);
+                self.images.under(&host, &prefix, &mut images);
             }
             facts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             texts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1707,10 +1695,10 @@ impl<'a> Compiler<'a> {
                     }
                     // Every record's field and the counts, under the shared name.
                     let prefix = format!("{g}.");
-                    let under = |n: &str| n.strip_prefix(prefix.as_str()).map(|rest| format!("{name}.{rest}"));
-                    host.facts.extend(self.facts.iter().filter_map(|(n, &id)| under(n).map(|x| (x, id))));
-                    host.texts.extend(self.texts.iter().filter_map(|(n, &id)| under(n).map(|x| (x, id))));
-                    host.images.extend(self.images.iter().filter_map(|(n, &id)| under(n).map(|x| (x, id))));
+                    let named = format!("{name}.");
+                    self.facts.under(&prefix, &named, &mut host.facts);
+                    self.texts.under(&prefix, &named, &mut host.texts);
+                    self.images.under(&prefix, &named, &mut host.images);
                 }
             }
         }
