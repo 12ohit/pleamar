@@ -2706,7 +2706,7 @@ properties.line: from to width
 properties.path: at size
 properties.body: color gradient rim light shadow border glass lens shine refraction dispersion dome ripple frost smoke milk tint vivid mirror highlight opacity show
 properties.text: at anchor width size weight color opacity lines align line_height family measure show grow gradient outline shadow letter_move letter_opacity letter_scale selectable selection markdown link code quote heading strike images code_block paragraph list_indent place tight
-properties.image: at size opacity tint cell fit show grow place measure
+properties.image: at size opacity tint cell fit show grow place measure style
 properties.window: at size ask opacity show maximized
 properties.terminal: at size family font_size line_height colors cursor selection command folder env run opacity show label agent place grow
 properties.hints: keys roles except wait max
