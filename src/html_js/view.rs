@@ -8,6 +8,7 @@
 
 use super::live::{self, Cfg, Exit, Geometry, Input, Msg, Shared, Stats};
 use super::{Limits, LogLevel};
+use crate::gpu::LivePlace;
 use crate::html::{Taken as HtmlTaken, View};
 use crate::scene::HtmlOpts;
 use blitz_dom::FontContext;
@@ -32,6 +33,13 @@ const END_AFTER: Duration = Duration::from_secs(600);
 const LOOK_EVERY: Duration = Duration::from_millis(400);
 /// How many views may be awake at once in a process (`PLEAMAR_LIVE_VIEWS`).
 const MOST_AWAKE: usize = 8;
+/// How long a view that is down has to stay in sight before it is woken: a list put together again may draw, for a
+/// frame or two, rows that are nowhere near where they end up. Its picture is there meanwhile. `PLEAMAR_LIVE_DWELL`,
+/// in seconds.
+const DWELL: Duration = Duration::from_millis(250);
+/// One that comes towards the window that hides it (a list being scrolled) is woken before it is seen, from this many
+/// windows away. `PLEAMAR_LIVE_AHEAD` (0: only when seen).
+const AHEAD: f32 = 1.0;
 
 /// The times of the stages of a view's sleep (see the constants above), settable by the environment for a test.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +47,10 @@ pub struct Timings {
     pub sleep: Duration,
     pub deep: Option<Duration>,
     pub end: Duration,
+    pub dwell: Duration,
+    pub ahead: f32,
+    /// The most views awake at once.
+    pub most: usize,
 }
 
 impl Timings {
@@ -49,7 +61,9 @@ impl Timings {
             Ok(v) if matches!(v.trim(), "off" | "never" | "no") => None,
             _ => Some(secs("PLEAMAR_LIVE_DEEP").unwrap_or(DEEP_AFTER).max(sleep)),
         };
-        Timings { sleep, deep, end: secs("PLEAMAR_LIVE_END").unwrap_or(END_AFTER) }
+        let ahead = std::env::var("PLEAMAR_LIVE_AHEAD").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(AHEAD);
+        let most = std::env::var("PLEAMAR_LIVE_VIEWS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(MOST_AWAKE);
+        Timings { sleep, deep, end: secs("PLEAMAR_LIVE_END").unwrap_or(END_AFTER), dwell: secs("PLEAMAR_LIVE_DWELL").unwrap_or(DWELL), ahead, most }
     }
 }
 
@@ -62,11 +76,6 @@ fn timings() -> &'static Timings {
 fn logging() -> bool {
     static L: OnceLock<bool> = OnceLock::new();
     *L.get_or_init(|| std::env::var("PLEAMAR_LIVE_LOG").is_ok_and(|v| !v.is_empty() && v != "0"))
-}
-
-fn most_awake() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("PLEAMAR_LIVE_VIEWS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(MOST_AWAKE))
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -105,6 +114,18 @@ struct Entry {
     asked: std::time::Instant,
     seen: std::time::Instant,
     stage: Stage,
+    /// Since when it has been in sight without a break.
+    visible_since: Option<std::time::Instant>,
+    /// It has been in sight for that long at least once.
+    was_seen: bool,
+    /// How many windows away it is (`LivePlace::gap`), when that last changed, where it last stayed put, and since when
+    /// it has been nearer than that: it is coming.
+    gap: f32,
+    moved: std::time::Instant,
+    rest: Option<f32>,
+    coming_since: Option<std::time::Instant>,
+    /// The card holds no textures for its pages: its still goes up before it is shown.
+    blank: bool,
     /// What the scene said to it while it is in deep sleep (its thread is not there to keep it).
     queue: Waiting,
     /// The css of its `style:` as last given.
@@ -123,10 +144,14 @@ struct Registry {
     /// The pages the drawing holds now, and what of each is on the screen (its own pixels).
     drawn: HashSet<u32>,
     seen: HashMap<u32, [u32; 4]>,
+    /// Where each view is in that drawing, by its id: whether it is seen, and if not how far from it.
+    places: Places,
     /// The theme the scene gave a view by its name, for the ones made later.
     themes: HashMap<String, serde_json::Value>,
     said_full: bool,
 }
+
+type Places = HashMap<u64, (bool, f32)>;
 
 static LIVE: OnceLock<Mutex<Registry>> = OnceLock::new();
 
@@ -161,24 +186,13 @@ pub fn view(text: &str, dir: &Path, opts: &HtmlOpts, copy: u32, width: u32, heig
     let mut guard = registry();
     let r = &mut *guard;
     if !r.entries.contains_key(&key) {
-        // Room for it: the awake ones are at most so many; the oldest of those not seen goes to sleep.
-        let awake = r.entries.values().filter(|e| e.stage == Stage::Awake).count();
-        if awake >= most_awake() {
-            let oldest = r.entries.iter().filter(|(_, e)| e.stage == Stage::Awake && !seen_now(e, &r.drawn)).min_by_key(|(_, e)| e.seen).map(|(k, _)| k.clone());
-            match oldest {
-                Some(k) => {
-                    if let Some(e) = r.entries.get_mut(&k) {
-                        e.stage = Stage::Light;
-                        let _ = e.tx.send(Msg::Suspend);
-                    }
-                }
-                None => {
-                    if !std::mem::replace(&mut r.said_full, true) {
-                        eprintln!("html   · {} live views are seen at once: the next ones are drawn as documents with no scripts (PLEAMAR_LIVE_VIEWS)", most_awake());
-                    }
-                    return Answer::Static;
-                }
+        // Room for it: the awake ones are at most so many; the least recently seen of those not in sight goes to sleep.
+        let most = timings().most;
+        if !make_room(&mut r.entries, &r.places, most, None) {
+            if !std::mem::replace(&mut r.said_full, true) {
+                eprintln!("html   · {most} live views are seen at once: the next ones are drawn as documents with no scripts (PLEAMAR_LIVE_VIEWS)");
             }
+            return Answer::Static;
         }
         // The fonts are the thread's to take from the shared ones (`html_fonts`): the frame thread never waits for them.
         crate::html_fonts::warm();
@@ -200,7 +214,10 @@ pub fn view(text: &str, dir: &Path, opts: &HtmlOpts, copy: u32, width: u32, heig
             }
         };
         r.by_id.insert(id, tx.clone());
-        r.entries.insert(key.clone(), Entry { id, name: opts.name.clone(), cfg, tx, sh, view: None, geom, style: 0, asked: now, seen: now, stage: Stage::Awake, queue: Waiting::default(), style_text: None, told: None, looked: now, join: Some(join) });
+        r.entries.insert(key.clone(), Entry { id, name: opts.name.clone(), cfg, tx, sh, view: None, geom, style: 0, asked: now, seen: now, stage: Stage::Awake, visible_since: None, was_seen: false, gap: f32::INFINITY, moved: now, rest: None, coming_since: None, blank: false, queue: Waiting::default(), style_text: None, told: None, looked: now, join: Some(join) });
+        if logging() {
+            eprintln!("html   · {}: made", opts.name);
+        }
         if virtual_clock {
             // A film is the same every time: its first frame has the view (waited for here, and nowhere else).
             drop(guard);
@@ -248,9 +265,72 @@ impl ElapsedOnReal for std::time::Instant {
     }
 }
 
-fn seen_now(e: &Entry, drawn: &HashSet<u32>) -> bool {
-    e.view.as_ref().is_some_and(|v| v.strips.iter().any(|s| drawn.contains(&s.page)))
+/// Room for one more awake view (`most` at most): if there is none, the least recently seen of those not in sight goes
+/// to light sleep. `ahead_of`: the one to be woken is not seen yet, only coming from that far, and takes the place of
+/// none that is as near as it is. `false`, there is no room.
+fn make_room(entries: &mut HashMap<Key, Entry>, places: &Places, most: usize, ahead_of: Option<f32>) -> bool {
+    loop {
+        if entries.values().filter(|e| e.stage == Stage::Awake).count() < most {
+            return true;
+        }
+        let victim = entries
+            .values_mut()
+            .filter(|e| e.stage == Stage::Awake && !places.get(&e.id).is_some_and(|p| p.0))
+            .filter(|e| ahead_of.is_none_or(|g| e.gap > g))
+            .min_by_key(|e| (e.seen, e.id));
+        let Some(e) = victim else { return false };
+        e.stage = Stage::Light;
+        let _ = e.tx.send(Msg::Suspend);
+        if logging() {
+            eprintln!("html   · {}: light sleep (over the cap)", e.name);
+        }
+    }
 }
+
+/// The card gets the still of a view that has no textures: what its place shows until it paints.
+fn cover(e: &mut Entry, taken: &mut HtmlTaken) {
+    let Some(pixels) = e.sh.still.lock().unwrap_or_else(|x| x.into_inner()).as_ref().map(|s| s.decode()) else { return };
+    // (Whatever the round was to let go of them is not to.)
+    taken.dropped.retain(|p| !pixels.iter().any(|s| s.0 == *p));
+    taken.uploads.extend(pixels);
+    taken.repainted = true;
+    e.blank = false;
+}
+
+/// Where the live views are in the drawing just put together. `true`: one that is not awake is in sight or coming, and
+/// another round is wanted to see to it.
+pub fn note_places(places: &[LivePlace]) -> bool {
+    let Some(reg) = LIVE.get() else { return false };
+    let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+    let r = &mut *guard;
+    r.places.clear();
+    for p in places {
+        // (Drawn in two places: the nearer.)
+        let at = r.places.entry(p.id).or_insert((p.visible, p.gap));
+        *at = (at.0 || p.visible, at.1.min(p.gap));
+    }
+    r.entries.values().any(|e| r.places.get(&e.id).is_some_and(|p| (p.0 || e.rest.is_some_and(|x| p.1 < x)) && (e.stage != Stage::Awake || e.blank)))
+}
+
+/// After the drawing and before it is painted: a view in deep sleep that is in sight (or coming) gets its still in this
+/// very frame.
+pub fn uncover(taken: &mut HtmlTaken) {
+    let Some(reg) = LIVE.get() else { return };
+    let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+    let r = &mut *guard;
+    let ahead = timings().ahead;
+    let now = crate::clock::now();
+    for e in r.entries.values_mut().filter(|e| e.blank) {
+        let Some(&(visible, gap)) = r.places.get(&e.id) else { continue };
+        if visible || (gap <= ahead && e.rest.is_some_and(|x| gap < x - STEP)) {
+            cover(e, taken);
+            e.seen = now;
+        }
+    }
+}
+
+/// The least a view has to come nearer, in windows, to be coming.
+const STEP: f32 = 0.005;
 
 /// How many messages of the scene wait for a view that is asleep, at most: past it the oldest are let go (the
 /// scene's `html.post` is told nothing, the view's log says so once the view is awake).
@@ -340,8 +420,6 @@ fn thread_main(mut cfg: Cfg, rx: std::sync::mpsc::Receiver<Msg>, sh: Arc<Shared>
         }
         let revive = match booted {
             Ok(mut a) => {
-                // What was kept of the picture is not wanted any more: the view paints its own.
-                *sh.still.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 if let Some(css) = &style {
                     a.style(css);
                 }
@@ -368,7 +446,10 @@ fn thread_main(mut cfg: Cfg, rx: std::sync::mpsc::Receiver<Msg>, sh: Arc<Shared>
                     if logging() {
                         eprintln!("html   · {}: still {}", cfg.name, still.as_ref().map_or("none".to_owned(), |s| format!("{} bytes", s.bytes())));
                     }
-                    *sh.still.lock().unwrap_or_else(|e| e.into_inner()) = still;
+                    // (One woken and put down before it painted leaves the still it had.)
+                    if a.has_painted() {
+                        *sh.still.lock().unwrap_or_else(|e| e.into_inner()) = still;
+                    }
                 }
                 // Engine and document are put down here, in the thread that made them.
                 drop(a);
@@ -473,7 +554,8 @@ fn take_at(taken: &mut HtmlTaken, now: std::time::Instant, t: &Timings) {
     }
     let drawn = std::mem::take(&mut r.drawn);
     let mut ended = Vec::new();
-    let mut woken: Vec<(u64, Sender<Msg>)> = Vec::new();
+    // Those to be woken: the key and whether it is in sight (or only coming).
+    let mut wake: Vec<(Key, bool)> = Vec::new();
     for (key, e) in r.entries.iter_mut() {
         {
             let mut o = e.sh.out();
@@ -484,15 +566,19 @@ fn take_at(taken: &mut HtmlTaken, now: std::time::Instant, t: &Timings) {
                 taken.dropped.extend(p.dropped);
                 taken.reshaped |= p.reshaped;
                 taken.repainted |= !p.reshaped;
+                e.blank = false;
+                // Its own picture is up: the still is not wanted (one that went down since keeps the one it left).
+                if e.stage == Stage::Awake {
+                    *e.sh.still.lock().unwrap_or_else(|x| x.into_inner()) = None;
+                }
             }
             for ev in o.events.drain(..) {
                 taken.live_events.push((e.name.clone(), ev));
             }
         }
-        let seen = seen_now(e, &drawn);
         // What of its picture is on the screen, in its own pixels: a view that paints only that is told when it changes.
         if let Some(v) = &e.view {
-            if seen || e.told.is_some() {
+            if e.told.is_some() || v.strips.iter().any(|s| drawn.contains(&s.page)) {
                 let mut parts: Vec<[u32; 4]> = v.strips.iter().filter_map(|s| r.seen.get(&s.page).filter(|_| drawn.contains(&s.page)).map(|q| [q[0], s.top + q[1], q[2], s.top + q[3]])).collect();
                 parts.sort_unstable();
                 if e.told.as_ref() != Some(&parts) {
@@ -504,49 +590,47 @@ fn take_at(taken: &mut HtmlTaken, now: std::time::Instant, t: &Timings) {
                 }
             }
         }
-        let unseen = now.saturating_duration_since(e.seen);
-        if seen {
+        let (visible, gap) = r.places.get(&e.id).copied().unwrap_or((false, f32::INFINITY));
+        if visible {
+            e.visible_since.get_or_insert(now);
+        }
+        // (In a still scene there are no rounds meanwhile: how long it was in sight is known when it leaves.)
+        e.was_seen |= e.visible_since.is_some_and(|s| now.saturating_duration_since(s) >= t.dwell);
+        if !visible {
+            e.visible_since = None;
+        }
+        if gap != e.gap {
+            e.gap = gap;
+            e.moved = now;
+        }
+        // Coming: nearer than where it stayed put. A list put together again that shows it elsewhere for a moment and
+        // then where it was is not.
+        if !visible && gap <= t.ahead && e.rest.is_some_and(|x| gap < x - STEP) {
+            e.coming_since.get_or_insert(now);
+        } else {
+            e.coming_since = None;
+        }
+        let held = |since: Option<std::time::Instant>| since.is_some_and(|s| now.saturating_duration_since(s) >= t.dwell);
+        let (in_sight, on_its_way) = (held(e.visible_since), held(e.coming_since));
+        if gap.is_finite() && (e.rest.is_none() || now.saturating_duration_since(e.moved) >= t.dwell) {
+            e.rest = Some(gap);
+        }
+        if e.stage == Stage::Awake && (visible || e.coming_since.is_some()) {
             e.seen = now;
-            match e.stage {
-                Stage::Awake => {}
-                Stage::Light => {
-                    e.stage = Stage::Awake;
-                    let _ = e.tx.send(Msg::Resume);
-                    if logging() {
-                        eprintln!("html   · {}: awake (light sleep)", e.name);
-                    }
-                }
-                Stage::Deep => {
-                    // Its thread is gone (or on its way: then next round). Made again from its source, with what it kept.
-                    if e.join.as_ref().is_some_and(|j| !j.is_finished()) {
-                        continue;
-                    }
-                    let mut handoff = e.sh.handoff.lock().unwrap_or_else(|x| x.into_inner()).take().unwrap_or_default();
-                    handoff.waiting.append(std::mem::take(&mut e.queue));
-                    if handoff.style.is_none() {
-                        handoff.style = e.style_text.clone();
-                    }
-                    // The place shows the still until the view has painted.
-                    if let Some(still) = e.sh.still.lock().unwrap_or_else(|x| x.into_inner()).take() {
-                        taken.uploads.extend(still.decode());
-                        taken.repainted = true;
-                    }
-                    let start = Start { handoff: Handoff { revive: true, ..handoff }, resumed: true, from_deep: true };
-                    match spawn(&e.cfg, &e.sh, e.geom, virtual_clock, None, start) {
-                        Ok((tx, join)) => {
-                            woken.push((e.id, tx.clone()));
-                            e.tx = tx;
-                            e.join = Some(join);
-                            e.stage = Stage::Awake;
-                            if logging() {
-                                eprintln!("html   · {}: awake (deep sleep)", e.name);
-                            }
-                        }
-                        Err(why) => eprintln!("html   · the thread of a live view could not start: {why}"),
-                    }
+        }
+        let unseen = now.saturating_duration_since(e.seen);
+        let wanted = visible || e.coming_since.is_some();
+        if e.stage != Stage::Awake && (in_sight || on_its_way) {
+            wake.push((key.clone(), in_sight));
+        } else if e.stage != Stage::Awake && wanted {
+            // Not long enough yet: the render comes round again when it is.
+            for since in [e.visible_since, e.coming_since].into_iter().flatten() {
+                let at = since + t.dwell;
+                if at > now {
+                    taken.wake_at = Some(taken.wake_at.map_or(at, |w| w.min(at)));
                 }
             }
-        } else if e.view.is_some() {
+        } else if !wanted && e.view.is_some() {
             if e.stage == Stage::Awake && unseen > t.sleep {
                 e.stage = Stage::Light;
                 let _ = e.tx.send(Msg::Suspend);
@@ -554,15 +638,21 @@ fn take_at(taken: &mut HtmlTaken, now: std::time::Instant, t: &Timings) {
                     eprintln!("html   · {}: light sleep", e.name);
                 }
             }
-            if e.stage == Stage::Light && t.deep.is_some_and(|d| unseen > d) {
+            // One never seen goes all the way down as soon as it goes down at all: a list put together again makes
+            // the views of rows far from here, and they are not to stay for the long wait.
+            let deep = t.deep.map(|d| if e.was_seen { d } else { t.sleep });
+            if deep.is_some_and(|d| unseen > d) && (e.stage == Stage::Light || (e.stage == Stage::Deep && !e.blank)) {
                 // The textures the card holds for it go (the numbers of its pages stay): a still comes back with it.
                 if let Some(v) = &e.view {
                     taken.dropped_textures.extend(v.strips.iter().map(|s| s.page));
+                    e.blank = true;
                 }
-                e.stage = Stage::Deep;
-                let _ = e.tx.send(Msg::Deep);
-                if logging() {
-                    eprintln!("html   · {}: deep sleep", e.name);
+                if e.stage == Stage::Light {
+                    e.stage = Stage::Deep;
+                    let _ = e.tx.send(Msg::Deep);
+                    if logging() {
+                        eprintln!("html   · {}: deep sleep", e.name);
+                    }
                 }
             }
         }
@@ -571,8 +661,57 @@ fn take_at(taken: &mut HtmlTaken, now: std::time::Instant, t: &Timings) {
         }
     }
     r.drawn = drawn;
-    for (id, tx) in woken {
-        r.by_id.insert(id, tx);
+    // Those in sight first; then those coming. With the cap reached, the least recently seen goes to sleep for each.
+    wake.sort_by_key(|w| (!w.1, r.entries.get(&w.0).map_or(0, |e| e.id)));
+    for (key, in_sight) in wake {
+        let Some(e) = r.entries.get(&key) else { continue };
+        // (A thread that is still on its way out: next round.)
+        if e.stage == Stage::Deep && e.join.as_ref().is_some_and(|j| !j.is_finished()) {
+            taken.wake_at = Some(now + Duration::from_millis(10));
+            continue;
+        }
+        let ahead_of = (!in_sight).then_some(e.gap);
+        if !make_room(&mut r.entries, &r.places, t.most, ahead_of) {
+            continue;
+        }
+        let Some(e) = r.entries.get_mut(&key) else { continue };
+        match e.stage {
+            Stage::Awake => {}
+            Stage::Light => {
+                e.stage = Stage::Awake;
+                e.seen = now;
+                let _ = e.tx.send(Msg::Resume);
+                if logging() {
+                    eprintln!("html   · {}: awake (light sleep){}", e.name, if in_sight { "" } else { " ahead" });
+                }
+            }
+            Stage::Deep => {
+                // Made again from its source, with what it kept.
+                let mut handoff = e.sh.handoff.lock().unwrap_or_else(|x| x.into_inner()).take().unwrap_or_default();
+                handoff.waiting.append(std::mem::take(&mut e.queue));
+                if handoff.style.is_none() {
+                    handoff.style = e.style_text.clone();
+                }
+                // The place shows the still until the view has painted.
+                if e.blank {
+                    cover(e, taken);
+                }
+                let start = Start { handoff: Handoff { revive: true, ..handoff }, resumed: true, from_deep: true };
+                match spawn(&e.cfg, &e.sh, e.geom, virtual_clock, None, start) {
+                    Ok((tx, join)) => {
+                        r.by_id.insert(e.id, tx.clone());
+                        e.tx = tx;
+                        e.join = Some(join);
+                        e.stage = Stage::Awake;
+                        e.seen = now;
+                        if logging() {
+                            eprintln!("html   · {}: awake (deep sleep){}", e.name, if in_sight { "" } else { " ahead" });
+                        }
+                    }
+                    Err(why) => eprintln!("html   · the thread of a live view could not start: {why}"),
+                }
+            }
+        }
     }
     for k in ended {
         if let Some(mut e) = r.entries.remove(&k) {
@@ -963,6 +1102,8 @@ mod tests {
         let join2 = std::thread::spawn(move || thread_main(cfg, rx2, sh2, None, geom, false, Start { handoff: Handoff { revive: true, ..handoff }, resumed: true, from_deep: true }));
         wait_for("the three messages", || heard(&sh).len() >= 3);
         assert_eq!(heard(&sh), vec![1.0, 2.0, 3.0], "in the order they were said");
+        // Its first picture waits a moment for what the scene says on waking, not for ever.
+        wait_for("its own picture", || sh.out().painted.is_some());
         let order = names(&sh);
         let at = |n: &str| order.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n} in {order:?}"));
         assert!(at("boots") < at("resume") && at("resume") < at("woke") && at("woke") < at("got"), "state, then `resume`, then `wake`, then the messages: {order:?}");
@@ -970,10 +1111,69 @@ mod tests {
         assert_eq!(woke, vec![1.0], "the page is told the sleep was a deep one");
         let boots: Vec<f64> = sh.out().events.iter().filter(|e| e.name == "boots").filter_map(|e| e.data.as_f64()).collect();
         assert_eq!(boots, vec![2.0], "its state came back: this is its second boot");
-        assert!(sh.still.lock().unwrap().is_none(), "the picture left is not wanted once the view paints its own");
         tx2.send(Msg::Quit).unwrap();
         join2.join().unwrap();
         drop(tx);
+    }
+
+    /// The registry is one for the process: the tests of the frame thread's side take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    /// Rounds of the frame thread with the times and the places given, so nothing waits.
+    struct Rounds {
+        t: Timings,
+        t0: std::time::Instant,
+        events: Vec<(String, f64)>,
+    }
+
+    impl Rounds {
+        fn new(most: usize) -> Rounds {
+            let t = Timings { sleep: Duration::from_secs(3), deep: Some(Duration::from_secs(12)), end: Duration::from_secs(600), dwell: Duration::from_millis(250), ahead: 1.0, most };
+            Rounds { t, t0: std::time::Instant::now(), events: Vec::new() }
+        }
+
+        /// A round at `at` seconds, with the last drawing having these views: by name, seen or so many windows away.
+        fn go(&mut self, at: f64, places: &[(&str, bool, f32)]) -> HtmlTaken {
+            let id = |name: &str| LIVE.get().and_then(|l| l.lock().unwrap().entries.values().find(|e| e.name == name).map(|e| e.id));
+            let drawn: Vec<LivePlace> = places.iter().filter_map(|p| Some(LivePlace { id: id(p.0)?, visible: p.1, gap: p.2 })).collect();
+            note_places(&drawn);
+            let mut taken = HtmlTaken::default();
+            take_at(&mut taken, self.t0 + Duration::from_secs_f64(at), &self.t);
+            self.events.extend(taken.live_events.iter().map(|(_, ev)| (ev.name.clone(), ev.data.as_f64().unwrap_or(-1.0))));
+            taken
+        }
+
+        /// Views of these names, made and with their first picture; their pages.
+        fn made(&mut self, names: &[&str]) -> Vec<Vec<u32>> {
+            names
+                .iter()
+                .map(|name| {
+                    let opts = crate::scene::HtmlOpts { live: true, name: (*name).into(), ..Default::default() };
+                    let mut pages = Vec::new();
+                    wait_for("its first picture", || {
+                        self.go(0.0, &[]);
+                        if let Answer::Live(Some(v)) = view(COUNTER, &std::env::temp_dir(), &opts, 0, 100, 0, 1.0, None) {
+                            pages = v.strips.iter().map(|s| s.page).collect();
+                        }
+                        !pages.is_empty()
+                    });
+                    pages
+                })
+                .collect()
+        }
+
+        /// All of them ended, for the next test.
+        fn end(mut self) {
+            self.go(10_000.0, &[]);
+        }
+    }
+
+    fn stage(name: &str) -> Option<Stage> {
+        stages().into_iter().find(|s| s.0 == name).map(|s| s.1)
+    }
+
+    fn entry_is(name: &str, what: impl Fn(&Entry) -> bool) -> bool {
+        LIVE.get().is_some_and(|l| l.lock().unwrap().entries.values().any(|e| e.name == name && what(e)))
     }
 
     /// The frame thread's side: unseen views go to light sleep, then deep sleep (the card's textures let go, the thread
@@ -981,73 +1181,149 @@ mod tests {
     /// state. Times are given to `take_at`, so no waiting.
     #[test]
     fn views_unseen_go_down_by_stages_and_come_back_with_what_they_kept() {
-        let opts = crate::scene::HtmlOpts { live: true, name: "stages".into(), ..Default::default() };
-        let t = Timings { sleep: Duration::from_secs(3), deep: Some(Duration::from_secs(12)), end: Duration::from_secs(600) };
-        let t0 = std::time::Instant::now();
-        let stage = || stages().into_iter().find(|s| s.0 == "stages").map(|s| s.1);
-        let events: std::cell::RefCell<Vec<(String, f64)>> = Default::default();
-        let entry_is = |what: &dyn Fn(&Entry) -> bool| LIVE.get().is_some_and(|l| l.lock().unwrap().entries.values().any(|e| e.name == "stages" && what(e)));
-        let round = |at: Duration, seen: Option<&[u32]>| -> HtmlTaken {
-            let mut taken = HtmlTaken::default();
-            if let Some(pages) = seen {
-                note_drawn(pages, &[]);
-            } else {
-                note_drawn(&[], &[]);
-            }
-            take_at(&mut taken, t0 + at, &t);
-            for (_, ev) in taken.live_events.iter() {
-                events.borrow_mut().push((ev.name.clone(), ev.data.as_f64().unwrap_or(-1.0)));
-            }
-            taken
-        };
-        // The view is made, and paints.
-        let _ = view(COUNTER, &std::env::temp_dir(), &opts, 0, 100, 0, 1.0, None);
-        let mut pages = Vec::new();
-        wait_for("its first picture", || {
-            round(Duration::ZERO, None);
-            if let Answer::Live(Some(v)) = view(COUNTER, &std::env::temp_dir(), &opts, 0, 100, 0, 1.0, None) {
-                pages = v.strips.iter().map(|s| s.page).collect();
-            }
-            !pages.is_empty()
-        });
-        assert_eq!(stage(), Some(Stage::Awake));
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = Rounds::new(8);
+        let pages = r.made(&["stages"]).remove(0);
+        let seen = [("stages", true, 0.0)];
+        assert_eq!(stage("stages"), Some(Stage::Awake));
         // Seen: stays awake. Unseen for a while: light sleep, textures kept.
-        round(Duration::from_secs(1), Some(&pages));
-        assert_eq!(stage(), Some(Stage::Awake));
-        let r = round(Duration::from_secs(2), None);
-        assert_eq!(stage(), Some(Stage::Awake), "not yet");
-        assert!(r.dropped_textures.is_empty());
-        let r = round(Duration::from_secs(5), None);
-        assert_eq!(stage(), Some(Stage::Light), "unseen for 4 s: light sleep");
-        assert!(r.dropped_textures.is_empty(), "light sleep keeps the card's textures");
-        wait_for("the view to put its document down", || entry_is(&|e| e.sh.out().asleep));
+        r.go(1.0, &seen);
+        assert_eq!(stage("stages"), Some(Stage::Awake));
+        let taken = r.go(2.0, &[]);
+        assert_eq!(stage("stages"), Some(Stage::Awake), "not yet");
+        assert!(taken.dropped_textures.is_empty());
+        let taken = r.go(5.0, &[]);
+        assert_eq!(stage("stages"), Some(Stage::Light), "unseen for 4 s: light sleep");
+        assert!(taken.dropped_textures.is_empty(), "light sleep keeps the card's textures");
+        wait_for("the view to put its document down", || entry_is("stages", |e| e.sh.out().asleep));
         // Light sleep: the scene says something, it is queued by the thread.
         assert_eq!(post("stages", "ping", serde_json::json!({ "n": 1 })), 1);
         // Deep sleep: the textures go with the page's numbers kept; the thread ends.
-        let r = round(Duration::from_secs(14), None);
-        assert_eq!(stage(), Some(Stage::Deep));
-        assert_eq!(r.dropped_textures, pages, "the card lets go of the strips' textures");
-        assert!(r.dropped.is_empty(), "the numbers of the pages stay with the view");
-        wait_for("the thread to end", || entry_is(&|e| e.join.as_ref().is_some_and(|j| j.is_finished())));
+        let taken = r.go(14.0, &[]);
+        assert_eq!(stage("stages"), Some(Stage::Deep));
+        assert_eq!(taken.dropped_textures, pages, "the card lets go of the strips' textures");
+        assert!(taken.dropped.is_empty(), "the numbers of the pages stay with the view");
+        wait_for("the thread to end", || entry_is("stages", |e| e.join.as_ref().is_some_and(|j| j.is_finished())));
         assert_eq!(post("stages", "ping", serde_json::json!({ "n": 2 })), 1, "to a view in deep sleep the scene's message is kept, and counted");
-        assert_eq!(LIVE.get().unwrap().lock().unwrap().entries.values().find(|e| e.name == "stages").map(|e| e.queue.messages.len()), Some(1));
-        // Waking: seen again.
-        events.borrow_mut().clear();
-        let r = round(Duration::from_secs(20), Some(&pages));
-        assert_eq!(stage(), Some(Stage::Awake));
-        assert_eq!(r.uploads.len(), pages.len(), "the still goes back into the textures");
-        assert_eq!(r.uploads[0].1.0, 100);
+        assert!(entry_is("stages", |e| e.queue.messages.len() == 1));
+        // In sight again: its still goes up with the very drawing that shows it, before it is woken.
+        r.events.clear();
+        let id = LIVE.get().unwrap().lock().unwrap().entries.values().find(|e| e.name == "stages").map(|e| e.id).unwrap();
+        assert!(note_places(&[LivePlace { id, visible: true, gap: 0.0 }]), "another round is wanted");
+        let mut taken = HtmlTaken::default();
+        uncover(&mut taken);
+        assert_eq!(taken.uploads.len(), pages.len(), "the still goes back into the textures");
+        assert_eq!(taken.uploads[0].1.0, 100);
+        assert_eq!(stage("stages"), Some(Stage::Deep), "and the view is not woken by the drawing alone");
+        // Waking: seen for a moment more.
+        let taken = r.go(20.0, &seen);
+        assert_eq!(stage("stages"), Some(Stage::Deep), "not before it has stayed in sight");
+        assert!(taken.wake_at.is_some(), "the render is asked to come back");
+        r.go(20.3, &seen);
+        assert_eq!(stage("stages"), Some(Stage::Awake));
         wait_for("the messages after the waking", || {
-            round(Duration::from_secs(20), Some(&pages));
-            events.borrow().iter().filter(|e| e.0 == "got").count() >= 2
+            r.go(20.3, &seen);
+            r.events.iter().filter(|e| e.0 == "got").count() >= 2
         });
-        let events = events.borrow().clone();
-        let got: Vec<f64> = events.iter().filter(|e| e.0 == "got").map(|e| e.1).collect();
+        let got: Vec<f64> = r.events.iter().filter(|e| e.0 == "got").map(|e| e.1).collect();
         assert_eq!(got, vec![1.0, 2.0], "what was said lightly asleep and what was said deep, in order");
-        let boots: Vec<f64> = events.iter().filter(|e| e.0 == "boots").map(|e| e.1).collect();
+        let boots: Vec<f64> = r.events.iter().filter(|e| e.0 == "boots").map(|e| e.1).collect();
         assert_eq!(boots, vec![2.0], "it kept its state through the deep sleep");
         // Not asked for in ten minutes: ended, with everything it had.
-        let r = round(Duration::from_secs(20 + 700), None);
-        assert!(stage().is_none() && !r.dropped.is_empty(), "ended: its pages are let go for good");
+        let taken = r.go(20.0 + 700.0, &[]);
+        assert!(stage("stages").is_none() && !taken.dropped.is_empty(), "ended: its pages are let go for good");
+    }
+
+    /// A view made out of sight (a list that stamps its far rows) is not kept for the long wait before the deep sleep:
+    /// it goes all the way down when it would go down at all. One that stayed in sight, even in a scene with no rounds
+    /// meanwhile, waits the whole time.
+    #[test]
+    fn a_view_never_seen_goes_all_the_way_down_at_once() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = Rounds::new(8);
+        r.made(&["far", "near", "glimpsed"]);
+        r.go(1.0, &[("far", false, 2.0), ("near", true, 0.0), ("glimpsed", true, 0.0)]);
+        r.go(1.1, &[("far", false, 2.0), ("near", true, 0.0), ("glimpsed", false, 2.0)]);
+        r.go(5.0, &[("far", false, 2.0), ("near", false, 2.0), ("glimpsed", false, 2.0)]);
+        assert_eq!((stage("far"), stage("glimpsed"), stage("near")), (Some(Stage::Deep), Some(Stage::Deep), Some(Stage::Light)));
+        r.end();
+    }
+
+    /// Only what stays in sight, or keeps coming towards it, is woken: not what a list shows elsewhere for a moment
+    /// while it is put together again, nor what is near and still.
+    #[test]
+    fn a_view_is_woken_by_what_stays_in_sight_or_comes_towards_it() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = Rounds::new(8);
+        r.made(&["coming"]);
+        r.go(1.0, &[("coming", true, 0.0)]);
+        r.go(2.0, &[("coming", false, 0.8)]);
+        r.go(6.0, &[("coming", false, 0.8)]);
+        assert_eq!(stage("coming"), Some(Stage::Light), "unseen: asleep, near or not");
+        // Near and still: never woken.
+        r.go(8.0, &[("coming", false, 0.8)]);
+        assert_eq!(stage("coming"), Some(Stage::Light));
+        // Shown for a moment, then back where it was.
+        r.go(9.0, &[("coming", true, 0.0)]);
+        r.go(9.1, &[("coming", false, 0.8)]);
+        r.go(9.6, &[("coming", false, 0.8)]);
+        assert_eq!(stage("coming"), Some(Stage::Light), "a moment in sight wakes nothing");
+        // The same, nearer for a moment.
+        r.go(10.0, &[("coming", false, 0.2)]);
+        r.go(10.1, &[("coming", false, 0.8)]);
+        r.go(10.6, &[("coming", false, 0.8)]);
+        assert_eq!(stage("coming"), Some(Stage::Light), "nor a moment nearer");
+        // Not placed at all for a while (its row is not made), then where it was: nothing.
+        r.go(11.0, &[]);
+        r.go(11.5, &[("coming", false, 0.8)]);
+        r.go(12.0, &[("coming", false, 0.8)]);
+        assert_eq!(stage("coming"), Some(Stage::Light));
+        // Too far to be woken ahead, however much it comes.
+        r.go(12.1, &[("coming", false, 3.0)]);
+        r.go(12.5, &[("coming", false, 3.0)]);
+        r.go(12.6, &[("coming", false, 2.0)]);
+        r.go(12.9, &[("coming", false, 2.0)]);
+        assert_eq!(stage("coming"), Some(Stage::Light));
+        // Scrolled towards: woken before it is seen.
+        r.go(13.0, &[("coming", false, 1.5)]);
+        r.go(13.4, &[("coming", false, 1.5)]);
+        wait_for("its thread to end", || entry_is("coming", |e| e.join.as_ref().is_none_or(|j| j.is_finished())));
+        let taken = r.go(13.5, &[("coming", false, 0.9)]);
+        assert_eq!(stage("coming"), Some(Stage::Deep), "not before it has come for a moment (unseen this long, it sleeps deeply)");
+        assert!(taken.wake_at.is_some());
+        r.go(13.6, &[("coming", false, 0.6)]);
+        r.go(13.8, &[("coming", false, 0.4)]);
+        assert_eq!(stage("coming"), Some(Stage::Awake), "woken ahead");
+        r.end();
+    }
+
+    /// The cap on awake views holds for waking too: the least recently seen goes to sleep first, and nothing that is in
+    /// sight does.
+    #[test]
+    fn waking_keeps_to_the_cap_of_awake_views() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = Rounds::new(2);
+        r.made(&["cap-a", "cap-b", "cap-c"]);
+        let (a, b, c) = ("cap-a", "cap-b", "cap-c");
+        let at = |n, seen: bool| (n, seen, if seen { 0.0 } else { 3.0 });
+        r.go(1.0, &[at(a, true), at(b, true), at(c, true)]);
+        r.go(2.0, &[at(a, false), at(b, true), at(c, true)]);
+        r.go(6.0, &[at(a, false), at(b, true), at(c, true)]);
+        assert_eq!((stage(a), stage(b), stage(c)), (Some(Stage::Light), Some(Stage::Awake), Some(Stage::Awake)));
+        // `a` comes back into sight as `b` leaves it: `b` makes room.
+        r.go(7.0, &[at(a, true), at(b, false), at(c, true)]);
+        r.go(7.3, &[at(a, true), at(b, false), at(c, true)]);
+        assert_eq!((stage(a), stage(b), stage(c)), (Some(Stage::Awake), Some(Stage::Light), Some(Stage::Awake)));
+        assert_eq!(awake(), 2);
+        // All the awake ones in sight: no room, `b` waits (its place shows what it showed).
+        r.go(8.0, &[at(a, true), at(b, true), at(c, true)]);
+        r.go(8.5, &[at(a, true), at(b, true), at(c, true)]);
+        assert_eq!(stage(b), Some(Stage::Light));
+        assert_eq!(awake(), 2);
+        // `a` goes out of sight: now there is room, at its cost.
+        r.go(9.0, &[at(a, false), at(b, true), at(c, true)]);
+        r.go(9.3, &[at(a, false), at(b, true), at(c, true)]);
+        assert_eq!((stage(a), stage(b), stage(c)), (Some(Stage::Light), Some(Stage::Awake), Some(Stage::Awake)));
+        r.end();
     }
 }

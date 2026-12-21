@@ -177,6 +177,9 @@ pub struct Stats {
     pub height: u32,
 }
 
+/// The most a view woken from a sleep holds back its first picture waiting for the scene.
+const MOST_HELD_MS: f64 = 150.0;
+
 /// What the thread and the frame thread share.
 pub struct Shared {
     pub name: String,
@@ -487,6 +490,9 @@ pub struct Awake {
     folder: PathBuf,
     /// Gone from here once a paint is made of it: a view that was painted at least once.
     painted_once: bool,
+    /// Made again after a sleep: its first picture waits, until this time at the latest, for what the scene gives it
+    /// back, so that what its place shows meanwhile is not swapped for a page with nothing in it yet.
+    hold: Option<f64>,
     /// The `<pleamar-slot>` rectangles last told, as the event's JSON (told again only when they change).
     slots: String,
     theme_css_node: Option<blitz_dom::NodeId>,
@@ -630,6 +636,7 @@ impl Awake {
             wanted,
             folder,
             painted_once: false,
+            hold: None,
             slots: String::new(),
             theme_css_node: None,
             style_css_node: None,
@@ -650,7 +657,11 @@ impl Awake {
         dom::mem_mark("scripts run");
         if me.stopped.is_none() {
             me.after_task();
-            let _ = me.paint(true);
+            if resumed {
+                me.hold = Some((me.clock)() + MOST_HELD_MS);
+            } else {
+                let _ = me.paint(true);
+            }
         }
         dom::mem_mark("first paint");
         let boot_ms = ms(t0);
@@ -1056,7 +1067,12 @@ impl Awake {
             self.after_task();
         }
         let now = (self.clock)();
-        let wants = self.wants_paint();
+        if self.hold.is_some_and(|t| now < t) {
+            let until = self.hold;
+            return self.next_wake.into_iter().chain(until).reduce(f64::min);
+        }
+        self.hold = None;
+        let wants = self.wants_paint() || !self.painted_once;
         if wants && now >= self.next_paint_ok {
             let _ = self.paint(false);
         }
@@ -1082,6 +1098,16 @@ impl Awake {
         self.painter.trim();
         self.rt.run_gc();
         crate::alloc_report::give_back();
+    }
+
+    pub fn has_painted(&self) -> bool {
+        self.painted_once
+    }
+
+    /// The scene has told a held view something: its first picture goes in a moment, with whatever else comes with it.
+    fn told(&mut self) {
+        let soon = (self.clock)() + FRAME_MS;
+        self.hold = self.hold.map(|t| t.min(soon));
     }
 
     /// An input of the scene into the document.
@@ -1471,8 +1497,14 @@ pub fn run(a: &mut Awake, rx: &Receiver<Msg>, virtual_clock: bool) -> Exit {
             }
             Some(Msg::Input(i)) => a.input(i),
             Some(Msg::Resize(g)) => a.resize(g),
-            Some(Msg::Deliver(name, v)) => a.deliver(&name, v),
-            Some(Msg::Theme(t)) => a.theme(t),
+            Some(Msg::Deliver(name, v)) => {
+                a.deliver(&name, v);
+                a.told();
+            }
+            Some(Msg::Theme(t)) => {
+                a.theme(t);
+                a.told();
+            }
             Some(Msg::Style(css)) => a.style(&css),
             Some(Msg::Tick(reply)) => {
                 // The film's round: everything before it is done, and the timers and the paint that are due.

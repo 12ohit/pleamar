@@ -172,6 +172,8 @@ pub struct Taken {
     /// A live document painted again over the textures it already had: what is drawn is the same, the pixels are
     /// not, so the frame before says nothing (the render takes it as an upload over something in use).
     pub repainted: bool,
+    /// When the render is to come round again for a live view that is waiting to be woken.
+    pub wake_at: Option<Instant>,
     /// What the live documents said since the last round: the image's name and the event.
     #[cfg(feature = "html-js")]
     pub live_events: Vec<(String, crate::html_js::live::LiveEvent)>,
@@ -456,6 +458,29 @@ pub fn note_drawn(pages: &[u32], seen: &[(u32, [u32; 4])]) {
     crate::html_js::view::note_drawn(pages, seen);
     #[cfg(not(feature = "html-js"))]
     let _ = seen;
+}
+
+/// Where the live documents are in the drawing just put together, seen or not (`DrawList::live_places`). `true`: one
+/// that is not awake is seen or coming, and another round is wanted to see to it.
+pub fn note_places(places: &[crate::gpu::LivePlace]) -> bool {
+    #[cfg(feature = "html-js")]
+    {
+        crate::html_js::view::note_places(places)
+    }
+    #[cfg(not(feature = "html-js"))]
+    {
+        let _ = places;
+        false
+    }
+}
+
+/// After the drawing and before it is painted: a view that comes into sight with no textures (deep sleep) gets its
+/// still in this same frame.
+pub fn uncover(taken: &mut Taken) {
+    #[cfg(feature = "html-js")]
+    crate::html_js::view::uncover(taken);
+    #[cfg(not(feature = "html-js"))]
+    let _ = taken;
 }
 
 /// The pages the drawing may name that are a document's.
@@ -813,7 +838,8 @@ pub fn live_elements(id: u64) -> Option<(Vec<ElementInfo>, String)> {
 
 /// The live documents among the placed links, in the order they were drawn.
 pub fn live_placed(links: &[crate::gpu::PlacedLink]) -> Vec<PlacedLive> {
-    links.iter().filter_map(|l| l.live.map(|(id, css)| PlacedLive { id, whole: l.whole, visible: l.rect, css })).collect()
+    // (The drawing lists those it cuts to nothing too: the input has nothing to do with them.)
+    links.iter().filter(|l| l.rect[2] > l.rect[0] && l.rect[3] > l.rect[1]).filter_map(|l| l.live.map(|(id, css)| PlacedLive { id, whole: l.whole, visible: l.rect, css })).collect()
 }
 
 /// What the scene's input does for live documents; without scripts in the build, nothing.
