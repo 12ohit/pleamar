@@ -74,7 +74,7 @@ struct Shared {
     facts: HashMap<String, f64>,
     texts: HashMap<String, String>,
     permissions: crate::scene::Permissions,
-    models: Vec<crate::scene::Model>,
+    models: Arc<Vec<crate::scene::Model>>,
     /// A model walked with `key` (`for m in said key m.id`): which record's key each
     /// copy shows, so a record keeps its copy while it is there (see `slotted`).
     slots: HashMap<String, Vec<Option<String>>>,
@@ -82,9 +82,9 @@ struct Shared {
     types: HashMap<String, crate::scene::FactType>,
     signals: std::collections::HashSet<String>,
     /// The scene's `translations`, for `tr`.
-    translations: crate::scene::Translations,
+    translations: Arc<crate::scene::Translations>,
     /// The services the scene asked for by name, and which fields it wants from each one.
-    services: Vec<crate::scene::Service>,
+    services: Arc<Vec<crate::scene::Service>>,
     /// Which ones already got a thread: reloading the scene does not start them twice.
     subscribed: std::collections::HashSet<String>,
     /// What each one said last, by alias: spread again when the scene is
@@ -727,6 +727,8 @@ pub struct LuauScript {
     interface: Vec<String>,
     /// Model tables the owner filled before this mounted plugin first ran.
     initial_models: Vec<(String, crate::platform::SysValue)>,
+    /// The scene's logic: the tables last handed to its plugins (`Tables::or_new`).
+    tables: Option<Tables>,
 
 }
 
@@ -842,26 +844,74 @@ fn interface_names<'a>(prefix: &str, names: impl Iterator<Item = &'a str>, model
     v
 }
 
-/// The scene as one plugin is sent it. A plugin can only name what starts with its name
-/// (`named`), so a library's plugin gets that and `locale`, not a copy of every fact and text
-/// of the scene: with an html piece for each plugin, that copy was ~12 MB per piece in a chat.
-/// A scene brought in (G22) reads its neighbours' and the libraries', and is sent all of it.
+/// What every logic of a scene reads and none of them changes: the scene's and its plugins'
+/// all hold the same copy (each had its own, ~3.5 MB per plugin in a scene with many).
+#[derive(Clone)]
+struct Tables {
+    models: Arc<Vec<crate::scene::Model>>,
+    services: Arc<Vec<crate::scene::Service>>,
+    translations: Arc<crate::scene::Translations>,
+}
+
+impl Tables {
+    fn of(e: &Scene) -> Tables {
+        Tables { models: Arc::new(e.models.clone()), services: Arc::new(e.services.clone()), translations: Arc::new(e.translations.clone()) }
+    }
+
+    /// `new`, keeping of this copy whatever says the same: units mounted when seen arrive in
+    /// several rounds, each with a copy of its own made by the render.
+    fn or_new(&self, new: Tables) -> Tables {
+        fn held<T: PartialEq>(held: &Arc<T>, new: Arc<T>) -> Arc<T> {
+            if **held == *new { held.clone() } else { new }
+        }
+        Tables { models: held(&self.models, new.models), services: held(&self.services, new.services), translations: held(&self.translations, new.translations) }
+    }
+}
+
+/// Whether a logic can ever name `name`. A library's plugin can only name what starts with its
+/// name (`named`); the scene's logic, and a scene brought in (G22), which reads its neighbours'
+/// and the libraries', can name anything.
+fn in_reach(p: Option<&crate::scene::Plugin>, name: &str) -> bool {
+    match p {
+        Some(p) if !p.brought => name.len() > p.name.len() && name.starts_with(p.name.as_str()) && name.as_bytes()[p.name.len()] == b'.',
+        _ => true,
+    }
+}
+
+/// Whether an event of the scene's is passed on to a plugin's logic. What one keeps of the
+/// scene's —a fact, a text, what a service last said— it keeps only if it can name it
+/// (`locale`, which `tr` reads, too); a scene's service that fills a model of the plugin's is
+/// its as well, since the plugin reads those records as it spreads them.
+fn concerns(p: &crate::scene::Plugin, e: &Event, services: &[crate::scene::Service]) -> bool {
+    match e {
+        Event::Fact(n, _) => *n == "locale" || in_reach(Some(p), n),
+        Event::Text(n, _) => in_reach(Some(p), n),
+        Event::Data(name, _) => name.strip_prefix("service:").is_none_or(|alias| {
+            in_reach(Some(p), alias) || services.iter().any(|s| s.alias == alias && s.models.iter().any(|(_, m)| in_reach(Some(p), m)))
+        }),
+        _ => true,
+    }
+}
+
+/// The scene as one plugin is sent it: what it can name (`in_reach`) and `locale`, not a copy
+/// of every fact and text of the scene: with an html piece for each plugin, that copy was
+/// ~12 MB per piece in a chat.
 fn scene_for(p: &crate::scene::Plugin, facts: &[(&'static str, f32)], texts: &[(&'static str, String)], types: &[(String, crate::scene::FactType)], signals: &[&'static str]) -> (Vec<(&'static str, f32)>, Vec<(&'static str, String)>, Vec<(String, crate::scene::FactType)>, Vec<&'static str>) {
     if p.brought {
         return (facts.to_vec(), texts.to_vec(), types.to_vec(), signals.to_vec());
     }
-    let own = format!("{}.", p.name);
+    let own = |n: &str| in_reach(Some(p), n);
     (
-        facts.iter().filter(|(n, _)| n.starts_with(&own) || *n == "locale").cloned().collect(),
-        texts.iter().filter(|(n, _)| n.starts_with(&own)).cloned().collect(),
-        types.iter().filter(|(n, _)| n.starts_with(&own)).cloned().collect(),
-        signals.iter().filter(|n| n.starts_with(&own)).copied().collect(),
+        facts.iter().filter(|(n, _)| own(n) || *n == "locale").cloned().collect(),
+        texts.iter().filter(|(n, _)| own(n)).cloned().collect(),
+        types.iter().filter(|(n, _)| own(n)).cloned().collect(),
+        signals.iter().filter(|n| own(n)).copied().collect(),
     )
 }
 
 impl LuauScript {
     pub fn new(scene: &str, logic: &str, tx: Sender<ToRender>, to_logic: Sender<Event>, blocked: Arc<AtomicBool>) -> Self {
-        LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false, shown_told: 0, interface: Vec::new(), initial_models: Vec::new() }
+        LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false, shown_told: 0, interface: Vec::new(), initial_models: Vec::new(), tables: None }
     }
 
     /// A plugin's logic. The number is so that its timers and processes are not
@@ -869,7 +919,7 @@ impl LuauScript {
     fn for_plugin(&self, p: &crate::scene::Plugin, number: usize) -> Self {
         // A scene brought in is a scene, not a library's plugin: its permissions are a scene's.
         let c = Shared { next: (number as u32 + 1) * 1_000_000, plugin: (!p.brought).then(|| p.name.clone()), ..Default::default() };
-        LuauScript { scene: self.scene.clone(), logic: p.logic.to_string_lossy().into_owned(), tx: self.tx.clone(), to_logic: self.to_logic.clone(), blocked: self.blocked.clone(), lua: None, c: Arc::new(Mutex::new(c)), prefix: Some(p.name.clone()), wants_frames: Arc::default(), plugins: Vec::new(), definition: Some(p.clone()), frontier: Frontier { owner: Some(self.to_logic.clone()), plugins: Arc::default(), sender: p.brought.then(|| p.name.clone()) }, mailbox: None, stale: false, shown_told: 0, interface: Vec::new(), initial_models: Vec::new() }
+        LuauScript { scene: self.scene.clone(), logic: p.logic.to_string_lossy().into_owned(), tx: self.tx.clone(), to_logic: self.to_logic.clone(), blocked: self.blocked.clone(), lua: None, c: Arc::new(Mutex::new(c)), prefix: Some(p.name.clone()), wants_frames: Arc::default(), plugins: Vec::new(), definition: Some(p.clone()), frontier: Frontier { owner: Some(self.to_logic.clone()), plugins: Arc::default(), sender: p.brought.then(|| p.name.clone()) }, mailbox: None, stale: false, shown_told: 0, interface: Vec::new(), initial_models: Vec::new(), tables: None }
     }
 
     /// Sets a plugin running on its thread. From there it tends its mailbox and its timers.
@@ -945,16 +995,18 @@ impl LuauScript {
         self.definition.as_ref().is_some_and(|d| d.brought)
     }
 
-    fn learn(&self, e: &Scene, permissions: crate::scene::Permissions) {
+    fn learn(&self, e: &Scene, tables: &Tables, permissions: crate::scene::Permissions) {
+        let p = self.definition.as_ref();
+        let own = |n: &str| in_reach(p, n);
         let mut c = self.c.lock().unwrap();
-        c.facts = e.facts.iter().map(|(n, v)| (n.to_string(), *v as f64)).collect();
-        c.texts = e.texts.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+        c.facts = e.facts.iter().filter(|(n, _)| own(n) || *n == "locale").map(|(n, v)| (n.to_string(), *v as f64)).collect();
+        c.texts = e.texts.iter().filter(|(n, _)| own(n)).map(|(n, v)| (n.to_string(), v.clone())).collect();
         c.permissions = crate::permissions::granted(permissions);
-        c.models = e.models.clone();
-        c.types = e.types.iter().cloned().collect();
-        c.signals = e.signals.iter().map(|s| s.0.to_owned()).collect();
-        c.services = e.services.clone();
-        c.translations = e.translations.clone();
+        c.models = tables.models.clone();
+        c.types = e.types.iter().filter(|(n, _)| own(n)).cloned().collect();
+        c.signals = e.signals.iter().filter(|s| own(s.0)).map(|s| s.0.to_owned()).collect();
+        c.services = tables.services.clone();
+        c.translations = tables.translations.clone();
         c.neighbors = match &self.definition {
             Some(d) if d.brought => e.scenes.iter().filter(|n| **n != d.name).cloned().collect(),
             _ => Vec::new(),
@@ -1172,6 +1224,12 @@ impl LuauScript {
                 let new = std::mem::replace(&mut self.c, old);
                 self.release();
                 self.c = new;
+                // A plugin mostly sits still and would never allocate enough to collect what
+                // compiling and loading left: collected now, and the freed pages given back.
+                if self.prefix.is_some() {
+                    let _ = lua.gc_collect();
+                    crate::alloc_report::give_back();
+                }
                 self.lua = Some(lua);
                 self.initial_models.clear();
                 self.stale = false;
@@ -2303,10 +2361,11 @@ impl Script for LuauScript {
             crate::leave(1)
         });
         // What the scene takes as true at birth is what the logic believes until someone says otherwise.
-        self.learn(&e, e.permissions.clone());
+        let tables = Tables::of(&e);
+        self.learn(&e, &tables, e.permissions.clone());
         self.plugins = e.plugins.iter().enumerate().filter(|(_, p)| !p.deferred).map(|(k, p)| {
             let mut plugin = self.for_plugin(p, k);
-            plugin.learn(&e, crate::permissions::effective(p));
+            plugin.learn(&e, &tables, crate::permissions::effective(p));
             if p.mounted {
                 let models: Vec<&str> = e.models.iter().map(|m| m.name.as_str()).collect();
                 plugin.interface = interface_names(&p.name, e.facts.iter().map(|f| f.0).chain(e.texts.iter().map(|t| t.0)).chain(e.models.iter().map(|m| m.name.as_str())).chain(e.signals.iter().map(|s| s.0)), &models);
@@ -2314,6 +2373,7 @@ impl Script for LuauScript {
             plugin.c.lock().unwrap().unapproved = !crate::permissions::is_approved(p);
             Self::start(plugin)
         }).collect();
+        self.tables = Some(tables);
         self.tell_frontier();
         e
     }
@@ -2359,7 +2419,11 @@ impl Script for LuauScript {
             // A frame, only to the ones that listen to them: the rest would be
             // woken sixty times a second for nothing.
             let frame = matches!(e, Event::Frame(..));
-            for p in self.plugins.iter().filter(|p| !frame || p.wants_frames.load(Ordering::Relaxed)) {
+            let services = match &e {
+                Event::Data(..) => self.c.lock().unwrap().services.clone(),
+                _ => Arc::default(),
+            };
+            for p in self.plugins.iter().filter(|p| (!frame || p.wants_frames.load(Ordering::Relaxed)) && concerns(&p.definition, &e, &services)) {
                 let _ = p.mailbox.send(e.clone());
             }
         }
@@ -2541,6 +2605,13 @@ impl Script for LuauScript {
             }
             Event::MountPlugins(snapshot) => {
                 let Event::NewScene(facts, texts, _, models, types, plugins, signals, services, translations) = *snapshot else { return };
+                let new = Tables { models, services, translations };
+                let tables = match &self.tables {
+                    Some(held) => held.or_new(new),
+                    None => new,
+                };
+                self.tables = Some(tables.clone());
+                let Tables { models, services, translations } = tables;
                 let first = self.plugins.len();
                 for p in plugins {
                     if self.plugins.iter().any(|live| live.definition.name == p.name) {
@@ -2618,6 +2689,7 @@ impl Script for LuauScript {
                         println!("logic  · plugin '{}' is gone", gone.definition.name);
                     }
                     self.tell_frontier();
+                    self.tables = Some(Tables { models: models.clone(), services: services.clone(), translations: translations.clone() });
                 }
                 let mut c = self.c.lock().unwrap();
                 c.services = services;
@@ -3119,6 +3191,154 @@ mod tests {
         // The scene set its degrees and its hours before emitting: the plugin had them when it heard.
         assert_eq!(texts.get("Weather.got").map(String::as_str), Some("clear 30 1"), "{texts:?}");
         assert!(!texts.contains_key("Weather.heard"), "the plugin heard its own write: {texts:?}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two libraries alike, as two pieces of a chat are.
+    fn two_pieces(dir: &std::path::Path) -> std::path::PathBuf {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        for name in ["PieceA", "PieceB"] {
+            std::fs::write(dir.join(format!("lib/{name}.plm")), format!("library {name} {{\n    text page_data = \"\"\n    text page_theme = \"\"\n    text got = \"\"\n    text peek = \"\"\n    text seen = \"\"\n    fact n = 0\n    event tell ->\n}}\n")).unwrap();
+            std::fs::write(dir.join(format!("lib/{name}.luau")), format!(concat!(
+                "local DOC = \"{name}.doc\"\n",
+                "on(\"text:page_data\", function() text.got = \"data \" .. json.decode(text.page_data).title .. \" \" .. tr(\"Hello\") end)\n",
+                "on(\"text:page_theme\", function() text.got = text.got .. \" theme \" .. json.decode(text.page_theme).scheme end)\n",
+                "on(\"fact:n\", function(v) text.seen = \"n \" .. v end)\n",
+                "on(\"html:\" .. DOC, function(ev, d) emit(\"tell\", {{ event = ev, n = d.n }}) end)\n",
+                // Nothing of the other piece's, nor of the scene's, is in reach: not read, not written, not heard.
+                "local ok, e = pcall(function() text[\"{other}.got\"] = \"mine\" end)\n",
+                "text.peek = tostring(fact[\"{other}.n\"]) .. \" \" .. tostring(text[\"{other}.got\"]) .. \" \" .. tostring(text.title) .. \" \" .. tostring(ok)\n",
+                "on(\"fact:{other}.n\", function() text.seen = \"heard the other\" end)\n",
+            ), name = name, other = if name == "PieceA" { "PieceB" } else { "PieceA" })).unwrap();
+        }
+        let scene = dir.join("owner.plm");
+        std::fs::write(&scene, "import \"lib/PieceA.plm\"\nimport \"lib/PieceB.plm\"\nscene Owner {\n    surface { size: 10, 10 }\n    text title = \"scene's\"\n    text told = \"\"\n    translations es { \"Hello\" = \"Hola\" }\n}\n").unwrap();
+        scene
+    }
+
+    /// The pieces' logics share what none of them changes, and keep of the scene only what they can name.
+    #[test]
+    fn a_plugin_keeps_only_what_it_can_name() {
+        use super::{LuauScript, Tables};
+        let dir = std::env::temp_dir().join(format!("pleamar-plugin-keeps-{}", std::process::id()));
+        let scene = two_pieces(&dir);
+        let e = crate::scenes::from_file::read(&scene.to_string_lossy()).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (to_logic, _letters) = std::sync::mpsc::channel();
+        let s = LuauScript::new(&scene.to_string_lossy(), "none.luau", tx, to_logic, Default::default());
+        let tables = Tables::of(&e);
+        s.learn(&e, &tables, e.permissions.clone());
+        let pieces: Vec<LuauScript> = e.plugins.iter().enumerate().map(|(k, p)| {
+            let plugin = s.for_plugin(p, k);
+            plugin.learn(&e, &tables, crate::permissions::effective(p));
+            plugin
+        }).collect();
+        assert_eq!(pieces.len(), 2);
+        for piece in &pieces {
+            let c = piece.c.lock().unwrap();
+            let own = format!("{}.", piece.prefix.as_deref().unwrap());
+            assert!(!c.texts.is_empty() && c.texts.keys().all(|k| k.starts_with(&own)), "{:?}", c.texts.keys());
+            assert!(c.facts.keys().all(|k| k.starts_with(&own) || k == "locale"), "{:?}", c.facts.keys());
+            assert!(c.facts.contains_key("locale") && c.signals.iter().all(|k| k.starts_with(&own)));
+            // One copy of the translations, the models and the services for all.
+            assert!(std::sync::Arc::ptr_eq(&c.translations, &tables.translations) && std::sync::Arc::ptr_eq(&c.models, &tables.models) && std::sync::Arc::ptr_eq(&c.services, &tables.services));
+            let fresh = c.fresh();
+            assert!(std::sync::Arc::ptr_eq(&fresh.translations, &tables.translations));
+        }
+        assert!(s.c.lock().unwrap().texts.contains_key("title"), "the scene's logic keeps everything");
+        // A later round of mounts brings a copy of its own: the one already handed out is kept.
+        let again = tables.or_new(Tables::of(&e));
+        assert!(std::sync::Arc::ptr_eq(&again.translations, &tables.translations) && std::sync::Arc::ptr_eq(&again.models, &tables.models) && std::sync::Arc::ptr_eq(&again.services, &tables.services));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a plugin is passed on of the scene's events: what is its own, and `locale`.
+    #[test]
+    fn a_plugin_is_passed_what_concerns_it() {
+        use super::concerns;
+        use crate::platform::SysValue;
+        use crate::scene::{Event, Plugin, Service};
+        let piece = |brought| Plugin { name: "PieceA".to_owned(), logic: "a.luau".into(), permissions: Default::default(), brought, mounted: false, deferred: false };
+        let services = vec![
+            Service { name: "clock".into(), alias: "now".into(), fields: vec![], models: vec![] },
+            Service { name: "tray".into(), alias: "tray".into(), fields: vec![], models: vec![("items".into(), "PieceA.icons".into())] },
+        ];
+        let p = piece(false);
+        let data = |n: &str| Event::Data(n.to_owned(), SysValue::Null);
+        for e in [Event::Fact("locale", 1.0), Event::Fact("PieceA.n", 1.0), Event::Fact("PieceA.n#r0", 1.0), Event::Text("PieceA.got", String::new()), data("service:PieceA.now"), data("service:tray"), data("html:PieceA.doc"), Event::Demo, Event::ReloadLogic] {
+            assert!(concerns(&p, &e, &services), "{e:?}");
+        }
+        for e in [Event::Fact("open", 1.0), Event::Fact("PieceAB.n", 1.0), Event::Text("title", String::new()), Event::Text("PieceB.got", String::new()), data("service:now")] {
+            assert!(!concerns(&p, &e, &services), "{e:?}");
+            assert!(concerns(&piece(true), &e, &services), "a scene brought in hears everything: {e:?}");
+        }
+    }
+
+    /// Its data, the theme and `locale` reach a plugin, what its page says reaches the scene,
+    /// and nothing of another piece's or of the scene's is in its reach.
+    #[test]
+    fn a_plugin_gets_its_data_and_theme_and_tells_the_scene() {
+        use super::{LuauScript, Script};
+        use crate::platform::SysValue;
+        use crate::scene::{Event, ToRender};
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("pleamar-plugin-data-{}", std::process::id()));
+        let scene = two_pieces(&dir);
+        let logic = dir.join("owner.luau");
+        std::fs::write(&logic, concat!(
+            "on(\"fact:locale\", function()\n",
+            "    text[\"PieceA.page_data\"] = json.encode({ title = \"ventas\" })\n",
+            "    text[\"PieceA.page_theme\"] = json.encode({ scheme = \"dark\" })\n",
+            "    text[\"PieceB.page_data\"] = json.encode({ title = \"otra\" })\n",
+            "    fact[\"PieceA.n\"] = 3\n",
+            "end)\n",
+            "local told = {}\n",
+            "for _, who in { \"PieceA\", \"PieceB\" } do\n",
+            "    on(who .. \".tell\", function(d) table.insert(told, who .. \" \" .. d.event .. \" \" .. d.n); text.told = table.concat(told, \" · \") end)\n",
+            "end\n",
+        )).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (to_logic, letters) = std::sync::mpsc::channel();
+        let blocked = std::sync::Arc::default();
+        let mut s = LuauScript::new(&scene.to_string_lossy(), &logic.to_string_lossy(), tx.clone(), to_logic, std::sync::Arc::clone(&blocked));
+        s.scene();
+        let mut ctx = crate::logic::Context::for_plugin(tx, blocked);
+        s.on_event(Event::Alarm("start"), &mut ctx);
+        let mut texts: std::collections::HashMap<&str, String> = Default::default();
+        let pump = |s: &mut LuauScript, ctx: &mut crate::logic::Context, texts: &mut std::collections::HashMap<&str, String>, done: &dyn Fn(&std::collections::HashMap<&str, String>) -> bool| {
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < until && !done(texts) {
+                while let Ok(e) = letters.try_recv() {
+                    s.on_event(e, ctx);
+                }
+                for m in rx.try_iter() {
+                    if let ToRender::Text(k, v) = m {
+                        texts.insert(k, v);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        pump(&mut s, &mut ctx, &mut texts, &|t| t.contains_key("PieceA.peek") && t.contains_key("PieceB.peek"));
+        for piece in ["PieceA.peek", "PieceB.peek"] {
+            assert_eq!(texts.get(piece).map(String::as_str), Some("nil nil nil false"), "{texts:?}");
+        }
+        s.on_event(Event::Fact("locale", 1.0), &mut ctx);
+        pump(&mut s, &mut ctx, &mut texts, &|t| t.get("PieceA.got").is_some_and(|v| v.contains("theme")) && t.contains_key("PieceA.seen") && t.contains_key("PieceB.got"));
+        assert_eq!(texts.get("PieceA.got").map(String::as_str), Some("data ventas Hola theme dark"), "{texts:?}");
+        assert_eq!(texts.get("PieceB.got").map(String::as_str), Some("data otra Hola"), "{texts:?}");
+        // Told by the scene's logic, the piece does not hear its own; told by the render, it does.
+        s.on_event(Event::Fact("PieceA.n", 5.0), &mut ctx);
+        pump(&mut s, &mut ctx, &mut texts, &|t| t.get("PieceA.seen").is_some_and(|v| v == "n 5"));
+        assert_eq!(texts.get("PieceA.seen").map(String::as_str), Some("n 5"), "{texts:?}");
+        assert!(!texts.contains_key("PieceB.seen"), "{texts:?}");
+        // The page of one says something: that one tells the scene, with what it brought.
+        let said = SysValue::List(vec![SysValue::Text("choose".into()), SysValue::Map(vec![("n".into(), SysValue::Num(2.0))])]);
+        s.on_event(Event::Data("html:PieceA.doc".into(), said), &mut ctx);
+        pump(&mut s, &mut ctx, &mut texts, &|t| t.contains_key("told"));
+        assert_eq!(texts.get("told").map(String::as_str), Some("PieceA choose 2"), "{texts:?}");
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }
