@@ -1,0 +1,17 @@
+// expect: ok
+language 0.17
+// Three live views in a list that shows one at a time, filmed with room for two awake (tests/html_live.rs): waking
+// one that sleeps puts to sleep the one seen longest ago.
+scene LiveCap {
+    surface { size: 300, 200 }
+    text page = "<body style='margin:0;background:#2060c0;height:200px'></body>"
+    image c1 = html from page live
+    image c2 = html from page live
+    image c3 = html from page live
+    box { from: 0, 0; size: 300, 200; color: #202428 }
+    column list { at: 0, 0; gap: 200; view: 300, 200; step: 200
+        image c1 { size: 300, 200 }
+        image c2 { size: 300, 200 }
+        image c3 { size: 300, 200 }
+    }
+}

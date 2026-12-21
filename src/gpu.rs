@@ -1095,6 +1095,30 @@ pub struct PlacedLink {
     /// A live document (`image x = html from y live`): its view and its size in CSS pixels. Not a link: the
     /// pointer, the wheel and the keys over it go to the document.
     pub live: Option<(u64, (f32, f32))>,
+    /// Of a live document (which is listed seen or not, with `rect` empty when a clip cuts all of it): how far it is
+    /// from being seen through the clips over it, in those clips' own sizes (0: none cuts all of it).
+    pub gap: f32,
+}
+
+/// Where a live document is this frame, for what sleeps and wakes (`html_js::view`): `gap` is 0 if it is seen, else
+/// how many screenfuls (of the window that hides it: a scrolled list's view) it is from being seen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LivePlace {
+    pub id: u64,
+    pub visible: bool,
+    pub gap: f32,
+}
+
+/// How far the box `b` is from coming into `window`, in windows (0: they overlap or touch; infinite: the window has no
+/// room), whichever side is farthest.
+fn windows_away(b: [f32; 4], window: [f32; 4]) -> f32 {
+    let (w, h) = (window[2] - window[0], window[3] - window[1]);
+    if w <= 0.5 || h <= 0.5 {
+        return f32::INFINITY;
+    }
+    let x = (window[0] - b[2]).max(b[0] - window[2]).max(0.0) / w;
+    let y = (window[1] - b[3]).max(b[1] - window[3]).max(0.0) / h;
+    x.max(y)
 }
 
 /// A terminal as the drawing laid it out: where its cells are, how many and
@@ -2504,6 +2528,24 @@ impl DrawList {
         out
     }
 
+    /// Where every live document of the drawing is, seen or not: what is on the surface or a popup and no clip cuts
+    /// entirely is seen; the rest say how far they are from it.
+    pub fn live_places(&self) -> Vec<LivePlace> {
+        self.links
+            .iter()
+            .filter_map(|l| {
+                let (id, _) = l.live?;
+                let frame = element_frame(l.whole, self.size, &self.views);
+                let across = l.rect[2].min(frame[2]) - l.rect[0].max(frame[0]);
+                let down = l.rect[3].min(frame[3]) - l.rect[1].max(frame[1]);
+                let visible = across >= 0.5 && down >= 0.5;
+                // In thousandths, so that a hair of a move says nothing; never 0 for one not seen.
+                let gap = if visible { 0.0 } else { (l.gap.max(windows_away(l.whole, frame)) * 1000.0).round().max(1.0) / 1000.0 };
+                Some(LivePlace { id, visible, gap })
+            })
+            .collect()
+    }
+
     pub fn picture_boxes(&self, pages: &[u32]) -> Vec<[f32; 4]> {
         // One inside a `pixel:` group changes the group's picture: where that is drawn.
         let inner = pixel_spans(&self.offscreen_groups, &self.elements);
@@ -3644,11 +3686,15 @@ impl DrawList {
         for (l, (place, own)) in self.links[at.links..].iter_mut().zip(&p.links) {
             under_cut(stack, place.cut);
             let r = stack.iter().map(|k| k.1).fold(turned[place.turn as usize].0.bounds(*own), |r, l| [r[0].max(l[0]), r[1].max(l[1]), r[2].min(l[2]), r[3].min(l[3])]);
-            if r[2] <= r[0] || r[3] <= r[1] {
+            // (A live document is listed cut to nothing too.)
+            if l.live.is_none() && (r[2] <= r[0] || r[3] <= r[1]) {
                 return false;
             }
             l.rect = r;
             l.whole = turned[place.turn as usize].0.bounds(*own);
+            if l.live.is_some() {
+                l.gap = stack.iter().map(|k| windows_away(l.whole, k.1)).fold(0.0, f32::max);
+            }
         }
         if made[0] + made[1] > 0 {
             self.changes.moved.push(Moved { elements: at.elements..at.elements + made[0], shapes: at.shapes..at.shapes + made[1], bounds: painted.unwrap_or([0.0; 4]) });
@@ -6311,12 +6357,13 @@ impl DrawList {
                             let whole = affine.bounds(own);
                             let limit = clips.iter().map(|k| k.1).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
                             let r = limit.map_or(whole, |l| [whole[0].max(l[0]), whole[1].max(l[1]), whole[2].min(l[2]), whole[3].min(l[3])]);
-                            if r[2] > r[0] && r[3] > r[1] {
-                                self.links.push(PlacedLink { rect: r, href: "".into(), whole, live: Some((id, (width, view.height as f32 / vs))) });
-                                self.placing.links.push((self.placing.here(Source::Dest(0.0, false)), own));
-                            } else {
+                            // Listed even when nothing of it is seen: where it is decides whether it sleeps and wakes.
+                            if !(r[2] > r[0] && r[3] > r[1]) {
                                 self.placing.lose(whole, clips, true);
                             }
+                            let gap = clips.iter().map(|k| windows_away(whole, k.1)).fold(0.0, f32::max);
+                            self.links.push(PlacedLink { rect: r, href: "".into(), whole, live: Some((id, (width, view.height as f32 / vs))), gap });
+                            self.placing.links.push((self.placing.here(Source::Dest(0.0, false)), own));
                         }
                     }
                     // Its links, where they are, for a press on them: as a markdown text's (`on("link", …)`).
@@ -6334,7 +6381,7 @@ impl DrawList {
                                 r = [r[0].max(l[0]), r[1].max(l[1]), r[2].min(l[2]), r[3].min(l[3])];
                             }
                             if r[2] > r[0] && r[3] > r[1] {
-                                self.links.push(PlacedLink { rect: r, href: link.href.clone(), whole, live: None });
+                                self.links.push(PlacedLink { rect: r, href: link.href.clone(), whole, live: None, gap: 0.0 });
                                 self.placing.links.push((self.placing.here(Source::Dest(0.0, false)), own));
                             } else {
                                 self.placing.lose(whole, clips, true);
@@ -6874,7 +6921,7 @@ impl DrawList {
                                     r = [r[0].max(l[0]), r[1].max(l[1]), r[2].min(l[2]), r[3].min(l[3])];
                                 }
                                 if r[2] > r[0] && r[3] > r[1] {
-                                    self.links.push(PlacedLink { rect: r, href: href.clone(), whole, live: None });
+                                    self.links.push(PlacedLink { rect: r, href: href.clone(), whole, live: None, gap: 0.0 });
                                     self.placing.links.push((self.placing.here(Source::Dest(0.0, false)), own));
                                 } else {
                                     self.placing.lose(whole, clips, true);

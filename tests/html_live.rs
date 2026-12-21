@@ -166,7 +166,7 @@ fn clean(scene: &str) {
 #[test]
 fn the_live_scenes_check() {
     let dir = sandbox_home("scenes");
-    for scene in ["tests/html-live-counter.plm", "tests/html-live-loop.plm", "tests/html-live-post.plm", "tests/html-live-tick.plm", "tests/html-live-input.plm", "tests/html-live-style.plm", "tests/html-live-sleep.plm"] {
+    for scene in ["tests/html-live-counter.plm", "tests/html-live-loop.plm", "tests/html-live-post.plm", "tests/html-live-tick.plm", "tests/html-live-input.plm", "tests/html-live-style.plm", "tests/html-live-sleep.plm", "tests/html-live-peek.plm", "tests/html-live-cap.plm"] {
         let done = pleamar(&dir, &[]).arg("--check").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(scene)).output().unwrap();
         assert!(done.status.success(), "{scene} did not check: {}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
     }
@@ -276,5 +276,62 @@ fn a_view_scrolled_far_away_sleeps_deeply_and_wakes_with_its_state_and_what_was_
     let png = image::open(frames.last().unwrap()).unwrap().to_rgb8();
     let px = png.get_pixel(150, 50);
     assert!(px[2] > px[0] + 40, "the page is drawn at the top of the scene (blue over red): {px:?}");
+    clean(scene);
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn only_a_view_really_in_sight_is_woken_and_its_picture_is_there_at_once() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // The view sleeps far to one side (0.3 s, deep at 0.8 s). At 2 s it is shown for 66 ms and hidden again: nothing
+    // is woken. At 3 s it is shown to stay: the same frame has its picture, and it is woken a moment later.
+    let scene = "tests/html-live-peek.plm";
+    let mouse = "150,150@300 click@2000 click@2066 click@3000";
+    let (rows, frames, log) = film(scene, mouse, "4.5", "boots_n,peek", &[("PLEAMAR_LIVE_SLEEP", "0.3"), ("PLEAMAR_LIVE_DEEP", "0.8"), ("PLEAMAR_LIVE_LOG", "1")]);
+    let value = |row: &[String], i: usize| row[i].trim().parse::<f32>().unwrap();
+    assert!(log.contains("c: deep sleep"), "it was in deep sleep when it was shown: {log}");
+    assert_eq!(log.matches("c: awake").count(), 1, "woken once, by the showing that stayed: {log}");
+    assert_eq!(value(rows.last().unwrap(), 1), 2.0, "made twice in all, its state back: {log}");
+    // Every frame in which the scene has it in its place shows it (blue over red), from the first one.
+    assert_eq!(rows.len(), frames.len(), "a row per frame");
+    let shown: Vec<usize> = (0..rows.len()).filter(|&i| value(&rows[i], 2) == 1.0 && i > 120).collect();
+    assert!(!shown.is_empty(), "it was shown: {rows:?}");
+    for &i in &shown {
+        let px = image::open(&frames[i]).unwrap().to_rgb8().get_pixel(150, 50).0;
+        assert!(px[2] > px[0] + 40, "frame {i} (first shown: {}) has no picture of it: {px:?}\n{log}", shown[0]);
+    }
+    clean(scene);
+}
+
+#[test]
+#[ignore = "films with a graphics card; run with --ignored"]
+fn waking_keeps_to_the_cap_of_awake_views() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // Three views, one seen at a time, room for two awake, and none put to sleep by time: scrolled down to the third
+    // and back to the first, only the cap sends any to sleep, and it holds at every step.
+    let scene = "tests/html-live-cap.plm";
+    let mouse = "150,100@300 wheel-@1000 wheel-@1150 wheel-@2000 wheel-@2150 wheel+@3500 wheel+@3650 wheel+@4500 wheel+@4650";
+    let (_, frames, log) = film(scene, mouse, "6", "list.scroll", &[("PLEAMAR_LIVE_VIEWS", "2"), ("PLEAMAR_LIVE_SLEEP", "60"), ("PLEAMAR_LIVE_LOG", "1")]);
+    let mut awake = std::collections::BTreeSet::new();
+    let mut woken = 0;
+    for line in log.lines().filter_map(|l| l.strip_prefix("html   · ")) {
+        let Some((name, what)) = line.split_once(": ") else { continue };
+        if what == "made" || what.starts_with("awake") {
+            awake.insert(name.to_owned());
+            woken += what.starts_with("awake") as usize;
+        } else if what.starts_with("light sleep") || what.starts_with("deep sleep") {
+            awake.remove(name);
+        }
+        assert!(awake.len() <= 2, "{} views awake after `{line}`: {log}", awake.len());
+    }
+    assert!(woken >= 2, "views were woken on the way down and back: {log}");
+    let px = image::open(frames.last().unwrap()).unwrap().to_rgb8().get_pixel(100, 50).0;
+    assert!(px[2] > px[0] + 40, "the first view is drawn at the end: {px:?}\n{log}");
     clean(scene);
 }

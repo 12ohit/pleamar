@@ -1,0 +1,18 @@
+// expect: ok
+language 0.17
+// A live view asleep far to one side of the scene, shown by a press and hidden by the next (tests/html_live.rs films
+// it). Shown for a few frames it is not woken (that is what a list put together again does); shown to stay, its picture
+// is there in that very frame and it is woken a moment later.
+scene LivePeek {
+    surface { size: 300, 200 }
+    text page = "<body style='margin:0;background:#2060c0;height:100px'><script>var s = pleamar.state.get() || { boots: 0 }; s.boots++; pleamar.state.set(s); pleamar.emit('boots', s.boots);</script></body>"
+    image c = html from page live
+    event boots
+    fact boots_n = 0
+    fact peek = 0
+    box { from: 0, 0; size: 300, 200; color: #202428 }
+    image c { at: if(peek == 1, 0, 2000), 0; size: 300, 0 }
+    zone box hit { from: 0, 100; size: 300, 100 }
+    on press hit { peek = 1 - peek }
+    on boots(v) { boots_n = v }
+}

@@ -619,6 +619,9 @@ pub fn run(
     // Since when each list has stayed well under its rows, and when to look again.
     let mut let_go = crate::scenes::from_file::LetGo::default();
     let mut let_go_wake: Option<Instant>;
+    // When a live view waiting to be woken is to be seen to again, and where the drawing last had each.
+    let mut html_wake: Option<Instant>;
+    let mut live_places: Vec<crate::gpu::LivePlace> = Vec::new();
     // Lazy conditional branches (`crate::lazy`, §13 of design-deferred-include.md): per-slot runtime state & free lists.
     let mut lazy_rt = crate::lazy::LazyRuntime::default();
     let mut unit_loader = crate::units::deferred::Loader::default();
@@ -2749,6 +2752,7 @@ pub fn run(
         // The documents made meanwhile (`image mail = html from body`, src/html.rs): their strips are
         // uploaded below, before what draws them is shown, and what they measure is drawn again.
         let mut documents = if gpu.is_some() { crate::html::take() } else { Default::default() };
+        html_wake = documents.wake_at;
         if documents.reshaped {
             compose_memo = None;
             draw.forget_kept();
@@ -3894,6 +3898,7 @@ pub fn run(
         let mut appointments: Vec<Instant> = Vec::new();
         // A list waiting to have its rows let go (`from_file::let_go_and_grow`), or a lazy branch its grace time.
         appointments.extend(let_go_wake);
+        appointments.extend(html_wake);
         appointments.extend(lazy_wake);
         // The walking's own moments: the keyboard away from it long enough to end it, and a
         // half-typed chord to be forgotten.
@@ -7319,6 +7324,16 @@ pub fn run(
         g.answer_thumbnail_wants();
         #[cfg(target_os = "linux")]
         g.check_thumbnails();
+        // Where the live documents are now, for what sleeps and wakes; and the still of one that comes into sight with
+        // no textures goes up with this frame, not the next.
+        let places = draw.live_places();
+        if places != live_places {
+            if crate::html::note_places(&places) {
+                crate::stream::wake_render();
+            }
+            live_places = places;
+        }
+        crate::html::uncover(&mut documents);
         // What is uploaded over something in use changes it without changing its element: with a new
         // atlas, any letter; a live picture painted again in its place. Then the frame before says
         // nothing. A letter or a picture put in free room changes nothing already drawn: what asked
