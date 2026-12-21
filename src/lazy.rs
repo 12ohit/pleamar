@@ -115,6 +115,12 @@ pub struct LazyBranches {
     /// own texts and images start in the scene's.
     #[serde(default)]
     pub unit_own: Vec<(crate::units::UnitKey, u32, u32)>,
+    /// The images each mount of a unit's proto has of its own (`units::mount::own_images_for`), and
+    /// those made so.
+    #[serde(default)]
+    pub mount_images: HashMap<u32, Vec<crate::units::mount::MountImage>>,
+    #[serde(default)]
+    pub mount_made: std::collections::HashSet<u32>,
     /// The scene's names, the first of each, for the units' instances to find globals by name in
     /// (`crate::units::add_instance`): made once and grown with the scene, not kept on disk.
     #[serde(skip)]
@@ -2710,7 +2716,22 @@ impl LazyRuntime {
         let proto = self.slots[parent].proto.filter(|_| chosen.is_some()).unwrap_or(row.proto);
         let Some(sites) = l.nested.get(&proto) else { return };
         let mut reloc = ProtoReloc::new(&l.protos[proto as usize], row, self.slots[parent].block.as_ref().unwrap());
-        let made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize).map(|p| &**p))).collect();
+        let mut made: Vec<_> = sites.iter().map(|s| reloc.child(s, l.protos.get(s.proto as usize).map(|p| &**p))).collect();
+        // Each one its own images where they show what it is mounted with (`own_images_for`).
+        for site in &mut made {
+            if let Some(i) = &site.instance {
+                let tag = crate::units::mount::mount_tag(&i.name);
+                if let Some(reads) = scene.lazy.mount_images.get(&site.proto).cloned() {
+                    crate::units::mount::own_images_for(scene, &reads, &tag, &site.row_texts, &mut site.row_images);
+                }
+            }
+            for c in &mut site.choices {
+                let tag = crate::units::mount::mount_tag(&c.name);
+                if let Some(reads) = scene.lazy.mount_images.get(&c.proto).cloned() {
+                    crate::units::mount::own_images_for(scene, &reads, &tag, &c.row_texts, &mut c.row_images);
+                }
+            }
+        }
         for (ordinal, site) in made.into_iter().enumerate() {
             let i = self.new_site(scene, parent, ordinal as u32, site);
             self.slots[parent].children.push(i);

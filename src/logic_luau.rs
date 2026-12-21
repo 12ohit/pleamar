@@ -2745,14 +2745,22 @@ impl Script for LuauScript {
                 }
                 let Some(lua) = &self.lua else { return };
                 // A live document's news (`on("html:NAME", function(event, data) … end)`): the event's name and its data.
-                if name.starts_with("html:") {
-                    let listeners = self.c.lock().unwrap().handlers.get(&name).cloned().unwrap_or_default();
+                // A mount's own image (`Lib.doc@a`) is heard by that name and by the image's, which is also
+                // told which mount said it (`function(event, data, mount)`).
+                if let Some(image) = name.strip_prefix("html:") {
+                    let (listeners, of_all, mount) = {
+                        let c = self.c.lock().unwrap();
+                        let listeners = c.handlers.get(&name).cloned().unwrap_or_default();
+                        let base = crate::scene::base_image_name(image);
+                        let of_all = if base == image { Vec::new() } else { c.handlers.get(&format!("html:{base}")).cloned().unwrap_or_default() };
+                        (listeners, of_all, image.split_once('@').map(|(_, m)| m.to_owned()))
+                    };
                     if let crate::platform::SysValue::List(mut parts) = value {
                         if parts.len() == 2 {
                             let data = parts.pop().unwrap_or(crate::platform::SysValue::Null);
                             let event = parts.pop().unwrap_or(crate::platform::SysValue::Null);
                             match (value_to_lua(lua, &event), value_to_lua(lua, &data)) {
-                                (Ok(e), Ok(d)) => listeners.iter().for_each(|f| self.call_handler(f, (e.clone(), d.clone()))),
+                                (Ok(e), Ok(d)) => listeners.iter().chain(&of_all).for_each(|f| self.call_handler(f, (e.clone(), d.clone(), mount.clone()))),
                                 (Err(e), _) | (_, Err(e)) => eprintln!("logic  · {e}"),
                             }
                         }

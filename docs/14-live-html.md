@@ -81,6 +81,18 @@ html.restart("app")                        -- a stopped view starts again
 
 A link the page does not stop reaches the scene as a markdown text's does (`on("link")`, `event link`).
 
+## A unit mounted more than once
+
+An `html` image of a unit that shows a text of the unit's interface (`text page_file = ""`, `image doc = html from page_file live`) is **one per mount**: each mount shows its own document, with its own view and its own `pleamar.state`. It is named after the mount: `Page.doc@a` for `mount "page.plm" Piece() as a`. The rows of a list that mount it share one interface, so one image.
+
+```lua
+on("html:Page.doc", function(event, data, mount) end)  -- every mount's, and which one said it ("a")
+on("html:Page.doc@a", function(event, data) end)       -- only that one's
+html.post("Page.doc", "pong", 1)                       -- every mount; "Page.doc@a", that one
+```
+
+`html.theme` and `html.restart` take either name too. An image that reads nothing of its mount's is one for all of them.
+
 ## Input
 
 The pointer, the wheel and the keys go to the page in **document coordinates**, whatever the scene does to the picture. A press on a live image gives it the keyboard until something else is pressed; its keys do not reach the scene's own shortcuts meanwhile.

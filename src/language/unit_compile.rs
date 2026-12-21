@@ -1198,6 +1198,10 @@ fn compile_unit_alone(path: &Path, component: Option<&str>, shared: Option<&Shar
 
 /// Where `name` is first written in `source` as a whole word: (line, col), 1-based.
 fn written_at(source: &str, name: &str) -> Option<(usize, usize)> {
+    // (An empty name is found everywhere and the search would never move on.)
+    if name.is_empty() {
+        return None;
+    }
     for (k, line) in source.lines().enumerate() {
         let mut from = 0;
         while let Some(i) = line[from..].find(name) {

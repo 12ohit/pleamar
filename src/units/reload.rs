@@ -280,6 +280,10 @@ pub fn swap_in(scene: &mut Scene, rt: &mut LazyRuntime, old: &UnitProto, new: &U
     let l = &mut scene.lazy;
     let proto = new.numbered(shader_map, l.cut);
     l.push_proto(proto);
+    // The images each mount has of its own stay as they were (`fits`: the same images).
+    if let Some(reads) = l.mount_images.get(&old_idx).cloned() {
+        l.mount_images.insert(new_idx as u32, reads);
+    }
     // The units it mounts itself, and their sites (made again when its instances are).
     super::mount::nested_sites(scene, new, new_idx as u32);
     let l = &mut scene.lazy;

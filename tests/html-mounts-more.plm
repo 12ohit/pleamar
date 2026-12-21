@@ -1,0 +1,26 @@
+// expect: ok
+language 0.14
+// Mounts in the rows of a list, chosen by a value and inside another unit (tests/html_mounts.rs): each
+// shows its own page. A row's page is set by the row itself, from its record.
+scene HtmlMountsMore {
+    surface { size: 460, 320 }
+    model rows max 3 { id: number; page: text }
+    text kind = "one"
+    event fill ->
+    event step ->
+    box { from: 0, 0; size: 460, 320; color: #ffffff }
+    column { at: 10, 10; gap: 4
+        for r in rows key r.id {
+            mount "units/html_page.plm" Piece(width: 200) as row_doc
+            on fill { row_doc.page_file = r.page }
+        }
+        mount kind of {
+            "one": "units/html_page.plm" Piece(width: 200) as vone
+            "two": "units/html_page_live.plm" Piece(width: 200) as vtwo
+        }
+    }
+    on step { kind = "two" }
+    group { move: 240, 10
+        mount "units/html_outer.plm" Piece() as outer
+    }
+}

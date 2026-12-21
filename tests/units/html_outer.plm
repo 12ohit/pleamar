@@ -1,0 +1,11 @@
+language 0.14
+// Mounts the page unit twice: each inner mount is its own, with its own page (tests/html_mounts.rs).
+library Outer {
+    component Piece(width: number = 200) {
+        size: width, 80
+        column { gap: 4
+            mount "html_page.plm" Piece(width: width) as x
+            mount "html_page.plm" Piece(width: width) as y
+        }
+    }
+}

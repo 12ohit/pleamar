@@ -1,0 +1,1 @@
+<body style="margin:0;font:16px sans-serif;background:#ffffff"><p id="t" style="margin:6px">before script A</p><script>document.getElementById("t").textContent = "live page A"; pleamar.on("ping", function (w) { pleamar.emit("got", "A " + w); }); pleamar.emit("hello", "A");</script></body>
