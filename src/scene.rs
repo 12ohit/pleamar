@@ -4725,7 +4725,7 @@ impl Scene {
 
 // ── messages ────────────────────────────────────────────────────
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct Spring {
     pub stiffness: f32,

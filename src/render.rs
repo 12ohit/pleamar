@@ -1372,30 +1372,14 @@ pub fn run(
                     let bound: std::collections::HashSet<usize> =
                         fresh.behaviors.iter().filter_map(|b| match b { Behavior::Bind { prop, .. } => Some(prop.0 as usize), _ => None }).collect();
                     let constant_copy = |k: usize, name: &str| name.starts_with("\u{b7}marg") && !bound.contains(&k);
-                    let mut next: Vec<Animated> = fresh.props.iter().map(|(_, initial, spring)| Animated::at(*initial, *spring)).collect();
-                    {
-                        let next = std::cell::RefCell::new(&mut next);
-                        carry_by_name(
-                            scene.props.len().min(props.len()),
-                            |j| scene.props[j].0,
-                            fresh.props.len(),
-                            |k| fresh.props[k].0,
-                            |name| fresh_props.get(name).copied(),
-                            &doubled_props,
-                            |k, j| {
-                                if !constant_copy(k, fresh.props[k].0) {
-                                    next.borrow_mut()[k] = props[j];
-                                }
-                            },
-                            |k, c| {
-                                if !constant_copy(k, fresh.props[k].0) {
-                                    let v = next.borrow()[c];
-                                    next.borrow_mut()[k] = v;
-                                }
-                            },
-                        );
-                    }
-                    props = Props::new(next);
+                    props = Props::new(carry_props(
+                        &scene.props,
+                        &props,
+                        &fresh.props,
+                        |name| fresh_props.get(name).copied(),
+                        &doubled_props,
+                        |k| constant_copy(k, fresh.props[k].0),
+                    ));
                     // What was true and what the texts said also survives: on a
                     // hot reload, the scene carries on where it was.
                     let hot = !scene.props.is_empty();
@@ -10828,6 +10812,48 @@ fn doubled<'a>(len: usize, name: impl Fn(usize) -> &'a str, named: &NameMap<&'st
     (0..len).filter_map(|k| named.get(name(k)).filter(|&&c| c != k).map(|&c| (k, c))).collect()
 }
 
+/// The properties of a scene read again. One with the same name as before goes on where it was:
+/// value, speed, destination and spring (one a transition or a list let go put on it stays). But one
+/// now declared with another spring (the file saved with another `~`) takes that one: its copy kept
+/// the old spring until the scene started again. `anew(k)`: the new scene's, never the old one's.
+fn carry_props(
+    was: &[(&'static str, f32, Spring)],
+    live: &[Animated],
+    now: &[(&'static str, f32, Spring)],
+    named: impl Fn(&str) -> Option<usize>,
+    doubled: &[(usize, usize)],
+    anew: impl Fn(usize) -> bool,
+) -> Vec<Animated> {
+    let next = std::cell::RefCell::new(now.iter().map(|&(_, initial, spring)| Animated::at(initial, spring)).collect::<Vec<_>>());
+    carry_by_name(
+        was.len().min(live.len()),
+        |j| was[j].0,
+        now.len(),
+        |k| now[k].0,
+        named,
+        doubled,
+        |k, j| {
+            if !anew(k) {
+                let mut a = live[j];
+                if was[j].2 != now[k].2 {
+                    a.spring = now[k].2;
+                }
+                next.borrow_mut()[k] = a;
+            }
+        },
+        |k, c| {
+            if !anew(k) {
+                let mut a = next.borrow()[c];
+                if now[c].2 != now[k].2 {
+                    a.spring = now[k].2;
+                }
+                next.borrow_mut()[k] = a;
+            }
+        },
+    );
+    next.into_inner()
+}
+
 /// Carries over to a scene read again what the one before had, by name: `put(k, j)` for each of its
 /// `old_len` names (`old(j)`) that the new one has, at `k` of its `new_len` (`new(k)`). Nearly all
 /// are where they were, or as far off as the one before: that is tried first, and only the rest are
@@ -15824,8 +15850,60 @@ fn rows_coming(scene: &Scene, rt: &mut crate::lazy::LazyRuntime, props: &Props, 
 
 #[cfg(test)]
 mod reload_tests {
-    use super::{carry_by_name, Ahead};
+    use super::{carry_by_name, carry_props, Ahead};
+    use crate::scene::{Animated, Scene, Spring};
     use std::time::Duration;
+
+    /// A scene with a property that a `follow` moves, its spring as written.
+    fn following(spring: &str) -> Scene {
+        let source = format!("scene ReloadSpring {{\n    surface {{ size: 100, 40 }}\n    fact wide = 0\n    prop chip.w = 0 ~{spring}\n    follow chip.w = wide\n    box chip {{ from: 0, 0; size: chip.w, 10 }}\n}}\n");
+        let path = std::env::temp_dir().join(format!("pleamar-reload-spring-{spring}-{:?}-{}.plm", std::thread::current().id(), std::process::id()));
+        std::fs::write(&path, source).unwrap();
+        let read = crate::language::read_file(path.to_str().unwrap());
+        std::fs::remove_file(&path).ok();
+        read.unwrap().0
+    }
+
+    /// `chip.w` of `now`, read again while the one of `was` moved as `live`.
+    fn reloaded(was: &Scene, now: &Scene, live: Animated) -> Animated {
+        let at = |s: &Scene| s.props.iter().position(|p| p.0 == "chip.w").expect("chip.w");
+        let mut all: Vec<Animated> = was.props.iter().map(|p| Animated::at(p.1, p.2)).collect();
+        all[at(was)] = live;
+        let named = |n: &str| now.props.iter().position(|p| p.0 == n);
+        carry_props(&was.props, &all, &now.props, named, &[], |_| false)[at(now)]
+    }
+
+    #[test]
+    fn a_reload_takes_the_spring_the_file_now_says() {
+        let (calm, slow) = (following("calm"), following("slow"));
+        let live = Animated { x: 12.0, v: 30.0, target: 80.0, spring: Spring::CALM };
+        let a = reloaded(&calm, &slow, live);
+        assert_eq!((a.x, a.v, a.target), (12.0, 30.0, 80.0), "it goes on where it was");
+        assert!(a.spring == Spring::SLOW, "with the new spring: {:?}", a.spring);
+        // One put on it while running gives way to a new one written, too.
+        let a = reloaded(&calm, &slow, Animated { spring: Spring::QUICK, ..live });
+        assert!(a.spring == Spring::SLOW, "{:?}", a.spring);
+    }
+
+    #[test]
+    fn a_reload_with_the_same_spring_keeps_the_one_it_runs_with() {
+        let (was, now) = (following("calm"), following("calm"));
+        for spring in [Spring::CALM, Spring::GLIDE] {
+            let a = reloaded(&was, &now, Animated { x: 12.0, v: 30.0, target: 80.0, spring });
+            assert_eq!((a.x, a.v, a.target), (12.0, 30.0, 80.0));
+            assert!(a.spring == spring, "{:?}", a.spring);
+        }
+    }
+
+    #[test]
+    fn each_place_of_a_name_ends_with_its_own_spring() {
+        let was = [("p", 0.0, Spring::CALM), ("p", 0.0, Spring::CALM)];
+        let now = [("p", 0.0, Spring::SLOW), ("p", 0.0, Spring::QUICK)];
+        let live = [Animated { x: 3.0, v: 1.0, target: 9.0, spring: Spring::CALM }; 2];
+        let got = carry_props(&was, &live, &now, |_| Some(1), &[(0, 1)], |_| false);
+        assert!(got.iter().all(|a| (a.x, a.v, a.target) == (3.0, 1.0, 9.0)));
+        assert!(got[0].spring == Spring::SLOW && got[1].spring == Spring::QUICK, "{:?} {:?}", got[0].spring, got[1].spring);
+    }
 
     /// What a scene read again takes from the one before, as a map of the old names would give it.
     fn carried<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Option<usize>> {
