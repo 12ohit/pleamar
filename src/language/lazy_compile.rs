@@ -177,6 +177,8 @@ impl<'a> Compiler<'a> {
     /// walking order, and a zone-less candidate that learns what is around it (transforms, presence,
     /// the list it scrolls in) when the zones are made.
     pub(super) fn emit_lazy_slot(&mut self, child: &'a Node, proto_idx: u32, when: Expr) -> usize {
+        // (Its rows bring their `z:` groups to this level when they are made, pleamar#200.)
+        self.z_levels_grow.insert(*self.zparents.last().unwrap_or(&0));
         let row_k = self.scopes.iter().rev().find_map(|s| s.row_of.as_ref()).map_or(0, |r| r.k);
         self.copies += 1;
         let size_w = self.e.prop_with(interned(&self.counted("·lbw")), 0.0, Spring::INSTANT);

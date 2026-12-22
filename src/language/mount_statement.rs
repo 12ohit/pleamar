@@ -943,6 +943,8 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn mount(&mut self, n: &'a Node) -> R<()> {
+        // (What it brings is sorted where it is mounted: a `z:` there is not alone, pleamar#200.)
+        self.z_levels_grow.insert(*self.zparents.last().unwrap_or(&0));
         let w = self.written_mount(n)?;
         if w.value.is_some() {
             return self.mount_value(n, &w);

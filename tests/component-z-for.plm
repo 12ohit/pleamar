@@ -1,0 +1,17 @@
+// expect: ok
+// pleamar#200: the same, a copy per row of a `for` over a model (tests/component-z-for.luau): the copy's
+// `group { z: … }` is the loop's whole body, and the rows are sorted by it.
+scene ComponentZFor {
+    surface { size: 200, 120; anchor: center }
+    model cards max 4 { rank: number; x: number; y: number; green: number }
+    component Card(rank: number, x: number, y: number, green: number) {
+        group {
+            z: rank
+            box { from: x, y; size: 100, 60; color: #aa3333 }
+            box { from: x, y; size: 100, 60; color: #4a7a4a; opacity: green }
+        }
+    }
+    for c in cards {
+        Card(c.rank, c.x, c.y, c.green)
+    }
+}

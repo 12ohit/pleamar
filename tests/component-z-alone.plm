@@ -1,0 +1,15 @@
+// expect: note «this group with `z:` is alone where it is»
+// pleamar#200: a `group { z: … }` with something beside it in the component is not all of the copy, so it
+// is not sorted among the copies: `--check` says that it has nothing to go over or under.
+scene ComponentZAlone {
+    surface { size: 200, 120; anchor: center }
+    component Card(rank: number, x: number, y: number, tint: color) {
+        group {
+            z: rank
+            box { from: x, y; size: 100, 60; color: tint }
+        }
+        box { from: x, y; size: 10, 10; color: #000000 }
+    }
+    Card(1, 20, 20, #4a7a4a)
+    Card(0, 60, 40, #aa3333)
+}

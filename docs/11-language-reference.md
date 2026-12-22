@@ -1499,7 +1499,7 @@ bumps— and it moves nothing else: what has no `z:` stays where it was
 written. A group with `z:` is never drawn before where it is written: one
 with a bigger `z` written earlier is drawn after it, so each stays over what
 was written before it. A group with `z:` inside another one with `z:` is an error: only one
-level is sorted. In a `for` over a model the group with `z:` has to be all of the loop's body (each row's presence goes with it when the rows are sorted); what is beside it goes inside the group, or in a `for` of its own.
+level is sorted. In a `for` over a model the group with `z:` has to be all of the loop's body (each row's presence goes with it when the rows are sorted); what is beside it goes inside the group, or in a `for` of its own. A copy of a component counts as a group: `Card(…) { z: 1 }` is sorted among the copies beside it, and so is a copy whose component is all one `group { z: rank … }`, as if the `z:` were the copy's (loose or in a `for`). A group with `z:` alone where it is —in a component with something beside it, or the only one in its group— has nothing to go over or under, and `--check` says so.
 
 ### 8.2. Effects on a group
 

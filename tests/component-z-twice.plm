@@ -1,0 +1,13 @@
+// expect: error «a group with `z:` inside another one with `z:`»
+// pleamar#200: with `z:` on the copy too, the one inside is still a `z:` inside another: an error, as before.
+scene ComponentZTwice {
+    surface { size: 200, 120; anchor: center }
+    component Card(rank: number, x: number, y: number, tint: color) {
+        group {
+            z: rank
+            box { from: x, y; size: 100, 60; color: tint }
+        }
+    }
+    Card(1, 20, 20, #4a7a4a) { z: 1 }
+    Card(0, 60, 40, #aa3333)
+}

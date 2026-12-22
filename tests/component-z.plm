@@ -1,0 +1,14 @@
+// expect: ok
+// pleamar#200: a `group { z: … }` that is all of a component's body is sorted among the copies, as if
+// the `z:` were the copy's. The green card has the bigger `z`: written first, it is drawn over the red one.
+scene ComponentZ {
+    surface { size: 200, 120; anchor: center }
+    component Card(rank: number, x: number, y: number, tint: color) {
+        group {
+            z: rank
+            box { from: x, y; size: 100, 60; color: tint }
+        }
+    }
+    Card(1, 20, 20, #4a7a4a)
+    Card(0, 60, 40, #aa3333)
+}

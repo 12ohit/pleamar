@@ -806,6 +806,13 @@ struct Compiler<'a> {
     zparents: Vec<u32>,
     next_zparent: u32,
     zblock: Option<u32>,
+    /// pleamar#200. Where the last `group_body` drew its children (a copy's `group { z: … }`
+    /// is all of it when its block is this span), where each group with `z:` was written,
+    /// and the levels that get more groups than are compiled here: a `for` over a model
+    /// (rows that come later), a `mount`, a lazy slot. A lone `z:` in one of those is not said.
+    body_span: std::ops::Range<usize>,
+    zblock_lines: HashMap<u32, (usize, usize)>,
+    z_levels_grow: std::collections::HashSet<u32>,
     /// The rules are left for the end: that way they can name shapes that are
     /// painted further down.
     rules: Vec<(&'a Node, Vec<Rc<Scope>>)>,
@@ -1089,7 +1096,7 @@ fn compile_once<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path
             "pose" => Spring::POSE,
             other => unreachable!("'{other}' is in the vocabulary, but it has no stiffness or damping"),
         })).collect(),
-        under: Vec::new(), candidates: Vec::new(), zparents: vec![0], next_zparent: 1, zblock: None, rules: Vec::new(), errors: Vec::new(), declared: Vec::new(), symbols, noting: Default::default(), same_texts: Default::default(), compared_child: Default::default(), scratch: Default::default(), resolved_name: Default::default(), used: Default::default(), current_class: String::new(),
+        under: Vec::new(), candidates: Vec::new(), zparents: vec![0], next_zparent: 1, zblock: None, body_span: 0..0, zblock_lines: Default::default(), z_levels_grow: Default::default(), rules: Vec::new(), errors: Vec::new(), declared: Vec::new(), symbols, noting: Default::default(), same_texts: Default::default(), compared_child: Default::default(), scratch: Default::default(), resolved_name: Default::default(), used: Default::default(), current_class: String::new(),
         scrolls: Vec::new(), row_scrolls: Default::default(), pending_surfaces: Vec::new(), pending_levels: Vec::new(), pending_reserves: Vec::new(), pending_zooms: Vec::new(), pending_margins: Vec::new(), pending_keyboards: Vec::new(), pending_rates: Vec::new(), hover_mentions: Default::default(), declaring_zone: false, zone_springs: Vec::new(), zone_springs_named: Default::default(), pending_anchors: Vec::new(), pending_screens: Vec::new(), files, dirs, strict_files, libraries, brought_scenes, event_fields: Default::default(), boundary_of: Default::default(), permissions_of: Default::default(), pass: 0, next_origin: 0.0, values: Default::default(), ambiguous: Default::default(), instance_children: Vec::new(), from_library: Default::default(), unrequested: Default::default(), unwatched: Default::default(), hiding_noted: Default::default(), extra_noted: Default::default(), in_letters: Default::default(), in_cursor: Default::default(), scopes: Vec::new(), components: Default::default(), copies: 0, let_props: Default::default(), copy_props: Default::default(), later_copy: false, twins: Default::default(), bound: Vec::new(), bound_by_read: Default::default(), bound_twins: Default::default(), effects_depth: 0, in_pixel: false, in_slot: false, last_size: None, imposed_measure: None, pending_keyboard: None, prop_sites: Default::default(), arrays: Default::default(), elements: Default::default(), hoisted: Default::default(), in_hoisted: 0, hoisting: None, top: &[], rows: Default::default(), inner_cut: Vec::new(), fold_scope: None, turns: Default::default(), folds: Default::default(), image_sites: Default::default(), type_index: Default::default(),
         page_defs: Vec::new(), page_of_file: Vec::new(), page_names: Default::default(), page_parts: Default::default(), page_reach: Default::default(), open_pages: Vec::new(), page_copies: Default::default(), page_def_of: Default::default(), next_page: None, stamps: Default::default(), lazy: Default::default(), mounts: Default::default(),
     };
@@ -5092,11 +5099,11 @@ impl<'a> Compiler<'a> {
                     self.e.paint(Instr::Clip(Some(Box::new((f.shape, margin)))));
                     *clips += 1;
                 }
-                "group" => self.group_with_properties(n, n.body.as_deref().unwrap_or(&[]))?,
+                "group" => self.group_with_properties(n, n.body.as_deref().unwrap_or(&[]), false)?,
                 "popup" => self.popup(n, &mut c)?,
                 "children" => self.outer_children(n)?,
                 // Inside a stack, with several things, it acts as a group; on its own it is nothing.
-                "between" if self.in_slot => self.group_with_properties(n, n.body.as_deref().unwrap_or(&[]))?,
+                "between" if self.in_slot => self.group_with_properties(n, n.body.as_deref().unwrap_or(&[]), false)?,
                 "between" => return Err(CompileError::at(n.line, n.col, "`between` only works inside a `row` or a `column`: it is what goes between every two children")),
                 "component" => self.declare_component(n, &mut c)?,
                 "repeat" => self.repeat(n, &mut c)?,
@@ -5122,8 +5129,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// `n` brings the properties; `body`, the children: those of the group itself, or those
-    /// of a component when `n` is one of its copies.
-    fn group_with_properties(&mut self, n: &Node, body: &'a [Entry]) -> R<()> {
+    /// of a component when `n` is one of its copies (`copy`).
+    fn group_with_properties(&mut self, n: &Node, body: &'a [Entry], copy: bool) -> R<()> {
         let mut p = self.properties(n, vocab::properties("group"))?;
         self.in_slot = false;
         // `z:` draws it over the groups with `z:` beside it that have less, and
@@ -5141,19 +5148,52 @@ impl<'a> Compiler<'a> {
         let parent = *self.zparents.last().unwrap_or(&0);
         if z.is_some() {
             self.zblock = Some(self.e.zblocks.len() as u32);
+            self.zblock_lines.insert(self.e.zblocks.len() as u32, (n.line, n.col));
             self.e.zblocks.push(crate::scene::ZBlock { range: z_start..z_start, z: Expr::K(0.0), parent });
         }
-        self.zparents.push(self.next_zparent);
+        let (level, zb_from) = (self.next_zparent, self.e.zblocks.len());
+        self.zparents.push(level);
         self.next_zparent += 1;
         self.groups.push(self.scopes.len());
         let result = self.group_body(n, body, p);
+        let body_span = self.body_span.clone();
         self.groups.pop();
         self.zparents.pop();
         if let Some(z) = z {
             let k = self.zblock.take().unwrap() as usize;
             self.e.zblocks[k] = crate::scene::ZBlock { range: z_start..self.e.instrs.len(), z, parent };
+        } else if result.is_ok() {
+            self.lone_z_inside(level, zb_from, copy.then_some((z_start, body_span, parent)));
         }
         result
+    }
+
+    /// pleamar#200. A group with `z:` is sorted among those beside it, at its level: alone at the
+    /// level a group or copy opens, there is nothing to sort it with. In a copy with no `z:` of its
+    /// own, a `group { z: … }` that is all the component's body goes up and is sorted among the
+    /// copies, as if the `z:` were the copy's (`copy`: where the copy starts, where its children
+    /// were drawn, the level outside). Any other one alone, said.
+    fn lone_z_inside(&mut self, level: u32, zb_from: usize, copy: Option<(usize, std::ops::Range<usize>, u32)>) {
+        if self.z_levels_grow.contains(&level) {
+            return;
+        }
+        let mut here = (zb_from..self.e.zblocks.len()).filter(|b| self.e.zblocks[*b].parent == level);
+        let (Some(b), None) = (here.next(), here.next()) else { return };
+        let in_copy = copy.is_some();
+        if let Some((start, children, outside)) = copy {
+            if self.e.zblocks[b].range == children {
+                self.e.zblocks[b].range = start..self.e.instrs.len();
+                self.e.zblocks[b].parent = outside;
+                return;
+            }
+        }
+        let Some(&(line, col)) = self.zblock_lines.get(&(b as u32)) else { return };
+        // (Each place once, not once per copy.)
+        if self.extra_noted.borrow_mut().insert((line, col)) {
+            let file = self.files.get(line / super::PER_FILE).map_or("", String::as_str);
+            let why = if in_copy { "it is not all of the component, so it is not sorted among the copies either. Put what is beside it inside that group, or give the `z:` to the copy" } else { "it is sorted only with the groups with `z:` beside it. Give the `z:` to the group that has others beside it" };
+            say(format!("note   · {file}:{}: this group with `z:` is alone where it is and has nothing to go over or under: {why}", line % super::PER_FILE));
+        }
     }
 
     fn group_body(&mut self, n: &Node, body: &'a [Entry], mut p: HashMap<&str, Cur>) -> R<()> {
@@ -5221,7 +5261,9 @@ impl<'a> Compiler<'a> {
         self.in_pixel |= effects.as_ref().is_some_and(|fx| fx.pixel.is_some());
         self.effects_depth += effects.is_some() as usize;
         let from = self.candidates.len();
+        let children = self.e.instrs.len();
         self.group(body.iter());
+        self.body_span = children..self.e.instrs.len();
         self.effects_depth -= effects.is_some() as usize;
         self.in_pixel = was_in_pixel;
         // What is not seen does not stop anyone's click, whether it went away with `show:` or
@@ -8531,7 +8573,7 @@ impl<'a> Compiler<'a> {
         // How much room it takes is said by the component itself: `size: 300, 44`. It is read after
         // the body, still inside its scope, so that it sees the body's own `let`s. If it fails, the
         // scope is closed all the same: otherwise, what comes after would be read as if it were in here.
-        let mut r = self.group_with_properties(n, body);
+        let mut r = self.group_with_properties(n, body, true);
         let mut size = None;
         for e in body {
             if let Entry::Prop { name, value, line, col } = e {
@@ -10298,6 +10340,7 @@ impl<'a> Compiler<'a> {
                 self.scopes.extend(scope.iter().cloned());
                 let head = self.for_head(&mut c);
                 self.scopes.truncate(self.scopes.len() - scope.len());
+                self.z_levels_grow.insert(*self.zparents.last().unwrap_or(&0));
                 let (var, model, capacity, from, keyed) = head?;
                 // In a window the layout works out (see `stack`): from its first, and marked so.
                 let auto = match (&mut self.auto_window, keyed, from.literal_value() == Some(0.0)) {
@@ -11534,6 +11577,7 @@ impl<'a> Compiler<'a> {
             // presence, painted round it, has to go with it, or each group is drawn under the presence
             // of the row that took its place (#169: a removed row stayed on screen and the next one went).
             let (zb_from, zb_parent, before) = (self.e.zblocks.len(), *self.zparents.last().unwrap_or(&0), self.e.instrs.len());
+            self.z_levels_grow.insert(zb_parent);
             self.e.paint(Instr::Opacity(Some(is_present.clone())));
             let body_start = self.e.instrs.len();
             self.group(n.body.as_deref().unwrap_or(&[]).iter());
