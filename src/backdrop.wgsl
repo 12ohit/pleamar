@@ -61,8 +61,11 @@ fn unmix_at(pos: vec2<f32>) -> Unmixed {
     let background = (f - s.rgb) / remaining;
     // A background that cannot be: the capture is not of this canvas. With a
     // margin for rounding, which grows when dividing by what remains: half a
-    // level over what remains.
-    let margin = 0.03 + 0.5 / 255.0 / remaining;
+    // level over what remains. Where less than a glass's usual 12 % remains (a
+    // glass with a strong tint: `lens_opaque`) that is short: the capture, ours
+    // and our alpha are each rounded, and over something white more than one
+    // pixel in a hundred fell out, enough to refuse the whole capture.
+    let margin = max(0.03 + 0.5 / 255.0 / remaining, 1.4 / 255.0 / remaining);
     if (any(background < vec3<f32>(-margin)) || any(background > vec3<f32>(1.0 + margin))) {
         return Unmixed(a, true);
     }

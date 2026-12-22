@@ -110,6 +110,9 @@ const FAR: f32 = 1e6;
 // and how much tint.
 const LENS_ALPHA: f32 = 0.88;
 const LENS_TINT: f32 = 0.22;
+// The least of what is behind that a tinted glass can let through (see `lens_opaque`): with
+// less, the next capture could not be unmixed (`unmix_at` gives up at 0.03).
+const LENS_LEAST: f32 = 0.05;
 // The thickness of the glass, in bevel widths: how much it bends.
 const LENS_THICKNESS: f32 = 1.4;
 // Its refractive index (crown glass), and how much of what is around the rim
@@ -210,6 +213,42 @@ fn glass_tone(c: vec3<f32>, smoke: f32, milk: f32, frost: f32) -> vec3<f32> {
     let base = mix(0.15, 0.25, frost);
     let lift = milk * min(base + 0.4 * (1.0 - smoothstep(0.3, 0.85, dot(o, luma))), 0.85);
     return mix(o, vec3<f32>(1.0), lift);
+}
+
+// How opaque the glass is: LENS_ALPHA, and more only with a tint for which that is not enough. What
+// is behind shows, sharp, through the rest, and it is taken away from our colour beforehand; but a
+// colour cannot go below black (nor above what our alpha covers): a dark glass over a bright letter
+// has less than what there is to take away, and the letter stayed there, sharp. A glass is at least
+// `tint · tone`, and at most `1 − tint · (1 − tone)`: letting through no more than there is to
+// either side, what is taken away always fits. It never goes further than what `tint:` leaves room
+// for: letting less through multiplies the rounding of what is unmixed by as much more, and of that
+// `1 − tint` is seen, so at most it lets through as much less as the tint hides more, and never
+// under LENS_LEAST. Up to the usual tint it is LENS_ALPHA and nothing else.
+//
+// It is the same all over the glass, and does not look at what is behind: raised only at the pixels
+// where it did not fit, over something moving the glass was more opaque where the letters had been
+// at the last capture, not where they were, and it shimmered from one capture to the next.
+fn lens_opaque(tone: vec3<f32>, tint: f32) -> f32 {
+    if (tint <= LENS_TINT) { return LENS_ALPHA; }
+    let least = max(LENS_LEAST, (1.0 - LENS_ALPHA) * (1.0 - tint) / (1.0 - LENS_TINT));
+    let room = tint * min(tone, 1.0 - tone);
+    return max(LENS_ALPHA, 1.0 - max(least, min(room.x, min(room.y, room.z))));
+}
+
+// How much of a pixel behind has to be known to count as known. Where the glass lets less through
+// (`lens_opaque`) what is behind is known only in part (`unmix_at`: a quarter at LENS_LEAST), and
+// it has to go on counting: taken for unknown, it was not taken away from our colour.
+fn lens_enough(tint: f32) -> f32 {
+    return mix(1.0, 0.25, smoothstep(LENS_TINT, 0.5, tint));
+}
+
+// What the glass paints at a pixel for `glass` to be what is seen, over what is behind it there
+// (`behind`, premultiplied by how much is known). What is seen: ours + (1 − α)·behind = glass · seen.
+fn lens_over(glass: vec3<f32>, behind: vec4<f32>, tone: vec3<f32>, tint: f32, seen: f32) -> vec4<f32> {
+    let underneath = behind.rgb / max(behind.a, 0.001) * step(0.5 * lens_enough(tint), behind.a);
+    let opaque = lens_opaque(tone, tint);
+    let alpha = seen * opaque;
+    return vec4<f32>(clamp(seen * (glass - (1.0 - opaque) * underneath), vec3<f32>(0.0), vec3<f32>(alpha)), alpha);
 }
 
 // Where the ray seen through this point comes from: the ray straight down
@@ -961,7 +1000,8 @@ fn shade(e: VertexOut) -> vec4<f32> {
         let ng = textureSampleLevel(backdrop_sharp, backdrop_sampler, behind_at(q), 0.0);
         let nb = textureSampleLevel(backdrop_sharp, backdrop_sampler, behind_at(qb), 0.0);
         let sharp = vec3<f32>(nr.r / max(nr.a, 0.001), ng.g / max(ng.a, 0.001), nb.b / max(nb.a, 0.001));
-        let known = min(nr.a, min(ng.a, nb.a));
+        let enough = lens_enough(el.glass4.x);
+        let known = min(min(nr.a, min(ng.a, nb.a)) / enough, 1.0);
         // In the bevel what is bent looks fairly sharp; further in, frosted.
         // `frost:` how frosted it is inside the bevel: 1 as it always was, 0
         // clear —what is behind seen as it is, bent only at the edge—, and
@@ -992,7 +1032,7 @@ fn shade(e: VertexOut) -> vec4<f32> {
                 let at = behind_at(q + spots[k] * u.header.w);
                 let ms = textureSampleLevel(backdrop_sharp, backdrop_sampler, at, 0.0);
                 let mf = textureSampleLevel(backdrop_blurred, backdrop_sampler, at, 0.0);
-                var w = smoothstep(0.3, 0.7, min(ms.a, mf.a));
+                var w = smoothstep(0.3 * enough, 0.7 * enough, min(ms.a, mf.a));
                 if (k > 0) { w *= 1.0 - smoothstep(-6.0, -1.0, d + dot(normal, spots[k])); }
                 busy += w * abs(dot(ms.rgb / max(ms.a, 0.001) - mf.rgb / max(mf.a, 0.001), vec3<f32>(0.299, 0.587, 0.114)));
                 weight += w;
@@ -1036,7 +1076,8 @@ fn shade(e: VertexOut) -> vec4<f32> {
         }
         // The glass, with everything: tint, the darkening over text, and its
         // light. It all goes in the colour and nothing in the alpha, which stays
-        // at LENS_ALPHA: the next capture is unmixed by dividing by 1 − α, and
+        // at LENS_ALPHA (or a little over it with a strong tint: `lens_opaque`):
+        // the next capture is unmixed by dividing by 1 − α, and
         // with an alpha of 0.96 —a small ball is almost all edge— the rounding
         // got multiplied by 25, the background never came out and the ball
         // stayed black inside.
@@ -1090,7 +1131,7 @@ fn shade(e: VertexOut) -> vec4<f32> {
                 for (var k = 0; k < 4; k++) {
                     let o = vec2<f32>(select(-es, es, (k & 1) == 1), select(-es, es, k >= 2));
                     let m = textureSampleLevel(backdrop_sharp, backdrop_sampler, behind_at(eo + o), 0.0);
-                    env += m.rgb / max(m.a, 0.001) * step(0.5, m.a);
+                    env += m.rgb / max(m.a, 0.001) * step(0.5 * enough, m.a);
                 }
                 glass_color = mix(glass_color, glass_tone(env * 0.25, el.dest.z, el.dest.w, frost), fw);
             }
@@ -1129,10 +1170,8 @@ fn shade(e: VertexOut) -> vec4<f32> {
         // it. What is seen: ours + (1 − α)·behind = glass · coverage.
         let seen = coverage(d) * alpha;
         let db = textureSampleLevel(backdrop_sharp, backdrop_sampler, behind_at(e.pos.xy), 0.0);
-        let underneath = db.rgb / max(db.a, 0.001) * step(0.5, db.a);
-        let lens_alpha = seen * LENS_ALPHA;
-        let rgb = clamp(seen * (glass_color - (1.0 - LENS_ALPHA) * underneath), vec3<f32>(0.0), vec3<f32>(lens_alpha));
-        c = vec4<f32>(rgb, lens_alpha) + c * (1.0 - lens_alpha);
+        let over_it = lens_over(glass_color, db, tone, el.glass4.x, seen);
+        c = over_it + c * (1.0 - over_it.a);
     } else {
         // Without it, the fill is a tint: it lets what is behind show through
         // (which the compositor blurs) and keeps its colour; and on top, its light.

@@ -1820,3 +1820,247 @@ mod fill_tests {
         drop(enc);
     }
 }
+
+/// A tinted glass over sharp, bright letters, frame after frame as with a compositor: what the glass paints
+/// (`lens_over` in `shape.wgsl`), laid over what is behind in eight bits, captured, and unmixed (`backdrop.wgsl`)
+/// for the next one. Without a card, not even a software one, it says so and passes.
+#[cfg(test)]
+mod tint_tests {
+    use super::*;
+
+    const SIZE: (u32, u32) = (128, 64);
+    /// The glass: what is behind, frosted (a plain mean round the pixel, of whole letters: `letter`), under the tint. `fs_before`: with the
+    /// alpha there was before a strong tint asked for more.
+    const GLASS: &str = "
+@group(0) @binding(20) var<uniform> asked: vec4<f32>; // the tint, and its colour
+@vertex fn vs_loop(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+}
+fn tinted(at: vec2<f32>) -> vec3<f32> {
+    let size = vec2<i32>(textureDimensions(backdrop_sharp));
+    var sum = vec4<f32>(0.0);
+    for (var y = -8; y < 8; y++) {
+        for (var x = -8; x < 8; x++) {
+            sum += textureLoad(backdrop_sharp, clamp(vec2<i32>(at) + vec2<i32>(x, y), vec2<i32>(0), size - 1), 0);
+        }
+    }
+    return mix(sum.rgb / max(sum.a, 0.001), asked.yzw, asked.x);
+}
+fn right_behind(at: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(backdrop_sharp, backdrop_sampler, at / vec2<f32>(textureDimensions(backdrop_sharp)), 0.0);
+}
+@fragment fn fs_loop(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return lens_over(tinted(pos.xy), right_behind(pos.xy), asked.yzw, asked.x, 1.0);
+}
+@fragment fn fs_before(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let db = right_behind(pos.xy);
+    let underneath = db.rgb / max(db.a, 0.001) * step(0.5, db.a);
+    return vec4<f32>(clamp(tinted(pos.xy) - (1.0 - LENS_ALPHA) * underneath, vec3<f32>(0.0), vec3<f32>(LENS_ALPHA)), LENS_ALPHA);
+}
+";
+    const COMPOSITOR: &str = "
+@group(0) @binding(0) var ours: texture_2d<f32>;
+@group(0) @binding(1) var behind: texture_2d<f32>;
+@vertex fn vs_loop(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn blend(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let a = textureLoad(ours, vec2<i32>(pos.xy), 0);
+    return vec4<f32>(a.rgb + (1.0 - a.a) * textureLoad(behind, vec2<i32>(pos.xy), 0).rgb, 1.0);
+}
+";
+
+    /// What is on the screen, frame by frame; what we painted in the last one; and the share of the pixels that
+    /// said, at worst, that a capture was not of our frame (past one in a hundred it is refused: see `settle`).
+    struct Seen {
+        screen: Vec<Vec<u8>>,
+        ours: Vec<u8>,
+        wrong: f32,
+    }
+
+    struct Bench {
+        d: wgpu::Device,
+        queue: wgpu::Queue,
+        t: Pipelines,
+        glass: [wgpu::RenderPipeline; 2],
+        compositor: wgpu::RenderPipeline,
+    }
+
+    fn bench() -> Option<Bench> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no graphics card, not even a software one: not tried");
+            return None;
+        };
+        let (d, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).expect("a device");
+        let t = Pipelines::new(&d);
+        let make = |source: String, fs: &str| {
+            let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(fs), source: wgpu::ShaderSource::Wgsl(source.into()) });
+            d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: None,
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_loop"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let shape = format!("{}{}{GLASS}", include_str!("shape.wgsl"), crate::shaders::generate(&[]));
+        let glass = ["fs_loop", "fs_before"].map(|fs| make(shape.clone(), fs));
+        let compositor = make(COMPOSITOR.into(), "blend");
+        Some(Bench { d, queue, t, glass, compositor })
+    }
+
+    impl Bench {
+        /// `behind`: what is behind, each for three frames, over and over.
+        fn frames(&self, before: bool, tint: f32, tone: [f32; 3], behind: &[Vec<u8>], n: usize) -> Seen {
+            let (d, t) = (&self.d, &self.t);
+            let whole = (0, 0, SIZE.0, SIZE.1);
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+            let new = |label: &str| texture(d, label, SIZE, wgpu::TextureFormat::Rgba8Unorm, usage);
+            let (screen, canvas, capture, known) = (new("behind"), new("canvas"), new("capture"), [new("background"), new("background")]);
+            let uniform = |v: &[f32]| {
+                let b = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: v.len() as u64 * 4, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                self.queue.write_buffer(&b, 0, bytemuck::cast_slice(v));
+                b
+            };
+            let asked = uniform(&[tint, tone[0], tone[1], tone[2]]);
+            let bounds = uniform(&[0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32, 1.0, 0.0, 0.0, 0.0]);
+            let verdict = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 8, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let group = |p: &wgpu::RenderPipeline, g: u32, entries: &[wgpu::BindGroupEntry]| d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &p.get_bind_group_layout(g), entries });
+            let view = |binding: u32, v| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) };
+            let glass = &self.glass[before as usize];
+            let (unmix, counting) = match &t.checked {
+                Some((check, _)) => (check, true),
+                None => (&t.unmix, false),
+            };
+            let row = SIZE.0 * 4;
+            let mut seen = Seen { screen: Vec::new(), ours: Vec::new(), wrong: 0.0 };
+            for k in 0..n {
+                let (from, to) = (&known[k % 2].1, &known[(k + 1) % 2].1);
+                let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(SIZE.1) };
+                self.queue.write_texture(screen.0.as_image_copy(), &behind[k / 3 % behind.len()], layout, screen.0.size());
+                let mut enc = d.create_command_encoder(&Default::default());
+                {
+                    let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &canvas.1, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    p.set_pipeline(glass);
+                    p.set_bind_group(0, &group(glass, 0, &[wgpu::BindGroupEntry { binding: 20, resource: asked.as_entire_binding() }]), &[]);
+                    p.set_bind_group(3, &group(glass, 3, &[view(0, from), wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&t.linear) }]), &[]);
+                    p.draw(0..3, 0..1);
+                }
+                pass(&mut enc, &self.compositor, &capture.1, &group(&self.compositor, 0, &[view(0, &canvas.1), view(1, &screen.1)]), whole);
+                enc.clear_buffer(&verdict, 0, None);
+                let mut entries = vec![view(0, &capture.1), view(1, &canvas.1), view(2, from), wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&t.linear) }, wgpu::BindGroupEntry { binding: 4, resource: bounds.as_entire_binding() }];
+                if counting {
+                    entries.push(wgpu::BindGroupEntry { binding: 5, resource: verdict.as_entire_binding() });
+                }
+                pass(&mut enc, unmix, to, &group(unmix, 0, &entries), whole);
+                let read = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * SIZE.1 * 2 + 8) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                for (i, what) in [&capture.0, &canvas.0].into_iter().enumerate() {
+                    let layout = wgpu::TexelCopyBufferLayout { offset: (row * SIZE.1) as u64 * i as u64, bytes_per_row: Some(row), rows_per_image: Some(SIZE.1) };
+                    enc.copy_texture_to_buffer(what.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout }, what.size());
+                }
+                enc.copy_buffer_to_buffer(&verdict, 0, &read, (row * SIZE.1 * 2) as u64, 8);
+                self.queue.submit([enc.finish()]);
+                read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                d.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(30)) }).expect("the card answers");
+                let got: Vec<u8> = read.slice(..).get_mapped_range().expect("mapped").to_vec();
+                let one = (row * SIZE.1) as usize;
+                seen.screen.push(got[..one].to_vec());
+                seen.ours = got[one..one * 2].to_vec();
+                let counts: [u32; 2] = [0, 4].map(|o| u32::from_le_bytes(got[one * 2 + o..one * 2 + o + 4].try_into().unwrap()));
+                seen.wrong = seen.wrong.max(counts[1] as f32 / counts[0].max(1) as f32);
+            }
+            seen
+        }
+    }
+
+    /// Strokes two pixels wide, one every eight, in lines of ten with six between them.
+    fn letter(x: u32, y: u32) -> bool {
+        x % 8 < 2 && y % 16 < 10
+    }
+
+    fn page(paper: [u8; 3], ink: [u8; 3]) -> Vec<u8> {
+        (0..SIZE.0 * SIZE.1).flat_map(|i| { let c = if letter(i % SIZE.0, i / SIZE.0) { ink } else { paper }; [c[0], c[1], c[2], 255] }).collect()
+    }
+
+    /// How much more (or less) a letter shows than the paper beside it, at worst, away from the edges.
+    fn ghost(screen: &[u8]) -> i32 {
+        let at = |x: u32, y: u32| screen[((y * SIZE.0 + x) * 4 + 1) as usize] as i32;
+        (16..SIZE.1 - 16).filter(|y| y % 16 < 10).flat_map(|y| (2..SIZE.0 / 8 - 2).map(move |k| (k * 8, y))).map(|(x, y)| (at(x, y) - at(x + 4, y)).abs()).max().unwrap()
+    }
+
+    const DARK: [u8; 3] = [0x16, 0x18, 0x1c];
+    const LIGHT: [u8; 3] = [0xf0, 0xf0, 0xf0];
+
+    #[test]
+    fn what_is_behind_a_strong_tint_does_not_show_sharp() {
+        let Some(b) = bench() else { return };
+        // The tint and its colour, what is behind, and how much of a letter may be left (levels of 255):
+        // at worst, the twentieth of it that still goes through.
+        let cases = [
+            ("black 90 % over light words", 0.9, [0.0; 3], page(DARK, LIGHT), 10),
+            ("black 60 % over light words", 0.6, [0.0; 3], page(DARK, LIGHT), 3),
+            ("black 40 % over light words", 0.4, [0.0; 3], page(DARK, LIGHT), 3),
+            ("white 90 % over dark words", 0.9, [1.0; 3], page([0xff; 3], [0; 3]), 13),
+            ("black 90 % over a white page", 0.9, [0.0; 3], page([0xff; 3], [0; 3]), 10),
+        ];
+        let mut bad = Vec::new();
+        for (what, tint, tone, behind, most) in cases {
+            let behind = [behind];
+            let s = b.frames(false, tint, tone, &behind, 14);
+            let (was, now) = (ghost(b.frames(true, tint, tone, &behind, 14).screen.last().unwrap()), ghost(s.screen.last().unwrap()));
+            // Settled, it stays: what is painted feeds the next capture, and that must not come and go.
+            let moves = s.screen[4..].windows(2).flat_map(|w| w[0].iter().zip(&w[1]).map(|(a, b)| a.abs_diff(*b))).max().unwrap();
+            println!("{what}: a letter shows by {now} (before {was}) · from frame to frame {moves} · {:.2} % not of our frame", s.wrong * 100.0);
+            if now > most || moves > 2 || s.wrong > 0.01 {
+                bad.push(format!("{what}: a letter shows by {now} (at most {most}), from frame to frame it moves by {moves} (at most 2), {:.2} % not of our frame (at most 1)", s.wrong * 100.0));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Something behind that moves is seen a capture late; the glass must not get lighter and darker with that.
+    #[test]
+    fn a_strong_tint_does_not_shimmer_over_something_moving() {
+        let Some(b) = bench() else { return };
+        let mean = |s: &Vec<u8>| s.chunks_exact(4).map(|c| c[1] as f32).sum::<f32>() / (SIZE.0 * SIZE.1) as f32;
+        for (what, tone, paper, ink) in [("black", [0.0; 3], DARK, LIGHT), ("white", [1.0; 3], [0xff; 3], [0; 3])] {
+            // The letters go half the way to the next one, and back.
+            let here = page(paper, ink);
+            let there: Vec<u8> = here.chunks_exact(SIZE.0 as usize * 4).flat_map(|row| [&row[16..], &row[..16]].concat()).collect();
+            let shades: Vec<f32> = b.frames(false, 0.9, tone, &[here, there], 24).screen[6..].iter().map(mean).collect();
+            let (least, most) = shades.iter().fold((f32::MAX, 0f32), |(l, m), &s| (l.min(s), m.max(s)));
+            println!("{what} 90 % over words that move: from {least:.2} to {most:.2} of 255");
+            assert!(most - least < 1.0, "{what}: it shimmers, {shades:.1?}");
+        }
+    }
+
+    #[test]
+    fn up_to_the_usual_tint_the_glass_is_painted_as_ever() {
+        let Some(b) = bench() else { return };
+        for tint in [0.0, 0.1, 0.22] {
+            for (paper, ink) in [(DARK, LIGHT), ([0xff; 3], [0; 3])] {
+                for tone in [[0.0; 3], [1.0; 3], [0.2, 0.4, 0.8]] {
+                    let behind = [page(paper, ink)];
+                    assert!(b.frames(false, tint, tone, &behind, 4).ours == b.frames(true, tint, tone, &behind, 4).ours, "tint {tint}, {tone:?} over {paper:?}: not the same");
+                }
+            }
+        }
+    }
+}
