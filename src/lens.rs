@@ -181,10 +181,12 @@ pub struct Lens {
     /// (one pair of counts per part), and the canvas it was judged against, kept as a picture; which capture.
     judging: Option<Judging>,
     frost: Frost,
-    /// The background with its holes filled round the glasses with `dome:`, which is then what gets frosted
-    /// (see `Fill`); made when one is there, let go a while after there is none; and when it was last needed.
+    /// The background with its holes filled round the glasses that need it (`gpu::fill_box`), which is then what
+    /// gets frosted (see `Fill`); made when one is there, let go a while after there is none; and when it was last needed.
     fill: Option<Fill>,
     fill_used: std::time::Instant,
+    /// Where the frame painted last needed it: the next capture is of that one, whatever is on the glass by then.
+    fill_painted: Option<(u32, u32, u32, u32)>,
     /// The last capture unmixed was filled: `Fill::filled` is the background as it stands, filled.
     filling: bool,
     /// A sample of the last capture, and of which box it was: so as not to
@@ -248,6 +250,7 @@ impl Lens {
             frost: Frost::new(d, px, b),
             fill: None,
             fill_used: std::time::Instant::now(),
+            fill_painted: None,
             filling: false,
             sample: Vec::new(),
             confirmed: false,
@@ -543,10 +546,13 @@ impl Lens {
     }
 
     /// Unmixes and frosts what the last capture left, in the frame's
-    /// submission, before painting it. `domes`: the box (real pixels) round the
-    /// glasses with `dome:` this frame, where what is unknown behind is filled
-    /// before frosting (see `Fill`); `None`, nowhere.
-    pub fn prepare(&mut self, g: &crate::gpu::Gpu, t: &Pipelines, enc: &mut wgpu::CommandEncoder, scale: f32, domes: Option<(u32, u32, u32, u32)>) {
+    /// submission, before painting it. `holes`: the box (real pixels) round the
+    /// glasses with `dome:`, or with something big on them, in this frame, where
+    /// what is unknown behind is filled before frosting (see `Fill`); `None`, nowhere.
+    pub fn prepare(&mut self, g: &crate::gpu::Gpu, t: &Pipelines, enc: &mut wgpu::CommandEncoder, scale: f32, holes: Option<(u32, u32, u32, u32)>) {
+        // The capture is of the frame before this one, and its holes are where that one had things: a picture
+        // that has just gone from the glass left one too.
+        let holes = both(holes, std::mem::replace(&mut self.fill_painted, holes));
         if self.fixed.is_some() && (std::mem::take(&mut self.fixed_frost) || self.frosted_with != g.blur_values) {
             self.frosted_with = g.blur_values;
             let (lw, lh) = self.px;
@@ -616,12 +622,13 @@ impl Lens {
                 None => pass(enc, &t.unmix, &self.backgrounds[new].1, &unmixing(&t.unmix.get_bind_group_layout(0), None), scissor),
             }
         }
-        // Round a `dome:`, the holes filled (all of its box at once: what fills a hole can come from anywhere
-        // round it), then frosted. Only there: a glass that does not look to one side reads what is under
-        // itself, and the frosting's own filling of small holes was always enough for it (#158). Without
-        // one the frosting reads the background as it did, and the filling costs nothing.
+        // Round a `dome:` or a glass with something big on it, the holes filled (all of the box at once: what
+        // fills a hole can come from anywhere round it), then frosted. Only there: the frosting fills small
+        // holes itself, a text's (#158); but the middle of one bigger than it reaches stayed unknown, and as
+        // soon as what was there moved the glass showed it black until the next capture. With none of them the
+        // frosting reads the background as it did, and the filling costs nothing.
         let now = std::time::Instant::now();
-        match domes {
+        match holes {
             Some(r) => {
                 self.fill_used = now;
                 if self.fill.as_ref().is_none_or(|f| !f.fits((r.2, r.3))) {
@@ -631,8 +638,8 @@ impl Lens {
             None if now.duration_since(self.fill_used) > FILL_KEPT_FOR => self.fill = None,
             None => {}
         }
-        self.filling = domes.is_some() && self.fill.is_some();
-        let sharp = match (domes, &mut self.fill) {
+        self.filling = holes.is_some() && self.fill.is_some();
+        let sharp = match (holes, &mut self.fill) {
             (Some(r), Some(fill)) => {
                 fill.run(&g.queue, t, enc, &self.backgrounds[new].0, new, r, &scissors);
                 &fill.filled.1
@@ -865,11 +872,18 @@ fn pass(enc: &mut wgpu::CommandEncoder, pipeline: &wgpu::RenderPipeline, target:
     p.draw(0..3, 0..1);
 }
 
-/// How long the filling's pictures are kept with no `dome:` on the surface: a panel
+/// The box round both.
+fn both(a: Option<(u32, u32, u32, u32)>, b: Option<(u32, u32, u32, u32)>) -> Option<(u32, u32, u32, u32)> {
+    let (Some(a), Some(b)) = (a, b) else { return a.or(b) };
+    let (x, y) = (a.0.min(b.0), a.1.min(b.1));
+    Some((x, y, (a.0 + a.2).max(b.0 + b.2) - x, (a.1 + a.3).max(b.1 + b.3) - y))
+}
+
+/// How long the filling's pictures are kept with nothing that needs it on the surface: a panel
 /// that comes and goes does not make them again each time.
 const FILL_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The background with nothing unknown in it round the glasses with `dome:`, for the frosting (`fill.wgsl`, #158):
+/// The background with nothing unknown in it round the glasses that need it, for the frosting (`fill.wgsl`, #158):
 /// the levels the box is averaged down to (from half its size to a few pixels), the same levels filled on the
 /// way back up, and the filled background, as big as the background (outside the box, a copy of it). The levels
 /// are made for a box of `size` —rounded up, made again only if it no longer fits or is four times too big—,
@@ -1857,6 +1871,22 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
     let underneath = db.rgb / max(db.a, 0.001) * step(0.5, db.a);
     return vec4<f32>(clamp(tinted(pos.xy) - (1.0 - LENS_ALPHA) * underneath, vec3<f32>(0.0), vec3<f32>(LENS_ALPHA)), LENS_ALPHA);
 }
+// The frosted background, wide enough to see over the card there is on the glass in `card_leaves`.
+@fragment fn fs_frost(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(backdrop_sharp));
+    var sum = vec4<f32>(0.0);
+    for (var y = -16; y < 16; y++) {
+        for (var x = -16; x < 16; x++) {
+            sum += textureLoad(backdrop_sharp, clamp(vec2<i32>(pos.xy) + vec2<i32>(x, y), vec2<i32>(0), size - 1), 0);
+        }
+    }
+    return sum / 1024.0;
+}
+@fragment fn fs_card(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = pos.xy / vec2<f32>(textureDimensions(backdrop_sharp));
+    let frost = textureSampleLevel(backdrop_blurred, backdrop_sampler, at, 0.0);
+    return lens_over(mix(frost.rgb / max(frost.a, 0.001), asked.yzw, asked.x), lens_behind(at, asked.x), asked.yzw, asked.x, 1.0);
+}
 ";
     const COMPOSITOR: &str = "
 @group(0) @binding(0) var ours: texture_2d<f32>;
@@ -1883,6 +1913,8 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
         queue: wgpu::Queue,
         t: Pipelines,
         glass: [wgpu::RenderPipeline; 2],
+        /// The glass under a card, and the frosted background it takes.
+        carded: [wgpu::RenderPipeline; 2],
         compositor: wgpu::RenderPipeline,
     }
 
@@ -1915,13 +1947,19 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
         };
         let shape = format!("{}{}{GLASS}", include_str!("shape.wgsl"), crate::shaders::generate(&[]));
         let glass = ["fs_loop", "fs_before"].map(|fs| make(shape.clone(), fs));
+        let carded = ["fs_card", "fs_frost"].map(|fs| make(shape.clone(), fs));
         let compositor = make(COMPOSITOR.into(), "blend");
-        Some(Bench { d, queue, t, glass, compositor })
+        Some(Bench { d, queue, t, glass, carded, compositor })
     }
 
     impl Bench {
         /// `behind`: what is behind, each for three frames, over and over.
         fn frames(&self, before: bool, tint: f32, tone: [f32; 3], behind: &[Vec<u8>], n: usize) -> Seen {
+            self.run(&self.glass[before as usize], None, tint, tone, behind, n)
+        }
+
+        /// `card`: where there is an opaque card (`CARD`, plain blue) on the glass, frame by frame; `None`, no card in any.
+        fn run(&self, glass: &wgpu::RenderPipeline, card: Option<&dyn Fn(usize) -> Option<(u32, u32)>>, tint: f32, tone: [f32; 3], behind: &[Vec<u8>], n: usize) -> Seen {
             let (d, t) = (&self.d, &self.t);
             let whole = (0, 0, SIZE.0, SIZE.1);
             let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
@@ -1937,7 +1975,8 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
             let verdict = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 8, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             let group = |p: &wgpu::RenderPipeline, g: u32, entries: &[wgpu::BindGroupEntry]| d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &p.get_bind_group_layout(g), entries });
             let view = |binding: u32, v| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(v) };
-            let glass = &self.glass[before as usize];
+            let (frost, blue) = (new("frosted"), new("card"));
+            self.queue.write_texture(blue.0.as_image_copy(), &[0x10, 0x30, 0x80, 0xff].repeat((SIZE.0 * SIZE.1) as usize), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIZE.0 * 4), rows_per_image: Some(SIZE.1) }, blue.0.size());
             let (unmix, counting) = match &t.checked {
                 Some((check, _)) => (check, true),
                 None => (&t.unmix, false),
@@ -1949,6 +1988,23 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
                 let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(SIZE.1) };
                 self.queue.write_texture(screen.0.as_image_copy(), &behind[k / 3 % behind.len()], layout, screen.0.size());
                 let mut enc = d.create_command_encoder(&Default::default());
+                let sampler = wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&t.linear) };
+                let mut backdrop = vec![view(0, from), sampler];
+                if card.is_some() {
+                    let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &frost.1, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    p.set_pipeline(&self.carded[1]);
+                    p.set_bind_group(3, &group(&self.carded[1], 3, &[view(0, from)]), &[]);
+                    p.draw(0..3, 0..1);
+                    drop(p);
+                    backdrop.push(view(1, &frost.1));
+                }
                 {
                     let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: None,
@@ -1960,8 +2016,12 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
                     });
                     p.set_pipeline(glass);
                     p.set_bind_group(0, &group(glass, 0, &[wgpu::BindGroupEntry { binding: 20, resource: asked.as_entire_binding() }]), &[]);
-                    p.set_bind_group(3, &group(glass, 3, &[view(0, from), wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&t.linear) }]), &[]);
+                    p.set_bind_group(3, &group(glass, 3, &backdrop), &[]);
                     p.draw(0..3, 0..1);
+                }
+                if let Some((x, y)) = card.and_then(|at| at(k)) {
+                    let on = wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y, z: 0 }, ..canvas.0.as_image_copy() };
+                    enc.copy_texture_to_texture(blue.0.as_image_copy(), on, wgpu::Extent3d { width: CARD, height: CARD, depth_or_array_layers: 1 });
                 }
                 pass(&mut enc, &self.compositor, &capture.1, &group(&self.compositor, 0, &[view(0, &canvas.1), view(1, &screen.1)]), whole);
                 enc.clear_buffer(&verdict, 0, None);
@@ -2049,6 +2109,32 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
             println!("{what} 90 % over words that move: from {least:.2} to {most:.2} of 255");
             assert!(most - least < 1.0, "{what}: it shimmers, {shades:.1?}");
         }
+    }
+
+    /// The side of the card on the glass.
+    const CARD: u32 = 16;
+
+    /// What is behind a picture or a text on the glass is not known. When it goes from there, or moves, no copy of it
+    /// has to be left in the place until the next capture.
+    #[test]
+    fn a_card_that_leaves_does_not_stay_on_the_glass() {
+        let Some(b) = bench() else { return };
+        let was = (24, 24);
+        let mut bad = Vec::new();
+        for (what, paper, ink) in [("a light page", [0xf0; 3], [0xd8; 3]), ("a dark page", DARK, [0x30; 3]), ("a red page", [0xff, 0x60, 0x50], [0xe0, 0x50, 0x40])] {
+            for (how, moved) in [("gone", None), ("moved", Some((72, 24)))] {
+                let behind = [page(paper, ink)];
+                let last = |at: &dyn Fn(usize) -> Option<(u32, u32)>| b.run(&b.carded[0], Some(at), 0.0, [0.0; 3], &behind, 7).screen.pop().unwrap();
+                let (never, now) = (last(&|_| None), last(&|k| if k < 6 { Some(was) } else { moved }));
+                // Its place, against the same glass with no card ever on it.
+                let left = (was.1..was.1 + CARD).flat_map(|y| (was.0..was.0 + CARD).map(move |x| ((y * SIZE.0 + x) * 4) as usize)).flat_map(|i| i..i + 3).map(|i| never[i].abs_diff(now[i])).max().unwrap();
+                println!("{what}, the card {how}: {left} levels of it are left in its place");
+                if left > 5 {
+                    bad.push(format!("{what}, the card {how}: {left} levels of 255 left in its place (at most 5)"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]

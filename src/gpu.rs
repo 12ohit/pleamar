@@ -10374,8 +10374,8 @@ impl Gpu {
         // What the last capture of what is behind left, before painting with it.
         let scale = l.scale;
         if let Some(lens) = &mut l.lens {
-            let domes = dome_box(d, l.view.bounds(), scale, l.px);
-            lens.prepare(self, &self.lens, &mut encoder, scale, domes);
+            let holes = fill_box(d, l.view.bounds(), scale, l.px);
+            lens.prepare(self, &self.lens, &mut encoder, scale, holes);
         }
         let backdrop_group = match l.own.as_ref().filter(|_| with_own) {
             Some(own) => &own.group,
@@ -10978,21 +10978,25 @@ fn still_under(d: &DrawList, all: &[(u32, [u32; 4])], held: &[(u32, [u32; 4])], 
 /// How many times a frame what is under the glass is taken, at most: the last one, for all those still to come.
 const MOST_TAKEN: u32 = 6;
 
-/// The box, in real pixels of the surface, round the glasses with `dome:` this frame, with the margin the
-/// frosting reads: there what is unknown behind is filled before it is frosted (`lens::Fill`, #158). A dome
-/// looks towards the middle of its shape, so what it reads is inside its box; the frosting, a margin round
-/// it. `None`: no glass has a dome.
-fn dome_box(d: &DrawList, view: [f32; 4], scale: f32, px: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+/// From what size (logical pixels, each way) something on a glass leaves a hole in what is known behind that
+/// the frosting does not fill by itself. A letter's strokes never do.
+const BIG_ON_GLASS: f32 = 24.0;
+
+/// The box, in real pixels of the surface, round the glasses that this frame needs what is unknown behind them
+/// filled for before it is frosted (`lens::Fill`), with the margin the frosting reads: those with `dome:` (#158),
+/// which look towards the middle of their shape, inside their box; and those with something big drawn on them,
+/// a picture, a card. `None`: there is none.
+fn fill_box(d: &DrawList, view: [f32; 4], scale: f32, px: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
     let m = crate::lens::margin();
     let b = d
         .glass_marks
         .iter()
         .map(|k| *k as usize)
         .filter(|k| *k < d.element_count())
-        .map(|k| &d.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT])
+        .map(|k| (k, &d.elements[k * PER_ELEMENT..(k + 1) * PER_ELEMENT]))
         // A shape (`e[0]` 0) with a dome (`glass2.w`, see `glass_options`): as the shader, `want_dome`.
-        .filter(|e| e[0] == 0.0 && e[55].abs() > 0.0005)
-        .map(|e| [e[4] - view[0] - m, e[5] - view[1] - m, e[6] - view[0] + m, e[7] - view[1] + m])
+        .filter(|(k, e)| e[0] == 0.0 && e[55].abs() > 0.0005 || big_on(d, *k, e))
+        .map(|(_, e)| [e[4] - view[0] - m, e[5] - view[1] - m, e[6] - view[0] + m, e[7] - view[1] + m])
         .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
     let r = [
         ((b[0] * scale).floor().max(0.0) as u32).min(px.0),
@@ -11001,6 +11005,17 @@ fn dome_box(d: &DrawList, view: [f32; 4], scale: f32, px: (u32, u32)) -> Option<
         ((b[3] * scale).ceil().max(0.0) as u32).min(px.1),
     ];
     (r[2] > r[0] && r[3] > r[1]).then(|| (r[0], r[1], r[2] - r[0], r[3] - r[1]))
+}
+
+/// Whether something big is drawn on glass `k` (its element, `glass`), opaque enough to hide what is behind: over
+/// the little a glass lets through, a quarter is. (Another glass on it is not: it lets through as much.)
+fn big_on(d: &DrawList, k: usize, glass: &[f32]) -> bool {
+    d.elements.chunks_exact(PER_ELEMENT).enumerate().skip(k + 1).any(|(j, e)| {
+        e[3] > 0.2
+            && e[6].min(glass[6]) - e[4].max(glass[4]) >= BIG_ON_GLASS
+            && e[7].min(glass[7]) - e[5].max(glass[5]) >= BIG_ON_GLASS
+            && !d.glass_marks.contains(&(j as u32))
+    })
 }
 
 /// (Those `still` have what they read from before, and no piece grows for them.)
@@ -12159,6 +12174,32 @@ mod changes_tests {
         let mut low = Low(Some(crate::clock::now() - LOW_FOR));
         assert_eq!(Gpu::refit(2048, 100, 8192, &mut low), Some(256), "twice what is used");
         assert_eq!(Gpu::refit(256, 300, 8192, &mut low), Some(512));
+    }
+
+    #[test]
+    fn what_is_behind_is_filled_only_round_a_glass_with_something_big_on_it() {
+        let m = crate::lens::margin();
+        // The wallpaper, a glass, what is on it, and another glass far away.
+        let with = |b: [f32; 4], alpha: f32| {
+            let mut d = DrawList::default();
+            for (b, alpha) in [([0.0, 0.0, 4000.0, 1000.0], 1.0), ([1000.0, 400.0, 1200.0, 500.0], 1.0), (b, alpha), ([3000.0, 400.0, 3200.0, 500.0], 1.0)] {
+                let mut e = vec![0.0f32; PER_ELEMENT];
+                e[3] = alpha;
+                e[4..8].copy_from_slice(&b);
+                d.elements.extend(e);
+            }
+            d.glass_marks = vec![1, 3];
+            d
+        };
+        let of = |d: &DrawList| fill_box(d, [0.0, 0.0, 4000.0, 1000.0], 1.0, (4000, 1000));
+        let glass = ((1000.0 - m) as u32, (400.0 - m) as u32, (200.0 + 2.0 * m) as u32, (100.0 + 2.0 * m) as u32);
+        assert_eq!(of(&with([1010.0, 410.0, 1090.0, 490.0], 1.0)), Some(glass), "a picture");
+        assert_eq!(of(&with([1010.0, 410.0, 1090.0, 422.0], 1.0)), None, "a line of text");
+        assert_eq!(of(&with([1010.0, 410.0, 1090.0, 490.0], 0.0)), None, "one that is not seen");
+        assert_eq!(of(&with([1190.0, 410.0, 1290.0, 490.0], 1.0)), None, "barely on it");
+        let mut dome = with([1010.0, 410.0, 1090.0, 422.0], 1.0);
+        dome.elements[PER_ELEMENT + 55] = 0.2;
+        assert_eq!(of(&dome), Some(glass), "a dome, with nothing big");
     }
 
     #[test]

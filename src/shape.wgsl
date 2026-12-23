@@ -251,6 +251,18 @@ fn lens_over(glass: vec3<f32>, behind: vec4<f32>, tone: vec3<f32>, tint: f32, se
     return vec4<f32>(clamp(seen * (glass - (1.0 - opaque) * underneath), vec3<f32>(0.0), vec3<f32>(alpha)), alpha);
 }
 
+// What is right behind a pixel of the glass, for `lens_over` to take it away. Where the last capture
+// had something of ours, opaque, on the glass —a text, a picture— it is not known (`unmix_at`), and
+// that matters as soon as that thing moves: until the next capture nothing was taken away where it had
+// been, and what is behind showed there, sharp, in its shape: a second text, pale, trailing the first.
+// There it is taken from the frosted background, which knows it from what is round it.
+fn lens_behind(at: vec2<f32>, tint: f32) -> vec4<f32> {
+    let known = textureSampleLevel(backdrop_sharp, backdrop_sampler, at, 0.0);
+    if (known.a >= 0.5 * lens_enough(tint)) { return known; }
+    let round = textureSampleLevel(backdrop_blurred, backdrop_sampler, at, 0.0);
+    return select(vec4<f32>(0.0), vec4<f32>(round.rgb / round.a, 1.0), round.a > 0.001);
+}
+
 // Where the ray seen through this point comes from: the ray straight down
 // enters the glass through its surface, tilted by the bevel (`slope` towards
 // `outward`), bends by Snell's law, and crosses the glass's height `z` down to
@@ -1169,8 +1181,7 @@ fn shade(e: VertexOut) -> vec4<f32> {
         // ghost of the text behind: it is subtracted beforehand, since we know
         // it. What is seen: ours + (1 − α)·behind = glass · coverage.
         let seen = coverage(d) * alpha;
-        let db = textureSampleLevel(backdrop_sharp, backdrop_sampler, behind_at(e.pos.xy), 0.0);
-        let over_it = lens_over(glass_color, db, tone, el.glass4.x, seen);
+        let over_it = lens_over(glass_color, lens_behind(behind_at(e.pos.xy), el.glass4.x), tone, el.glass4.x, seen);
         c = over_it + c * (1.0 - over_it.a);
     } else {
         // Without it, the fill is a tint: it lets what is behind show through
