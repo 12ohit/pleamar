@@ -43,4 +43,5 @@ Rebuild pleamar itself and the running one starts again with the same arguments.
 | `--mouse "360,90@500 click@3200"` | a pretend mouse, to rehearse without touching the real one |
 | `--stall MS` | stall the logic on purpose and watch the screen carry on |
 | `PLEAMAR_GPU=high` | on a laptop with two cards, paint on the fast one. By default pleamar paints on the card the compositor says it paints with, or on the frugal one |
+| `PLEAMAR_MANGOHUD=1` | with `MANGOHUD=1` set for the whole session, let MangoHud into pleamar too. By default pleamar keeps it out of itself (it costs CPU and memory in every scene) and still gives it to the games it opens |
 | `--report` | if something stutters: measures every scene for 30 seconds while you use the desktop and writes down what it saw —frame times, where the late frames went, the card, the CPU's clock and temperature, what else took the CPU— in `~/pleamar-report-….md`, with no personal data. Send it to us in an issue |

@@ -944,6 +944,40 @@ pub(crate) fn child_env(command: &mut std::process::Command) {
     }
 }
 
+/// MangoHud, the meter people play games with, is a Vulkan layer: with `MANGOHUD=1` in the
+/// session's environment it gets into every program that paints with Vulkan, each scene
+/// included, and keeps a thread that reads the card even where it draws nothing: 1.9 % of a
+/// core per scene at rest, on NVIDIA (#201). So pleamar takes the
+/// variable off itself, and gives it back to the programs it starts: a game opened from a
+/// launcher has its meter as ever. `PLEAMAR_MANGOHUD=1` leaves it on pleamar too.
+///
+/// To be called before anything starts a thread. A program built on pleamar that starts
+/// others by itself has to give it back there (`set_child_env` only reaches the logic's).
+pub fn without_mangohud() {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("PLEAMAR_MANGOHUD").is_some_and(|v| v == "1") {
+            return;
+        }
+        let Ok(said) = std::env::var("MANGOHUD") else { return };
+        // SAFETY: called before any other thread exists.
+        unsafe { std::env::remove_var("MANGOHUD") };
+        set_child_env("MANGOHUD", Some(&said));
+    }
+}
+
+/// This same program started again (`watch_binary`) finds `MANGOHUD` as this one did, to give
+/// it in turn to what it starts. Only that variable: the rest of `CHILD_ENV` is for programs
+/// inside the desktop this one is, not for itself.
+#[cfg(unix)]
+pub(crate) fn mangohud_back(command: &mut std::process::Command) {
+    for (name, value) in CHILD_ENV.lock().unwrap().iter() {
+        if let ("MANGOHUD", Some(v)) = (name.as_str(), value) {
+            command.env(name, v);
+        }
+    }
+}
+
 pub fn stay_on_update() {
     scenes::STAY_ON_UPDATE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1731,6 +1765,7 @@ fn autostart() -> i32 {
     };
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("wm:")) {
         let mut c = std::process::Command::new("sh");
+        child_env(&mut c);
         c.arg("-c").arg(line).stdin(std::process::Stdio::null());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut c, 0);
@@ -1744,6 +1779,35 @@ fn autostart() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    /// MangoHud's variable is off pleamar itself, and as it was for what pleamar starts: the
+    /// programs of a scene, and pleamar again after an update (#201). One test, as they share
+    /// the process's environment.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mangohud_is_for_the_games_not_for_pleamar() {
+        let seen = |give: fn(&mut std::process::Command)| {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "echo \"[$MANGOHUD]\""]);
+            give(&mut c);
+            String::from_utf8(c.output().unwrap().stdout).unwrap().trim().to_owned()
+        };
+        // SAFETY: no other test reads or writes these two.
+        unsafe { std::env::set_var("MANGOHUD", "1") };
+        unsafe { std::env::set_var("PLEAMAR_MANGOHUD", "1") };
+        crate::without_mangohud();
+        assert_eq!(std::env::var("MANGOHUD").as_deref(), Ok("1"), "asked for, it stays");
+        unsafe { std::env::remove_var("PLEAMAR_MANGOHUD") };
+        crate::without_mangohud();
+        assert_eq!(std::env::var_os("MANGOHUD"), None);
+        assert_eq!(seen(|_| ()), "[]");
+        assert_eq!(seen(crate::child_env), "[1]");
+        assert_eq!(seen(crate::mangohud_back), "[1]");
+        // Called again with nothing set, what it gave back stays.
+        crate::without_mangohud();
+        assert_eq!(seen(crate::child_env), "[1]");
+        crate::CHILD_ENV.lock().unwrap().retain(|(n, _)| n != "MANGOHUD");
+    }
+
     /// Size locks: what a scene's types take, at most. A million instructions on ola's design:
     /// a byte more in `Instr` is a megabyte more, and a byte more in a boxed payload one more for
     /// each of its hundreds of thousands. A type that grows past its lock is a choice to make

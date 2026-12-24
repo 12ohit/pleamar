@@ -1369,6 +1369,7 @@ fn watch_binary() {
             if let Some(name) = std::env::args_os().next() {
                 command.arg0(name);
             }
+            crate::mangohud_back(&mut command);
             let error = command.args(&args).exec();
             eprintln!("pleamar · could not start again: {error}");
         }
