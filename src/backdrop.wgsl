@@ -44,6 +44,22 @@ struct Unmixed {
     wrong: bool,
 };
 
+// The capture says what is behind only to half a level over what remains (`off`): 8 levels where a
+// glass lets a sixteenth through. What comes out is painted, and is in the next capture: where a
+// card's rounding depends on what we painted —AMD's cuts a colour to a half float on its way out—
+// that half level fell to one side and to the other, and a still glass never settled, up to 7 levels
+// from one capture to the next (#204). So what was known (`was`, premultiplied) stays while the new
+// capture allows it, and goes only as far as it asks: over something still it can only get nearer.
+// Further than the rounding explains, what is behind did change, and the new one is taken whole.
+fn steady(now: vec3<f32>, was: vec4<f32>, remaining: f32, sure: f32) -> vec3<f32> {
+    if (was.a <= 0.0) { return now; }
+    let off = 0.5 / 255.0 / remaining;
+    let known = was.rgb / was.a;
+    // (and what was known was itself rounded when it was kept)
+    let near = abs(known - now) <= vec3<f32>(2.0 * off + 1.0 / 255.0 / max(sure, 0.05));
+    return select(now, clamp(known, now - off, now + off), near);
+}
+
 fn unmix_at(pos: vec2<f32>) -> Unmixed {
     let px = vec2<i32>(pos);
     // The compositor takes the capture at its own scale: it is read proportionally.
@@ -78,7 +94,7 @@ fn unmix_at(pos: vec2<f32>) -> Unmixed {
     // in part, and `fill.wgsl` takes the rest from round it. (Premultiplied,
     // like everything the frosting reads; what is known is alpha 1.)
     let sure = smoothstep(0.03, 0.09, remaining);
-    return Unmixed(vec4<f32>(clamp(background, vec3<f32>(0.0), vec3<f32>(1.0)) * sure, sure), false);
+    return Unmixed(vec4<f32>(clamp(steady(background, a, remaining, sure), vec3<f32>(0.0), vec3<f32>(1.0)) * sure, sure), false);
 }
 
 @fragment

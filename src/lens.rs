@@ -39,7 +39,12 @@ pub struct Pipelines {
 
 impl Pipelines {
     pub fn new(d: &wgpu::Device) -> Pipelines {
-        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("backdrop"), source: wgpu::ShaderSource::Wgsl(include_str!("backdrop.wgsl").into()) });
+        Self::of(d, include_str!("backdrop.wgsl"), include_str!("backdrop_check.wgsl"))
+    }
+
+    /// `backdrop` and `check`: the two files, that a test can have changed.
+    fn of(d: &wgpu::Device, backdrop: &str, check: &str) -> Pipelines {
+        let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("backdrop"), source: wgpu::ShaderSource::Wgsl(backdrop.into()) });
         let pipeline_to = |fs: &str, format: wgpu::TextureFormat| {
             d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(fs),
@@ -69,7 +74,7 @@ impl Pipelines {
         // The same file and the counting, as one module: only where it builds.
         let checked = {
             let scope = d.push_error_scope(wgpu::ErrorFilter::Validation);
-            let source = format!("{}{}", include_str!("backdrop.wgsl"), include_str!("backdrop_check.wgsl"));
+            let source = format!("{backdrop}{check}");
             let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("backdrop, checked"), source: wgpu::ShaderSource::Wgsl(source.into()) });
             let make = |fs: &str| {
                 d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1864,12 +1869,12 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(backdrop_sharp, backdrop_sampler, at / vec2<f32>(textureDimensions(backdrop_sharp)), 0.0);
 }
 @fragment fn fs_loop(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    return lens_over(tinted(pos.xy), right_behind(pos.xy), asked.yzw, asked.x, 1.0);
+    return out(lens_over(tinted(pos.xy), right_behind(pos.xy), asked.yzw, asked.x, 1.0));
 }
 @fragment fn fs_before(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let db = right_behind(pos.xy);
     let underneath = db.rgb / max(db.a, 0.001) * step(0.5, db.a);
-    return vec4<f32>(clamp(tinted(pos.xy) - (1.0 - LENS_ALPHA) * underneath, vec3<f32>(0.0), vec3<f32>(LENS_ALPHA)), LENS_ALPHA);
+    return out(vec4<f32>(clamp(tinted(pos.xy) - (1.0 - LENS_ALPHA) * underneath, vec3<f32>(0.0), vec3<f32>(LENS_ALPHA)), LENS_ALPHA));
 }
 // The frosted background, wide enough to see over the card there is on the glass in `card_leaves`.
 @fragment fn fs_frost(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
@@ -1888,6 +1893,14 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
     return lens_over(mix(frost.rgb / max(frost.a, 0.001), asked.yzw, asked.x), lens_behind(at, asked.x), asked.yzw, asked.x, 1.0);
 }
 ";
+    /// How the card takes a colour out of a shader: as it is, or cut to a half float, as AMD's do before they round it
+    /// to 8 bits (Mesa's `v_cvt_pkrtz_f16_f32`). The software one does not, so it is imitated.
+    const WHOLE: &str = "fn out(v: vec4<f32>) -> vec4<f32> { return v; }";
+    const CUT: &str = "fn out(v: vec4<f32>) -> vec4<f32> {
+    let x = max(v, vec4<f32>(0.0));
+    let one = exp2(max(floor(log2(max(x, vec4<f32>(1e-9)))), vec4<f32>(-14.0)) - 10.0);
+    return floor(x / one) * one;
+}";
     const COMPOSITOR: &str = "
 @group(0) @binding(0) var ours: texture_2d<f32>;
 @group(0) @binding(1) var behind: texture_2d<f32>;
@@ -1896,7 +1909,7 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
 }
 @fragment fn blend(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let a = textureLoad(ours, vec2<i32>(pos.xy), 0);
-    return vec4<f32>(a.rgb + (1.0 - a.a) * textureLoad(behind, vec2<i32>(pos.xy), 0).rgb, 1.0);
+    return out(vec4<f32>(a.rgb + (1.0 - a.a) * textureLoad(behind, vec2<i32>(pos.xy), 0).rgb, 1.0));
 }
 ";
 
@@ -1919,14 +1932,25 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
     }
 
     fn bench() -> Option<Bench> {
+        bench_with(WHOLE)
+    }
+
+    /// `out`: how the card takes the colours out (`WHOLE`, `CUT`).
+    fn bench_with(out: &str) -> Option<Bench> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no graphics card, not even a software one: not tried");
             return None;
         };
         let (d, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).expect("a device");
-        let t = Pipelines::new(&d);
+        let through = |file: &str, what: &str| {
+            assert_eq!(file.matches(what).count(), 1, "{what}");
+            file.replace(what, &format!("return out({});", &what["return ".len()..what.len() - 1]))
+        };
+        let backdrop = through(include_str!("backdrop.wgsl"), "return unmix_at(e.pos.xy).value;");
+        let t = Pipelines::of(&d, &format!("{backdrop}\n{out}\n"), &through(include_str!("backdrop_check.wgsl"), "return u.value;"));
         let make = |source: String, fs: &str| {
+            let source = format!("{source}\n{out}\n");
             let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(fs), source: wgpu::ShaderSource::Wgsl(source.into()) });
             d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(fs),
@@ -2090,6 +2114,40 @@ fn right_behind(at: vec2<f32>) -> vec4<f32> {
             println!("{what}: a letter shows by {now} (before {was}) · from frame to frame {moves} · {:.2} % not of our frame", s.wrong * 100.0);
             if now > most || moves > 2 || s.wrong > 0.01 {
                 bad.push(format!("{what}: a letter shows by {now} (at most {most}), from frame to frame it moves by {moves} (at most 2), {:.2} % not of our frame (at most 1)", s.wrong * 100.0));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Over something still the glass settles, also on a card whose rounding depends on what we painted (`CUT`): what it
+    /// paints is in the next capture, and it went round and round, up to 7 levels (#204, on an RX 9070 XT). It can take
+    /// some captures to: on its way there it may move by 3 (printed, not asked).
+    #[test]
+    fn a_still_glass_settles_whatever_the_card_rounds() {
+        let (mut bad, mut seed) = (Vec::new(), 12345u32);
+        let mut any = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as u8
+        };
+        for (how, out) in [("whole", WHOLE), ("cut", CUT)] {
+            let Some(b) = bench_with(out) else { return };
+            for tint in [0.0, 0.2, 0.4, 0.6, 0.8] {
+                let known = (DARK, LIGHT);
+                let pages: Vec<_> = std::iter::once(known).chain((0..7).map(|_| ([0; 3].map(|_| any()), [0; 3].map(|_| any())))).collect();
+                let (mut first, mut most) = (0, 0);
+                for (paper, ink) in pages {
+                    let s = b.frames(false, tint, [0.0; 3], &[page(paper, ink)], 24);
+                    let moves = |of: &[Vec<u8>]| of.windows(2).flat_map(|w| w[0].iter().zip(&w[1]).map(|(a, b)| a.abs_diff(*b))).max().unwrap();
+                    first = first.max(moves(&s.screen[4..13]));
+                    let moves = moves(&s.screen[12..]);
+                    most = most.max(moves);
+                    if moves > 2 {
+                        bad.push(format!("{how}, tint {tint}, {ink:?} over {paper:?}: from frame to frame it moves by {moves} (at most 2)"));
+                    }
+                }
+                println!("colours {how}, tint {tint}: from frame to frame {first} at most while it settles, {most} after");
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
