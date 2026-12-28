@@ -748,8 +748,8 @@ type NodeTable = std::collections::HashSet<SharedNode, std::hash::BuildHasherDef
 struct SharedNode(usize, u64);
 
 impl SharedNode {
-    fn new(node: usize, key: &NodeKey) -> SharedNode {
-        SharedNode(node, key.hashed())
+    fn new(node: usize, wanted: &Wanted) -> SharedNode {
+        SharedNode(node, wanted.1)
     }
 }
 
@@ -768,12 +768,22 @@ trait Keyed {
     fn hashed(&self) -> u64;
 }
 
-impl Keyed for NodeKey {
+/// A key looked for, and its hash: worked out once, though it is read to find the place, to
+/// compare what is there and to note a node made for it.
+struct Wanted(NodeKey, u64);
+
+impl Wanted {
+    fn new(key: NodeKey) -> Wanted {
+        Wanted(key, key.hashed())
+    }
+}
+
+impl Keyed for Wanted {
     fn key(&self) -> NodeKey {
-        *self
+        self.0
     }
     fn hashed(&self) -> u64 {
-        NodeKey::hashed(self)
+        self.1
     }
 }
 
@@ -864,7 +874,7 @@ impl Drop for SharingTrees {
 /// A shared node that was just let go by its last holder: out of the table, if it is there.
 fn forget_shared(node: usize) {
     // SAFETY: the node is alive: its last holder is letting go of it, after this.
-    let Some(key) = NodeKey::of(unsafe { &(*(node as *const Node)).expr }) else { return };
+    let Some(key) = NodeKey::of(unsafe { &(*(node as *const Node)).expr }).map(Wanted::new) else { return };
     let _ = SHARED.try_with(|t| {
         let mut t = t.borrow_mut();
         if t.0 > 0 && t.1.get(&key as &dyn Keyed).is_some_and(|n| n.0 == node) {
@@ -914,7 +924,7 @@ impl Kid {
                 _ => {}
             }
         }
-        let Some(key) = NodeKey::of(&e) else { return Self::node(e) };
+        let Some(key) = NodeKey::of(&e).map(Wanted::new) else { return Self::node(e) };
         // Looked for and noted with the table borrowed, and nothing let go meanwhile: letting
         // go of a node may take it out of the table.
         let found = SHARED.try_with(|t| {

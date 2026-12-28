@@ -500,6 +500,54 @@ struct Component<'a> {
     node: &'a Node,
 }
 
+/// The scopes that may answer for a name, the innermost first (`Compiler::scopes_for`).
+struct Visible<'s, 'n, 'a> {
+    compiler: &'s Compiler<'a>,
+    name: std::borrow::Cow<'n, str>,
+    named: bool,
+    /// How many scopes are left to give, counting from the outside.
+    left: usize,
+    /// Where the component being given ends.
+    end: usize,
+    /// The one just given is a component's first: whether to go further out is to be seen.
+    edge: bool,
+    /// Past where the lookup stops: only the monitor's own.
+    outside: bool,
+}
+
+impl<'s> Iterator for Visible<'s, '_, '_> {
+    type Item = &'s Rc<Scope>;
+
+    fn next(&mut self) -> Option<&'s Rc<Scope>> {
+        let compiler = self.compiler;
+        while self.left > 0 {
+            if std::mem::take(&mut self.edge) {
+                let name = self.name.as_ref();
+                if compiler.stops_at(self.left, self.end, name, self.named) {
+                    // Where a monitor's copy is and what its pointer reads are every scene's, `strict` or not.
+                    if !(name == "screen" || name.starts_with("screen.") || ALWAYS.contains(&name)) {
+                        self.left = 0;
+                        return None;
+                    }
+                    self.outside = true;
+                }
+                self.end = self.left;
+            }
+            self.left -= 1;
+            let scope = &compiler.scopes[self.left];
+            if self.outside {
+                if scope.suffix.starts_with("#screen") {
+                    return Some(scope);
+                }
+                continue;
+            }
+            self.edge = scope.instance.is_some();
+            return Some(scope);
+        }
+        None
+    }
+}
+
 impl Scope {
     /// Whether this scope has a value called so: a number, a colour, a text or a spring.
     fn holds(&self, name: &str) -> bool {
@@ -2246,10 +2294,7 @@ impl<'a> Compiler<'a> {
     fn visible_from(&self, name: &str, named: bool) -> usize {
         let mut end = self.scopes.len();
         while let Some(start) = self.scopes[..end].iter().rposition(|e| e.instance.is_some()) {
-            let component = &self.scopes[start];
-            // The innermost one is where the name is written: it is its strictness that counts.
-            let shut = component.strict && self.scopes[end..].iter().all(|e| e.instance.is_none());
-            if shut || self.scopes[start..end].iter().any(|e| e.renames(name) || !named && e.holds(name)) || component.library.is_some_and(|k| self.library_has(k, name, named)) {
+            if self.stops_at(start, end, name, named) {
                 return start;
             }
             end = start;
@@ -2257,19 +2302,27 @@ impl<'a> Compiler<'a> {
         0
     }
 
+    /// Whether the lookup of `name` goes no further out than the component whose scopes are
+    /// `start..end` (`visible_from`).
+    fn stops_at(&self, start: usize, end: usize, name: &str, named: bool) -> bool {
+        let component = &self.scopes[start];
+        // The innermost one is where the name is written: it is its strictness that counts.
+        let shut = component.strict && self.scopes[end..].iter().all(|e| e.instance.is_none());
+        shut || self.scopes[start..end].iter().any(|e| e.renames(name) || !named && e.holds(name)) || component.library.is_some_and(|k| self.library_has(k, name, named))
+    }
+
     /// The scopes that may answer for the value `name` here, the innermost first. What is
     /// found in none of them is the library's or the scene's (`global`).
-    fn visible(&self, name: &str) -> impl Iterator<Item = &Rc<Scope>> {
+    fn visible<'s, 'n>(&'s self, name: &'n str) -> Visible<'s, 'n, 'a> {
         self.scopes_for(name, false)
     }
 
-    fn scopes_for(&self, name: &str, named: bool) -> impl Iterator<Item = &Rc<Scope>> {
+    /// Those of `visible_from`, each component's edge looked at only when the one asking goes
+    /// past it: most names are found in the innermost scopes.
+    fn scopes_for<'s, 'n>(&'s self, name: &'n str, named: bool) -> Visible<'s, 'n, 'a> {
         let name = if name.contains('$') { std::borrow::Cow::Owned(self.interpolate(name)) } else { std::borrow::Cow::Borrowed(name) };
-        let from = self.visible_from(&name, named);
-        // Where a monitor's copy is and what its pointer reads are every scene's, `strict` or not.
-        let monitor = from > 0 && (name == "screen" || name.starts_with("screen.") || ALWAYS.contains(&name.as_ref()));
-        let outside = if monitor { from } else { 0 };
-        self.scopes[from..].iter().rev().chain(self.scopes[..outside].iter().rev().filter(|e| e.suffix.starts_with("#screen")))
+        let all = self.scopes.len();
+        Visible { compiler: self, name, named, left: all, end: all, edge: false, outside: false }
     }
 
     /// Whether `name` is, here, a number or a colour: then it is not also a live text of

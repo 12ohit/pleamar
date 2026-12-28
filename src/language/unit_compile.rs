@@ -1218,9 +1218,23 @@ fn written_at(source: &str, name: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Whether some statement of `source` could begin with `library`: at the start of a line, or after
+/// what ends the one before it. (One in a comment counts too: it is then read to know.)
+fn could_be_library(source: &str) -> bool {
+    source.match_indices("library").any(|(at, _)| {
+        let before = source[..at].trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
+        before.is_empty() || before.ends_with(['\n', ';', '}'])
+    })
+}
+
 /// Whether the file is a library with at least one component (`units::is_unit_file`).
 pub(crate) fn is_unit_file(path: &Path) -> bool {
     let Ok(source) = inputs::read_to_string(path) else { return false };
+    // A scene is told apart without taking it to pieces: reading the whole file once only to say
+    // that it is not a library took as long as a third of the check of a big one (#189).
+    if !could_be_library(&source) {
+        return false;
+    }
     declared(path, &source, 0).is_ok_and(|d| !d.components.is_empty())
 }
 
@@ -1266,4 +1280,17 @@ pub(crate) fn check(path: &str) -> i32 {
     }
     println!("{path}: ok · {}", said.join(" · "));
     0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_library_is_told_from_a_scene_without_reading_it() {
+        for library in ["library Card { }", "\n  library Card {", "import \"a.plm\"; library Card {", "scene a { } library Card {", "// a card\r\nlibrary Card {"] {
+            assert!(super::could_be_library(library), "{library}");
+        }
+        for scene in ["scene a { }", "scene a {\n    // the library bar\n    text \"my library\" { at: 1, 2 }\n}", ""] {
+            assert!(!super::could_be_library(scene), "{scene}");
+        }
+    }
 }
