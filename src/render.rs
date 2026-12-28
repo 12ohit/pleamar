@@ -6651,7 +6651,9 @@ pub fn run(
                                 // Its pixels (the part it shows) into its size, in the window's units.
                                 let (pw, ph) = (p.size.0 as f32, p.size.1 as f32);
                                 let s = p.src;
-                                (p.layer, [s[0] / dw as f32, s[1] / dh as f32, s[2] / dw as f32, s[3] / dh as f32], [p.at.0 as f32, p.at.1 as f32, pw, ph], p.opaque)
+                                // `src` is x, y, width, height; the shader reads two corners. They differ
+                                // when a viewport's source does not start at 0,0.
+                                (p.layer, [s[0] / dw as f32, s[1] / dh as f32, (s[0] + s[2]) / dw as f32, (s[1] + s[3]) / dh as f32], [p.at.0 as f32, p.at.1 as f32, pw, ph], p.opaque)
                             })
                             .collect();
                         (!pieces.is_empty()).then(|| {
