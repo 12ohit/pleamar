@@ -20,7 +20,7 @@ Instantiated types, with the number of times they appear across the two configur
 | `Timer` | 195 | ✅ `every` in the scene, `after`/`every` in the logic |
 | `Connections` | 145 | ✅ `on event` rules, `on("fact:x")` |
 | `Shape` · `ShapePath` · `PathLine` | 40 · 78 · 56 | ✅ `path` with `move`, `line`, `curve` and `close`: filled or stroked, and it blends with everything else |
-| `Component` · `Loader` | 67 · 64 | 🟡 `component` yes; deferred loading no · §2 |
+| `Component` · `Loader` | 67 · 64 | ✅ `component`, and `include … while` for a page made only while it is open · §2 |
 | `GradientStop` | 66 | ✅ up to eight stops, each one where it says, and radial as well as linear |
 | `Image` | 63 | ✅ `image`, from a file, from an icon or from a piece of data |
 | `TextInput` | 34 | ✅ `input` (single line; an input method on Wayland, and undo) |
@@ -44,7 +44,7 @@ Instantiated types, with the number of times they appear across the two configur
 | `NotificationServer` | 2 | ✅ `notifications` service |
 | `FloatingWindow` | 2 | ✅ `kind: window`, with its title; and what it draws is measured against the window's own size |
 | `WlSessionLock` | 1 | ✅ `kind: lock` (ext-session-lock), on every monitor or those `screens:` names |
-| `LazyLoader` | 1 | ⬜ · §2 |
+| `LazyLoader` | 1 | ✅ `include … while` · §2 |
 | `GlobalShortcut` | 1 | 🟡 a compositor bind that calls `--say` |
 | `PwObjectTracker` | 1 | ✅ `audio` service, speaking PulseAudio's protocol directly (PipeWire too, through pipewire-pulse); `wpctl` only when there is no server |
 | `ClippingRectangle` | 1 | ✅ `clip` |
@@ -57,9 +57,9 @@ And what they use from the `Quickshell` object: `env` (82) ✅ `sys.ask("env", �
 
 A list of five thousand already fits in sixteen copies (`content:` + `for … from`, §3.1), so the cost no longer depends on how much there is, and it is dragged by grabbing any of its rows, and it glides on when it is let go. What is missing is copies that **are born and die on their own** instead of the scene declaring the window and the logic slicing the chunk (G12).
 
-### 🟡 Deferred loading: `Loader`, `LazyLoader`, `Component`
+### ✅ Deferred loading: `Loader`, `LazyLoader`, `Component`
 
-128 uses. In pleamar everything is expanded at load time. For a menu that almost never opens, or a list of 200, that is work and memory for nothing.
+128 uses. `include "pages/settings.plm" while panel == settings` (0.9.0-exp.1 on): the page is not made until its condition first holds, and it is let go a while after it stops holding (`keep` says how long). A page included without `while` is still made with the scene. See [the language reference](11-language-reference.md) and [its design](design-deferred-include.md).
 
 ### 🟡 What has not been tested with real hands
 
@@ -95,6 +95,5 @@ Kept in sight here, because it is the reason this exists:
 
 Done since this list was first written: the language server knows the scene's names, completes them and goes to where they are declared (G9, in Fixed), and plain windows (`kind: window`) and lock screens (`kind: lock`) exist. What is left, in this order:
 
-1. Copies that are born and die on their own (G12). (Inertia when a list is let go is done.)
-2. Deferred loading, so a menu that almost never opens costs nothing until it does.
-3. A whole screen live inside the scene, and an input method on Windows and macOS (E7).
+1. Copies that are born and die on their own (G12). (Inertia when a list is let go is done, and so is deferred loading.)
+2. A whole screen live inside the scene, and an input method on Windows and macOS (E7).
